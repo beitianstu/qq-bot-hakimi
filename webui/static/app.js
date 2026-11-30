@@ -73,7 +73,7 @@ const ROUTES = [
     id: 'permissions',
     label: '权限与沙盒',
     title: '权限与沙盒',
-    subtitle: 'QQ 能力分级授权、按群覆写与工作区文件浏览。',
+    subtitle: 'QQ 能力分级授权、每群独立权限与冒泡监听、工作区文件浏览。',
     icon: 'shield',
     group: '配置',
   },
@@ -91,6 +91,14 @@ const ROUTES = [
     title: '人设与指令',
     subtitle: '在线编辑 workspace/GEMINI.md，并同步到聊天沙盒。',
     icon: 'sparkles',
+    group: '人格与记忆',
+  },
+  {
+    id: 'stickers',
+    label: '表情包库',
+    title: '表情包库',
+    subtitle: '导入并管理机器人的本地表情包，AI 自动标注后供聊天时挑选发送。',
+    icon: 'image',
     group: '人格与记忆',
   },
   {

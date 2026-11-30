@@ -201,8 +201,22 @@ def _commit_session_seen(
 # Internal Utilities & Cached Term Extraction
 # ---------------------------------------------------------------------------
 
+_SQL_IN_CHUNK_SIZE = 400
+
+
 def _sql_in_placeholders(items: list[str] | tuple[str, ...]) -> str:
     return ",".join("?" for _ in items)
+
+
+def _iter_chunks(
+    items: list[str] | tuple[str, ...],
+    size: int = _SQL_IN_CHUNK_SIZE,
+) -> list[list[str]]:
+    seq = list(items)
+    if not seq:
+        return []
+    step = max(1, int(size))
+    return [seq[i : i + step] for i in range(0, len(seq), step)]
 
 
 def _normalize_peer_users(
@@ -368,61 +382,6 @@ def _compact_line(text: str, max_len: int = 0) -> str:
     return _sanitize_prompt_singleline(text, max_len=max_len)
 
 
-def _clean_fts_token_local(token: str) -> str:
-    cleaned = str(token or "").replace('"', "").replace("\x00", "").strip()
-    if not cleaned or not _HAS_WORD_CHAR_RE.search(cleaned):
-        return ""
-    return cleaned
-
-
-def _build_fts_query_from_terms(
-    q_ascii: frozenset[str],
-    q_cjk_segs: tuple[str, ...],
-    q_cjk_bigrams: frozenset[str],
-    q_proper: frozenset[str],
-    max_terms: int = 16,
-) -> str:
-    """Build syntax-safe SQLite FTS5 OR query from pre-extracted terms (single-pass)."""
-    if max_terms <= 0:
-        return ""
-    ordered: list[str] = []
-    seen: set[str] = set()
-
-    def _push(items: list[str]) -> None:
-        for item in items:
-            if len(ordered) >= max_terms:
-                return
-            t = _clean_fts_token_local(item)
-            if t and t not in seen:
-                seen.add(t)
-                ordered.append(t)
-
-    _push(sorted(q_proper, key=lambda x: (-len(x), x)))
-    _push(sorted(q_ascii, key=lambda x: (-len(x), x)))
-    _push(sorted(q_cjk_segs, key=lambda x: (-len(x), x)))
-    _push(sorted(q_cjk_bigrams))
-
-    if not ordered:
-        return ""
-    return " OR ".join(f'"{t}"' for t in ordered)
-
-
-def _is_trivial_from_terms(
-    query_str: str,
-    q_ascii: frozenset[str],
-    q_cjk_bigrams: frozenset[str],
-    q_proper: frozenset[str],
-) -> bool:
-    """Check trivial query using already-extracted terms (avoids duplicate tokenization)."""
-    if not query_str:
-        return True
-    if tokenizer.TRIVIAL_MSG_RE.match(query_str):
-        return True
-    if not (q_ascii or q_cjk_bigrams or q_proper):
-        return True
-    return False
-
-
 def _day_start_ts(d: datetime.date) -> int:
     return int(datetime.datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=db.TZ_CN).timestamp())
 
@@ -461,7 +420,7 @@ def _extract_time_clue_extended(
     m_nd = _RECENT_NDAYS_RE.search(query)
     if m_nd:
         raw_n = m_nd.group(1)
-        n = int(raw_n) if raw_n.isdigit() else _CN_DIGIT_MAP.get(raw_n, 0)
+        n = int(raw_n) if (raw_n.isascii() and raw_n.isdigit()) else _CN_DIGIT_MAP.get(raw_n, 0)
         if 1 <= n <= 60:
             d_from = today - datetime.timedelta(days=n - 1)
             return _normalize_time_clue(
@@ -850,24 +809,35 @@ def _fetch_and_render_l0(
 
     # Deduplicate keys preserving order; read `profile_updated_at` gracefully if present
     unique_keys = list(dict.fromkeys(profile_keys))
-    try:
-        rows = conn.execute(
-            f"SELECT profile_key, scope, entity_id, nicknames_json, relationship, summary, "
-            f"       updated_at, profile_updated_at "
-            f"FROM profiles "
-            f"WHERE scope IN ({_sql_in_placeholders(allowed_profile_scopes)}) "
-            f"  AND profile_key IN ({_sql_in_placeholders(unique_keys)})",
-            (*allowed_profile_scopes, *unique_keys),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        rows = conn.execute(
-            f"SELECT profile_key, scope, entity_id, nicknames_json, relationship, summary, "
-            f"       updated_at, 0 AS profile_updated_at "
-            f"FROM profiles "
-            f"WHERE scope IN ({_sql_in_placeholders(allowed_profile_scopes)}) "
-            f"  AND profile_key IN ({_sql_in_placeholders(unique_keys)})",
-            (*allowed_profile_scopes, *unique_keys),
-        ).fetchall()
+    rows: list[sqlite3.Row] = []
+    has_prof_upd_col = True
+    for sc_chunk in _iter_chunks(allowed_profile_scopes):
+        for key_chunk in _iter_chunks(unique_keys):
+            if has_prof_upd_col:
+                try:
+                    rows.extend(
+                        conn.execute(
+                            f"SELECT profile_key, scope, entity_id, nicknames_json, relationship, summary, "
+                            f"       updated_at, profile_updated_at "
+                            f"FROM profiles "
+                            f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                            f"  AND profile_key IN ({_sql_in_placeholders(key_chunk)})",
+                            (*sc_chunk, *key_chunk),
+                        ).fetchall()
+                    )
+                    continue
+                except sqlite3.OperationalError:
+                    has_prof_upd_col = False
+            rows.extend(
+                conn.execute(
+                    f"SELECT profile_key, scope, entity_id, nicknames_json, relationship, summary, "
+                    f"       updated_at, 0 AS profile_updated_at "
+                    f"FROM profiles "
+                    f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                    f"  AND profile_key IN ({_sql_in_placeholders(key_chunk)})",
+                    (*sc_chunk, *key_chunk),
+                ).fetchall()
+            )
 
     allowed_scope_set = set(allowed_profile_scopes)
     profiles_by_key: dict[str, dict] = {}
@@ -1269,13 +1239,24 @@ def _resolve_user_names(
     missing = [u for u in uids if u and u not in known_names]
     if not missing or not allowed_scopes:
         return known_names
-    rows = conn.execute(
-        f"SELECT entity_id, scope, nicknames_json FROM profiles "
-        f"WHERE scope IN ({_sql_in_placeholders(allowed_scopes)}) "
-        f"  AND entity_id IN ({_sql_in_placeholders(missing)}) "
-        f"ORDER BY CASE WHEN scope = 'user_public' THEN 0 ELSE 1 END, updated_at DESC",
-        (*allowed_scopes, *missing),
-    ).fetchall()
+    rows: list[sqlite3.Row] = []
+    for sc_chunk in _iter_chunks(allowed_scopes):
+        for uid_chunk in _iter_chunks(missing):
+            rows.extend(
+                conn.execute(
+                    f"SELECT entity_id, scope, nicknames_json, updated_at FROM profiles "
+                    f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                    f"  AND entity_id IN ({_sql_in_placeholders(uid_chunk)}) "
+                    f"ORDER BY CASE WHEN scope = 'user_public' THEN 0 ELSE 1 END, updated_at DESC",
+                    (*sc_chunk, *uid_chunk),
+                ).fetchall()
+            )
+    rows.sort(
+        key=lambda r: (
+            0 if str(r["scope"] or "") == "user_public" else 1,
+            -int(r["updated_at"] or 0),
+        )
+    )
     allowed_set = set(allowed_scopes)
     for row in rows:
         if str(row["scope"] or "") not in allowed_set:
@@ -1310,15 +1291,25 @@ def _query_relevant_relations(
     """Query up to 3 relevant relations strictly within `allowed_scopes` and M1 membership isolation."""
     if not allowed_scopes:
         return []
-    rows = conn.execute(
-        f"SELECT id, scope, group_id, src_type, src_id, rel_type, dst_type, dst_id, "
-        f"       note, proof_count, updated_at "
-        f"FROM relations "
-        f"WHERE scope IN ({_sql_in_placeholders(allowed_scopes)}) "
-        f"ORDER BY proof_count DESC, updated_at DESC "
-        f"LIMIT 60",
-        tuple(allowed_scopes),
-    ).fetchall()
+    rows_by_id: dict[int, sqlite3.Row] = {}
+    for sc_chunk in _iter_chunks(allowed_scopes):
+        fetched = conn.execute(
+            f"SELECT id, scope, group_id, src_type, src_id, rel_type, dst_type, dst_id, "
+            f"       note, proof_count, updated_at "
+            f"FROM relations "
+            f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+            f"ORDER BY proof_count DESC, updated_at DESC "
+            f"LIMIT 60",
+            tuple(sc_chunk),
+        ).fetchall()
+        for r in fetched:
+            rid = int(r["id"] or 0)
+            if rid not in rows_by_id:
+                rows_by_id[rid] = r
+    rows = sorted(
+        rows_by_id.values(),
+        key=lambda r: (-int(r["proof_count"] or 0), -int(r["updated_at"] or 0), int(r["id"] or 0)),
+    )[:60]
     if not rows:
         return []
 
@@ -1356,13 +1347,27 @@ def _query_relevant_relations(
                 dst_in = dst_type == "user" and dst_id in user_public_allowed_uids
                 if not (src_in or dst_in):
                     return False
-                # In group chat, also reject if the other user endpoint is known to belong exclusively to other groups
-                if is_group and group_id and groups_by_uid:
+                # Fail-Closed: in group chat (or group-scoped admin query), BOTH user endpoints
+                # must have verified membership in the target group(s). If either user endpoint
+                # lacks a verified group membership record, reject the relation.
+                if is_group and group_id:
                     for u_type, u_id in ((src_type, src_id), (dst_type, dst_id)):
-                        if u_type == "user" and u_id and u_id not in user_public_allowed_uids:
-                            u_groups = groups_by_uid.get(u_id)
-                            if u_groups and group_id not in u_groups:
+                        if u_type == "user":
+                            if not u_id:
                                 return False
+                            if u_id not in user_public_allowed_uids:
+                                u_groups = (groups_by_uid or {}).get(u_id)
+                                if not u_groups or group_id not in u_groups:
+                                    return False
+                elif (not is_group) and allowed_group_ids:
+                    for u_type, u_id in ((src_type, src_id), (dst_type, dst_id)):
+                        if u_type == "user":
+                            if not u_id:
+                                return False
+                            if u_id not in user_public_allowed_uids:
+                                u_groups = (groups_by_uid or {}).get(u_id)
+                                if not u_groups or not (u_groups & allowed_group_ids):
+                                    return False
         return True
 
     eligible_rows = [row for row in rows if _rel_row_allowed(row)]
@@ -1518,10 +1523,16 @@ def _build_admin_group_briefing(
     q_cjk_bigrams: frozenset[str],
     q_proper: frozenset[str],
     max_chars: int | None = None,
+    group_memory_enabled: bool | None = None,
 ) -> dict:
     """Build an Admin-DM-only cross-group briefing from handoffs, group/public memories,
     and fresh undistilled group raw messages. Strictly NEVER reads any `dm:*` data.
     """
+    eff_group_mem = (
+        db.is_group_memory_enabled()
+        if group_memory_enabled is None
+        else bool(group_memory_enabled)
+    )
     budget = (
         int(max_chars)
         if (max_chars is not None and int(max_chars) > 0)
@@ -1670,22 +1681,106 @@ def _build_admin_group_briefing(
 
             kept_open_threads = open_threads_list[-2:]
 
-            # 2. Group & public memories inside window (strictly excluding dm:*)
-            mem_rows = conn.execute(
-                "SELECT id, scope, owner_uid, group_id, kind, category, text, "
-                "       importance, occurred_at, last_mentioned_ts, created_at "
-                "FROM memories "
-                "WHERE status = 'active' "
-                "  AND scope IN (?, 'user_public') "
-                "  AND ( "
-                "        (occurred_at != '' AND occurred_at >= ? AND occurred_at <= ?) "
-                "     OR (created_at BETWEEN ? AND ?) "
-                "     OR (last_mentioned_ts BETWEEN ? AND ?) "
-                "  ) "
-                "ORDER BY importance DESC, created_at DESC "
-                "LIMIT 60",
-                (grp_scope, w_date_from, w_date_to, w_start_ts, w_end_ts, w_start_ts, w_end_ts),
-            ).fetchall()
+            # 2. Group & public memories attributed strictly to this group via group_id / source_window_id
+            # (NEVER via historical seen_groups_json; pushed into SQL BEFORE LIMIT 60; strictly excludes dm:*).
+            if eff_group_mem:
+                mem_rows = conn.execute(
+                    "SELECT m.id, m.scope, m.owner_uid, m.group_id, m.kind, m.category, m.text, "
+                    "       m.importance, m.occurred_at, m.last_mentioned_ts, m.created_at "
+                    "FROM memories m "
+                    "WHERE m.status = 'active' "
+                    "  AND ( "
+                    "        m.scope = ? "
+                    "     OR ( "
+                    "          m.scope = 'user_public' "
+                    "          AND ( "
+                    "                m.group_id = ? "
+                    "             OR ( "
+                    "                  m.source_window_id != '' "
+                    "                  AND ( "
+                    "                        EXISTS ( "
+                    "                            SELECT 1 FROM session_handoffs sh "
+                    "                            WHERE sh.window_id = m.source_window_id "
+                    "                              AND sh.chat_key = ? AND sh.scope = ? "
+                    "                        ) "
+                    "                     OR EXISTS ( "
+                    "                            SELECT 1 FROM raw_messages rm "
+                    "                            WHERE rm.window_id = m.source_window_id "
+                    "                              AND rm.chat_key = ? AND rm.scope = ? "
+                    "                        ) "
+                    "                  ) "
+                    "             ) "
+                    "          ) "
+                    "     ) "
+                    "  ) "
+                    "  AND ( "
+                    "        (m.occurred_at != '' AND m.occurred_at >= ? AND m.occurred_at <= ?) "
+                    "     OR (m.created_at BETWEEN ? AND ?) "
+                    "     OR (m.last_mentioned_ts BETWEEN ? AND ?) "
+                    "  ) "
+                    "ORDER BY m.importance DESC, m.created_at DESC "
+                    "LIMIT 60",
+                    (
+                        grp_scope,
+                        gid,
+                        chat_key,
+                        grp_scope,
+                        chat_key,
+                        grp_scope,
+                        w_date_from,
+                        w_date_to,
+                        w_start_ts,
+                        w_end_ts,
+                        w_start_ts,
+                        w_end_ts,
+                    ),
+                ).fetchall()
+            else:
+                mem_rows = conn.execute(
+                    "SELECT m.id, m.scope, m.owner_uid, m.group_id, m.kind, m.category, m.text, "
+                    "       m.importance, m.occurred_at, m.last_mentioned_ts, m.created_at "
+                    "FROM memories m "
+                    "WHERE m.status = 'active' "
+                    "  AND m.scope = 'user_public' "
+                    "  AND ( "
+                    "        m.group_id = ? "
+                    "     OR ( "
+                    "          m.source_window_id != '' "
+                    "          AND ( "
+                    "                EXISTS ( "
+                    "                    SELECT 1 FROM session_handoffs sh "
+                    "                    WHERE sh.window_id = m.source_window_id "
+                    "                      AND sh.chat_key = ? AND sh.scope = ? "
+                    "                ) "
+                    "             OR EXISTS ( "
+                    "                    SELECT 1 FROM raw_messages rm "
+                    "                    WHERE rm.window_id = m.source_window_id "
+                    "                      AND rm.chat_key = ? AND rm.scope = ? "
+                    "                ) "
+                    "          ) "
+                    "     ) "
+                    "  ) "
+                    "  AND ( "
+                    "        (m.occurred_at != '' AND m.occurred_at >= ? AND m.occurred_at <= ?) "
+                    "     OR (m.created_at BETWEEN ? AND ?) "
+                    "     OR (m.last_mentioned_ts BETWEEN ? AND ?) "
+                    "  ) "
+                    "ORDER BY m.importance DESC, m.created_at DESC "
+                    "LIMIT 60",
+                    (
+                        gid,
+                        chat_key,
+                        grp_scope,
+                        chat_key,
+                        grp_scope,
+                        w_date_from,
+                        w_date_to,
+                        w_start_ts,
+                        w_end_ts,
+                        w_start_ts,
+                        w_end_ts,
+                    ),
+                ).fetchall()
 
             group_mems: list[dict] = []
             seen_mem_texts: list[str] = []
@@ -1693,13 +1788,11 @@ def _build_admin_group_briefing(
                 sc = str(row["scope"] or "")
                 if sc.startswith("dm:"):
                     continue
-                o_uid = db.sanitize_uid(row["owner_uid"])
-                m_gid = db.sanitize_uid(row["group_id"])
-                if sc == "user_public":
-                    if not ((o_uid and o_uid in g_members) or (m_gid and m_gid == gid)):
-                        continue
-                elif sc != grp_scope:
+                if sc == grp_scope and not eff_group_mem:
                     continue
+                if sc != "user_public" and sc != grp_scope:
+                    continue
+                o_uid = db.sanitize_uid(row["owner_uid"])
                 m_text = _compact_line(str(row["text"] or ""), 130)
                 if not m_text:
                     continue
@@ -1737,7 +1830,7 @@ def _build_admin_group_briefing(
             )
             group_mems = group_mems[:8]
 
-            # 3. Fresh undistilled raw messages strictly scoped to this group
+            # 3. Fresh undistilled raw messages strictly scoped to this group (quality_gate filtered)
             raw_rows = conn.execute(
                 "SELECT sender_uid, sender_name, role, text, ts "
                 "FROM raw_messages "
@@ -1749,12 +1842,28 @@ def _build_admin_group_briefing(
 
             fresh_raws: list[dict] = []
             raw_overlap_total = 0
+            synth_re = getattr(quality_gate, "_SYNTHETIC_BLOCK_DETECT_RE", None)
             for row in raw_rows:
-                raw_text = str(row["text"] or "").strip()
+                raw_orig = str(row["text"] or "").strip()
+                if not raw_orig:
+                    continue
+                if (
+                    quality_gate.is_sensitive(raw_orig)
+                    or quality_gate.META_MEMORY_RE.search(raw_orig)
+                    or (synth_re is not None and synth_re.search(raw_orig))
+                ):
+                    continue
+                raw_text = quality_gate.strip_synthetic_blocks(raw_orig).strip()
                 if not raw_text or tokenizer.is_trivial_message(raw_text):
                     continue
+                if quality_gate.is_sensitive(raw_text) or quality_gate.META_MEMORY_RE.search(raw_text):
+                    continue
                 compact_raw = _compact_line(raw_text, 100)
-                if not compact_raw:
+                if (
+                    not compact_raw
+                    or quality_gate.is_sensitive(compact_raw)
+                    or quality_gate.META_MEMORY_RE.search(compact_raw)
+                ):
                     continue
                 role = str(row["role"] or "user").strip().lower()
                 s_uid = db.sanitize_uid(row["sender_uid"])
@@ -1801,7 +1910,9 @@ def _build_admin_group_briefing(
                 {
                     "gid": gid,
                     "group_name": _sanitize_prompt_singleline(known_groups.get(gid) or "", max_len=64),
-                    "group_summary": _compact_line(group_summaries.get(gid, ""), 100),
+                    "group_summary": (
+                        _compact_line(group_summaries.get(gid, ""), 100) if eff_group_mem else ""
+                    ),
                     "handoffs": dedup_handoffs,
                     "open_threads": kept_open_threads,
                     "memories": group_mems,
@@ -2102,11 +2213,16 @@ def build_recall_blocks(
         _HISTORICAL_CUE_RE.search(query_str) and _RECALL_QUESTION_RE.search(query_str)
     )
 
+    eff_group_memory_enabled = (
+        db.is_group_memory_enabled()
+        if group_memory_enabled is None
+        else bool(group_memory_enabled)
+    )
     base_allowed_scopes = db.allowed_scopes_for_chat(
         is_group=is_group,
         group_id=gid,
         user_id=sender_uid,
-        include_group_memory=group_memory_enabled,
+        include_group_memory=eff_group_memory_enabled,
     )
     peers = _normalize_peer_users(peer_users, sender_uid) if is_group else []
     peer_uid_set = {u for u, _ in peers}
@@ -2143,10 +2259,10 @@ def build_recall_blocks(
     )
     max_chars = max(20, max_chars_raw)
 
-    # Single-pass query tokenization (reused across trivial gate, FTS5, Channel A, briefing, relations)
+    # Query tokenization & canonical trivial gate (delegates to tokenizer.is_trivial_query)
     query_low = query_str.lower()
     q_ascii, q_cjk_segs, q_cjk_bigrams, q_proper, q_all = _extract_terms_cached(query_str)
-    query_is_trivial = _is_trivial_from_terms(query_str, q_ascii, q_cjk_bigrams, q_proper)
+    query_is_trivial = tokenizer.is_trivial_query(query_str)
 
     cur_turn = 0
     l0_seen_snapshot: dict[str, tuple] = {}
@@ -2259,6 +2375,7 @@ def build_recall_blocks(
                     q_ascii=q_ascii,
                     q_cjk_bigrams=q_cjk_bigrams,
                     q_proper=q_proper,
+                    group_memory_enabled=eff_group_memory_enabled,
                 )
                 briefing_block = briefing_res["briefing_block"]
                 briefing_mem_ids = briefing_res["rendered_mem_ids"]
@@ -2291,8 +2408,9 @@ def build_recall_blocks(
                 effective_allowed_scopes = ["user_public"]
                 if allow_dm_scope:
                     effective_allowed_scopes.append(allow_dm_scope)
-                for tg in sorted(target_gid_set):
-                    effective_allowed_scopes.append(f"group:{tg}")
+                if eff_group_memory_enabled:
+                    for tg in sorted(target_gid_set):
+                        effective_allowed_scopes.append(f"group:{tg}")
             else:
                 # Normal DM or Admin DM non-cross-group query: strictly sender's own memories only!
                 effective_allowed_scopes = list(base_allowed_scopes)
@@ -2372,32 +2490,50 @@ def build_recall_blocks(
                 if (is_group and gid and f"group:{gid}" in effective_allowed_scope_set)
                 else ""
             )
-            pool_clauses: list[str] = []
-            pool_params: list = list(effective_allowed_scopes)
-            if participant_uids:
-                sorted_parts = sorted(participant_uids)
-                pool_clauses.append(f"owner_uid IN ({_sql_in_placeholders(sorted_parts)})")
-                pool_params.extend(sorted_parts)
-            if group_scope:
-                pool_clauses.append("scope = ?")
-                pool_params.append(group_scope)
-            elif admin_cross_group and allowed_group_ids:
-                g_scopes = sorted(f"group:{tg}" for tg in allowed_group_ids if f"group:{tg}" in effective_allowed_scope_set)
-                if g_scopes:
-                    pool_clauses.append(f"scope IN ({_sql_in_placeholders(g_scopes)})")
-                    pool_params.extend(g_scopes)
-
-            if pool_clauses and effective_allowed_scopes:
-                pool_sql = (
-                    "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-                    "       keywords_json, importance, proof_count, occurred_at, ended_at, "
-                    "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at "
-                    "FROM memories "
-                    f"WHERE scope IN ({_sql_in_placeholders(effective_allowed_scopes)}) "
-                    "  AND status = 'active' "
-                    f"  AND ({' OR '.join(pool_clauses)})"
-                )
-                for row in conn.execute(pool_sql, tuple(pool_params)).fetchall():
+            _pool_select = (
+                "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
+                "       keywords_json, importance, proof_count, occurred_at, ended_at, "
+                "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at "
+                "FROM memories "
+            )
+            if effective_allowed_scopes:
+                pool_rows: list[sqlite3.Row] = []
+                if participant_uids:
+                    sorted_parts = sorted(participant_uids)
+                    for sc_chunk in _iter_chunks(effective_allowed_scopes):
+                        for part_chunk in _iter_chunks(sorted_parts):
+                            pool_rows.extend(
+                                conn.execute(
+                                    _pool_select
+                                    + f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                                    + "  AND status = 'active' "
+                                    + f"  AND owner_uid IN ({_sql_in_placeholders(part_chunk)})",
+                                    (*sc_chunk, *part_chunk),
+                                ).fetchall()
+                            )
+                if group_scope:
+                    pool_rows.extend(
+                        conn.execute(
+                            _pool_select + "WHERE scope = ? AND status = 'active'",
+                            (group_scope,),
+                        ).fetchall()
+                    )
+                elif admin_cross_group and allowed_group_ids:
+                    g_scopes = sorted(
+                        f"group:{tg}"
+                        for tg in allowed_group_ids
+                        if f"group:{tg}" in effective_allowed_scope_set
+                    )
+                    for gs_chunk in _iter_chunks(g_scopes):
+                        pool_rows.extend(
+                            conn.execute(
+                                _pool_select
+                                + f"WHERE scope IN ({_sql_in_placeholders(gs_chunk)}) "
+                                + "  AND status = 'active'",
+                                tuple(gs_chunk),
+                            ).fetchall()
+                        )
+                for row in pool_rows:
                     if not _is_memory_row_eligible(
                         str(row["scope"] or ""),
                         str(row["owner_uid"] or ""),
@@ -2405,50 +2541,59 @@ def build_recall_blocks(
                     ):
                         continue
                     mid = str(row["id"] or "")
-                    if mid:
+                    if mid and mid not in candidates:
                         candidates[mid] = _row_to_memory_dict(row)
 
-            # Channel B: SQLite FTS5 BM25 search (strictly M1 scope/membership isolated)
-            fts_q = _build_fts_query_from_terms(
-                q_ascii, q_cjk_segs, q_cjk_bigrams, q_proper
-            )
+            # Channel B: SQLite FTS5 BM25 search (delegates query builder to tokenizer.build_fts_query)
+            fts_q = tokenizer.build_fts_query(query_str)
             if fts_q and effective_allowed_scopes:
-                fts_sql = (
-                    "SELECT m.id, m.scope, m.owner_uid, m.group_id, m.kind, m.category, "
-                    "       m.fact_key, m.text, m.keywords_json, m.importance, m.proof_count, "
-                    "       m.occurred_at, m.ended_at, m.last_mentioned_ts, m.last_recalled_ts, m.status, "
-                    "       m.created_at, m.updated_at, bm25(memories_fts) AS bm25_score "
-                    "FROM memories_fts "
-                    "JOIN memories m ON m.id = memories_fts.mem_id "
-                    "WHERE memories_fts MATCH ? "
-                    f"  AND m.scope IN ({_sql_in_placeholders(effective_allowed_scopes)}) "
-                    "  AND (m.status IN ('active', 'archived') OR (m.status = 'ended' AND ?)) "
-                    "ORDER BY bm25(memories_fts), m.id"
-                )
-                try:
-                    fts_cursor = conn.execute(
-                        fts_sql, (fts_q, *effective_allowed_scopes, asks_about_history)
+                fts_scored: dict[str, tuple[float, dict]] = {}
+                for sc_chunk in _iter_chunks(effective_allowed_scopes):
+                    fts_sql = (
+                        "SELECT m.id, m.scope, m.owner_uid, m.group_id, m.kind, m.category, "
+                        "       m.fact_key, m.text, m.keywords_json, m.importance, m.proof_count, "
+                        "       m.occurred_at, m.ended_at, m.last_mentioned_ts, m.last_recalled_ts, m.status, "
+                        "       m.created_at, m.updated_at, bm25(memories_fts) AS bm25_score "
+                        "FROM memories_fts "
+                        "JOIN memories m ON m.id = memories_fts.mem_id "
+                        "WHERE memories_fts MATCH ? "
+                        f"  AND m.scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                        "  AND (m.status IN ('active', 'archived') OR (m.status = 'ended' AND ?)) "
+                        "ORDER BY bm25(memories_fts), m.id"
                     )
                     try:
-                        for row in fts_cursor:
-                            if not _is_memory_row_eligible(
-                                str(row["scope"] or ""),
-                                str(row["owner_uid"] or ""),
-                                str(row["group_id"] or ""),
-                            ):
-                                continue
-                            mid = str(row["id"] or "")
-                            if not mid or mid in rank_b:
-                                continue
-                            rank_b[mid] = len(rank_b) + 1
-                            if mid not in candidates:
-                                candidates[mid] = _row_to_memory_dict(row)
-                            if len(rank_b) >= _MAX_FTS_LIMIT:
-                                break
-                    finally:
-                        fts_cursor.close()
-                except sqlite3.OperationalError:
-                    pass
+                        fts_cursor = conn.execute(
+                            fts_sql, (fts_q, *sc_chunk, asks_about_history)
+                        )
+                        chunk_kept = 0
+                        try:
+                            for row in fts_cursor:
+                                if not _is_memory_row_eligible(
+                                    str(row["scope"] or ""),
+                                    str(row["owner_uid"] or ""),
+                                    str(row["group_id"] or ""),
+                                ):
+                                    continue
+                                mid = str(row["id"] or "")
+                                if not mid:
+                                    continue
+                                bm25_val = float(row["bm25_score"] or 0.0)
+                                prev_entry = fts_scored.get(mid)
+                                if prev_entry is None or bm25_val < prev_entry[0]:
+                                    fts_scored[mid] = (bm25_val, _row_to_memory_dict(row))
+                                chunk_kept += 1
+                                if chunk_kept >= _MAX_FTS_LIMIT:
+                                    break
+                        finally:
+                            fts_cursor.close()
+                    except sqlite3.OperationalError:
+                        pass
+                for mid, (_, mem_dict) in sorted(
+                    fts_scored.items(), key=lambda kv: (kv[1][0], kv[0])
+                )[:_MAX_FTS_LIMIT]:
+                    rank_b[mid] = len(rank_b) + 1
+                    if mid not in candidates:
+                        candidates[mid] = mem_dict
 
             # Channel C: Optional semantic vector search via embedder.py (strictly M1 isolated)
             qvec: list[float] | None = None
@@ -2476,34 +2621,35 @@ def build_recall_blocks(
 
             if qvec and effective_allowed_scopes:
                 gate_info["semantic_used"] = True
-                vec_sql = (
-                    "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-                    "       keywords_json, importance, proof_count, occurred_at, ended_at, "
-                    "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
-                    "       embedding "
-                    "FROM memories "
-                    f"WHERE scope IN ({_sql_in_placeholders(effective_allowed_scopes)}) "
-                    "  AND status = 'active' "
-                    "  AND embedding IS NOT NULL"
-                )
-                for row in conn.execute(vec_sql, tuple(effective_allowed_scopes)).fetchall():
-                    if not _is_memory_row_eligible(
-                        str(row["scope"] or ""),
-                        str(row["owner_uid"] or ""),
-                        str(row["group_id"] or ""),
-                    ):
-                        continue
-                    mid = str(row["id"] or "")
-                    if not mid:
-                        continue
-                    mvec = embedder.unpack_embedding(row["embedding"])
-                    if not mvec or len(mvec) != len(qvec):
-                        continue
-                    sim = embedder.cosine_similarity(qvec, mvec)
-                    if sim >= SEMANTIC_SIM_MIN:
-                        sem_sims[mid] = sim
-                        if mid not in candidates:
-                            candidates[mid] = _row_to_memory_dict(row)
+                for sc_chunk in _iter_chunks(effective_allowed_scopes):
+                    vec_sql = (
+                        "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
+                        "       keywords_json, importance, proof_count, occurred_at, ended_at, "
+                        "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
+                        "       embedding "
+                        "FROM memories "
+                        f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                        "  AND status = 'active' "
+                        "  AND embedding IS NOT NULL"
+                    )
+                    for row in conn.execute(vec_sql, tuple(sc_chunk)).fetchall():
+                        if not _is_memory_row_eligible(
+                            str(row["scope"] or ""),
+                            str(row["owner_uid"] or ""),
+                            str(row["group_id"] or ""),
+                        ):
+                            continue
+                        mid = str(row["id"] or "")
+                        if not mid:
+                            continue
+                        mvec = embedder.unpack_embedding(row["embedding"])
+                        if not mvec or len(mvec) != len(qvec):
+                            continue
+                        sim = embedder.cosine_similarity(qvec, mvec)
+                        if sim >= SEMANTIC_SIM_MIN:
+                            sem_sims[mid] = sim
+                            if mid not in candidates:
+                                candidates[mid] = _row_to_memory_dict(row)
                 if sem_sims:
                     for idx, (mid, _) in enumerate(
                         sorted(sem_sims.items(), key=lambda kv: (-kv[1], kv[0])), start=1
@@ -2522,47 +2668,62 @@ def build_recall_blocks(
                 if d_from_date and d_to_date:
                     d_start_ts = _day_start_ts(d_from_date)
                     d_end_ts = _day_end_ts(d_to_date)
-                    time_sql = (
-                        "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-                        "       keywords_json, importance, proof_count, occurred_at, ended_at, "
-                        "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at "
-                        "FROM memories "
-                        f"WHERE scope IN ({_sql_in_placeholders(effective_allowed_scopes)}) "
-                        "  AND status = 'active' "
-                        "  AND ( "
-                        "        (occurred_at != '' AND occurred_at >= ? AND occurred_at <= ?) "
-                        "     OR (last_mentioned_ts BETWEEN ? AND ?) "
-                        "     OR (created_at BETWEEN ? AND ?) "
-                        "  ) "
-                        "ORDER BY last_mentioned_ts DESC, created_at DESC, id"
-                    )
-                    time_rows = conn.execute(
-                        time_sql,
-                        (
-                            *effective_allowed_scopes,
-                            t_start,
-                            t_end,
-                            d_start_ts,
-                            d_end_ts,
-                            d_start_ts,
-                            d_end_ts,
-                        ),
-                    )
-                    eligible_time_rows = 0
-                    for row in time_rows:
-                        if not _is_memory_row_eligible(
-                            str(row["scope"] or ""),
-                            str(row["owner_uid"] or ""),
-                            str(row["group_id"] or ""),
-                        ):
-                            continue
-                        mid = str(row["id"] or "")
-                        if mid and mid not in candidates:
-                            candidates[mid] = _row_to_memory_dict(row)
-                        eligible_time_rows += 1
-                        if eligible_time_rows >= 60:
-                            break
-                    time_rows.close()
+                    time_fetched: dict[str, tuple[int, int, str, dict]] = {}
+                    for sc_chunk in _iter_chunks(effective_allowed_scopes):
+                        time_sql = (
+                            "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
+                            "       keywords_json, importance, proof_count, occurred_at, ended_at, "
+                            "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at "
+                            "FROM memories "
+                            f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                            "  AND status = 'active' "
+                            "  AND ( "
+                            "        (occurred_at != '' AND occurred_at >= ? AND occurred_at <= ?) "
+                            "     OR (last_mentioned_ts BETWEEN ? AND ?) "
+                            "     OR (created_at BETWEEN ? AND ?) "
+                            "  ) "
+                            "ORDER BY last_mentioned_ts DESC, created_at DESC, id"
+                        )
+                        time_rows = conn.execute(
+                            time_sql,
+                            (
+                                *sc_chunk,
+                                t_start,
+                                t_end,
+                                d_start_ts,
+                                d_end_ts,
+                                d_start_ts,
+                                d_end_ts,
+                            ),
+                        )
+                        eligible_time_rows = 0
+                        try:
+                            for row in time_rows:
+                                if not _is_memory_row_eligible(
+                                    str(row["scope"] or ""),
+                                    str(row["owner_uid"] or ""),
+                                    str(row["group_id"] or ""),
+                                ):
+                                    continue
+                                mid = str(row["id"] or "")
+                                if mid and mid not in time_fetched:
+                                    time_fetched[mid] = (
+                                        int(row["last_mentioned_ts"] or 0),
+                                        int(row["created_at"] or 0),
+                                        mid,
+                                        _row_to_memory_dict(row),
+                                    )
+                                eligible_time_rows += 1
+                                if eligible_time_rows >= 60:
+                                    break
+                        finally:
+                            time_rows.close()
+                    for _, _, mid, mem_dict in sorted(
+                        time_fetched.values(),
+                        key=lambda x: (-x[0], -x[1], x[2]),
+                    )[:60]:
+                        if mid not in candidates:
+                            candidates[mid] = mem_dict
 
                     d_items: list[tuple[int, str, int, str]] = []
                     for mid, mem in candidates.items():
@@ -3029,11 +3190,12 @@ def build_recall_blocks(
         try:
             with db.write_tx(db_path) as wconn:
                 if ids_needing_recall_ts:
-                    wconn.execute(
-                        f"UPDATE memories SET last_recalled_ts = ? "
-                        f"WHERE id IN ({_sql_in_placeholders(ids_needing_recall_ts)})",
-                        (now, *ids_needing_recall_ts),
-                    )
+                    for id_chunk in _iter_chunks(ids_needing_recall_ts):
+                        wconn.execute(
+                            f"UPDATE memories SET last_recalled_ts = ? "
+                            f"WHERE id IN ({_sql_in_placeholders(id_chunk)})",
+                            (now, *id_chunk),
+                        )
                 wconn.execute(
                     "INSERT INTO recall_traces("
                     "chat_key, session_id, sender_uid, query_text, "
@@ -3114,13 +3276,18 @@ def build_profile_preview_block(
     lines: list[str] = []
 
     with db.read_conn(db_path) as conn:
-        prof_rows = conn.execute(
-            f"SELECT profile_key, scope, nicknames_json, relationship, summary "
-            f"FROM profiles "
-            f"WHERE scope IN ({_sql_in_placeholders(allowed_scopes)}) "
-            f"  AND profile_key IN ({_sql_in_placeholders(profile_keys)})",
-            (*allowed_scopes, *profile_keys),
-        ).fetchall()
+        prof_rows: list[sqlite3.Row] = []
+        for sc_chunk in _iter_chunks(allowed_scopes):
+            for key_chunk in _iter_chunks(profile_keys):
+                prof_rows.extend(
+                    conn.execute(
+                        f"SELECT profile_key, scope, nicknames_json, relationship, summary "
+                        f"FROM profiles "
+                        f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                        f"  AND profile_key IN ({_sql_in_placeholders(key_chunk)})",
+                        (*sc_chunk, *key_chunk),
+                    ).fetchall()
+                )
 
         profiles_by_key: dict[str, dict] = {}
         fallback_nick = ""
@@ -3172,16 +3339,30 @@ def build_profile_preview_block(
                         lines.append(line)
 
         # Top active memories for this user strictly within allowed_scopes
-        mem_rows = conn.execute(
-            f"SELECT id, scope, kind, category, text, occurred_at, importance, proof_count, updated_at "
-            f"FROM memories "
-            f"WHERE scope IN ({_sql_in_placeholders(allowed_scopes)}) "
-            f"  AND owner_uid = ? "
-            f"  AND status = 'active' "
-            f"ORDER BY importance DESC, proof_count DESC, updated_at DESC "
-            f"LIMIT 60",
-            (*allowed_scopes, uid),
-        ).fetchall()
+        mem_rows_by_id: dict[str, sqlite3.Row] = {}
+        for sc_chunk in _iter_chunks(allowed_scopes):
+            fetched = conn.execute(
+                f"SELECT id, scope, kind, category, text, occurred_at, importance, proof_count, updated_at "
+                f"FROM memories "
+                f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                f"  AND owner_uid = ? "
+                f"  AND status = 'active' "
+                f"ORDER BY importance DESC, proof_count DESC, updated_at DESC "
+                f"LIMIT 60",
+                (*sc_chunk, uid),
+            ).fetchall()
+            for r in fetched:
+                rid = str(r["id"] or "")
+                if rid and rid not in mem_rows_by_id:
+                    mem_rows_by_id[rid] = r
+        mem_rows = sorted(
+            mem_rows_by_id.values(),
+            key=lambda r: (
+                -int(r["importance"] or 0),
+                -int(r["proof_count"] or 0),
+                -int(r["updated_at"] or 0),
+            ),
+        )[:60]
 
         per_scope_facts: dict[str, list[sqlite3.Row]] = {sc: [] for sc in allowed_scopes}
         per_scope_jokes: dict[str, list[sqlite3.Row]] = {sc: [] for sc in allowed_scopes}

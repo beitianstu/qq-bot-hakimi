@@ -8,10 +8,14 @@ Covers:
 - Workspace & backup read-only file browser (realpath-confined)
 """
 
+import base64
+import contextlib
+import copy
 import datetime
 import difflib
 import hashlib
 import inspect
+import ipaddress
 import json
 import math
 import os
@@ -21,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from typing import Any, Dict, Tuple
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -34,15 +39,22 @@ from file_lock import atomic_replace, file_lock  # noqa: E402
 import repeat_chain  # noqa: E402
 import user_memory  # noqa: E402
 
+try:
+    import sticker_library  # noqa: E402
+except Exception:
+    sticker_library = None
+
 from .config_schema import (  # noqa: E402,F401
     BUILTIN_PRESETS,
     CONFIG_SCHEMA,
+    ForbiddenError,
     NotFoundError,
     SensitiveMemoryError,
     StoreError,
     _BUILTIN_PRESET_IDS,
     _ENV_DEFAULTS,
     _MEMORY_MODEL_OPTIONS,
+    _READONLY_ENV_KEYS,
     _SCHEMA_BY_KEY,
     _THOUGHT_OPTIONS,
     _WORKBENCH_TOML_SPEC,
@@ -70,8 +82,13 @@ MAX_PREVIEW_BYTES = 200 * 1024  # 200 KB
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
-_SECRET_KEY_RE = re.compile(r"(?:TOKEN|SECRET|PASSWORD|API_KEY)", re.IGNORECASE)
-_presets_lock = threading.Lock()
+_SECRET_KEY_RE = re.compile(r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)(?:$|_)", re.IGNORECASE)
+_ASCII_INT_RE = re.compile(r"^-?[0-9]+$")
+_ASCII_UINT_RE = re.compile(r"^[0-9]+$")
+_presets_lock = threading.RLock()
+_config_tx_lock = threading.RLock()
+_persona_tx_lock = threading.RLock()
+_held_locks_tls = threading.local()
 
 _PREVIEWABLE_EXTS = {
     ".md", ".txt", ".py", ".json", ".toml", ".env", ".sh", ".command",
@@ -85,19 +102,110 @@ _IGNORED_BROWSER_NAMES = {
     "__pycache__", ".git", "node_modules", ".cc-connect",
 }
 
+_SECRET_FIELD_NAME_PAT = (
+    r"(?:[A-Za-z0-9_.-]*[._-])?"
+    r"(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|auth[_-]?key|credential)"
+)
 _REDACT_ENV_RE = re.compile(
-    r"^(\s*(?:export\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY)[A-Z0-9_]*\s*=\s*)(.+)$",
+    r"^(\s*(?:export\s+|\$env:)?[A-Za-z0-9_]*(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)(?:_[A-Za-z0-9_]*)?\s*=\s*)(.+)$",
     re.IGNORECASE,
 )
-_REDACT_TOML_RE = re.compile(
-    r'^(\s*(?:token|secret|password|api_key)\s*=\s*")([^"]*)(".*)$',
+_REDACT_TOML_DQ_RE = re.compile(
+    r'^(\s*' + _SECRET_FIELD_NAME_PAT + r'\s*=\s*")((?:\\.|[^"\\])*)(".*)$',
     re.IGNORECASE,
 )
+_REDACT_TOML_SQ_RE = re.compile(
+    r"^(\s*" + _SECRET_FIELD_NAME_PAT + r"\s*=\s*')([^']*)('.*)$",
+    re.IGNORECASE,
+)
+_REDACT_JSON_KV_RE = re.compile(
+    r'("' + _SECRET_FIELD_NAME_PAT + r'"\s*:\s*")((?:\\.|[^"\\])+)(")',
+    re.IGNORECASE,
+)
+_REDACT_YAML_KV_RE = re.compile(
+    r'^(\s*' + _SECRET_FIELD_NAME_PAT + r'\s*:\s*)(["\']?)([^\r\n#]+?)(\2\s*(?:#.*)?)$',
+    re.IGNORECASE,
+)
+_REDACT_BEARER_RE = re.compile(
+    r'(\bAuthorization["\']?\s*[:=]\s*["\']?Bearer\s+)([^\s"\',;\]\}]+)',
+    re.IGNORECASE,
+)
+_REDACT_BARE_BEARER_RE = re.compile(
+    r'(\bBearer\s+)([A-Za-z0-9._~+/=-]{6,})',
+)
+_REDACT_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:access_token|token|api_key|secret|password|credential)=)([^&\s\"'#]+)",
+    re.IGNORECASE,
+)
+_REDACT_LOG_KV_RE = re.compile(
+    r'(\b(?:' + _SECRET_FIELD_NAME_PAT + r')\s*[=:]\s*)(?:"((?:\\.|[^"\\])+)"|\'([^\']+)\'|([^\s,&;\'"\}\]]+))',
+    re.IGNORECASE,
+)
+
+_LOOPBACK_HOST_SET = frozenset({"127.0.0.1", "localhost", "::1"})
+_METADATA_HOST_SET = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "fd00:ec2::254",
+})
 
 
 # ---------------------------------------------------------------------------
 # General helpers
 # ---------------------------------------------------------------------------
+
+def _is_ascii_digits(value):
+    s = str(value or "")
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _ensure_dir_mode(path, mode=0o700):
+    os.makedirs(path, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
+def _ensure_file_mode(path, mode=0o600):
+    if os.name != "nt":
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _file_tx_lock(rlock, lock_path, exclusive=True, timeout=10.0):
+    """Thread-reentrant + cross-process file lock for atomic read-modify-write transactions."""
+    abs_lp = os.path.abspath(lock_path)
+    held = getattr(_held_locks_tls, "paths", None)
+    if held is None:
+        held = set()
+        _held_locks_tls.paths = held
+    with rlock:
+        if abs_lp in held:
+            yield
+            return
+        parent = os.path.dirname(abs_lp)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        try:
+            with file_lock(abs_lp, exclusive=exclusive, timeout=timeout):
+                held.add(abs_lp)
+                try:
+                    yield
+                finally:
+                    held.discard(abs_lp)
+        except TimeoutError:
+            raise StoreError("配置文件正被其他进程修改，等待锁超时，请稍后重试", status_code=409)
+
 
 def _ts_tag():
     return time.strftime("%Y%m%d-%H%M%S")
@@ -119,9 +227,188 @@ def _mask_secret(value):
     s = str(value or "").strip()
     if not s:
         return ""
-    if len(s) <= 8:
-        return "•" * len(s)
-    return f"{s[:4]}••••{s[-4:]}"
+    if len(s) <= 12:
+        return "••••••••"
+    return f"{s[:2]}••••{s[-2:]}"
+
+
+def _is_masked_placeholder(val):
+    s = str(val or "").strip()
+    if not s:
+        return False
+    if "••••" in s or "****" in s:
+        return True
+    if set(s) <= {"•", "*", "●"}:
+        return True
+    return s in ("[REDACTED]", "<redacted>")
+
+
+def redact_log_secrets(text):
+    """Scrub tokens, Bearer headers, query secrets, and key-value secrets from log text."""
+    if not text:
+        return ""
+    s = str(text)
+
+    def _repl_bearer(m):
+        return f"{m.group(1)}••••••••"
+
+    def _repl_query(m):
+        return f"{m.group(1)}••••••••"
+
+    def _repl_kv(m):
+        prefix = m.group(1)
+        dq, sq, bare = m.group(2), m.group(3), m.group(4)
+        val = dq if dq is not None else (sq if sq is not None else bare)
+        if not val or _is_masked_placeholder(val):
+            return m.group(0)
+        masked = _mask_secret(val)
+        if dq is not None:
+            return f'{prefix}"{masked}"'
+        if sq is not None:
+            return f"{prefix}'{masked}'"
+        return f"{prefix}{masked}"
+
+    s = _REDACT_BEARER_RE.sub(_repl_bearer, s)
+    s = _REDACT_BARE_BEARER_RE.sub(_repl_bearer, s)
+    s = _REDACT_QUERY_SECRET_RE.sub(_repl_query, s)
+    s = _REDACT_JSON_KV_RE.sub(
+        lambda m: m.group(0) if _is_masked_placeholder(m.group(2)) else f"{m.group(1)}{_mask_secret(m.group(2))}{m.group(3)}",
+        s,
+    )
+    s = _REDACT_LOG_KV_RE.sub(_repl_kv, s)
+    return s
+
+
+def _parse_url_host_and_port(netloc):
+    """Parse URL netloc into (host_lower, port_or_None) with strict ASCII port validation."""
+    nl = str(netloc or "").strip()
+    if not nl or any(ch in nl for ch in ("@", " ", "\t", "\r", "\n", "\\", "/", "?", "#")):
+        return None, None
+    if nl.startswith("["):
+        end = nl.find("]")
+        if end == -1:
+            return None, None
+        host = nl[1:end].strip().lower()
+        rest = nl[end + 1:]
+        if not host:
+            return None, None
+        if not rest:
+            return host, None
+        if not rest.startswith(":"):
+            return None, None
+        port_s = rest[1:]
+        if not _ASCII_UINT_RE.match(port_s):
+            return None, None
+        port = int(port_s)
+        return (host, port) if 1 <= port <= 65535 else (None, None)
+    if ":" in nl:
+        host, port_s = nl.rsplit(":", 1)
+        if not host or ":" in host or not _ASCII_UINT_RE.match(port_s):
+            return None, None
+        port = int(port_s)
+        return (host.lower(), port) if 1 <= port <= 65535 else (None, None)
+    return nl.lower(), None
+
+
+def validate_loopback_url(raw_url, allowed_schemes=("http", "https"), label="URL"):
+    """Validate that `raw_url` uses an allowed scheme, strictly loopback host, valid ASCII port, no userinfo/query/fragment."""
+    s = str(raw_url or "").strip()
+    if not s:
+        raise StoreError(f"{label} 不能为空", status_code=400)
+    if any(ch in s for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise StoreError(f"{label} 包含非法空白或控制字符", status_code=400)
+    if "?" in s or "#" in s:
+        raise StoreError(f"{label} 不允许包含查询参数或锚点（query/fragment）", status_code=400)
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError:
+        raise StoreError(f"{label} 格式无效", status_code=400)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in allowed_schemes:
+        allowed_desc = "/".join(allowed_schemes)
+        raise StoreError(f"{label} 仅允许 {allowed_desc} 协议", status_code=400)
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise StoreError(f"{label} 不允许包含认证信息（userinfo）", status_code=400)
+    if parsed.query or parsed.fragment:
+        raise StoreError(f"{label} 不允许包含查询参数或锚点", status_code=400)
+    host, port = _parse_url_host_and_port(parsed.netloc)
+    if not host or host not in _LOOPBACK_HOST_SET:
+        raise StoreError(
+            f"{label} 仅允许指向本机回环地址（127.0.0.1 / localhost / [::1]）",
+            status_code=400,
+        )
+    if ":" in parsed.netloc and not parsed.netloc.startswith("[") and port is None:
+        raise StoreError(f"{label} 端口无效（需为 1~65535 纯数字）", status_code=400)
+    return s
+
+
+def _is_blocked_embed_ip(ip_obj):
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_blocked_embed_ip(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_blocked_embed_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            srv_ip, cli_ip = ip_obj.teredo
+            if _is_blocked_embed_ip(srv_ip) or _is_blocked_embed_ip(cli_ip):
+                return True
+        if ip_obj == ipaddress.IPv6Address("fd00:ec2::254"):
+            return True
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        if ip_obj == ipaddress.IPv4Address("100.100.100.200"):
+            return True
+    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+        return True
+    return False
+
+
+def _validate_embed_url(raw_url):
+    """Validate optional MEMORY_EMBED_URL: http(s), valid host, no userinfo, no link-local/cloud metadata."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    if any(ch in s for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise StoreError("MEMORY_EMBED_URL 包含非法空白或控制字符", status_code=400)
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError:
+        raise StoreError("MEMORY_EMBED_URL 格式无效", status_code=400)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise StoreError("MEMORY_EMBED_URL 仅允许 http 或 https 协议", status_code=400)
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise StoreError("MEMORY_EMBED_URL 不允许包含认证信息（userinfo）", status_code=400)
+    host, _port = _parse_url_host_and_port(parsed.netloc)
+    if not host:
+        raise StoreError("MEMORY_EMBED_URL 缺少合法主机名或端口无效", status_code=400)
+    if "%" in host:
+        raise StoreError("MEMORY_EMBED_URL 不允许包含 IPv6 区域标识", status_code=400)
+    host_clean = host.rstrip(".")
+    if not host_clean or host_clean in _METADATA_HOST_SET or host_clean.endswith(".internal"):
+        raise StoreError("MEMORY_EMBED_URL 禁止指向云元数据或内部保留地址", status_code=400)
+    try:
+        ip_obj = ipaddress.ip_address(host_clean)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and _is_blocked_embed_ip(ip_obj):
+        raise StoreError("MEMORY_EMBED_URL 禁止指向链路本地、云元数据或未指定地址", status_code=400)
+    return s
+
+
+def _embed_url_origin(raw_url):
+    s = str(raw_url or "").strip()
+    if not s:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host, port = _parse_url_host_and_port(parsed.netloc)
+    if not scheme or not host:
+        return None
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host.rstrip("."), eff_port)
 
 
 def _is_secret_env_key(key):
@@ -225,9 +512,14 @@ def _bool_flag(val, default=False):
 
 
 def _get_memory_db_path(env=None):
-    if env is None:
-        env = parse_bot_env()
-    raw = (env.get("MEMORY_DB_PATH") or "").strip() if isinstance(env, dict) else ""
+    raw = ""
+    if isinstance(env, dict):
+        raw = (env.get("MEMORY_DB_PATH") or "").strip()
+    else:
+        raw = (os.environ.get("MEMORY_DB_PATH") or "").strip()
+        if not raw:
+            env = parse_bot_env()
+            raw = (env.get("MEMORY_DB_PATH") or "").strip() if isinstance(env, dict) else ""
     if not raw:
         raw = (user_memory.get_db_path() or "").strip()
     if not raw:
@@ -381,30 +673,86 @@ def _parse_toml_scalar(raw):
     return s
 
 
+def _extract_toml_section_header(line):
+    """Extract normalized TOML section header (`[sec]` or `[[sec]]`), stripping trailing comments."""
+    code = _strip_toml_comment(line).strip()
+    if not code:
+        return None
+    if code.startswith("[[") and code.endswith("]]"):
+        inner = code[2:-2].strip()
+        if inner:
+            return f"[[{inner}]]"
+        return None
+    if code.startswith("[") and code.endswith("]"):
+        inner = code[1:-1].strip()
+        if inner and not inner.startswith("["):
+            return f"[{inner}]"
+    return None
+
+
+def _toml_bracket_delta(text):
+    """Return net `[` minus `]` count outside TOML strings and comments."""
+    code = _strip_toml_comment(text)
+    in_quote = None
+    escaped = False
+    delta = 0
+    for ch in code:
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if in_quote:
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "[":
+            delta += 1
+        elif ch == "]":
+            delta -= 1
+    return delta
+
+
 def _parse_config_toml_sections_local(path):
     sections = {}
     current_sec = ""
     try:
         with open(path, "r", encoding="utf-8-sig") as f:
-            for raw_line in f:
-                stripped = raw_line.strip()
-                if not stripped or stripped.startswith("#"):
-                    continue
-                if stripped.startswith("[[") and stripped.endswith("]]"):
-                    current_sec = stripped  # e.g. "[[projects]]"
-                    sections.setdefault(current_sec, {})
-                    continue
-                if stripped.startswith("[") and stripped.endswith("]"):
-                    current_sec = stripped  # e.g. "[management]"
-                    sections.setdefault(current_sec, {})
-                    continue
-                if "=" in stripped:
-                    key, val = stripped.split("=", 1)
-                    key = key.strip()
-                    if key:
-                        sections.setdefault(current_sec, {})[key] = _parse_toml_scalar(val)
+            lines = f.readlines()
     except OSError:
-        pass
+        return sections
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        raw_line = lines[i]
+        stripped = _strip_toml_comment(raw_line).strip()
+        if not stripped:
+            i += 1
+            continue
+        sec_hdr = _extract_toml_section_header(raw_line)
+        if sec_hdr is not None:
+            current_sec = sec_hdr
+            sections.setdefault(current_sec, {})
+            i += 1
+            continue
+        if "=" in stripped:
+            key, val = stripped.split("=", 1)
+            key = key.strip()
+            depth = _toml_bracket_delta(val)
+            buf = [val.strip()]
+            while depth > 0 and i + 1 < n:
+                i += 1
+                part = _strip_toml_comment(lines[i]).strip()
+                if part:
+                    buf.append(part)
+                depth += _toml_bracket_delta(lines[i])
+            if key:
+                sections.setdefault(current_sec, {})[key] = _parse_toml_scalar(" ".join(buf))
+        i += 1
     return sections
 
 
@@ -516,7 +864,7 @@ def read_workbench_toml(path=None):
     return {
         "require_mention": bool(plat.get("require_mention")) if plat.get("require_mention") is not None else False,
         "agent_session_idle_timeout_mins": _safe_int(proj.get("agent_session_idle_timeout_mins"), 30),
-        "reset_on_idle_mins": _safe_int(proj.get("reset_on_idle_mins"), 360),
+        "reset_on_idle_mins": _safe_int(proj.get("reset_on_idle_mins"), 0),
         "auto_compress_enabled": bool(comp.get("enabled", True)),
         "auto_compress_max_tokens": _safe_int(comp.get("max_tokens"), 120000),
         "auto_compress_min_gap_mins": _safe_int(comp.get("min_gap_mins"), 15),
@@ -529,23 +877,26 @@ def read_workbench_toml(path=None):
 
 
 def _make_config_backup_dir():
+    _ensure_dir_mode(BACKUP_DIR, 0o700)
     base = f"webui-config-{_ts_tag()}"
     candidate = os.path.join(BACKUP_DIR, base)
     idx = 1
     while os.path.exists(candidate):
         candidate = os.path.join(BACKUP_DIR, f"{base}-{idx}")
         idx += 1
-    os.makedirs(candidate, exist_ok=True)
+    _ensure_dir_mode(candidate, 0o700)
     return candidate
 
 
 def _backup_file_once(src_path, backup_dir, dest_name):
     if not backup_dir or not os.path.isfile(src_path):
         return
-    os.makedirs(backup_dir, exist_ok=True)
+    _ensure_dir_mode(BACKUP_DIR, 0o700)
+    _ensure_dir_mode(backup_dir, 0o700)
     dst = os.path.join(backup_dir, dest_name)
     if not os.path.exists(dst):
         shutil.copy2(src_path, dst)
+        _ensure_file_mode(dst, 0o600)
 
 
 def check_config_consistency():
@@ -609,7 +960,7 @@ def check_config_consistency():
 def _rewrite_local_ws_url_port(raw_ws_url, new_port):
     """Replace port in a local ws(s)://127.0.0.1|localhost|[::1] URL; return None for non-local URLs."""
     port_s = str(new_port or "").strip()
-    if not port_s.isdigit():
+    if not _is_ascii_digits(port_s):
         return None
     port_num = int(port_s)
     if not (1 <= port_num <= 65535):
@@ -646,7 +997,7 @@ def _rewrite_config_toml_fields(
     sync_token = napcat_token is not None
     http_url_clean = str(http_url or "").strip() if http_url is not None else ""
     sync_http_url = bool(http_url_clean)
-    sync_ws_port = guard_listen_port is not None and str(guard_listen_port).strip().isdigit()
+    sync_ws_port = guard_listen_port is not None and _is_ascii_digits(str(guard_listen_port).strip())
 
     admin_csv = ",".join(admin_ids_list or [])
     admin_arr = "[" + ", ".join(json.dumps(x, ensure_ascii=False) for x in (admin_ids_list or [])) + "]"
@@ -664,30 +1015,50 @@ def _rewrite_config_toml_fields(
         "ws_url": False,
     }
 
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("[[") and stripped.endswith("]]"):
-            current_sec = stripped
+    i = 0
+    n = len(lines)
+    array_depth = 0
+    while i < n:
+        line = lines[i]
+        if array_depth > 0:
             out_lines.append(line)
+            array_depth = max(0, array_depth + _toml_bracket_delta(line))
+            i += 1
             continue
-        if stripped.startswith("[") and stripped.endswith("]"):
-            current_sec = stripped
+
+        sec_hdr = _extract_toml_section_header(line)
+        if sec_hdr is not None:
+            current_sec = sec_hdr
             out_lines.append(line)
+            i += 1
             continue
 
         if sync_admins and current_sec == "[[projects]]" and re.match(r"^\s*admin_from\s*=", line):
             out_lines.append(f"admin_from = {admin_from_quoted}\n")
             updated["admin_from"] = True
-        elif sync_admins and current_sec == "[projects.users.roles.admin]" and re.match(r"^\s*user_ids\s*=", line):
+            i += 1
+            continue
+        if sync_admins and current_sec == "[projects.users.roles.admin]" and re.match(r"^\s*user_ids\s*=", line):
+            rhs = line.split("=", 1)[1]
+            drop_depth = _toml_bracket_delta(rhs)
             out_lines.append(f"user_ids = {admin_arr}\n")
             updated["user_ids"] = True
-        elif sync_token and current_sec == "[projects.platforms.options]" and re.match(r"^\s*token\s*=", line):
+            i += 1
+            while drop_depth > 0 and i < n:
+                drop_depth += _toml_bracket_delta(lines[i])
+                i += 1
+            continue
+        if sync_token and current_sec == "[projects.platforms.options]" and re.match(r"^\s*token\s*=", line):
             out_lines.append(f"token = {token_quoted}\n")
             updated["token"] = True
-        elif sync_http_url and current_sec == "[projects.platforms.options]" and re.match(r"^\s*http_url\s*=", line):
+            i += 1
+            continue
+        if sync_http_url and current_sec == "[projects.platforms.options]" and re.match(r"^\s*http_url\s*=", line):
             out_lines.append(f"http_url = {http_url_quoted}\n")
             updated["http_url"] = True
-        elif sync_ws_port and current_sec == "[projects.platforms.options]" and re.match(r"^\s*ws_url\s*=", line):
+            i += 1
+            continue
+        if sync_ws_port and current_sec == "[projects.platforms.options]" and re.match(r"^\s*ws_url\s*=", line):
             rhs = line.split("=", 1)[1]
             cur_ws_url = _parse_toml_scalar(rhs)
             new_ws_url = _rewrite_local_ws_url_port(cur_ws_url, guard_listen_port)
@@ -696,10 +1067,15 @@ def _rewrite_config_toml_fields(
                 updated["ws_url"] = True
             else:
                 out_lines.append(line)
-        else:
-            out_lines.append(line)
+            i += 1
+            continue
 
-    _atomic_write_text(CONFIG_TOML_PATH, "".join(out_lines))
+        out_lines.append(line)
+        if "=" in _strip_toml_comment(line):
+            array_depth = max(0, _toml_bracket_delta(line.split("=", 1)[1]))
+        i += 1
+
+    _atomic_write_text(CONFIG_TOML_PATH, "".join(out_lines), mode=0o600)
     return updated
 
 
@@ -803,14 +1179,21 @@ def _rewrite_workbench_toml_fields(updates_map, backup_dir=None, path=None):
                 out_lines[last_content_idx - 1] += "\n"
             out_lines[last_content_idx:last_content_idx] = insert_lines
 
+    array_depth = 0
     for line in lines:
+        if array_depth > 0:
+            out_lines.append(line)
+            array_depth = max(0, array_depth + _toml_bracket_delta(line))
+            if line.strip() and not line.strip().startswith("#"):
+                last_content_idx = len(out_lines)
+            continue
+
         stripped = line.strip()
-        if (stripped.startswith("[[") and stripped.endswith("]]")) or (
-            stripped.startswith("[") and stripped.endswith("]")
-        ):
+        sec_hdr = _extract_toml_section_header(line)
+        if sec_hdr is not None:
             if current_sec:
                 _flush_missing_for_section(current_sec)
-            current_sec = stripped
+            current_sec = sec_hdr
             seen_sections.add(current_sec)
             out_lines.append(line)
             last_content_idx = len(out_lines)
@@ -837,6 +1220,8 @@ def _rewrite_workbench_toml_fields(updates_map, backup_dir=None, path=None):
             out_lines.append(line)
             if stripped and not stripped.startswith("#"):
                 last_content_idx = len(out_lines)
+            if "=" in _strip_toml_comment(line):
+                array_depth = max(0, _toml_bracket_delta(line.split("=", 1)[1]))
 
     if current_sec:
         _flush_missing_for_section(current_sec)
@@ -854,7 +1239,7 @@ def _rewrite_workbench_toml_fields(updates_map, backup_dir=None, path=None):
             out_lines.append(f"{toml_key} = {formatted}\n")
             replaced_keys.append(logical_key)
 
-    _atomic_write_text(path, "".join(out_lines))
+    _atomic_write_text(path, "".join(out_lines), mode=0o600)
     return replaced_keys
 
 
@@ -954,7 +1339,10 @@ def _compute_restart_scope(changed_env_keys, changed_toml_keys=None):
     if any(k in _WS_GUARD_PORT_KEYS for k in changed_env_keys):
         return "full"
     if all(
-        k.startswith("GUARD_") or k.startswith("FORWARD_") or k.startswith("GROUP_WHITELIST_")
+        k.startswith("GUARD_")
+        or k.startswith("FORWARD_")
+        or k.startswith("GROUP_WHITELIST_")
+        or k == "VISION_QUOTED_IMAGES"
         for k in changed_env_keys
     ):
         return "ws-guard"
@@ -975,52 +1363,113 @@ def _validate_env_updates(updates, current_env=None):
     for raw_key, raw_val in updates.items():
         key = str(raw_key or "").strip()
         if not _ENV_KEY_RE.match(key):
-            raise StoreError(f"非法配置键名：{key}")
-        if isinstance(raw_val, bool):
+            raise StoreError(f"非法配置键名：{key}", status_code=400)
+        if bot_env.is_dangerous_env_key(key):
+            raise ForbiddenError(f"安全策略禁止通过 WebUI 修改高危环境变量：{key}")
+        schema_item = _SCHEMA_BY_KEY.get(key)
+        if schema_item is None:
+            raise StoreError(f"不允许通过 WebUI 修改未在配置白名单中的键：{key}", status_code=400)
+        if schema_item.get("readonly") or key in _READONLY_ENV_KEYS:
+            raise ForbiddenError(
+                f"出于安全限制，配置项 {key}（{schema_item['label']}）在 WebUI 中为只读，请直接修改本地 bot.env 文件"
+            )
+
+        # Reject CR / LF / NUL BEFORE stripping whitespace
+        if isinstance(raw_val, list):
+            parts = []
+            for item in raw_val:
+                item_raw = "" if item is None else str(item)
+                if "\r" in item_raw or "\n" in item_raw or "\x00" in item_raw:
+                    raise StoreError(f"配置项 {key} 不允许包含换行符或空字节", status_code=400)
+                s_item = item_raw.strip()
+                if s_item:
+                    parts.append(s_item)
+            val = ",".join(parts)
+        elif isinstance(raw_val, bool):
+            if schema_item["type"] == "number":
+                raise StoreError(f"{schema_item['label']}（{key}）必须是整数", status_code=400)
             val = "1" if raw_val else "0"
-        elif isinstance(raw_val, float) and raw_val.is_integer():
+        elif isinstance(raw_val, float):
+            if not math.isfinite(raw_val) or not raw_val.is_integer():
+                raise StoreError(f"{schema_item['label']}（{key}）必须是整数", status_code=400)
             val = str(int(raw_val))
-        elif isinstance(raw_val, list):
-            val = ",".join(str(x).strip() for x in raw_val if str(x).strip())
         elif raw_val is None:
             val = ""
         else:
-            val = str(raw_val).strip()
+            raw_str = str(raw_val)
+            if "\r" in raw_str or "\n" in raw_str or "\x00" in raw_str:
+                raise StoreError(f"配置项 {key} 不允许包含换行符或空字节", status_code=400)
+            val = raw_str.strip()
 
-        if "\n" in val or "\r" in val:
-            raise StoreError(f"配置项 {key} 不允许包含换行符")
+        if "\n" in val or "\r" in val or "\x00" in val:
+            raise StoreError(f"配置项 {key} 不允许包含换行符或空字节", status_code=400)
 
-        if _is_secret_env_key(key) and (
-            "••••" in val or "****" in val or (bool(val) and set(val) == {"•"})
-        ):
+        if _is_secret_env_key(key) and _is_masked_placeholder(val):
             # Never overwrite a secret with a masked placeholder
             continue
 
-        schema_item = _SCHEMA_BY_KEY.get(key)
-        if schema_item:
-            if key in _WS_GUARD_PORT_KEYS:
-                if re.fullmatch(r"[0-9]+", val) is None:
-                    raise StoreError(f"{schema_item['label']}（{key}）必须是整数端口")
-                val = val.lstrip("0") or "0"
-            if schema_item["type"] == "number" and val != "":
-                try:
-                    num = float(val)
-                except ValueError:
-                    raise StoreError(f"{schema_item['label']}（{key}）必须是数字")
-                if not math.isfinite(num):
-                    raise StoreError(f"{schema_item['label']}（{key}）必须是有限数字")
-                if "min" in schema_item and num < schema_item["min"]:
-                    raise StoreError(f"{schema_item['label']}（{key}）不能小于 {schema_item['min']}")
-                if "max" in schema_item and num > schema_item["max"]:
-                    raise StoreError(f"{schema_item['label']}（{key}）不能大于 {schema_item['max']}")
-            elif schema_item["type"] == "select" and val != "":
-                opts = schema_item.get("options") or []
-                if opts and val not in opts:
-                    raise StoreError(f"{schema_item['label']}（{key}）必须为 {', '.join(opts)} 之一")
-            elif schema_item["type"] == "boolean":
-                val = "1" if _bool_flag(val) else "0"
+        stype = schema_item.get("type")
+        if key in _WS_GUARD_PORT_KEYS:
+            if not _ASCII_UINT_RE.match(val):
+                raise StoreError(f"{schema_item['label']}（{key}）必须是整数端口", status_code=400)
+            num = int(val)
+            if "min" in schema_item and num < schema_item["min"]:
+                raise StoreError(f"{schema_item['label']}（{key}）不能小于 {schema_item['min']}", status_code=400)
+            if "max" in schema_item and num > schema_item["max"]:
+                raise StoreError(f"{schema_item['label']}（{key}）不能大于 {schema_item['max']}", status_code=400)
+            val = str(num)
+        elif stype == "number" and val != "":
+            if not _ASCII_INT_RE.match(val):
+                raise StoreError(f"{schema_item['label']}（{key}）必须是纯 ASCII 整数", status_code=400)
+            num = int(val)
+            if "min" in schema_item and num < schema_item["min"]:
+                raise StoreError(f"{schema_item['label']}（{key}）不能小于 {schema_item['min']}", status_code=400)
+            if "max" in schema_item and num > schema_item["max"]:
+                raise StoreError(f"{schema_item['label']}（{key}）不能大于 {schema_item['max']}", status_code=400)
+            val = str(num)
+        elif stype == "select" and val != "":
+            opts = schema_item.get("options") or []
+            if opts and val not in opts:
+                raise StoreError(f"{schema_item['label']}（{key}）必须为 {', '.join(opts)} 之一", status_code=400)
+        elif stype == "boolean":
+            val = "1" if _bool_flag(val) else "0"
+
+        if key == "NAPCAT_HTTP_URL":
+            val = validate_loopback_url(val, allowed_schemes=("http", "https"), label="NAPCAT_HTTP_URL")
+        elif key == "NAPCAT_WS_URL":
+            val = validate_loopback_url(val, allowed_schemes=("ws", "wss"), label="NAPCAT_WS_URL")
+        elif key == "MEMORY_EMBED_URL":
+            val = _validate_embed_url(val)
+        elif key == "BOT_AGY_HOME" and val != "":
+            _, home_err = bot_env.validate_bot_agy_home(val)
+            if home_err:
+                raise StoreError(f"{schema_item['label']}（{key}）无效：{home_err}", status_code=400)
+        elif key == "BOT_LEAN_AGENT_ONLY" and val != "":
+            raw_parts = [p.strip() for p in val.split(",")]
+            if any((not p) or (not p.isascii()) or (not p.isdigit()) for p in raw_parts):
+                raise StoreError(
+                    f"{schema_item['label']}（{key}）仅允许英文逗号分隔的纯数字群号或 QQ 号",
+                    status_code=400,
+                )
+            val = ",".join(raw_parts)
 
         normalized_updates[key] = val
+
+    # Prevent exfiltrating existing MEMORY_EMBED_API_KEY when changing MEMORY_EMBED_URL origin
+    if "MEMORY_EMBED_URL" in normalized_updates:
+        new_embed_url = normalized_updates["MEMORY_EMBED_URL"]
+        old_embed_url = (current_env.get("MEMORY_EMBED_URL") or "").strip()
+        old_embed_key = (current_env.get("MEMORY_EMBED_API_KEY") or "").strip()
+        if (
+            new_embed_url
+            and old_embed_key
+            and _embed_url_origin(new_embed_url) != _embed_url_origin(old_embed_url)
+            and "MEMORY_EMBED_API_KEY" not in normalized_updates
+        ):
+            raise StoreError(
+                "修改 MEMORY_EMBED_URL 主机或端口时必须重新提交或显式清空 MEMORY_EMBED_API_KEY，以防止旧密钥泄露到新地址",
+                status_code=400,
+            )
 
     changed_keys = [
         k for k, v in normalized_updates.items()
@@ -1065,92 +1514,105 @@ def _write_bot_env_updates(changed_map, backup_dir=None):
 
 def update_bot_env(updates, sync_toml=True):
     """Backup and update bot.env in-place preserving comments/order & mode 0o600."""
-    current_env = parse_bot_env()
-    normalized_updates, changed_keys = _validate_env_updates(updates, current_env=current_env)
+    with _file_tx_lock(_config_tx_lock, BOT_ENV_PATH + ".lock", exclusive=True):
+        current_env = parse_bot_env()
+        normalized_updates, changed_keys = _validate_env_updates(updates, current_env=current_env)
 
-    if not changed_keys:
-        consistency = check_config_consistency()
-        synced = False
-        backup_rel = ""
-        if sync_toml and not consistency["valid"]:
-            sync_res = sync_env_to_toml()
-            synced = True
-            backup_rel = sync_res.get("backup_dir", "")
-            consistency = sync_res["consistency"]
+        if not changed_keys:
+            consistency = check_config_consistency()
+            synced = False
+            backup_rel = ""
+            if sync_toml and not consistency["valid"]:
+                sync_res = sync_env_to_toml()
+                synced = True
+                backup_rel = sync_res.get("backup_dir", "")
+                consistency = sync_res["consistency"]
+            return {
+                "changed_keys": [],
+                "restart_scope": "none",
+                "synced_toml": synced,
+                "backup_dir": backup_rel,
+                "consistency": consistency,
+                "env": _mask_secret_env(_env_with_defaults(parse_bot_env())),
+            }
+
+        backup_path = _make_config_backup_dir()
+        _write_bot_env_updates({k: normalized_updates[k] for k in changed_keys}, backup_dir=backup_path)
+        fresh_env = parse_bot_env()
+        _sync_live_memory_runtime_config(fresh_env)
+
+        synced_toml = False
+        sync_admins_token = "ADMIN_QQ_IDS" in changed_keys or "NAPCAT_TOKEN" in changed_keys
+        sync_http_url = "NAPCAT_HTTP_URL" in changed_keys
+        sync_ws_port = "GUARD_LISTEN_PORT" in changed_keys
+        should_sync = bool(sync_toml) and (sync_admins_token or sync_http_url or sync_ws_port)
+        if should_sync and (sync_admins_token or os.path.isfile(CONFIG_TOML_PATH)):
+            admins = _split_csv(fresh_env.get("ADMIN_QQ_IDS", "")) if sync_admins_token else None
+            token = (fresh_env.get("NAPCAT_TOKEN") or "").strip() if sync_admins_token else None
+            http_url = (fresh_env.get("NAPCAT_HTTP_URL") or "").strip() if sync_http_url else None
+            guard_port = (fresh_env.get("GUARD_LISTEN_PORT") or "").strip() if sync_ws_port else None
+            updated_map = _rewrite_config_toml_fields(
+                admin_ids_list=admins,
+                napcat_token=token,
+                backup_dir=backup_path,
+                http_url=http_url,
+                guard_listen_port=guard_port,
+            )
+            synced_toml = bool(sync_admins_token or any(updated_map.values()))
+
         return {
-            "changed_keys": [],
-            "restart_scope": "none",
-            "synced_toml": synced,
-            "backup_dir": backup_rel,
-            "consistency": consistency,
-            "env": _mask_secret_env(_env_with_defaults(parse_bot_env())),
+            "changed_keys": changed_keys,
+            "restart_scope": _compute_restart_scope(changed_keys),
+            "synced_toml": synced_toml,
+            "backup_dir": _posix_relpath(backup_path, PROJECT_DIR),
+            "consistency": check_config_consistency(),
+            "env": _mask_secret_env(_env_with_defaults(fresh_env)),
         }
-
-    backup_path = _make_config_backup_dir()
-    _write_bot_env_updates({k: normalized_updates[k] for k in changed_keys}, backup_dir=backup_path)
-    fresh_env = parse_bot_env()
-    _sync_live_memory_runtime_config(fresh_env)
-
-    synced_toml = False
-    sync_admins_token = "ADMIN_QQ_IDS" in changed_keys or "NAPCAT_TOKEN" in changed_keys
-    sync_http_url = "NAPCAT_HTTP_URL" in changed_keys
-    sync_ws_port = "GUARD_LISTEN_PORT" in changed_keys
-    should_sync = bool(sync_toml) and (sync_admins_token or sync_http_url or sync_ws_port)
-    if should_sync and (sync_admins_token or os.path.isfile(CONFIG_TOML_PATH)):
-        admins = _split_csv(fresh_env.get("ADMIN_QQ_IDS", "")) if sync_admins_token else None
-        token = (fresh_env.get("NAPCAT_TOKEN") or "").strip() if sync_admins_token else None
-        http_url = (fresh_env.get("NAPCAT_HTTP_URL") or "").strip() if sync_http_url else None
-        guard_port = (fresh_env.get("GUARD_LISTEN_PORT") or "").strip() if sync_ws_port else None
-        updated_map = _rewrite_config_toml_fields(
-            admin_ids_list=admins,
-            napcat_token=token,
-            backup_dir=backup_path,
-            http_url=http_url,
-            guard_listen_port=guard_port,
-        )
-        synced_toml = bool(sync_admins_token or any(updated_map.values()))
-
-    return {
-        "changed_keys": changed_keys,
-        "restart_scope": _compute_restart_scope(changed_keys),
-        "synced_toml": synced_toml,
-        "backup_dir": _posix_relpath(backup_path, PROJECT_DIR),
-        "consistency": check_config_consistency(),
-        "env": _mask_secret_env(_env_with_defaults(fresh_env)),
-    }
 
 
 def sync_env_to_toml():
     """Explicitly sync ADMIN_QQ_IDS, NAPCAT_TOKEN, NAPCAT_HTTP_URL, and GUARD_LISTEN_PORT from bot.env into config.toml."""
-    env = parse_bot_env()
-    admins = _split_csv(env.get("ADMIN_QQ_IDS", ""))
-    token = (env.get("NAPCAT_TOKEN") or "").strip()
-    if not admins:
-        raise StoreError("bot.env 中的 ADMIN_QQ_IDS 为空，无法同步")
-    if not token:
-        raise StoreError("bot.env 中的 NAPCAT_TOKEN 为空，无法同步")
-    http_url = (env.get("NAPCAT_HTTP_URL") or "").strip() or None
-    guard_port = (env.get("GUARD_LISTEN_PORT") or "").strip() or None
+    with _file_tx_lock(_config_tx_lock, BOT_ENV_PATH + ".lock", exclusive=True):
+        env = parse_bot_env()
+        admins = _split_csv(env.get("ADMIN_QQ_IDS", ""))
+        token = (env.get("NAPCAT_TOKEN") or "").strip()
+        if not admins:
+            raise StoreError("bot.env 中的 ADMIN_QQ_IDS 为空，无法同步")
+        if not token:
+            raise StoreError("bot.env 中的 NAPCAT_TOKEN 为空，无法同步")
+        http_url = (env.get("NAPCAT_HTTP_URL") or "").strip() or None
+        guard_port = (env.get("GUARD_LISTEN_PORT") or "").strip() or None
 
-    backup_path = _make_config_backup_dir()
-    updated = _rewrite_config_toml_fields(
-        admins,
-        token,
-        backup_dir=backup_path,
-        http_url=http_url,
-        guard_listen_port=guard_port,
-    )
+        backup_path = _make_config_backup_dir()
+        updated = _rewrite_config_toml_fields(
+            admins,
+            token,
+            backup_dir=backup_path,
+            http_url=http_url,
+            guard_listen_port=guard_port,
+        )
 
-    return {
-        "updated": updated,
-        "backup_dir": _posix_relpath(backup_path, PROJECT_DIR),
-        "consistency": check_config_consistency(),
-    }
+        return {
+            "updated": updated,
+            "backup_dir": _posix_relpath(backup_path, PROJECT_DIR),
+            "consistency": check_config_consistency(),
+        }
 
 
 # ---------------------------------------------------------------------------
 # Workbench Presets & Unified Workbench State / Updater
 # ---------------------------------------------------------------------------
+
+_PRESET_EXCLUDED_ENV_KEYS = frozenset({
+    "BOT_AGY_HOME",
+    "MEMORY_AGY_TRANSPORT",
+    "BOT_LEAN_AGENT",
+    "BOT_LEAN_AGENT_ONLY",
+    "BOT_PROMPT_MODE",
+    "BOT_SILENCE_JUDGE_MODE",
+    "BOT_SILENCE_JUDGE_MODEL",
+})
+
 
 def _sanitize_custom_preset_record(item):
     if not isinstance(item, dict):
@@ -1164,10 +1626,15 @@ def _sanitize_custom_preset_record(item):
     if isinstance(raw_env, dict):
         for k, v in raw_env.items():
             ks = str(k or "").strip()
-            if not _ENV_KEY_RE.match(ks) or _SECRET_KEY_RE.search(ks):
+            if (
+                not _ENV_KEY_RE.match(ks)
+                or ks in _PRESET_EXCLUDED_ENV_KEYS
+                or bot_env.is_dangerous_env_key(ks)
+                or _is_secret_env_key(ks)
+            ):
                 continue
             schema_item = _SCHEMA_BY_KEY.get(ks)
-            if schema_item and schema_item.get("type") == "secret":
+            if not schema_item or schema_item.get("type") == "secret" or schema_item.get("readonly"):
                 continue
             if isinstance(v, bool):
                 env_clean[ks] = "1" if v else "0"
@@ -1201,7 +1668,7 @@ def _sanitize_custom_preset_record(item):
 
 def list_custom_presets():
     """Load custom workbench presets from data/webui_presets.json safely."""
-    with _presets_lock:
+    with _file_tx_lock(_presets_lock, WEBUI_PRESETS_PATH + ".lock", exclusive=False):
         if not os.path.isfile(WEBUI_PRESETS_PATH):
             return []
         try:
@@ -1268,16 +1735,16 @@ def save_custom_preset(payload):
     if not isinstance(raw_toml, dict):
         raise StoreError("toml 必须是键值对象")
 
-    # Strip secrets before validating/saving
+    # Strip secrets, readonly keys, and machine-local path keys before validating/saving
     safe_env_in = {}
     for k, v in raw_env.items():
         ks = str(k or "").strip()
         if not ks:
             continue
-        if _SECRET_KEY_RE.search(ks):
+        if ks in _PRESET_EXCLUDED_ENV_KEYS or _is_secret_env_key(ks) or bot_env.is_dangerous_env_key(ks):
             continue
         sitem = _SCHEMA_BY_KEY.get(ks)
-        if sitem and sitem.get("type") == "secret":
+        if not sitem or sitem.get("type") == "secret" or sitem.get("readonly"):
             continue
         safe_env_in[ks] = v
 
@@ -1289,7 +1756,7 @@ def save_custom_preset(payload):
 
     now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
-    with _presets_lock:
+    with _file_tx_lock(_presets_lock, WEBUI_PRESETS_PATH + ".lock", exclusive=True):
         existing = []
         if os.path.isfile(WEBUI_PRESETS_PATH):
             try:
@@ -1340,7 +1807,7 @@ def delete_custom_preset(preset_id):
     if pid in _BUILTIN_PRESET_IDS:
         raise StoreError("内置场景预设不可删除")
 
-    with _presets_lock:
+    with _file_tx_lock(_presets_lock, WEBUI_PRESETS_PATH + ".lock", exclusive=True):
         existing = []
         if os.path.isfile(WEBUI_PRESETS_PATH):
             try:
@@ -1443,65 +1910,66 @@ def update_workbench(env_updates=None, toml_updates=None):
     if not isinstance(toml_updates, dict):
         raise StoreError("toml_updates 必须是键值对象")
 
-    current_env = parse_bot_env()
-    current_toml = read_workbench_toml()
+    with _file_tx_lock(_config_tx_lock, BOT_ENV_PATH + ".lock", exclusive=True):
+        current_env = parse_bot_env()
+        current_toml = read_workbench_toml()
 
-    # Validate both files completely before mutating anything on disk
-    norm_env, changed_env_keys = _validate_env_updates(env_updates, current_env=current_env)
-    norm_toml, changed_toml_keys = _validate_workbench_toml_updates(toml_updates, current_toml=current_toml)
+        # Validate both files completely before mutating anything on disk
+        norm_env, changed_env_keys = _validate_env_updates(env_updates, current_env=current_env)
+        norm_toml, changed_toml_keys = _validate_workbench_toml_updates(toml_updates, current_toml=current_toml)
 
-    restart_scope = _compute_restart_scope(changed_env_keys, changed_toml_keys)
+        restart_scope = _compute_restart_scope(changed_env_keys, changed_toml_keys)
 
-    if not changed_env_keys and not changed_toml_keys:
+        if not changed_env_keys and not changed_toml_keys:
+            return {
+                "changed_env_keys": [],
+                "changed_toml_keys": [],
+                "changed_keys": [],
+                "restart_scope": "none",
+                "backup_dir": "",
+                "state": get_workbench_state(),
+            }
+
+        backup_path = _make_config_backup_dir()
+
+        if changed_env_keys:
+            _write_bot_env_updates({k: norm_env[k] for k in changed_env_keys}, backup_dir=backup_path)
+            fresh_env = parse_bot_env()
+            _sync_live_memory_runtime_config(fresh_env)
+            sync_admins_token = "ADMIN_QQ_IDS" in changed_env_keys or "NAPCAT_TOKEN" in changed_env_keys
+            sync_http_url = "NAPCAT_HTTP_URL" in changed_env_keys
+            sync_ws_port = "GUARD_LISTEN_PORT" in changed_env_keys
+            if (sync_admins_token or sync_http_url or sync_ws_port) and os.path.isfile(CONFIG_TOML_PATH):
+                admins = _split_csv(fresh_env.get("ADMIN_QQ_IDS", "")) if sync_admins_token else None
+                token = (fresh_env.get("NAPCAT_TOKEN") or "").strip() if sync_admins_token else None
+                if sync_admins_token and not (admins and token):
+                    admins = None
+                    token = None
+                http_url = (fresh_env.get("NAPCAT_HTTP_URL") or "").strip() if sync_http_url else None
+                guard_port = (fresh_env.get("GUARD_LISTEN_PORT") or "").strip() if sync_ws_port else None
+                if any(x is not None for x in (admins, token, http_url, guard_port)):
+                    _rewrite_config_toml_fields(
+                        admin_ids_list=admins,
+                        napcat_token=token,
+                        backup_dir=backup_path,
+                        http_url=http_url,
+                        guard_listen_port=guard_port,
+                    )
+
+        if changed_toml_keys:
+            _rewrite_workbench_toml_fields(
+                {k: norm_toml[k] for k in changed_toml_keys},
+                backup_dir=backup_path,
+            )
+
         return {
-            "changed_env_keys": [],
-            "changed_toml_keys": [],
-            "changed_keys": [],
-            "restart_scope": "none",
-            "backup_dir": "",
+            "changed_env_keys": changed_env_keys,
+            "changed_toml_keys": changed_toml_keys,
+            "changed_keys": changed_env_keys + changed_toml_keys,
+            "restart_scope": restart_scope,
+            "backup_dir": _posix_relpath(backup_path, PROJECT_DIR),
             "state": get_workbench_state(),
         }
-
-    backup_path = _make_config_backup_dir()
-
-    if changed_env_keys:
-        _write_bot_env_updates({k: norm_env[k] for k in changed_env_keys}, backup_dir=backup_path)
-        fresh_env = parse_bot_env()
-        _sync_live_memory_runtime_config(fresh_env)
-        sync_admins_token = "ADMIN_QQ_IDS" in changed_env_keys or "NAPCAT_TOKEN" in changed_env_keys
-        sync_http_url = "NAPCAT_HTTP_URL" in changed_env_keys
-        sync_ws_port = "GUARD_LISTEN_PORT" in changed_env_keys
-        if (sync_admins_token or sync_http_url or sync_ws_port) and os.path.isfile(CONFIG_TOML_PATH):
-            admins = _split_csv(fresh_env.get("ADMIN_QQ_IDS", "")) if sync_admins_token else None
-            token = (fresh_env.get("NAPCAT_TOKEN") or "").strip() if sync_admins_token else None
-            if sync_admins_token and not (admins and token):
-                admins = None
-                token = None
-            http_url = (fresh_env.get("NAPCAT_HTTP_URL") or "").strip() if sync_http_url else None
-            guard_port = (fresh_env.get("GUARD_LISTEN_PORT") or "").strip() if sync_ws_port else None
-            if any(x is not None for x in (admins, token, http_url, guard_port)):
-                _rewrite_config_toml_fields(
-                    admin_ids_list=admins,
-                    napcat_token=token,
-                    backup_dir=backup_path,
-                    http_url=http_url,
-                    guard_listen_port=guard_port,
-                )
-
-    if changed_toml_keys:
-        _rewrite_workbench_toml_fields(
-            {k: norm_toml[k] for k in changed_toml_keys},
-            backup_dir=backup_path,
-        )
-
-    return {
-        "changed_env_keys": changed_env_keys,
-        "changed_toml_keys": changed_toml_keys,
-        "changed_keys": changed_env_keys + changed_toml_keys,
-        "restart_scope": restart_scope,
-        "backup_dir": _posix_relpath(backup_path, PROJECT_DIR),
-        "state": get_workbench_state(),
-    }
 
 
 def get_group_whitelist():
@@ -1538,7 +2006,7 @@ def update_group_whitelist(enabled, group_ids):
         gid = str(item or "").strip()
         if not gid:
             continue
-        if not gid.isdigit():
+        if not _is_ascii_digits(gid):
             raise StoreError(f"群号格式不正确：{gid}（应为纯数字）")
         if gid not in seen:
             seen.add(gid)
@@ -1559,10 +2027,8 @@ def update_group_whitelist(enabled, group_ids):
 
 
 def _resolve_napcat_webui_config_path(env=None):
-    """Resolve NapCat webui.json path, honoring NAPCAT_CONFIG_DIR env/bot.env override."""
-    if env is None:
-        env = parse_bot_env()
-    cfg_dir = (os.environ.get("NAPCAT_CONFIG_DIR") or env.get("NAPCAT_CONFIG_DIR") or "").strip()
+    """Resolve NapCat webui.json path from process env NAPCAT_CONFIG_DIR or default (never bot.env)."""
+    cfg_dir = (os.environ.get("NAPCAT_CONFIG_DIR") or "").strip()
     if cfg_dir:
         expanded = os.path.expanduser(cfg_dir)
         if os.path.isfile(expanded):
@@ -1572,17 +2038,16 @@ def _resolve_napcat_webui_config_path(env=None):
 
 
 def get_napcat_webui_meta():
-    """Safely read NapCat webui.json (respecting NAPCAT_CONFIG_DIR) for the Embedded Console."""
-    env = parse_bot_env()
-    cfg_path = _resolve_napcat_webui_config_path(env)
+    """Safely read NapCat webui.json (respecting process env NAPCAT_CONFIG_DIR) for the Embedded Console."""
+    cfg_path = _resolve_napcat_webui_config_path()
     port = 6099
     token = ""
     disabled = False
     exists = False
     prefix = "/webui/"
     try:
-        env_port = (os.environ.get("NAPCAT_WEBUI_PORT") or env.get("NAPCAT_WEBUI_PORT") or "").strip()
-        if env_port:
+        env_port = (os.environ.get("NAPCAT_WEBUI_PORT") or "").strip()
+        if _is_ascii_digits(env_port):
             ep = int(env_port)
             if 1 <= ep <= 65535:
                 port = ep
@@ -1800,85 +2265,99 @@ def get_persona():
     }
 
 
+def _persona_lock_path():
+    return os.path.join(DATA_DIR, ".webui_persona.lock")
+
+
 def _sync_sandbox_with_plugins() -> Tuple[bool, str]:
     """Compile workspace/GEMINI.md via active plugins and write atomically to chat-sandbox/GEMINI.md."""
-    gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
-    if not gem_exists:
-        return False, "找不到 workspace/GEMINI.md"
     try:
-        cfg = bot_plugins.load_config(force=True)
-        compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg)
-        os.makedirs(SANDBOX_DIR, exist_ok=True)
-        _atomic_write_text(SANDBOX_GEMINI_PATH, compiled)
-        return True, ""
+        with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
+            gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
+            if not gem_exists:
+                return False, "找不到 workspace/GEMINI.md"
+            cfg = bot_plugins.load_config(force=True)
+            compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg)
+            os.makedirs(SANDBOX_DIR, exist_ok=True)
+            _atomic_write_text(SANDBOX_GEMINI_PATH, compiled)
+            return True, ""
     except Exception as exc:
         return False, str(exc)
 
 
 def sync_sandbox():
     """Immediately compile workspace/GEMINI.md (with active plugins) -> chat-sandbox/GEMINI.md atomically."""
-    gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
-    if not gem_exists:
-        raise NotFoundError("找不到 workspace/GEMINI.md")
-    cfg = bot_plugins.load_config(force=True)
-    compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg)
-    os.makedirs(SANDBOX_DIR, exist_ok=True)
-    _atomic_write_text(SANDBOX_GEMINI_PATH, compiled)
-    return {
-        "in_sync": True,
-        "bytes": len(compiled.encode("utf-8")),
-        "sha256": _sha256_text(compiled)[:12],
-        "mtime": _mtime_iso(SANDBOX_GEMINI_PATH),
-        "workspace_chars": len(gem_text),
-        "compiled_chars": len(compiled),
-        "saved_chars": max(0, len(gem_text) - len(compiled)),
-        "saved_tokens": max(0, bot_plugins.estimate_tokens(gem_text) - bot_plugins.estimate_tokens(compiled)),
-    }
+    with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
+        gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
+        if not gem_exists:
+            raise NotFoundError("找不到 workspace/GEMINI.md")
+        cfg = bot_plugins.load_config(force=True)
+        compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg)
+        os.makedirs(SANDBOX_DIR, exist_ok=True)
+        _atomic_write_text(SANDBOX_GEMINI_PATH, compiled)
+        return {
+            "in_sync": True,
+            "bytes": len(compiled.encode("utf-8")),
+            "sha256": _sha256_text(compiled)[:12],
+            "mtime": _mtime_iso(SANDBOX_GEMINI_PATH),
+            "workspace_chars": len(gem_text),
+            "compiled_chars": len(compiled),
+            "saved_chars": max(0, len(gem_text) - len(compiled)),
+            "saved_tokens": max(0, bot_plugins.estimate_tokens(gem_text) - bot_plugins.estimate_tokens(compiled)),
+        }
 
 
 def save_gemini(content, create_backup=True, sync_to_sandbox=True):
     if not isinstance(content, str) or not content.strip():
         raise StoreError("GEMINI.md 内容不能为空")
 
-    backup_id = ""
-    if create_backup and os.path.isfile(GEMINI_PATH):
-        backup_id = f"webui-persona-{_ts_tag()}"
-        bdir = os.path.join(BACKUP_DIR, backup_id)
-        os.makedirs(bdir, exist_ok=True)
-        shutil.copy2(GEMINI_PATH, os.path.join(bdir, "GEMINI.md"))
+    with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
+        backup_id = ""
+        if create_backup and os.path.isfile(GEMINI_PATH):
+            _ensure_dir_mode(BACKUP_DIR, 0o700)
+            backup_id = f"webui-persona-{_ts_tag()}"
+            bdir = os.path.join(BACKUP_DIR, backup_id)
+            _ensure_dir_mode(bdir, 0o700)
+            dst = os.path.join(bdir, "GEMINI.md")
+            shutil.copy2(GEMINI_PATH, dst)
+            _ensure_file_mode(dst, 0o600)
 
-    _atomic_write_text(GEMINI_PATH, content)
-    synced = False
-    if sync_to_sandbox:
-        cfg = bot_plugins.load_config(force=True)
-        compiled = bot_plugins.render_sandbox_gemini_md(content, config=cfg)
-        os.makedirs(SANDBOX_DIR, exist_ok=True)
-        _atomic_write_text(SANDBOX_GEMINI_PATH, compiled)
-        synced = True
+        _atomic_write_text(GEMINI_PATH, content)
+        synced = False
+        if sync_to_sandbox:
+            cfg = bot_plugins.load_config(force=True)
+            compiled = bot_plugins.render_sandbox_gemini_md(content, config=cfg)
+            os.makedirs(SANDBOX_DIR, exist_ok=True)
+            _atomic_write_text(SANDBOX_GEMINI_PATH, compiled)
+            synced = True
 
-    data = get_persona()
-    data["saved"] = {
-        "backup_id": backup_id,
-        "synced_sandbox": synced,
-    }
-    return data
+        data = get_persona()
+        data["saved"] = {
+            "backup_id": backup_id,
+            "synced_sandbox": synced,
+        }
+        return data
 
 
 def save_character_card(content, create_backup=True):
     if not isinstance(content, str) or not content.strip():
         raise StoreError("CHARACTER_CARD.md 内容不能为空")
 
-    backup_id = ""
-    if create_backup and os.path.isfile(CHARACTER_CARD_PATH):
-        backup_id = f"webui-card-{_ts_tag()}"
-        bdir = os.path.join(BACKUP_DIR, backup_id)
-        os.makedirs(bdir, exist_ok=True)
-        shutil.copy2(CHARACTER_CARD_PATH, os.path.join(bdir, "CHARACTER_CARD.md"))
+    with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
+        backup_id = ""
+        if create_backup and os.path.isfile(CHARACTER_CARD_PATH):
+            _ensure_dir_mode(BACKUP_DIR, 0o700)
+            backup_id = f"webui-card-{_ts_tag()}"
+            bdir = os.path.join(BACKUP_DIR, backup_id)
+            _ensure_dir_mode(bdir, 0o700)
+            dst = os.path.join(bdir, "CHARACTER_CARD.md")
+            shutil.copy2(CHARACTER_CARD_PATH, dst)
+            _ensure_file_mode(dst, 0o600)
 
-    _atomic_write_text(CHARACTER_CARD_PATH, content)
-    data = get_persona()
-    data["saved"] = {"backup_id": backup_id}
-    return data
+        _atomic_write_text(CHARACTER_CARD_PATH, content)
+        data = get_persona()
+        data["saved"] = {"backup_id": backup_id}
+        return data
 
 
 def get_persona_backup_diff(backup_id, target="gemini"):
@@ -2274,24 +2753,77 @@ def list_workspace():
 
 
 def _redact_preview_secrets(filename, text):
-    low = filename.lower()
-    redacted = False
-    if not (low.endswith(".env") or low.endswith(".toml") or ".env." in low):
+    low = str(filename or "").lower()
+    is_env = low.endswith(".env") or ".env." in low
+    is_toml = low.endswith(".toml")
+    is_json = low.endswith(".json")
+    is_yaml = low.endswith((".yml", ".yaml"))
+    is_shell = low.endswith((".sh", ".command", ".bash", ".zsh", ".ps1", ".bat", ".cmd"))
+    is_log = low.endswith((".log", ".ini", ".cfg", ".conf", ".txt"))
+
+    if not (is_env or is_toml or is_json or is_yaml or is_shell or is_log):
         return text, False
 
+    redacted = False
     out = []
     for line in text.splitlines(True):
-        m1 = _REDACT_ENV_RE.match(line)
-        if m1 and m1.group(2).strip():
-            out.append(f"{m1.group(1)}{_mask_secret(m1.group(2).strip())}\n")
-            redacted = True
-            continue
-        m2 = _REDACT_TOML_RE.match(line)
-        if m2 and m2.group(2).strip():
-            out.append(f"{m2.group(1)}{_mask_secret(m2.group(2).strip())}{m2.group(3)}\n")
-            redacted = True
-            continue
-        out.append(line)
+        orig = line
+        nl = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if nl else line
+        if body.endswith("\r"):
+            body = body[:-1]
+            nl = "\r\n"
+
+        if is_env or is_shell or is_log:
+            m1 = _REDACT_ENV_RE.match(body)
+            if m1 and m1.group(2).strip():
+                raw_v = m1.group(2).strip()
+                # Strip surrounding quotes when masking so quotes don't leak characters
+                unq = raw_v[1:-1] if (len(raw_v) >= 2 and raw_v[0] == raw_v[-1] and raw_v[0] in ('"', "'")) else raw_v
+                if unq and not _is_masked_placeholder(unq):
+                    out.append(f"{m1.group(1)}{_mask_secret(unq)}{nl}")
+                    redacted = True
+                    continue
+
+        if is_toml:
+            m2 = _REDACT_TOML_DQ_RE.match(body)
+            if m2 and m2.group(2).strip() and not _is_masked_placeholder(m2.group(2)):
+                out.append(f"{m2.group(1)}{_mask_secret(m2.group(2).strip())}{m2.group(3)}{nl}")
+                redacted = True
+                continue
+            m3 = _REDACT_TOML_SQ_RE.match(body)
+            if m3 and m3.group(2).strip() and not _is_masked_placeholder(m3.group(2)):
+                out.append(f"{m3.group(1)}{_mask_secret(m3.group(2).strip())}{m3.group(3)}{nl}")
+                redacted = True
+                continue
+
+        if is_yaml:
+            my = _REDACT_YAML_KV_RE.match(body)
+            if my and my.group(3).strip() and not _is_masked_placeholder(my.group(3)):
+                out.append(f"{my.group(1)}{my.group(2)}{_mask_secret(my.group(3).strip())}{my.group(4)}{nl}")
+                redacted = True
+                continue
+
+        if is_json:
+            new_body = _REDACT_JSON_KV_RE.sub(
+                lambda m: m.group(0)
+                if _is_masked_placeholder(m.group(2))
+                else f"{m.group(1)}{_mask_secret(m.group(2).strip())}{m.group(3)}",
+                body,
+            )
+            if new_body != body:
+                out.append(new_body + nl)
+                redacted = True
+                continue
+
+        if is_shell or is_log or is_yaml or is_json:
+            scrubbed = redact_log_secrets(body)
+            if scrubbed != body:
+                out.append(scrubbed + nl)
+                redacted = True
+                continue
+
+        out.append(orig)
     return "".join(out), redacted
 
 
@@ -2370,6 +2902,15 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
     pol = bot_permissions.load_policy(force=True)
     env = _env_with_defaults()
     roles_map = bot_roles if isinstance(bot_roles, dict) else {}
+    plugin_cfg = bot_plugins.load_config(force=True)
+    wl_enabled = _bool_flag(env.get("GROUP_WHITELIST_ENABLED", "0"), False)
+    wl_ids = _split_csv(env.get("GROUP_WHITELIST_IDS", ""))
+    wl_set = set(wl_ids)
+    try:
+        wb_toml = read_workbench_toml()
+    except Exception:
+        wb_toml = {}
+    require_mention = bool(wb_toml.get("require_mention", False))
 
     napcat_by_id = {}
     for g in (napcat_groups or []):
@@ -2389,16 +2930,40 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
             seen.add(gid)
             all_gids.append(gid)
 
+    global_listening_res = bot_permissions.resolve_group_listening(
+        None, policy=pol, env_overrides=env, plugin_cfg=plugin_cfg
+    )
+
     groups_out = []
     override_groups_count = 0
     override_rules_count = 0
+    muted_groups_count = 0
+    listening_override_groups_count = 0
     for gid in all_gids:
         ng = napcat_by_id.get(gid)
         pg = policy_groups.get(gid) or {}
         overrides = pg.get("overrides") if isinstance(pg.get("overrides"), dict) else {}
-        if overrides:
+        enabled = bot_permissions.is_group_enabled(gid, policy=pol)
+        admins = bot_permissions.get_group_admins(gid, policy=pol)
+        limits_ov = dict(pg.get("limits") or {}) if isinstance(pg.get("limits"), dict) else {}
+        listening_res = bot_permissions.resolve_group_listening(
+            gid, policy=pol, env_overrides=env, plugin_cfg=plugin_cfg
+        )
+        listening_ov = listening_res["overrides"]
+        custom_count = (
+            len(overrides)
+            + len(limits_ov)
+            + len(listening_ov)
+            + (0 if enabled else 1)
+            + (1 if admins else 0)
+        )
+        if custom_count > 0:
             override_groups_count += 1
-            override_rules_count += len(overrides)
+            override_rules_count += custom_count
+        if not enabled:
+            muted_groups_count += 1
+        if listening_ov:
+            listening_override_groups_count += 1
         gname = (
             (ng.get("group_name") if ng else "")
             or pg.get("label")
@@ -2411,9 +2976,19 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
             "member_count": int(ng.get("member_count") or 0) if ng else 0,
             "in_napcat": bool(ng),
             "bot_role": roles_map.get(gid, "unknown"),
-            "override_count": len(overrides),
+            "enabled": enabled,
+            "whitelist_blocked": bool(wl_enabled and gid not in wl_set),
+            "admins": admins,
+            "override_count": custom_count,
+            "cap_override_count": len(overrides),
+            "listening_override_count": len(listening_ov),
+            "limit_override_count": len(limits_ov),
             "overrides": overrides,
             "effective": bot_permissions.get_effective_matrix(group_id=gid, policy=pol),
+            "limits": limits_ov,
+            "effective_limits": bot_permissions.get_limits(pol, group_id=gid),
+            "listening": listening_ov,
+            "effective_listening": listening_res["values"],
         })
 
     glob = pol.get("global") or {}
@@ -2427,7 +3002,6 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
         and (glob.get(c["id"]) or {}).get("enabled")
     )
 
-    plugin_cfg = bot_plugins.load_config(force=True)
     plugin_status = {}
     for c in bot_permissions.CAPABILITY_CATALOG:
         cap_id = c["id"]
@@ -2445,8 +3019,18 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
         "categories": bot_permissions.CAPABILITY_CATEGORIES,
         "roles": bot_permissions.ROLE_META,
         "limit_specs": bot_permissions.LIMIT_SPECS,
+        "group_limit_specs": [
+            s for s in bot_permissions.LIMIT_SPECS if s["key"] in bot_permissions.GROUP_LIMIT_KEYS
+        ],
+        "listening_specs": bot_permissions.GROUP_LISTENING_SPECS,
+        "listening_presets": bot_permissions.GROUP_LISTENING_PRESETS,
+        "global_listening": global_listening_res["values"],
         "templates": bot_permissions.PERMISSION_TEMPLATES,
         "groups": groups_out,
+        "whitelist": {
+            "enabled": wl_enabled,
+            "group_ids": wl_ids,
+        },
         "plugin_status": plugin_status,
         "env_flags": {
             "BOT_QQ_ID": str(env.get("BOT_QQ_ID") or "").strip(),
@@ -2456,6 +3040,7 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
             "REPEAT_PHOTOS": _bool_flag(env.get("REPEAT_PHOTOS", "1"), True),
             "FORWARD_LONG_MSG_GROUP": _bool_flag(env.get("FORWARD_LONG_MSG_GROUP", "1"), True),
             "FORWARD_LONG_MSG_DM": _bool_flag(env.get("FORWARD_LONG_MSG_DM", "0"), False),
+            "require_mention": require_mention,
         },
         "summary": {
             "total_capabilities": len(bot_permissions.CAPABILITY_CATALOG),
@@ -2463,35 +3048,43 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
             "high_risk_enabled": high_risk_enabled,
             "override_groups": override_groups_count,
             "override_rules": override_rules_count,
+            "muted_groups": muted_groups_count,
+            "listening_override_groups": listening_override_groups_count,
             "updated_at": pol.get("updated_at") or "",
             "hot_reload": True,
         },
-        "file_path": _posix_relpath(bot_permissions.PERMISSIONS_FILE, PROJECT_DIR),
+        "file_path": _posix_relpath(bot_permissions.get_permissions_file(), PROJECT_DIR),
     }
 
 
 def update_permissions(payload):
     if not isinstance(payload, dict):
         raise StoreError("无效的权限更新请求")
-    cur = bot_permissions.load_policy(force=True)
-    merged = dict(cur)
-    if "global" in payload:
-        if not isinstance(payload["global"], dict):
-            raise StoreError("global 必须是对象")
-        new_glob = dict(cur.get("global") or {})
-        new_glob.update(payload["global"])
-        merged["global"] = new_glob
-    if "limits" in payload:
-        if not isinstance(payload["limits"], dict):
-            raise StoreError("limits 必须是对象")
-        new_lim = dict(cur.get("limits") or {})
-        new_lim.update(payload["limits"])
-        merged["limits"] = new_lim
-    if "groups" in payload:
-        if not isinstance(payload["groups"], dict):
-            raise StoreError("groups 必须是对象")
-        merged["groups"] = payload["groups"]
-    return bot_permissions.save_policy(merged)
+    if "global" in payload and not isinstance(payload["global"], dict):
+        raise StoreError("global 必须是对象")
+    if "limits" in payload and not isinstance(payload["limits"], dict):
+        raise StoreError("limits 必须是对象")
+    if "groups" in payload and not isinstance(payload["groups"], dict):
+        raise StoreError("groups 必须是对象")
+
+    def _mutate(cur):
+        merged = dict(cur)
+        if "global" in payload:
+            new_glob = dict(cur.get("global") or {})
+            new_glob.update(payload["global"])
+            merged["global"] = new_glob
+        if "limits" in payload:
+            new_lim = dict(cur.get("limits") or {})
+            new_lim.update(payload["limits"])
+            merged["limits"] = new_lim
+        if "groups" in payload:
+            merged["groups"] = payload["groups"]
+        return merged
+
+    try:
+        return bot_permissions.mutate_policy(_mutate)
+    except ValueError as exc:
+        raise StoreError(str(exc), status_code=400)
 
 
 def update_group_permissions(group_id, payload):
@@ -2501,39 +3094,84 @@ def update_group_permissions(group_id, payload):
     if not isinstance(payload, dict):
         raise StoreError("无效的群权限更新请求")
 
-    cur = bot_permissions.load_policy(force=True)
-    groups = dict(cur.get("groups") or {})
-    existing = dict(groups.get(gid) or {})
-
-    overrides = payload.get("overrides")
-    if overrides is None:
-        overrides = existing.get("overrides") or {}
-    if not isinstance(overrides, dict):
+    if "admins" in payload and payload.get("admins") is not None and not isinstance(payload.get("admins"), (list, str)):
+        raise StoreError("admins 必须是数组或逗号分隔字符串")
+    if "overrides" in payload and payload.get("overrides") is not None and not isinstance(payload.get("overrides"), dict):
         raise StoreError("overrides 必须是对象")
+    if "limits" in payload and payload.get("limits") is not None and not isinstance(payload.get("limits"), dict):
+        raise StoreError("limits 必须是对象")
+    if "listening" in payload and payload.get("listening") is not None and not isinstance(payload.get("listening"), dict):
+        raise StoreError("listening 必须是对象")
 
-    label = str(payload.get("label") if "label" in payload else existing.get("label", "")).strip()
-    if overrides or label:
-        groups[gid] = {"label": label, "overrides": overrides}
-    else:
-        groups.pop(gid, None)
+    def _mutate(cur):
+        groups = dict(cur.get("groups") or {})
+        existing = dict(groups.get(gid) or {})
 
-    nxt = dict(cur)
-    nxt["groups"] = groups
-    return bot_permissions.save_policy(nxt)
+        if "label" in payload:
+            label = str(payload.get("label") or "").strip()
+        else:
+            label = str(existing.get("label") or "").strip()
+
+        if "enabled" in payload and payload.get("enabled") is not None:
+            enabled = bot_permissions._to_bool(payload.get("enabled"), True)
+        else:
+            enabled = bool(existing.get("enabled", True))
+
+        if "admins" in payload:
+            admins = [] if payload.get("admins") is None else payload.get("admins")
+        else:
+            admins = existing.get("admins") or []
+
+        if "overrides" in payload and payload.get("overrides") is not None:
+            overrides = payload.get("overrides")
+        else:
+            overrides = existing.get("overrides") or {}
+
+        if "limits" in payload and payload.get("limits") is not None:
+            limits = payload.get("limits")
+        else:
+            limits = existing.get("limits") or {}
+
+        if "listening" in payload and payload.get("listening") is not None:
+            listening = payload.get("listening")
+        else:
+            listening = existing.get("listening") or {}
+
+        groups[gid] = {
+            "label": label,
+            "enabled": enabled,
+            "admins": admins,
+            "overrides": overrides,
+            "limits": limits,
+            "listening": listening,
+        }
+        cur["groups"] = groups
+        return cur
+
+    try:
+        return bot_permissions.mutate_policy(_mutate)
+    except ValueError as exc:
+        raise StoreError(str(exc), status_code=400)
 
 
 def delete_group_permissions(group_id):
     gid = str(group_id or "").strip()
     if not bot_permissions.is_valid_group_id(gid):
         raise StoreError("群号格式无效")
-    cur = bot_permissions.load_policy(force=True)
-    groups = dict(cur.get("groups") or {})
-    removed = gid in groups
-    groups.pop(gid, None)
-    nxt = dict(cur)
-    nxt["groups"] = groups
-    saved = bot_permissions.save_policy(nxt)
-    return {"removed": removed, "group_id": gid, "policy": saved}
+    removed_flag = [False]
+
+    def _mutate(cur):
+        groups = dict(cur.get("groups") or {})
+        removed_flag[0] = gid in groups
+        groups.pop(gid, None)
+        cur["groups"] = groups
+        return cur
+
+    try:
+        saved = bot_permissions.mutate_policy(_mutate)
+    except ValueError as exc:
+        raise StoreError(str(exc), status_code=400)
+    return {"removed": removed_flag[0], "group_id": gid, "policy": saved}
 
 
 def apply_permissions_template(template_id, keep_groups=True, keep_limits=True):
@@ -2548,11 +3186,16 @@ def apply_permissions_template(template_id, keep_groups=True, keep_limits=True):
 
 
 def reset_permissions(keep_groups=False):
-    cur = bot_permissions.load_policy(force=True)
-    nxt = bot_permissions.default_policy()
-    if keep_groups:
-        nxt["groups"] = cur.get("groups") or {}
-    return bot_permissions.save_policy(nxt)
+    def _mutate(cur):
+        nxt = bot_permissions.default_policy()
+        if keep_groups:
+            nxt["groups"] = cur.get("groups") or {}
+        return nxt
+
+    try:
+        return bot_permissions.mutate_policy(_mutate)
+    except ValueError as exc:
+        raise StoreError(str(exc), status_code=400)
 
 
 def evaluate_permission(payload):
@@ -2664,17 +3307,315 @@ def apply_plugin_preset(preset_id: str) -> Dict[str, Any]:
 
 
 def reset_plugins() -> Dict[str, Any]:
-    """Reset all plugins to default config and re-compile chat-sandbox/GEMINI.md."""
-    bot_plugins.reset_config()
+    """Reset all plugins to default config atomically and re-compile chat-sandbox/GEMINI.md."""
+    def _reset(cur: Dict[str, Any]) -> Dict[str, Any]:
+        nxt = bot_plugins.default_config()
+        nxt["registry_epoch"] = int(cur.get("registry_epoch") or 0)
+        return nxt
+
+    try:
+        bot_plugins.mutate_config(_reset)
+    except ValueError as exc:
+        raise StoreError(str(exc), status_code=400)
     synced, err = _sync_sandbox_with_plugins()
     state = get_plugins_state(force=True)
     return _attach_sandbox_sync_result(state, synced, err)
 
 
 def rescan_plugins() -> Dict[str, Any]:
-    """Force re-discovery of plugins/*.py, clear config cache, and re-sync sandbox."""
-    bot_plugins.discover_plugins(force=True)
+    """Force re-discovery of plugins/*.py, bump registry_epoch for cross-process sync, and re-sync sandbox."""
+    if hasattr(bot_plugins, "rescan_plugins"):
+        bot_plugins.rescan_plugins()
+    else:
+        bot_plugins.discover_plugins(force=True)
     bot_plugins.invalidate_cache()
     synced, err = _sync_sandbox_with_plugins()
     state = get_plugins_state(force=True)
     return _attach_sandbox_sync_result(state, synced, err)
+
+
+# ---------------------------------------------------------------------------
+# Local Sticker Library Store (`sticker_library.py`)
+# ---------------------------------------------------------------------------
+
+_STICKER_ID_RE = re.compile(r"^[0-9]{1,9}\Z")
+_STICKER_DATA_URL_RE = re.compile(r"^data:[^;,/]+/[^;,]+(?:;[^,]*)?;base64,", re.IGNORECASE)
+_MAX_STICKER_IMAGE_BYTES = 12 * 1024 * 1024
+_MAX_STICKER_BATCH_IDS = 500
+_DEFAULT_STICKER_STATUS_LABELS = {
+    "pending": "待标注",
+    "annotating": "标注中",
+    "ready": "已标注",
+    "failed": "标注失败",
+}
+
+
+def _require_sticker_library():
+    if sticker_library is None:
+        raise StoreError("表情包库模块不可用", status_code=500)
+    return sticker_library
+
+
+def _call_sticker_api(fn, *args, **kwargs):
+    sl = _require_sticker_library()
+    err_cls = getattr(sl, "StickerError", None)
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:
+        if isinstance(err_cls, type) and issubclass(err_cls, BaseException) and isinstance(exc, err_cls):
+            raise StoreError(
+                getattr(exc, "message", None) or str(exc) or "表情包操作失败",
+                status_code=int(getattr(exc, "status_code", 400) or 400),
+            )
+        raise
+
+
+def _validate_sticker_id(sid) -> int:
+    if isinstance(sid, bool) or sid is None:
+        raise StoreError("无效的表情包编号", status_code=400)
+    if isinstance(sid, int):
+        s = str(sid)
+    elif isinstance(sid, str):
+        s = sid
+    else:
+        raise StoreError("无效的表情包编号", status_code=400)
+    if not _STICKER_ID_RE.match(s):
+        raise StoreError("无效的表情包编号", status_code=400)
+    return int(s)
+
+
+def _validate_sticker_ids(ids) -> list:
+    if not isinstance(ids, list):
+        raise StoreError("ids 必须是列表", status_code=400)
+    if len(ids) > _MAX_STICKER_BATCH_IDS:
+        raise StoreError(f"单次最多操作 {_MAX_STICKER_BATCH_IDS} 个表情包", status_code=400)
+    out = []
+    seen = set()
+    for item in ids:
+        sid = _validate_sticker_id(item)
+        if sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+    return out
+
+
+def _get_sticker_plugin_info() -> Dict[str, Any]:
+    inst = bot_plugins.get_plugin("sticker_library")
+    if inst is None:
+        return {
+            "enabled": False,
+            "effective_enabled": False,
+            "missing_requires": [],
+            "settings": {},
+            "installed": False,
+        }
+    cfg = bot_plugins.load_config(force=True)
+    plugins_cfg = cfg.get("plugins") if isinstance(cfg, dict) else {}
+    entry_cfg = plugins_cfg.get("sticker_library") if isinstance(plugins_cfg, dict) else None
+    if isinstance(entry_cfg, dict) and "enabled" in entry_cfg:
+        raw_enabled = bool(entry_cfg["enabled"])
+    else:
+        raw_enabled = bool(bot_plugins.is_enabled("sticker_library"))
+    effective_enabled = bool(bot_plugins.is_enabled("sticker_library"))
+    missing_requires = [
+        req_id
+        for req_id in (getattr(inst, "requires", None) or ())
+        if not bot_plugins.is_enabled(req_id)
+    ]
+    settings = bot_plugins.get_settings("sticker_library")
+    return {
+        "enabled": raw_enabled,
+        "effective_enabled": effective_enabled,
+        "missing_requires": missing_requires,
+        "settings": settings if isinstance(settings, dict) else {},
+        "installed": True,
+    }
+
+
+def _sticker_public(entry) -> Dict[str, Any]:
+    if not isinstance(entry, dict):
+        return None
+    out = copy.deepcopy(entry)
+    sid = out.get("id", "")
+    sha = str(out.get("sha256") or "")[:8]
+    out["image_url"] = f"/api/stickers/{sid}/image?v={sha}"
+    return out
+
+
+def get_stickers_state() -> Dict[str, Any]:
+    sl = _require_sticker_library()
+    raw_items = _call_sticker_api(sl.list_stickers) or []
+    items = [_sticker_public(e) for e in raw_items if isinstance(e, dict)]
+    stats = _call_sticker_api(sl.get_stats)
+    status_labels = dict(getattr(sl, "STATUS_LABELS", None) or _DEFAULT_STICKER_STATUS_LABELS)
+    plugin_info = _get_sticker_plugin_info()
+
+    bot_permissions.load_policy(force=True)
+    permissions = {
+        cap: bool((bot_permissions.resolve_capability(cap) or {}).get("enabled", False))
+        for cap in ("send_sticker_library", "collect_sticker")
+    }
+    return {
+        "items": items,
+        "stats": stats,
+        "status_labels": status_labels,
+        "plugin": plugin_info,
+        "permissions": permissions,
+    }
+
+
+def upload_sticker(body) -> Dict[str, Any]:
+    sl = _require_sticker_library()
+    if not isinstance(body, dict):
+        raise StoreError("无效的上传请求", status_code=400)
+
+    raw_data = body.get("data")
+    if not isinstance(raw_data, str) or not raw_data.strip():
+        raise StoreError("图片数据不是有效的 base64", status_code=400)
+
+    b64_str = raw_data.strip()
+    m = _STICKER_DATA_URL_RE.match(b64_str)
+    if m:
+        b64_str = b64_str[m.end():]
+    if not b64_str:
+        raise StoreError("图片数据不是有效的 base64", status_code=400)
+
+    try:
+        raw = base64.b64decode(b64_str, validate=False)
+    except Exception:
+        raise StoreError("图片数据不是有效的 base64", status_code=400)
+
+    if not raw:
+        raise StoreError("图片数据不是有效的 base64", status_code=400)
+    if len(raw) > _MAX_STICKER_IMAGE_BYTES:
+        raise StoreError("图片体积超过 12 MB 上限", status_code=413)
+
+    raw_name = str(body.get("filename") or "").strip().replace("\\", "/")
+    filename = os.path.basename(raw_name)[:80]
+
+    plugin_info = _get_sticker_plugin_info()
+    settings = plugin_info["settings"] if plugin_info.get("installed") else {}
+    max_library_size = settings.get("max_library_size")
+
+    res = _call_sticker_api(
+        sl.add_sticker_bytes,
+        raw,
+        source="webui",
+        filename=filename,
+        max_library_size=max_library_size,
+    )
+    if not isinstance(res, dict) or not res.get("ok"):
+        err_msg = (res.get("error") if isinstance(res, dict) else "") or "导入失败"
+        raise StoreError(err_msg, status_code=400)
+
+    out_res = dict(res)
+    if isinstance(out_res.get("sticker"), dict):
+        out_res["sticker"] = _sticker_public(out_res["sticker"])
+
+    worker_started = False
+    if out_res.get("created") and bool(settings.get("auto_annotate", True)):
+        worker_started = _start_sticker_annotation_worker(sl)
+
+    return {
+        "result": out_res,
+        "stats": _call_sticker_api(sl.get_stats),
+        "worker_started": worker_started,
+    }
+
+
+def _sync_live_bot_agy_home_from_disk():
+    """Keep WebUI's in-process BOT_AGY_HOME aligned with bot.env before sticker annotation."""
+    disk_env = parse_bot_env()
+    if "BOT_AGY_HOME" in disk_env:
+        os.environ["BOT_AGY_HOME"] = str(disk_env.get("BOT_AGY_HOME") or "")
+    else:
+        os.environ.pop("BOT_AGY_HOME", None)
+
+
+def _start_sticker_annotation_worker(sl) -> bool:
+    _sync_live_bot_agy_home_from_disk()
+    return bool(_call_sticker_api(sl.start_annotation_worker))
+
+
+def update_sticker_entry(sid, body) -> Dict[str, Any]:
+    sl = _require_sticker_library()
+    sticker_id = _validate_sticker_id(sid)
+    if not isinstance(body, dict):
+        raise StoreError("无效的更新请求", status_code=400)
+    entry = _call_sticker_api(sl.update_sticker, sticker_id, body)
+    return {"sticker": _sticker_public(entry)}
+
+
+def delete_sticker_entry(sid) -> Dict[str, Any]:
+    sl = _require_sticker_library()
+    sticker_id = _validate_sticker_id(sid)
+    deleted = bool(_call_sticker_api(sl.delete_sticker, sticker_id))
+    if not deleted:
+        raise NotFoundError("表情包不存在")
+    return {"deleted": True}
+
+
+def annotate_sticker_entry(sid) -> Dict[str, Any]:
+    sl = _require_sticker_library()
+    sticker_id = _validate_sticker_id(sid)
+    existing = _call_sticker_api(sl.get_sticker, sticker_id)
+    if not existing:
+        raise NotFoundError("表情包不存在")
+    _call_sticker_api(sl.mark_for_annotation, [sticker_id], force=True)
+    updated = _call_sticker_api(sl.get_sticker, sticker_id) or existing
+    worker_started = _start_sticker_annotation_worker(sl)
+    return {
+        "sticker": _sticker_public(updated),
+        "worker_started": worker_started,
+    }
+
+
+def annotate_stickers(body) -> Dict[str, Any]:
+    sl = _require_sticker_library()
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        raise StoreError("无效的标注请求", status_code=400)
+    raw_ids = body.get("ids")
+    ids = _validate_sticker_ids(raw_ids) if raw_ids is not None else None
+    force = bool(body.get("force", False))
+    queued = int(_call_sticker_api(sl.mark_for_annotation, ids=ids, force=force) or 0)
+    worker_started = _start_sticker_annotation_worker(sl)
+    return {
+        "queued": queued,
+        "worker_started": worker_started,
+    }
+
+
+def batch_stickers(body) -> Dict[str, Any]:
+    sl = _require_sticker_library()
+    if not isinstance(body, dict):
+        raise StoreError("无效的批量操作请求", status_code=400)
+    action = str(body.get("action") or "").strip().lower()
+    if action not in ("delete", "enable", "disable", "annotate"):
+        raise StoreError(f"不支持的批量操作：{action or '(空)'}", status_code=400)
+    ids = _validate_sticker_ids(body.get("ids"))
+    if not ids:
+        return {"affected": 0}
+    if action == "delete":
+        affected = int(_call_sticker_api(sl.delete_stickers, ids) or 0)
+    elif action == "enable":
+        affected = int(_call_sticker_api(sl.set_enabled, ids, True) or 0)
+    elif action == "disable":
+        affected = int(_call_sticker_api(sl.set_enabled, ids, False) or 0)
+    else:
+        affected = int(_call_sticker_api(sl.mark_for_annotation, ids, force=True) or 0)
+        _start_sticker_annotation_worker(sl)
+    return {"affected": affected}
+
+
+def read_sticker_image_bytes(sid) -> Tuple[bytes, str]:
+    sl = _require_sticker_library()
+    sticker_id = _validate_sticker_id(sid)
+    res = _call_sticker_api(sl.read_sticker_image, sticker_id)
+    if not isinstance(res, tuple) or len(res) != 2:
+        raise NotFoundError("表情包图片不存在")
+    raw, mime = res
+    if raw is None or not isinstance(raw, (bytes, bytearray)):
+        raise NotFoundError("表情包图片不存在")
+    return bytes(raw), str(mime or "")

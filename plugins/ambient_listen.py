@@ -22,7 +22,7 @@ class AmbientListenPlugin(BotPlugin):
     hot_reload = True
     affects_sandbox_prompt = True
     env_flags = ("GUARD_AMBIENT_LISTEN",)
-    related_views = ("config", "workbench", "overview")
+    related_views = ("config", "workbench", "overview", "permissions")
 
     token_impact = {
         "level": "very_high",

@@ -227,12 +227,12 @@ if "$PY" -c "import PIL" >/dev/null 2>&1; then
   ok "已检测到 Pillow（支持动图/GIF 表情包识别）"
 else
   info "正在安装可选组件 Pillow（用于识别 QQ 动图/GIF 表情包）..."
-  if "$PY" -m pip install --disable-pip-version-check --default-timeout=15 --quiet Pillow >/dev/null 2>&1; then
+  if "$PY" -m pip install --disable-pip-version-check --default-timeout=15 --quiet "Pillow>=10.4,<12" >/dev/null 2>&1; then
     ok "Pillow 安装完成"
   else
     warn "默认 PyPI 源较慢或不可达，尝试切换清华大学镜像源安装 Pillow..."
     if "$PY" -m pip install --disable-pip-version-check --default-timeout=15 --quiet \
-      -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn Pillow >/dev/null 2>&1; then
+      -i https://pypi.tuna.tsinghua.edu.cn/simple "Pillow>=10.4,<12" >/dev/null 2>&1; then
       ok "Pillow（清华镜像源）安装完成"
     else
       warn "跳过 Pillow 安装（可能处于离线环境）。这不影响机器人正常运行，仅暂不支持 GIF 动图拆帧，联网后可随时重新运行本脚本补装。"
@@ -265,13 +265,19 @@ AGY_PATH="$(find_agy || true)"
 if [ -z "$AGY_PATH" ]; then
   warn "未检测到 Antigravity CLI (agy)。机器人需要通过 agy 调用大模型。"
   if ask_yes_no "是否立即一键安装官方 Antigravity CLI (agy)？" "Y"; then
-    info "正在执行官方安装脚本：curl -fsSL https://antigravity.google/cli/install.sh | bash"
-    if curl -fsSL https://antigravity.google/cli/install.sh | bash; then
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-      AGY_PATH="$(find_agy || true)"
+    agy_tmp="$(mktemp "${TMPDIR:-/tmp}/agy-install.XXXXXX.sh")"
+    info "正在通过 HTTPS (TLS 1.2+) 下载官方 Antigravity CLI 安装脚本..."
+    if curl --proto '=https' --tlsv1.2 -fsSL https://antigravity.google/cli/install.sh -o "$agy_tmp" && [ -s "$agy_tmp" ]; then
+      if bash "$agy_tmp"; then
+        export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+        AGY_PATH="$(find_agy || true)"
+      else
+        warn "官方安装脚本执行失败，请检查网络连接（需要可访问 Google 的网络环境）。"
+      fi
     else
-      warn "官方安装脚本执行失败，请检查网络连接（需要可访问 Google 的网络环境）。"
+      warn "下载官方安装脚本失败，请检查网络连接（需要可访问 Google 的网络环境）。"
     fi
+    rm -f "$agy_tmp" 2>/dev/null || true
   fi
 fi
 
@@ -300,7 +306,7 @@ if [ -n "$AGY_PATH" ]; then
   fi
 else
   warn "当前未安装 agy。你可以先完成后续配置，之后在终端运行以下命令补装："
-  echo "    curl -fsSL https://antigravity.google/cli/install.sh | bash"
+  echo "    curl --proto '=https' --tlsv1.2 -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh && bash /tmp/agy-install.sh && rm -f /tmp/agy-install.sh"
 fi
 echo ""
 

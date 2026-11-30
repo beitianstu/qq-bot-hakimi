@@ -14,6 +14,7 @@ import {
 
 const STORAGE_SOUND_KEY = 'hajimi_req_sound';
 const STORAGE_NOTIFY_KEY = 'hajimi_req_notify';
+const BATCH_CHUNK_SIZE = 50;
 
 const LOCAL_ICONS = {
   userPlus: '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/>',
@@ -565,6 +566,11 @@ export async function mount(container, ctx = {}) {
   let eventSource = null;
   let reconnectTimer = null;
   let reconnectDelayMs = 1500;
+  let sseRefreshTimer = null;
+  let sseGlobalStatusTimer = null;
+  let pendingSseRuleUpdated = false;
+  let listFetchSeq = 0;
+  let ruleTestSeq = 0;
   let searchDebounceTimer = null;
   let relTimeTimer = null;
   let isComposingSearch = false;
@@ -588,6 +594,7 @@ export async function mount(container, ctx = {}) {
   let loadError = '';
   let syncing = false;
   let batchBusy = false;
+  let batchProgress = null; // { done, total }
   let savingPolicy = false;
   const busyIds = new Set();
   const notifiedIds = new Set();
@@ -856,7 +863,7 @@ export async function mount(container, ctx = {}) {
         if (e.key === 'Escape') {
           e.preventDefault();
           finish(null);
-        } else if (e.key === 'Enter' && document.activeElement === inputEl && !e.isComposing) {
+        } else if (e.key === 'Enter' && document.activeElement === inputEl && !e.isComposing && e.keyCode !== 229) {
           e.preventDefault();
           finish(String(inputEl?.value ?? '').trim());
         }
@@ -891,6 +898,7 @@ export async function mount(container, ctx = {}) {
 
   // ---------- API Operations ----------
   async function fetchList({ sync = false, silent = false, ruleUpdated = false } = {}) {
+    const seq = ++listFetchSeq;
     const qs = new URLSearchParams();
     qs.set('status', filterStatus);
     if (filterGroupId) qs.set('group_id', filterGroupId);
@@ -901,7 +909,7 @@ export async function mount(container, ctx = {}) {
 
     try {
       const data = await apiGet(`/api/group-requests?${qs.toString()}`);
-      if (destroyed) return null;
+      if (destroyed || seq !== listFetchSeq) return null;
       const wasInitial = initialLoading;
       const wasDirty = isPolicyDirty();
       loadError = '';
@@ -960,7 +968,7 @@ export async function mount(container, ctx = {}) {
       notifyHostStatus();
       return data;
     } catch (err) {
-      if (destroyed) return null;
+      if (destroyed || seq !== listFetchSeq) return null;
       initialLoading = false;
       loadError = err?.message || String(err);
       if (!silent) showToast(`加载入群申请失败：${loadError}`, 'error');
@@ -1097,40 +1105,63 @@ export async function mount(container, ctx = {}) {
     });
     if (!ok || destroyed) return;
 
+    const allIds = pendingItems.map((it) => it.id);
     batchBusy = true;
+    batchProgress = allIds.length > BATCH_CHUNK_SIZE ? { done: 0, total: allIds.length } : null;
     updateBatchButtons();
+    let totalSucceeded = 0;
+    let totalFailed = 0;
+    let chunkError = null;
     try {
-      const res = await apiPost('/api/group-requests/batch', {
-        ids: pendingItems.map((it) => it.id),
-        action: 'approve',
-        reason: '',
-      });
-      if (destroyed) return;
-      if (res?.counts) {
-        counts = {
-          pending: Number(res.counts.pending || 0),
-          approved: Number(res.counts.approved || 0),
-          rejected: Number(res.counts.rejected || 0),
-          failed: Number(res.counts.failed || 0),
-          total: Number(res.counts.total || 0),
-        };
+      for (let offset = 0; offset < allIds.length; offset += BATCH_CHUNK_SIZE) {
+        if (destroyed) return;
+        const chunk = allIds.slice(offset, offset + BATCH_CHUNK_SIZE);
+        const res = await apiPost('/api/group-requests/batch', {
+          ids: chunk,
+          action: 'approve',
+          reason: '',
+        });
+        if (destroyed) return;
+        if (res?.counts) {
+          counts = {
+            pending: Number(res.counts.pending || 0),
+            approved: Number(res.counts.approved || 0),
+            rejected: Number(res.counts.rejected || 0),
+            failed: Number(res.counts.failed || 0),
+            total: Number(res.counts.total || 0),
+          };
+        }
+        totalSucceeded += Number(res?.succeeded ?? 0);
+        totalFailed += Number(res?.failed ?? 0);
+        if (batchProgress) {
+          batchProgress = { done: Math.min(allIds.length, offset + chunk.length), total: allIds.length };
+          updateBatchButtons();
+        }
       }
-      const succ = Number(res?.succeeded ?? 0);
-      const fail = Number(res?.failed ?? 0);
-      showToast(
-        fail > 0
-          ? `批量处理完成：成功 ${succ} 条，失败 ${fail} 条`
-          : `已批量同意 ${succ || pendingItems.length} 条申请`,
-        fail > 0 ? 'warning' : 'success',
-      );
-      await fetchList({ silent: true });
-      ctx?.refreshGlobalStatus?.({ silent: true, force: true });
     } catch (err) {
-      if (!destroyed) showToast(`批量同意失败：${err.message}`, 'error');
+      chunkError = err;
     } finally {
       batchBusy = false;
+      batchProgress = null;
       if (!destroyed) updateBatchButtons();
     }
+
+    if (destroyed) return;
+    if (chunkError) {
+      const partialNote = totalSucceeded > 0 || totalFailed > 0
+        ? `（已处理成功 ${totalSucceeded} 条，失败 ${totalFailed} 条）`
+        : '';
+      showToast(`批量同意中断${partialNote}：${chunkError.message}`, 'error');
+    } else {
+      showToast(
+        totalFailed > 0
+          ? `批量处理完成：成功 ${totalSucceeded} 条，失败 ${totalFailed} 条`
+          : `已批量同意 ${totalSucceeded || allIds.length} 条申请`,
+        totalFailed > 0 ? 'warning' : 'success',
+      );
+    }
+    await fetchList({ silent: true });
+    ctx?.refreshGlobalStatus?.({ silent: true, force: true });
   }
 
   async function handleClearProcessed() {
@@ -1208,6 +1239,7 @@ export async function mount(container, ctx = {}) {
 
   async function runRuleTest() {
     if (testingRule) return;
+    const seq = ++ruleTestSeq;
     testingRule = true;
     renderTesterResult();
     try {
@@ -1220,20 +1252,41 @@ export async function mount(container, ctx = {}) {
         qq_level: qqLevel,
         policy: draftPolicy,
       });
-      if (destroyed) return;
+      if (destroyed || seq !== ruleTestSeq) return;
       testerResult = res || { action: 'manual', reason: '无返回结果' };
     } catch (err) {
-      if (!destroyed) {
+      if (!destroyed && seq === ruleTestSeq) {
         testerResult = { error: err.message };
         showToast(`模拟判定失败：${err.message}`, 'error');
       }
     } finally {
-      testingRule = false;
-      if (!destroyed) renderTesterResult();
+      if (seq === ruleTestSeq) {
+        testingRule = false;
+        if (!destroyed) renderTesterResult();
+      }
     }
   }
 
   // ---------- SSE Live Stream ----------
+  function scheduleSseRefresh({ ruleUpdated = false } = {}) {
+    if (ruleUpdated) pendingSseRuleUpdated = true;
+    if (sseRefreshTimer) window.clearTimeout(sseRefreshTimer);
+    sseRefreshTimer = window.setTimeout(() => {
+      sseRefreshTimer = null;
+      const ru = pendingSseRuleUpdated;
+      pendingSseRuleUpdated = false;
+      if (!destroyed) fetchList({ silent: true, ruleUpdated: ru });
+    }, 300);
+  }
+
+  function scheduleGlobalStatusRefresh() {
+    if (sseGlobalStatusTimer) window.clearTimeout(sseGlobalStatusTimer);
+    sseGlobalStatusTimer = window.setTimeout(() => {
+      sseGlobalStatusTimer = null;
+      if (!destroyed) ctx?.refreshGlobalStatus?.({ silent: true, force: true });
+    }, 400);
+  }
+
   function closeStream() {
     if (eventSource) {
       try { eventSource.close(); } catch (_) {}
@@ -1243,6 +1296,15 @@ export async function mount(container, ctx = {}) {
       window.clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (sseRefreshTimer) {
+      window.clearTimeout(sseRefreshTimer);
+      sseRefreshTimer = null;
+    }
+    if (sseGlobalStatusTimer) {
+      window.clearTimeout(sseGlobalStatusTimer);
+      sseGlobalStatusTimer = null;
+    }
+    pendingSseRuleUpdated = false;
   }
 
   function connectStream() {
@@ -1330,7 +1392,7 @@ export async function mount(container, ctx = {}) {
       }
 
       if (evType === 'synced' || evType === 'rule_updated') {
-        fetchList({ silent: true, ruleUpdated: evType === 'rule_updated' });
+        scheduleSseRefresh({ ruleUpdated: evType === 'rule_updated' });
         return;
       }
 
@@ -1342,7 +1404,7 @@ export async function mount(container, ctx = {}) {
         renderRequestList();
       }
       notifyHostStatus();
-      ctx?.refreshGlobalStatus?.({ silent: true, force: true });
+      scheduleGlobalStatusRefresh();
     });
 
     es.onerror = () => {
@@ -1779,7 +1841,10 @@ export async function mount(container, ctx = {}) {
       const show = visiblePending > 0 && (filterStatus === 'pending' || filterStatus === 'all');
       approveBtn.style.display = show ? 'inline-flex' : 'none';
       approveBtn.disabled = batchBusy || !napcatOnline;
-      approveBtn.innerHTML = `${reqIcon('check', 14)}${batchBusy ? '处理中…' : `一键全部同意 (${visiblePending})`}`;
+      const busyLabel = batchProgress
+        ? `处理中 (${batchProgress.done}/${batchProgress.total})…`
+        : '处理中…';
+      approveBtn.innerHTML = `${reqIcon('check', 14)}${batchBusy ? busyLabel : `一键全部同意 (${visiblePending})`}`;
     }
     if (clearBtn) {
       const processed = (counts.approved || 0) + (counts.rejected || 0) + (counts.failed || 0);
@@ -2036,7 +2101,7 @@ export async function mount(container, ctx = {}) {
         `).join('')}
         <input type="text" data-chip-input="${escapeHtml(id)}" placeholder="${escapeHtml(placeholder)}" autocomplete="off" />
       `;
-      wireBox(box);
+      wireInner(box);
       if (refocus) {
         box.querySelector('input')?.focus();
       }
@@ -2060,11 +2125,8 @@ export async function mount(container, ctx = {}) {
       return changed;
     };
 
-    const wireBox = (box) => {
+    const wireInner = (box) => {
       const inp = box.querySelector('input');
-      box.addEventListener('click', (e) => {
-        if (e.target === box) inp?.focus();
-      });
       box.querySelectorAll('[data-chip-del]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -2079,7 +2141,7 @@ export async function mount(container, ctx = {}) {
         });
       });
       inp?.addEventListener('keydown', (e) => {
-        if (e.isComposing) return;
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
           e.preventDefault();
           const val = inp.value.trim();
@@ -2107,7 +2169,13 @@ export async function mount(container, ctx = {}) {
     };
 
     const initialBox = rootEl.querySelector(`[data-chip-box="${safeCssEscape(id)}"]`);
-    if (initialBox) wireBox(initialBox);
+    if (initialBox) {
+      // Attach container click listener ONCE to avoid duplicating listeners on chip re-renders
+      initialBox.addEventListener('click', (e) => {
+        if (e.target === initialBox) initialBox.querySelector('input')?.focus();
+      });
+      wireInner(initialBox);
+    }
   }
 
   function onDraftChanged() {
@@ -2394,7 +2462,7 @@ export async function mount(container, ctx = {}) {
           <div class="section-head">
             <div>
               <h2 class="section-title">规则模拟判定</h2>
-              <p class="section-desc">输入模拟验证消息，立即验证当前生效规则会如何处理。</p>
+              <p class="section-desc">输入模拟验证消息，实时演练当前配置（含未保存草稿）会如何判定。</p>
             </div>
           </div>
           <div class="card">
@@ -2643,6 +2711,7 @@ export async function mount(container, ctx = {}) {
       onDraftChanged();
       renderRulesGroupList();
       renderRulesGroupDetail();
+      populateTesterGroups();
     });
 
     const bodyEl = pane.querySelector('#req-grp-rule-body');
@@ -2675,6 +2744,7 @@ export async function mount(container, ctx = {}) {
         onDraftChanged();
         renderRulesGroupList();
         renderRulesGroupDetail();
+        populateTesterGroups();
       });
       return;
     }
@@ -2691,7 +2761,7 @@ export async function mount(container, ctx = {}) {
     if (!sel) return;
     const opts = ['<option value="">全局默认（不指定群）</option>'];
     for (const g of getMergedRuleGroups()) {
-      const hasOv = Object.prototype.hasOwnProperty.call(basePolicy.groups || {}, g.group_id);
+      const hasOv = Object.prototype.hasOwnProperty.call(draftPolicy.groups || {}, g.group_id);
       const label = `${g.group_name} (#${g.group_id})${hasOv ? ' · 独立规则' : ''}`;
       const selected = testerGroupId === g.group_id ? ' selected' : '';
       opts.push(`<option value="${escapeHtml(g.group_id)}"${selected}>${escapeHtml(label)}</option>`);
@@ -2708,8 +2778,8 @@ export async function mount(container, ctx = {}) {
       return;
     }
     slot.innerHTML = `
-      <div class="alert-banner alert-warning" style="padding:8px 12px;">
-        <span class="text-xs">你有未保存的规则改动；模拟判定会基于服务端<strong>当前已保存</strong>的规则执行，请先保存后再测新规则。</span>
+      <div class="alert-banner alert-info" style="padding:8px 12px;">
+        <span class="text-xs">当前有未保存的规则草稿；模拟判定将直接基于<strong>当前草稿</strong>演练，测试满意后请记得点击底部保存使规则正式生效。</span>
       </div>
     `;
   }

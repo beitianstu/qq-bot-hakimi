@@ -29,6 +29,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import urllib.parse
 
 
 def _configure_stdio_utf8():
@@ -72,7 +73,82 @@ DEFAULT_SOFT_CALL_CUES = "猫猫,小猫,小紫,紫毛,紫发,那只猫,某猫,�
 DEFAULT_OVERUSED_MOTIFS = "猫条,冻干,本猫,好家伙,属于是,电费,插电,赛博,喵,草"
 DEFAULT_UPSTREAM_ERROR_REPLY = "这个我接不住 换个话题吧"
 
-_QQ_RE = re.compile(r"^\d{5,15}$")
+_QQ_RE = re.compile(r"^[0-9]{5,15}$")
+_TOML_ARR_TABLE_RE = re.compile(r"^\[\[\s*([A-Za-z0-9_.-]+(?:\s*\.\s*[A-Za-z0-9_.-]+)*)\s*\]\]$")
+_TOML_TABLE_RE = re.compile(r"^\[\s*([A-Za-z0-9_.-]+(?:\s*\.\s*[A-Za-z0-9_.-]+)*)\s*\]$")
+
+
+def _parse_port_int(raw, default_port):
+    s = str(raw if raw is not None else "").strip()
+    if s and s.isascii() and s.isdigit():
+        val = int(s)
+        if 1 <= val <= 65535:
+            return val
+    return int(default_port)
+
+
+def _port_from_url(url, default_port):
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        if parsed.port and 1 <= int(parsed.port) <= 65535:
+            return int(parsed.port)
+    except Exception:
+        pass
+    return int(default_port)
+
+
+def _parse_toml_section_header(no_comment):
+    """Parse a comment-stripped TOML section header, normalizing whitespace; return None if not a header."""
+    s = str(no_comment or "").strip()
+    if not s:
+        return None
+    m_arr = _TOML_ARR_TABLE_RE.match(s)
+    if m_arr:
+        norm = re.sub(r"\s*\.\s*", ".", m_arr.group(1))
+        return f"[[{norm}]]"
+    m_tbl = _TOML_TABLE_RE.match(s)
+    if m_tbl:
+        norm = re.sub(r"\s*\.\s*", ".", m_tbl.group(1))
+        return f"[{norm}]"
+    return None
+
+
+def _open_multiline_quote(rhs_str):
+    """Return opening triple-quote delimiter ('\"\"\"' or \"'''\") if rhs starts an unclosed multiline string."""
+    s = str(rhs_str or "").lstrip()
+    for delim in ('"""', "'''"):
+        if s.startswith(delim):
+            rest = s[3:]
+            # Check if closed on the same line
+            if delim == '"""':
+                i = 0
+                closed = False
+                while i < len(rest):
+                    if rest[i] == "\\":
+                        i += 2
+                        continue
+                    if rest.startswith(delim, i):
+                        closed = True
+                        break
+                    i += 1
+                return None if closed else delim
+            else:
+                return None if delim in rest else delim
+    return None
+
+
+def _line_closes_multiline_quote(raw_line, delim):
+    if delim == "'''":
+        return delim in raw_line
+    i = 0
+    while i < len(raw_line):
+        if raw_line[i] == "\\":
+            i += 2
+            continue
+        if raw_line.startswith(delim, i):
+            return True
+        i += 1
+    return False
 _PLACEHOLDER_RE = re.compile(
     r"^(?:change[-_]?me|replace[-_]?me|your[-_]?.*(?:token|secret|key).*|"
     r"napcat|token|secret|placeholder|example|todo|xxx+|test[-_]?token)$",
@@ -101,6 +177,14 @@ _STANDARD_ENV_KEYS = {
     "GUARD_DM_BUSY_TTL_SECS",
     "GUARD_AMBIENT_LISTEN",
     "GUARD_AMBIENT_GAP_SECS",
+    "GUARD_AMBIENT_TRAILING",
+    "GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS",
+    "GUARD_AMBIENT_MAX_AGE_SECS",
+    "GUARD_POKE_LISTEN",
+    "GUARD_POKE_COOLDOWN_SECS",
+    "GUARD_JOIN_LISTEN",
+    "GUARD_JOIN_BATCH_SECS",
+    "GUARD_JOIN_COOLDOWN_SECS",
     "GUARD_AMBIENT_BACKOFF",
     "GUARD_AMBIENT_MAX_GAP_SECS",
     "GUARD_AMBIENT_MAX_PER_HOUR",
@@ -181,6 +265,9 @@ _STANDARD_ENV_KEYS = {
     "FORWARD_MIN_LINES",
     "FORWARD_NODE_MAX_CHARS",
     "FORWARD_NICKNAME",
+    "VISION_QUOTED_IMAGES",
+    "FORWARD_MSG_READ_ENABLED",
+    "FORWARD_MSG_READ_IMAGES",
 }
 
 
@@ -427,6 +514,21 @@ def render_bot_env(
         f"GUARD_AMBIENT_LISTEN={_format_env_value(_get('GUARD_AMBIENT_LISTEN', '1'))}",
         "# 群聊潜水消息送给模型判断的最小间隔（秒），减少低价值消息并发",
         f"GUARD_AMBIENT_GAP_SECS={_format_env_value(_get('GUARD_AMBIENT_GAP_SECS', '20'))}",
+        "# 潜水尾沿补看：被派发间隔拦下的最后一条群聊消息，在间隔放开时自动补派给模型看一眼（1 = 开启；0 = 关闭）",
+        f"GUARD_AMBIENT_TRAILING={_format_env_value(_get('GUARD_AMBIENT_TRAILING', '1'))}",
+        "# 尾沿补看最长等待时间（秒）与待派发潜水消息最长保鲜时间（秒）",
+        f"GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS={_format_env_value(_get('GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS', '90'))}",
+        f"GUARD_AMBIENT_MAX_AGE_SECS={_format_env_value(_get('GUARD_AMBIENT_MAX_AGE_SECS', '60'))}",
+        "# 是否响应戳一戳（拍一拍）机器人（1 = 被戳时通知机器人回应；0 = 忽略被戳通知）",
+        f"GUARD_POKE_LISTEN={_format_env_value(_get('GUARD_POKE_LISTEN', '1'))}",
+        "# 同一群聊/私聊中被戳触发唤醒的最小冷却间隔（秒，0 = 不限冷却）",
+        f"GUARD_POKE_COOLDOWN_SECS={_format_env_value(_get('GUARD_POKE_COOLDOWN_SECS', '15'))}",
+        "# 是否感知群里新成员进群并允许主动欢迎（1 = 合并通知机器人并允许欢迎；0 = 仅写入群聊记录不主动唤醒）",
+        f"GUARD_JOIN_LISTEN={_format_env_value(_get('GUARD_JOIN_LISTEN', '1'))}",
+        "# 同一群内新人陆续进群的合并窗口（秒），窗口内多位新人会合并为一次通知",
+        f"GUARD_JOIN_BATCH_SECS={_format_env_value(_get('GUARD_JOIN_BATCH_SECS', '6'))}",
+        "# 同一群两次进群唤醒之间的最小冷却间隔（秒，0 = 不限冷却）；冷却期内新成员仅存档不唤醒",
+        f"GUARD_JOIN_COOLDOWN_SECS={_format_env_value(_get('GUARD_JOIN_COOLDOWN_SECS', '60'))}",
         "# 潜水退避：模型连续输出 NO_REPLY 时上面的间隔逐次翻倍（20→40→80→160→封顶），1 = 开启；0 = 固定间隔",
         f"GUARD_AMBIENT_BACKOFF={_format_env_value(_get('GUARD_AMBIENT_BACKOFF', '1'))}",
         f"GUARD_AMBIENT_MAX_GAP_SECS={_format_env_value(_get('GUARD_AMBIENT_MAX_GAP_SECS', '300'))}",
@@ -548,6 +650,7 @@ def render_bot_env(
         "# 自动压缩上下文时不往群里发“正在压缩上下文...”（本地补丁开关；手动 /compress 仍提示）",
         f"CC_SILENT_AUTO_COMPRESS={_format_env_value(_get('CC_SILENT_AUTO_COMPRESS', '1'))}",
         "# 冷场空闲自动开启新会话时不往群里发“因空闲超过 X 分钟，已自动切换到新会话”（本地补丁开关；手动 /new 仍提示）",
+        "# 注：config.toml 的 reset_on_idle_mins = 0（默认）时不会自动切换新会话，这个开关不起作用",
         f"CC_SILENT_IDLE_RESET={_format_env_value(_get('CC_SILENT_IDLE_RESET', '1'))}",
         "",
         "# ---- 长消息合并转发（ws-guard）----",
@@ -561,6 +664,14 @@ def render_bot_env(
         f"FORWARD_NODE_MAX_CHARS={_format_env_value(_get('FORWARD_NODE_MAX_CHARS', '800'))}",
         "# 卡片里显示的发送者昵称，留空则用 BOT_CALL_NAMES 的第一个",
         f"FORWARD_NICKNAME={_format_env_value(_get('FORWARD_NICKNAME', ''))}",
+        "",
+        "# ---- 引用图片与转发聊天记录读取（ws-guard 与 wrapper 热加载）----",
+        "# 开启(1)后，群聊或私聊引用/回复含图片或表情包的消息时，自动拉取原图给模型识图。1 开 / 0 关",
+        f"VISION_QUOTED_IMAGES={_format_env_value(_get('VISION_QUOTED_IMAGES', '1'))}",
+        "# 开启(1)后，支持解析群聊与私聊中直接转发或被引用的 QQ 合并转发聊天记录卡片。1 开 / 0 关",
+        f"FORWARD_MSG_READ_ENABLED={_format_env_value(_get('FORWARD_MSG_READ_ENABLED', '1'))}",
+        "# 开启(1)后，转发聊天记录里包含的图片也会一并拉取给模型识图（需同时开启视觉理解）。1 开 / 0 关",
+        f"FORWARD_MSG_READ_IMAGES={_format_env_value(_get('FORWARD_MSG_READ_IMAGES', '1'))}",
     ]
 
     # Preserve any additional custom keys from an existing bot.env (dropping deprecated v1 keys)
@@ -578,7 +689,7 @@ def render_bot_env(
     return "\n".join(lines) + "\n"
 
 
-def render_config_toml(project_dir, admin_qqs, napcat_token, management_token, existing_env=None):
+def render_config_toml(project_dir, admin_qqs, napcat_token, management_token, existing_env=None, management_port=9820):
     prev = dict(existing_env or {})
     data_dir = os.path.join(project_dir, "data")
     work_dir = os.path.join(project_dir, "workspace")
@@ -587,7 +698,8 @@ def render_config_toml(project_dir, admin_qqs, napcat_token, management_token, e
 
     admin_csv = ",".join(admin_qqs)
     admin_arr = "[" + ", ".join(_toml_str(q) for q in admin_qqs) + "]"
-    guard_port = (prev.get("GUARD_LISTEN_PORT") or "3002").strip() or "3002"
+    guard_port = str(_parse_port_int(prev.get("GUARD_LISTEN_PORT"), 3002))
+    mgmt_port = _parse_port_int(management_port, 9820)
     http_url = (prev.get("NAPCAT_HTTP_URL") or "http://127.0.0.1:3000").strip() or "http://127.0.0.1:3000"
     ws_url = f"ws://127.0.0.1:{guard_port}"
 
@@ -618,10 +730,10 @@ def render_config_toml(project_dir, admin_qqs, napcat_token, management_token, e
         "max_messages = 0",
         "window_secs = 60",
         "",
-        "# 本地管理 API：http://127.0.0.1:9820（仅本机监听）",
+        f"# 本地管理 API：http://127.0.0.1:{mgmt_port}（仅本机监听）",
         "[management]",
         "enabled = true",
-        "port = 9820",
+        f"port = {mgmt_port}",
         f"token = {_toml_str(management_token)}",
         "",
         "# =============================================================================",
@@ -633,8 +745,9 @@ def render_config_toml(project_dir, admin_qqs, napcat_token, management_token, e
         "# 多群资源与会话生命周期管理：",
         "# 1. 某群空闲 30 分钟自动回收对应的 live agent 子进程释放内存（保留会话ID，下次发消息无感恢复）",
         "agent_session_idle_timeout_mins = 30",
-        "# 2. 某群冷场超过 6 小时后自动开启清爽新会话（配合每用户长期记忆 + 群聊上下文，既防漂移又不失忆）",
-        "reset_on_idle_mins = 360",
+        "# 2. 冷场多久后自动开新会话（分钟）；0 = 关闭：同一个群/私聊永远沿用原来的会话窗口，重启也不换新",
+        "#    （上下文由下方 auto_compress 自动压缩控制长度，不会无限膨胀）",
+        "reset_on_idle_mins = 0",
         "",
         "# 关闭回复底部的工作目录尾巴（reply_footer / show_context_indicator 统一在上方 [display] 配置）",
         "show_workdir_indicator = false",
@@ -691,7 +804,7 @@ def render_config_toml(project_dir, admin_qqs, napcat_token, management_token, e
         'type = "qq"',
         "",
         "[projects.platforms.options]",
-        "# 连接本地 OneBot WS 守护代理（127.0.0.1:3002 -> NapCat 127.0.0.1:3001）",
+        f"# 连接本地 OneBot WS 守护代理（127.0.0.1:{guard_port} -> NapCat）",
         f"ws_url = {_toml_str(ws_url)}",
         "# NapCat Access Token（已与 bot.env 和 NapCat OneBot11 配置同步）",
         f"token = {_toml_str(napcat_token)}",
@@ -718,8 +831,10 @@ def patch_existing_config_toml(
     """Patch only wizard-managed fields in an existing config.toml.
 
     Preserves user customizations such as require_mention, auto_compress,
-    display settings, idle timeouts, comments, and formatting. Falls back to
-    ``render_config_toml`` if required core sections are absent.
+    display settings, idle timeouts, comments, and formatting. Safely handles
+    multiline arrays/strings, trailing comments on section headers, and creates
+    ``[management]`` if missing. Falls back to ``render_config_toml`` if
+    required core sections are absent.
     """
     if not existing_text or not existing_text.strip():
         return render_config_toml(
@@ -731,11 +846,41 @@ def patch_existing_config_toml(
         )
 
     lines = existing_text.splitlines()
+    key_re = re.compile(r"^(\s*)([A-Za-z0-9_.-]+)(\s*=\s*)(.*)$")
+
+    # First pass: discover valid section headers while respecting multiline arrays/strings
     present_sections = {""}
+    scan_ml_array = False
+    scan_ml_buf = ""
+    scan_ml_quote = None
     for line in lines:
+        if scan_ml_quote is not None:
+            if _line_closes_multiline_quote(line, scan_ml_quote):
+                scan_ml_quote = None
+            continue
         nc = bot_env._strip_toml_comment(line).strip()
-        if (nc.startswith("[[") and nc.endswith("]]")) or (nc.startswith("[") and nc.endswith("]")):
-            present_sections.add(nc)
+        if scan_ml_array:
+            if nc:
+                scan_ml_buf += " " + nc
+            if bot_env._toml_bracket_balance(scan_ml_buf) <= 0:
+                scan_ml_array = False
+                scan_ml_buf = ""
+            continue
+        sec_hdr = _parse_toml_section_header(nc)
+        if sec_hdr is not None:
+            present_sections.add(sec_hdr)
+            continue
+        m_scan = key_re.match(line)
+        if m_scan and not line.lstrip().startswith("#"):
+            rhs_raw = m_scan.group(4)
+            q_delim = _open_multiline_quote(rhs_raw)
+            if q_delim is not None:
+                scan_ml_quote = q_delim
+                continue
+            rhs_nc = bot_env._strip_toml_comment(rhs_raw).strip()
+            if rhs_nc.startswith("[") and bot_env._toml_bracket_balance(rhs_nc) > 0:
+                scan_ml_array = True
+                scan_ml_buf = rhs_nc
 
     required_sections = {
         "[[projects]]",
@@ -759,8 +904,9 @@ def patch_existing_config_toml(
 
     admin_csv = ",".join(admin_qqs)
     admin_arr = "[" + ", ".join(_toml_str(q) for q in admin_qqs) + "]"
-    guard_port = (prev.get("GUARD_LISTEN_PORT") or "3002").strip() or "3002"
+    guard_port = str(_parse_port_int(prev.get("GUARD_LISTEN_PORT"), 3002))
     ws_url = f"ws://127.0.0.1:{guard_port}"
+    http_url = (prev.get("NAPCAT_HTTP_URL") or "http://127.0.0.1:3000").strip() or "http://127.0.0.1:3000"
 
     section_targets = {
         "": [
@@ -783,6 +929,7 @@ def patch_existing_config_toml(
         "[projects.platforms.options]": [
             ("token", _toml_str(napcat_token)),
             ("ws_url", _toml_str(ws_url)),
+            ("http_url", _toml_str(http_url)),
         ],
     }
     target_lookup = {
@@ -791,14 +938,12 @@ def patch_existing_config_toml(
         for key, val in pairs
     }
 
-    key_re = re.compile(r"^(\s*)([A-Za-z0-9_.-]+)(\s*=\s*)(.*)$")
-
-    def _should_patch_ws_url(raw_rhs):
+    def _should_patch_loopback_url(raw_rhs, prefixes):
         cur = str(bot_env._parse_toml_scalar(raw_rhs) or "").strip()
         if not cur or "<" in cur or ">" in cur:
             return True
         low = cur.lower()
-        return low.startswith("ws://127.0.0.1:") or low.startswith("ws://localhost:")
+        return any(low.startswith(pref) for pref in prefixes)
 
     def _insert_missing_for_section(out_lines, sec, seen_keys):
         missing = [
@@ -820,51 +965,111 @@ def patch_existing_config_toml(
     out = []
     current_sec = ""
     seen = set()
-    skipping_ml = False
+    # Multiline tracking:
+    # - ml_mode == "skip_array" / "keep_array" for bracketed arrays
+    # - ml_mode == "skip_quote" / "keep_quote" for triple-quoted strings
+    ml_mode = None
     ml_buf = ""
+    ml_quote_delim = None
 
     for raw_line in lines:
+        if ml_mode in ("skip_quote", "keep_quote"):
+            if ml_mode == "keep_quote":
+                out.append(raw_line)
+            if _line_closes_multiline_quote(raw_line, ml_quote_delim):
+                ml_mode = None
+                ml_quote_delim = None
+            continue
+
         no_comment = bot_env._strip_toml_comment(raw_line).strip()
-        if skipping_ml:
+        if ml_mode in ("skip_array", "keep_array"):
+            if ml_mode == "keep_array":
+                out.append(raw_line)
             if no_comment:
                 ml_buf += " " + no_comment
             if bot_env._toml_bracket_balance(ml_buf) <= 0:
-                skipping_ml = False
+                ml_mode = None
                 ml_buf = ""
             continue
 
-        if (no_comment.startswith("[[") and no_comment.endswith("]]")) or (
-            no_comment.startswith("[") and no_comment.endswith("]")
-        ):
+        sec_hdr = _parse_toml_section_header(no_comment)
+        if sec_hdr is not None:
             _insert_missing_for_section(out, current_sec, seen)
-            current_sec = no_comment
+            current_sec = sec_hdr
             out.append(raw_line)
             continue
 
         m = key_re.match(raw_line)
         if m and not raw_line.lstrip().startswith("#"):
             indent, key, _, rhs = m.groups()
+            rhs_nc = bot_env._strip_toml_comment(rhs).strip()
+            q_delim = _open_multiline_quote(rhs)
+            is_ml_arr = (q_delim is None) and rhs_nc.startswith("[") and bot_env._toml_bracket_balance(rhs_nc) > 0
+
             pair = (current_sec, key)
             if pair in target_lookup and pair not in seen:
-                rhs_nc = bot_env._strip_toml_comment(rhs).strip()
-                if pair == ("[projects.platforms.options]", "ws_url") and not _should_patch_ws_url(rhs):
-                    seen.add(pair)
-                    out.append(raw_line)
-                    continue
-                out.append(f"{indent}{key} = {target_lookup[pair]}")
+                keep_existing = False
+                if pair == ("[projects.platforms.options]", "ws_url") and not _should_patch_loopback_url(
+                    rhs, ("ws://127.0.0.1:", "ws://localhost:", "ws://[::1]:")
+                ):
+                    keep_existing = True
+                elif pair == ("[projects.platforms.options]", "http_url") and not _should_patch_loopback_url(
+                    rhs, ("http://127.0.0.1:", "http://localhost:", "http://[::1]:")
+                ):
+                    keep_existing = True
+
                 seen.add(pair)
-                if rhs_nc.startswith("[") and bot_env._toml_bracket_balance(rhs_nc) > 0:
-                    skipping_ml = True
+                if keep_existing:
+                    out.append(raw_line)
+                    if q_delim is not None:
+                        ml_mode = "keep_quote"
+                        ml_quote_delim = q_delim
+                    elif is_ml_arr:
+                        ml_mode = "keep_array"
+                        ml_buf = rhs_nc
+                    continue
+
+                out.append(f"{indent}{key} = {target_lookup[pair]}")
+                if q_delim is not None:
+                    ml_mode = "skip_quote"
+                    ml_quote_delim = q_delim
+                elif is_ml_arr:
+                    ml_mode = "skip_array"
                     ml_buf = rhs_nc
                 continue
+
+            # Unmanaged key with multiline value: preserve lines verbatim without mis-parsing them
+            out.append(raw_line)
+            if q_delim is not None:
+                ml_mode = "keep_quote"
+                ml_quote_delim = q_delim
+            elif is_ml_arr:
+                ml_mode = "keep_array"
+                ml_buf = rhs_nc
+            continue
 
         out.append(raw_line)
 
     _insert_missing_for_section(out, current_sec, seen)
+
+    # Create [management] section if it was missing from existing config.toml
+    if "[management]" not in present_sections:
+        if out and out[-1].strip() != "":
+            out.append("")
+        out.extend([
+            "[management]",
+            "enabled = true",
+            "port = 9820",
+            f"token = {_toml_str(management_token)}",
+        ])
+
     return "\n".join(out).rstrip("\n") + "\n"
 
 
-def render_docker_compose(bot_qq):
+def render_docker_compose(bot_qq, http_port=3000, ws_port=3001, webui_port=6099):
+    hp = _parse_port_int(http_port, 3000)
+    wp = _parse_port_int(ws_port, 3001)
+    up = _parse_port_int(webui_port, 6099)
     lines = [
         "services:",
         "  napcat:",
@@ -873,9 +1078,9 @@ def render_docker_compose(bot_qq):
         "    restart: unless-stopped",
         "    # 只绑本机回环地址：同一局域网/公共 Wi-Fi 里的其他设备访问不到",
         "    ports:",
-        '      - "127.0.0.1:3000:3000"   # OneBot HTTP API',
-        '      - "127.0.0.1:3001:3001"   # OneBot 正向 WebSocket（ws-guard 连接）',
-        '      - "127.0.0.1:6099:6099"   # NapCat WebUI 管理面板',
+        f'      - "127.0.0.1:{hp}:{hp}"   # OneBot HTTP API',
+        f'      - "127.0.0.1:{wp}:{wp}"   # OneBot 正向 WebSocket（ws-guard 连接）',
+        f'      - "127.0.0.1:{up}:{up}"   # NapCat WebUI 管理面板',
         "    environment:",
         "      - TZ=Asia/Shanghai",
         "      - NAPCAT_GID=0",
@@ -889,11 +1094,13 @@ def render_docker_compose(bot_qq):
     return "\n".join(lines) + "\n"
 
 
-def build_onebot11_config(napcat_token, napcat_mode):
+def build_onebot11_config(napcat_token, napcat_mode, http_port=3000, ws_port=3001):
     # CRITICAL for LAN security:
     # - Docker mode binds 0.0.0.0 inside container (docker-compose binds host side to 127.0.0.1 only)
     # - Native mode binds 127.0.0.1 directly so LAN devices cannot reach OneBot endpoints
     bind_host = "0.0.0.0" if napcat_mode == "docker" else "127.0.0.1"
+    hp = _parse_port_int(http_port, 3000)
+    wp = _parse_port_int(ws_port, 3001)
     return {
         "network": {
             "httpServers": [
@@ -901,8 +1108,8 @@ def build_onebot11_config(napcat_token, napcat_mode):
                     "name": "cc-connect-http",
                     "enable": True,
                     "host": bind_host,
-                    "port": 3000,
-                    "enableCors": True,
+                    "port": hp,
+                    "enableCors": False,
                     "enableWebsocket": False,
                     "messagePostFormat": "array",
                     "token": napcat_token,
@@ -916,7 +1123,7 @@ def build_onebot11_config(napcat_token, napcat_mode):
                     "name": "cc-connect-ws",
                     "enable": True,
                     "host": bind_host,
-                    "port": 3001,
+                    "port": wp,
                     "messagePostFormat": "array",
                     "reportSelfMessage": False,
                     "token": napcat_token,
@@ -1228,39 +1435,83 @@ def apply_setup(project_dir, choices, existing_env, reset_tokens=False):
         )
     _atomic_write_text(config_toml_path, config_toml_content, mode=0o600)
 
-    # 6. Write docker-compose.napcat.yml
-    compose_content = render_docker_compose(choices["bot_qq"])
+    # 6. Resolve custom NapCat ports from existing_env / existing webui.json
+    napcat_http_port = _port_from_url(existing_env.get("NAPCAT_HTTP_URL"), 3000)
+    napcat_ws_port = _port_from_url(existing_env.get("NAPCAT_WS_URL"), 3001)
+    napcat_webui_port = _parse_port_int(
+        existing_webui_json.get("port") if isinstance(existing_webui_json, dict) else 6099,
+        6099,
+    )
+
+    # Write docker-compose.napcat.yml (respecting custom ports)
+    compose_content = render_docker_compose(
+        choices["bot_qq"],
+        http_port=napcat_http_port,
+        ws_port=napcat_ws_port,
+        webui_port=napcat_webui_port,
+    )
     _atomic_write_text(compose_path, compose_content)
 
-    # 7. Write napcat/config/onebot11.json & onebot11_<BOT_QQ>.json
-    onebot_obj = build_onebot11_config(napcat_token, choices["napcat_mode"])
+    # 7. Write napcat/config/onebot11.json & onebot11_<BOT_QQ>.json (chmod 0600 on POSIX)
+    onebot_obj = build_onebot11_config(
+        napcat_token,
+        choices["napcat_mode"],
+        http_port=napcat_http_port,
+        ws_port=napcat_ws_port,
+    )
     onebot_json_str = json.dumps(onebot_obj, ensure_ascii=False, indent=2) + "\n"
-    _atomic_write_text(onebot_default_path, onebot_json_str)
-    _atomic_write_text(onebot_qq_path, onebot_json_str)
+    _atomic_write_text(onebot_default_path, onebot_json_str, mode=0o600)
+    _atomic_write_text(onebot_qq_path, onebot_json_str, mode=0o600)
 
-    # 8. Write napcat/config/webui.json
+    # 8. Write napcat/config/webui.json (chmod 0600 on POSIX)
     webui_obj = build_napcat_webui_config(
         napcat_webui_token,
         choices["napcat_mode"],
         existing_webui=existing_webui_json,
     )
     webui_json_str = json.dumps(webui_obj, ensure_ascii=False, indent=4) + "\n"
-    _atomic_write_text(webui_json_path, webui_json_str)
+    _atomic_write_text(webui_json_path, webui_json_str, mode=0o600)
 
-    # 9. Sync workspace/GEMINI.md -> chat-sandbox/GEMINI.md if present
+    # 9. Sync workspace/GEMINI.md -> chat-sandbox/GEMINI.md via bot_plugins.render_sandbox_gemini_md
     ws_gemini = os.path.join(root, "workspace", "GEMINI.md")
     sb_gemini = os.path.join(root, "chat-sandbox", "GEMINI.md")
     sandbox_synced = False
     if os.path.isfile(ws_gemini):
-        _atomic_copy_bytes(ws_gemini, sb_gemini)
+        with open(ws_gemini, "r", encoding="utf-8-sig") as f_ws:
+            src_text = f_ws.read()
+        try:
+            import bot_plugins
+            if (
+                not os.environ.get("BOT_PLUGINS_FILE", "").strip()
+                and os.path.normcase(root) != os.path.normcase(os.path.abspath(_SCRIPT_DIR))
+            ):
+                other_cfg_path = os.path.join(root, "data", "bot_plugins.json")
+                if os.path.isfile(other_cfg_path):
+                    with open(other_cfg_path, "r", encoding="utf-8-sig") as cf:
+                        cfg_override = bot_plugins.normalize_config(json.load(cf))
+                else:
+                    cfg_override = bot_plugins.default_config()
+            else:
+                cfg_override = bot_plugins.load_config(force=True)
+            compiled_text = bot_plugins.render_sandbox_gemini_md(src_text, config=cfg_override)
+        except Exception:
+            compiled_text = src_text
+        want_bytes = compiled_text.encode("utf-8")
+        need_write = True
+        if os.path.isfile(sb_gemini):
+            try:
+                with open(sb_gemini, "rb") as f_sb:
+                    if f_sb.read() == want_bytes:
+                        need_write = False
+            except OSError:
+                pass
+        if need_write:
+            bot_env.atomic_write_bytes(sb_gemini, want_bytes)
         sandbox_synced = True
 
     webui_host = (os.environ.get("WEBUI_HOST") or existing_env.get("WEBUI_HOST") or "127.0.0.1").strip()
     raw_webui_port = (os.environ.get("WEBUI_PORT") or existing_env.get("WEBUI_PORT") or "8765").strip()
-    try:
-        webui_port = int(raw_webui_port)
-    except ValueError:
-        webui_port = 8765
+    webui_port = _parse_port_int(raw_webui_port, 8765)
     display_webui_host = "127.0.0.1" if webui_host in ("0.0.0.0", "::", "") else webui_host
     bot_webui_url = f"http://{display_webui_host}:{webui_port}"
 
@@ -1279,7 +1530,9 @@ def apply_setup(project_dir, choices, existing_env, reset_tokens=False):
         "mgmt_token_state": mgmt_token_state,
         "napcat_webui_token": napcat_webui_token,
         "webui_token_state": webui_token_state,
-        "napcat_webui_port": int(webui_obj.get("port") or 6099),
+        "napcat_http_port": napcat_http_port,
+        "napcat_ws_port": napcat_ws_port,
+        "napcat_webui_port": _parse_port_int(webui_obj.get("port"), 6099),
         "bot_webui_url": bot_webui_url,
         "sandbox_synced": sandbox_synced,
         "written_files": [
@@ -1328,8 +1581,10 @@ def _print_summary(result):
         print(f"    1. 启动 NapCat 容器：{py_cmd} bot_runner.py napcat up")
         print(f"    2. 浏览器打开 {napcat_webui_url}，输入上方登录 Token 并扫码登录 QQ {result['bot_qq']}")
     else:
+        hp = result.get("napcat_http_port", 3000)
+        wp = result.get("napcat_ws_port", 3001)
         print(f"    1. 将 napcat/config/ 下生成的配置文件导入本机原生 NapCat 并启动登录 QQ {result['bot_qq']}")
-        print(f"    2. 确认本机 NapCat 的 HTTP(3000) 与正向 WS(3001) 已启用且 Token 一致")
+        print(f"    2. 确认本机 NapCat 的 HTTP({hp}) 与正向 WS({wp}) 已启用且 Token 一致")
     print(f"    3. 执行自检确认环境就绪：{py_cmd} bot_runner.py doctor")
     print(f"    4. 启动机器人：{py_cmd} bot_runner.py start-bg  （或前台：{py_cmd} bot_runner.py start）")
     print(f"    5. 打开可视化管理面板：{py_cmd} bot_runner.py webui open")

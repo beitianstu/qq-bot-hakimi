@@ -3,18 +3,22 @@
 // ==========================================================================
 
 async function requestJson(method, path, body, options = {}) {
+  const upperMethod = String(method || 'GET').toUpperCase();
+  const isMutating = upperMethod !== 'GET' && upperMethod !== 'HEAD' && upperMethod !== 'OPTIONS';
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
   const init = {
-    method,
+    method: upperMethod,
     headers: {
       Accept: 'application/json',
+      ...(isMutating ? { 'X-Requested-With': 'XMLHttpRequest' } : {}),
+      ...(isMutating && !isFormData ? { 'Content-Type': 'application/json' } : {}),
       ...(options.headers || {}),
     },
     signal: options.signal,
   };
 
-  if (body !== undefined && method !== 'GET' && method !== 'HEAD') {
-    init.headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(body);
+  if (body !== undefined && isMutating) {
+    init.body = isFormData ? body : JSON.stringify(body);
   }
 
   let res;
@@ -523,10 +527,30 @@ export function confirmModal({
 // ---------- Safe HTML Markdown Renderer ----------
 function sanitizeHref(url) {
   const trimmed = String(url || '').trim();
-  if (/^(https?:\/\/|mailto:|\/|#)/i.test(trimmed)) {
-    return trimmed;
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return '#';
+  if (/^#/.test(trimmed)) return trimmed;
+  if (/^\/(?![/\\])/.test(trimmed)) return trimmed;
+  if (/^mailto:[^\s]+$/i.test(trimmed)) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return trimmed;
+      }
+    } catch (_) {
+      return '#';
+    }
   }
   return '#';
+}
+
+function applyInlineEmphasis(str) {
+  let text = str;
+  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  text = text.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  text = text.replace(/(^|[^*])\*([^\s*][^*]*?)\*(?!\*)/g, '$1<em>$2</em>');
+  return text;
 }
 
 function renderInlineMarkdown(escapedLine) {
@@ -537,25 +561,26 @@ function renderInlineMarkdown(escapedLine) {
     return `\u0000IC${idx}\u0000`;
   });
 
+  const linkTokens = [];
   text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
     const safeUrl = sanitizeHref(url.replace(/&amp;/g, '&'));
     const external = /^https?:\/\//i.test(safeUrl)
       ? ' target="_blank" rel="noopener noreferrer"'
       : '';
-    return `<a href="${escapeHtml(safeUrl)}"${external}>${label}</a>`;
+    const idx = linkTokens.length;
+    linkTokens.push(`<a href="${escapeHtml(safeUrl)}"${external}>${applyInlineEmphasis(label)}</a>`);
+    return `\u0000LK${idx}\u0000`;
   });
 
-  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  text = text.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-  text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-  text = text.replace(/(^|[^\*])\*([^\s*][^*]*?)\*(?!\*)/g, '$1<em>$2</em>');
+  text = applyInlineEmphasis(text);
 
+  text = text.replace(/\u0000LK(\d+)\u0000/g, (_, idx) => linkTokens[Number(idx)] || '');
   return text.replace(/\u0000IC(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)] || '');
 }
 
 export function renderMarkdown(md) {
   if (!md) return '';
-  const escaped = escapeHtml(String(md)).replace(/\r\n?/g, '\n');
+  const escaped = escapeHtml(String(md)).replace(/\u0000/g, '').replace(/\r\n?/g, '\n');
 
   const codeBlocks = [];
   const withPlaceholders = escaped.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {

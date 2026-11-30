@@ -60,10 +60,48 @@ function stripAnsi(text) {
   return String(text || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
 }
 
-function safeSvgMarkup(svgStr) {
+function safeSvgImgHtml(svgStr) {
   const s = String(svgStr || '').trim();
-  if (!s.startsWith('<svg ') || /<script|on\w+\s*=/i.test(s)) return '';
-  return s;
+  if (!/^<svg[\s>]/i.test(s) || !/<\/svg>\s*$/i.test(s)) return '';
+  try {
+    const bytes = new TextEncoder().encode(s);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    const b64 = btoa(bin);
+    return `<img src="data:image/svg+xml;base64,${b64}" alt="QQ 登录二维码" style="display:block;width:100%;height:100%;object-fit:contain;" />`;
+  } catch (_) {
+    return '';
+  }
+}
+
+function isMaskedSecret(val) {
+  const s = String(val || '').trim();
+  if (!s) return false;
+  return (
+    s.includes('•')
+    || s.includes('●')
+    || /^\*+$/.test(s)
+    || /^[^\s]{0,6}\*{3,}[^\s]{0,6}$/.test(s)
+    || s === '[REDACTED]'
+    || s === '<redacted>'
+  );
+}
+
+function getAdapterTokenMeta(item) {
+  const raw = String(item?.token || '');
+  const maskedField = String(item?.token_masked || '');
+  const isRedacted = Boolean(
+    item?.token_redacted
+    || maskedField
+    || isMaskedSecret(raw)
+    || (item?.has_token && !raw),
+  );
+  const display = isRedacted
+    ? (maskedField || (isMaskedSecret(raw) ? raw : '已配置（已脱敏）'))
+    : '';
+  return { raw, isRedacted, display, hasToken: Boolean(raw || isRedacted) };
 }
 
 function extractPortLabel(url, fallbackPort) {
@@ -225,8 +263,18 @@ export async function mount(container, ctx) {
   let logPollTimer = null;
   let loginPollTimer = null;
   let iframeLoadFallbackTimer = null;
+  let quickLoginTimer = null;
   let sysEventSource = null;
+  let sysReconnectTimer = null;
+  let sysReconnectDelay = 2000;
   let logEventSource = null;
+  let logReconnectTimer = null;
+  let logReconnectDelay = 2000;
+  let infoLoadSeq = 0;
+  let qrLoadSeq = 0;
+  let dockerLogsSeq = 0;
+  let logFilesListSeq = 0;
+  let logFileSeq = 0;
   let activeModalCleanup = null;
 
   let hintDismissed = false;
@@ -562,6 +610,11 @@ export async function mount(container, ctx) {
       try { sysEventSource.close(); } catch (_) {}
       sysEventSource = null;
     }
+    if (sysReconnectTimer) {
+      window.clearTimeout(sysReconnectTimer);
+      sysReconnectTimer = null;
+    }
+    sysReconnectDelay = 2000;
     ui.sysConnected = false;
   }
 
@@ -585,13 +638,22 @@ export async function mount(container, ctx) {
       stopSysStream();
       return;
     }
-    if (sysEventSource) return;
+    if (sysEventSource) {
+      if (sysEventSource.readyState !== EventSource.CLOSED) return;
+      try { sysEventSource.close(); } catch (_) {}
+      sysEventSource = null;
+    }
+    if (sysReconnectTimer) {
+      window.clearTimeout(sysReconnectTimer);
+      sysReconnectTimer = null;
+    }
 
     try {
       const es = new EventSource('/api/napcat/sys-stream');
       sysEventSource = es;
       es.onopen = () => {
         if (destroyed || sysEventSource !== es) return;
+        sysReconnectDelay = 2000;
         ui.sysConnected = true;
         ui.sysError = '';
         updateTelemetryDOM();
@@ -614,6 +676,17 @@ export async function mount(container, ctx) {
       es.onerror = () => {
         if (destroyed || sysEventSource !== es) return;
         ui.sysConnected = false;
+        if (es.readyState === EventSource.CLOSED) {
+          try { es.close(); } catch (_) {}
+          sysEventSource = null;
+          const delay = sysReconnectDelay;
+          sysReconnectDelay = Math.min(30000, Math.round(sysReconnectDelay * 1.6));
+          if (sysReconnectTimer) window.clearTimeout(sysReconnectTimer);
+          sysReconnectTimer = window.setTimeout(() => {
+            sysReconnectTimer = null;
+            if (!destroyed) syncSysStream();
+          }, delay);
+        }
         updateTelemetryDOM();
       };
     } catch (err) {
@@ -724,12 +797,13 @@ export async function mount(container, ctx) {
     }
   }
 
-  async function fetchQrState({ silent = true } = {}) {
-    if (destroyed) return;
+  async function fetchQrState({ silent = true, force = false } = {}) {
+    if (destroyed || (ui.qrLoading && !force)) return;
+    const seq = ++qrLoadSeq;
     ui.qrLoading = true;
     try {
       const data = await apiGet('/api/napcat/qrcode');
-      if (destroyed) return;
+      if (destroyed || seq !== qrLoadSeq) return;
       ui.qrData = data || null;
       if (data?.is_login && !ui.info?.online) {
         stopLoginPoll();
@@ -737,11 +811,13 @@ export async function mount(container, ctx) {
         await refreshAll({ reloadIframe: false, notify: false, force: true });
         return;
       }
-      renderOverviewPane();
+      updateLoginCardDOM();
     } catch (err) {
-      if (!silent) showToast(`获取登录二维码失败: ${err?.message || String(err)}`, 'error');
+      if (!destroyed && seq === qrLoadSeq && !silent) {
+        showToast(`获取登录二维码失败: ${err?.message || String(err)}`, 'error');
+      }
     } finally {
-      ui.qrLoading = false;
+      if (seq === qrLoadSeq) ui.qrLoading = false;
     }
   }
 
@@ -754,9 +830,95 @@ export async function mount(container, ctx) {
     if (!ui.qrData && !ui.qrLoading) fetchQrState({ silent: true });
     if (!loginPollTimer) {
       loginPollTimer = window.setInterval(() => {
-        if (!destroyed && !document.hidden && ui.tab === 'overview') fetchQrState({ silent: true });
+        if (!destroyed && !document.hidden && ui.tab === 'overview' && !ui.qrLoading) {
+          fetchQrState({ silent: true });
+        }
       }, 3000);
     }
+  }
+
+  function renderLoginCardHtml() {
+    const info = ui.info;
+    const online = Boolean(info?.online);
+    if (online && !ui.showQrPanelWhenOnline) return '';
+    const ls = ui.qrData || info?.login_state || {};
+    const qrImg = safeSvgImgHtml(ls.qrcode_svg);
+    const quickList = Array.isArray(ls.quick_login_list) ? ls.quick_login_list : [];
+    const phaseLabel = formatLoginPhase(ls.login_phase);
+    return `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">${icon('qr', 15)} ${online ? 'QQ 登录信息与扫码区' : 'QQ 扫码 / 快捷登录（免登 NapCat 直接操作）'}</h3>
+            <p class="card-subtitle">${online ? '当前 QQ 已在线，如需更换账号可在停止后重新扫码' : '使用机器人 QQ 手机端扫描下方二维码，或点击右侧历史账号一键快捷登录，登录成功后页面自动刷新'}</p>
+          </div>
+          <div class="row wrap">
+            <span class="badge ${ls.qr_login_accepted ? 'badge-info' : 'badge-warning'}">${escapeHtml(phaseLabel)}</span>
+            ${!online
+              ? `<button type="button" class="btn btn-primary btn-sm" id="napcat-refresh-qr-btn" ${ui.qrRefreshing ? 'disabled' : ''}>${icon('refresh', 13)} ${ui.qrRefreshing ? '刷新中…' : '刷新二维码'}</button>`
+              : `<button type="button" class="btn btn-ghost btn-sm" id="napcat-hide-qr-btn">收起</button>`}
+          </div>
+        </div>
+        <div class="card-body">
+          ${ls.login_error ? `<div class="alert-banner alert-danger mb-12">${icon('alert', 15)} <span>登录提示：${escapeHtml(ls.login_error)}</span></div>` : ''}
+          <div class="napcat-login-grid">
+            <div class="napcat-qr-box">
+              <div class="napcat-qr-svg-wrap">
+                ${qrImg || `<div class="text-xs text-muted" style="text-align:center;padding:12px;">${online ? '当前账号已在线，无需扫码' : ui.qrLoading ? '正在拉取最新登录二维码…' : '暂未获取到二维码，请点击「刷新二维码」'}</div>`}
+              </div>
+              <div class="text-xs text-muted" style="text-align:center;">${online ? '登录态正常' : '每 3 秒自动检测扫码结果'}</div>
+            </div>
+            <div class="stack" style="gap:12px;">
+              <div>
+                <div class="text-sm" style="font-weight:600;margin-bottom:6px;">快捷登录历史账号</div>
+                ${quickList.length
+                  ? `<div class="napcat-quick-list">
+                       ${quickList.map((acc) => {
+                         const uin = String(acc.uin || '');
+                         const nick = String(acc.nick || '') || `QQ ${uin}`;
+                         const av = acc.face_url || (uin ? `https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(uin)}&s=100` : '');
+                         const busy = ui.quickLoginBusyUin === uin;
+                         return `
+                           <div class="napcat-quick-item">
+                             ${renderAvatar(av, nick, 'avatar-sm')}
+                             <div class="flex-1" style="min-width:0;">
+                               <div class="truncate" style="font-size:13px;font-weight:600;">${escapeHtml(nick)}</div>
+                               <div class="text-xs text-muted mono">${escapeHtml(uin)}</div>
+                             </div>
+                             <button type="button" class="btn btn-primary btn-sm" data-quick-login="${escapeHtml(uin)}" ${busy || online ? 'disabled' : ''}>${busy ? '登录中…' : '快捷登录'}</button>
+                           </div>`;
+                       }).join('')}
+                     </div>`
+                  : `<div class="text-xs text-muted">暂无保存的快捷登录历史账号（扫码成功一次后将自动记录，也可在下方配置自动登录 QQ）。</div>`}
+              </div>
+              <div class="row wrap">
+                <button type="button" class="btn btn-secondary btn-sm" id="napcat-qr-goto-logs">${icon('terminal', 13)} 查看终端扫码日志</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function updateLoginCardDOM() {
+    const slot = panes.overview.querySelector('#napcat-login-card-slot');
+    if (!slot) {
+      renderOverviewPane();
+      return;
+    }
+    const html = renderLoginCardHtml();
+    slot.innerHTML = html;
+    slot.style.display = html ? '' : 'none';
+    slot.querySelector('#napcat-refresh-qr-btn')?.addEventListener('click', handleRefreshQr);
+    slot.querySelector('#napcat-hide-qr-btn')?.addEventListener('click', () => {
+      ui.showQrPanelWhenOnline = false;
+      updateLoginCardDOM();
+      const toggleBtn = panes.overview.querySelector('#napcat-toggle-qr-btn');
+      if (toggleBtn) toggleBtn.innerHTML = `${icon('qr', 13)} 登录/扫码信息`;
+    });
+    slot.querySelector('#napcat-qr-goto-logs')?.addEventListener('click', () => { ui.logMode = 'docker'; switchTab('logs'); });
+    slot.querySelectorAll('[data-quick-login]').forEach((btn) => btn.addEventListener('click', () => handleQuickLogin(btn.dataset.quickLogin)));
   }
 
   // ---- TAB 1: Overview & Telemetry ----
@@ -823,67 +985,6 @@ export async function mount(container, ctx) {
     const wlEnabled = Boolean(ui.whitelist?.enabled);
     const wlCount = Array.isArray(ui.whitelist?.group_ids) ? ui.whitelist.group_ids.length : 0;
 
-    let loginCardHtml = '';
-    if (!online || ui.showQrPanelWhenOnline) {
-      const qrSvg = safeSvgMarkup(ls.qrcode_svg);
-      const quickList = Array.isArray(ls.quick_login_list) ? ls.quick_login_list : [];
-      const phaseLabel = formatLoginPhase(ls.login_phase);
-      loginCardHtml = `
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">${icon('qr', 15)} ${online ? 'QQ 登录信息与扫码区' : 'QQ 扫码 / 快捷登录（免登 NapCat 直接操作）'}</h3>
-              <p class="card-subtitle">${online ? '当前 QQ 已在线，如需更换账号可在停止后重新扫码' : '使用机器人 QQ 手机端扫描下方二维码，或点击右侧历史账号一键快捷登录，登录成功后页面自动刷新'}</p>
-            </div>
-            <div class="row wrap">
-              <span class="badge ${ls.qr_login_accepted ? 'badge-info' : 'badge-warning'}">${escapeHtml(phaseLabel)}</span>
-              ${!online
-                ? `<button type="button" class="btn btn-primary btn-sm" id="napcat-refresh-qr-btn" ${ui.qrRefreshing ? 'disabled' : ''}>${icon('refresh', 13)} ${ui.qrRefreshing ? '刷新中…' : '刷新二维码'}</button>`
-                : `<button type="button" class="btn btn-ghost btn-sm" id="napcat-hide-qr-btn">收起</button>`}
-            </div>
-          </div>
-          <div class="card-body">
-            ${ls.login_error ? `<div class="alert-banner alert-danger mb-12">${icon('alert', 15)} <span>登录提示：${escapeHtml(ls.login_error)}</span></div>` : ''}
-            <div class="napcat-login-grid">
-              <div class="napcat-qr-box">
-                <div class="napcat-qr-svg-wrap">
-                  ${qrSvg || `<div class="text-xs text-muted" style="text-align:center;padding:12px;">${online ? '当前账号已在线，无需扫码' : ui.qrLoading ? '正在拉取最新登录二维码…' : '暂未获取到二维码，请点击「刷新二维码」'}</div>`}
-                </div>
-                <div class="text-xs text-muted" style="text-align:center;">${online ? '登录态正常' : '每 3 秒自动检测扫码结果'}</div>
-              </div>
-              <div class="stack" style="gap:12px;">
-                <div>
-                  <div class="text-sm" style="font-weight:600;margin-bottom:6px;">快捷登录历史账号</div>
-                  ${quickList.length
-                    ? `<div class="napcat-quick-list">
-                         ${quickList.map((acc) => {
-                           const uin = String(acc.uin || '');
-                           const nick = String(acc.nick || '') || `QQ ${uin}`;
-                           const av = acc.face_url || (uin ? `https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(uin)}&s=100` : '');
-                           const busy = ui.quickLoginBusyUin === uin;
-                           return `
-                             <div class="napcat-quick-item">
-                               ${renderAvatar(av, nick, 'avatar-sm')}
-                               <div class="flex-1" style="min-width:0;">
-                                 <div class="truncate" style="font-size:13px;font-weight:600;">${escapeHtml(nick)}</div>
-                                 <div class="text-xs text-muted mono">${escapeHtml(uin)}</div>
-                               </div>
-                               <button type="button" class="btn btn-primary btn-sm" data-quick-login="${escapeHtml(uin)}" ${busy || online ? 'disabled' : ''}>${busy ? '登录中…' : '快捷登录'}</button>
-                             </div>`;
-                         }).join('')}
-                       </div>`
-                    : `<div class="text-xs text-muted">暂无保存的快捷登录历史账号（扫码成功一次后将自动记录，也可在下方配置自动登录 QQ）。</div>`}
-                </div>
-                <div class="row wrap">
-                  <button type="button" class="btn btn-secondary btn-sm" id="napcat-qr-goto-logs">${icon('terminal', 13)} 查看终端扫码日志</button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      `;
-    }
-
     const uptimeLabel = info?.uptime_seconds != null ? formatDuration(info.uptime_seconds) : nativeMode ? '本机原生运行' : info?.container_status || '--';
     const allAdapters = [];
     for (const t of ADAPTER_TYPES) {
@@ -917,7 +1018,7 @@ export async function mount(container, ctx) {
 
     el.innerHTML = `
       <div class="stack">
-        ${loginCardHtml}
+        <div id="napcat-login-card-slot"></div>
 
         <div class="napcat-kpi-grid">
           <div class="napcat-kpi-card">
@@ -1000,19 +1101,18 @@ export async function mount(container, ctx) {
       </div>
     `;
 
+    updateLoginCardDOM();
     updateTelemetryDOM();
 
     el.querySelectorAll('[data-jump-tab]').forEach((node) => node.addEventListener('click', () => switchTab(node.dataset.jumpTab)));
     el.querySelectorAll('[data-copy-val]').forEach((btn) => btn.addEventListener('click', (e) => { e.stopPropagation(); copyText(btn.dataset.copyVal, '已复制 UID'); }));
-    el.querySelector('#napcat-refresh-qr-btn')?.addEventListener('click', handleRefreshQr);
-    el.querySelector('#napcat-hide-qr-btn')?.addEventListener('click', () => { ui.showQrPanelWhenOnline = false; renderOverviewPane(); });
     el.querySelector('#napcat-toggle-qr-btn')?.addEventListener('click', async () => {
       ui.showQrPanelWhenOnline = !ui.showQrPanelWhenOnline;
-      renderOverviewPane();
-      if (ui.showQrPanelWhenOnline) await fetchQrState({ silent: true });
+      updateLoginCardDOM();
+      const toggleBtn = el.querySelector('#napcat-toggle-qr-btn');
+      if (toggleBtn) toggleBtn.innerHTML = `${icon('qr', 13)} ${ui.showQrPanelWhenOnline ? '隐藏登录区' : '登录/扫码信息'}`;
+      if (ui.showQrPanelWhenOnline) await fetchQrState({ silent: true, force: true });
     });
-    el.querySelector('#napcat-qr-goto-logs')?.addEventListener('click', () => { ui.logMode = 'docker'; switchTab('logs'); });
-    el.querySelectorAll('[data-quick-login]').forEach((btn) => btn.addEventListener('click', () => handleQuickLogin(btn.dataset.quickLogin)));
     el.querySelector('#napcat-autologin-fill')?.addEventListener('click', () => {
       const inp = el.querySelector('#napcat-autologin-input');
       if (inp && info?.user_id) inp.value = String(info.user_id);
@@ -1042,34 +1142,39 @@ export async function mount(container, ctx) {
   async function handleRefreshQr() {
     if (ui.qrRefreshing) return;
     ui.qrRefreshing = true;
-    renderOverviewPane();
+    updateLoginCardDOM();
     try {
       const data = await apiPost('/api/napcat/login/refresh-qr', {});
       if (destroyed) return;
+      qrLoadSeq += 1;
       ui.qrData = data || ui.qrData;
       showToast('二维码已刷新，请用手机 QQ 扫码', 'success');
     } catch (err) {
       if (!destroyed) showToast(`刷新二维码失败: ${err?.message || String(err)}`, 'error');
     } finally {
       ui.qrRefreshing = false;
-      if (!destroyed) renderOverviewPane();
+      if (!destroyed) updateLoginCardDOM();
     }
   }
 
   async function handleQuickLogin(uin) {
     if (!uin || ui.quickLoginBusyUin) return;
     ui.quickLoginBusyUin = String(uin);
-    renderOverviewPane();
+    updateLoginCardDOM();
     try {
       const res = await apiPost('/api/napcat/login/quick', { uin: String(uin) });
       if (destroyed) return;
       showToast(res?.message || `已触发 QQ ${uin} 快捷登录`, 'success');
-      window.setTimeout(() => { if (!destroyed) refreshAll({ notify: false, force: true }); }, 2200);
+      if (quickLoginTimer) window.clearTimeout(quickLoginTimer);
+      quickLoginTimer = window.setTimeout(() => {
+        quickLoginTimer = null;
+        if (!destroyed) refreshAll({ notify: false, force: true });
+      }, 2200);
     } catch (err) {
       if (!destroyed) showToast(`快捷登录失败: ${err?.message || String(err)}`, 'error');
     } finally {
       ui.quickLoginBusyUin = '';
-      if (!destroyed) renderOverviewPane();
+      if (!destroyed) updateLoginCardDOM();
     }
   }
 
@@ -1146,6 +1251,7 @@ export async function mount(container, ctx) {
     const isWs = typeMeta.kind === 'ws-server' || typeMeta.kind === 'ws-client';
     const isHttpSrv = typeKey === 'httpServers' || typeKey === 'httpSseServers';
     const item = initialItem ? deepClone(initialItem) : defaultAdapterForType(typeKey);
+    const tokMeta = getAdapterTokenMeta(item);
 
     const root = document.getElementById('modal-root') || document.body;
     const backdrop = document.createElement('div');
@@ -1172,7 +1278,7 @@ export async function mount(container, ctx) {
                 ? `<div class="napcat-field" style="grid-column:1 / -1;"><label for="adp-url">目标 URL</label><input class="input mono" id="adp-url" value="${escapeHtml(item.url || '')}" required /></div>`
                 : `<div class="napcat-field"><label for="adp-host">监听 Host</label><input class="input mono" id="adp-host" value="${escapeHtml(item.host || '0.0.0.0')}" required /></div>
                    <div class="napcat-field"><label for="adp-port">监听端口</label><input class="input mono" id="adp-port" type="number" min="1" max="65535" value="${escapeHtml(String(item.port ?? 3000))}" required /></div>`}
-              <div class="napcat-field" style="grid-column:1 / -1;"><label for="adp-token">鉴权 Token</label><input class="input mono" id="adp-token" value="${escapeHtml(item.token || '')}" placeholder="建议与 bot.env 中 NAPCAT_TOKEN 保持一致" /></div>
+              <div class="napcat-field" style="grid-column:1 / -1;"><label for="adp-token">鉴权 Token${tokMeta.isRedacted ? ' <span class="text-xs text-muted">（已脱敏，留空保留原值）</span>' : ''}</label><input class="input mono" id="adp-token" value="${tokMeta.isRedacted ? '' : escapeHtml(tokMeta.raw)}" placeholder="${tokMeta.isRedacted ? escapeHtml(`当前已配置 (${tokMeta.display})，留空保留原值，输入新值可覆盖`) : '建议与 bot.env 中 NAPCAT_TOKEN 保持一致'}" autocomplete="off" /></div>
               ${isWs ? `<div class="napcat-field"><label for="adp-heart">心跳间隔 (ms)</label><input class="input mono" id="adp-heart" type="number" min="1000" step="1000" value="${escapeHtml(String(item.heartInterval ?? 30000))}" /></div>` : ''}
               ${typeKey === 'websocketClients' ? `<div class="napcat-field"><label for="adp-reconnect">重连间隔 (ms)</label><input class="input mono" id="adp-reconnect" type="number" min="1000" step="1000" value="${escapeHtml(String(item.reconnectInterval ?? 5000))}" /></div>` : ''}
             </div>
@@ -1209,7 +1315,15 @@ export async function mount(container, ctx) {
       const updated = deepClone(item);
       updated.name = String(backdrop.querySelector('#adp-name')?.value || '').trim() || typeMeta.short;
       updated.messagePostFormat = backdrop.querySelector('#adp-format')?.value === 'string' ? 'string' : 'array';
-      updated.token = String(backdrop.querySelector('#adp-token')?.value || '');
+      const tokenInputVal = String(backdrop.querySelector('#adp-token')?.value || '');
+      if (tokMeta.isRedacted && tokenInputVal === '') {
+        // Leave server-masked sentinel untouched so backend preserves the real secret
+        updated.token = item.token ?? '';
+      } else {
+        updated.token = tokenInputVal;
+        if (Object.prototype.hasOwnProperty.call(updated, 'token_masked')) delete updated.token_masked;
+        if (Object.prototype.hasOwnProperty.call(updated, 'token_redacted')) delete updated.token_redacted;
+      }
       updated.enable = Boolean(backdrop.querySelector('#adp-enable')?.checked);
       updated.debug = Boolean(backdrop.querySelector('#adp-debug')?.checked);
       if (isClient) {
@@ -1285,8 +1399,13 @@ export async function mount(container, ctx) {
                      const uidKey = `${typeKey}:${idx}`;
                      const on = Boolean(item.enable);
                      const ep = item.url || `${item.host || '0.0.0.0'}:${item.port ?? '--'}`;
-                     const tok = String(item.token || '');
-                     const revealed = ui.revealedAdapterTokens.has(uidKey);
+                     const tokMeta = getAdapterTokenMeta(item);
+                     const revealed = !tokMeta.isRedacted && ui.revealedAdapterTokens.has(uidKey);
+                     const tokDisplay = !tokMeta.hasToken
+                       ? '未设置'
+                       : tokMeta.isRedacted
+                         ? tokMeta.display
+                         : (revealed ? tokMeta.raw : maskToken(tokMeta.raw));
                      const critical = isCriticalBotAdapter(typeKey, item);
                      return `
                        <div class="napcat-adapter-card${on ? '' : ' is-disabled'}">
@@ -1313,9 +1432,9 @@ export async function mount(container, ctx) {
                          </div>
                          <div class="napcat-adapter-token-row">
                            <span class="text-muted">Token:</span>
-                           <span class="mono flex-1 truncate" style="color:var(--text);">${escapeHtml(revealed ? (tok || '未设置') : maskToken(tok))}</span>
-                           <button type="button" class="btn btn-ghost btn-icon btn-sm" data-adp-reveal="${escapeHtml(uidKey)}" ${tok ? '' : 'disabled'}>${revealed ? icon('eyeOff', 12) : icon('eye', 12)}</button>
-                           <button type="button" class="btn btn-ghost btn-icon btn-sm" data-adp-copy-tok="${escapeHtml(uidKey)}" ${tok ? '' : 'disabled'}>${icon('copy', 12)}</button>
+                           <span class="mono flex-1 truncate" style="color:var(--text);" title="${tokMeta.isRedacted ? 'Token 已由服务端脱敏，如需查看请查看本地配置文件' : ''}">${escapeHtml(tokDisplay)}</span>
+                           <button type="button" class="btn btn-ghost btn-icon btn-sm" data-adp-reveal="${escapeHtml(uidKey)}" ${!tokMeta.hasToken || tokMeta.isRedacted ? 'disabled' : ''} title="${tokMeta.isRedacted ? '服务端已脱敏' : revealed ? '隐藏' : '显示'}">${revealed ? icon('eyeOff', 12) : icon('eye', 12)}</button>
+                           <button type="button" class="btn btn-ghost btn-icon btn-sm" data-adp-copy-tok="${escapeHtml(uidKey)}" ${!tokMeta.hasToken || tokMeta.isRedacted ? 'disabled' : ''} title="${tokMeta.isRedacted ? '服务端已脱敏，无法复制明文' : '复制 Token'}">${icon('copy', 12)}</button>
                          </div>
                          <div class="row-between">
                            <button type="button" class="btn btn-secondary btn-sm" data-adp-edit="${escapeHtml(uidKey)}" ${!canEditOb11 || ui.ob11Saving ? 'disabled' : ''}>${icon('edit', 12)} 编辑</button>
@@ -1394,7 +1513,15 @@ export async function mount(container, ctx) {
       else ui.revealedAdapterTokens.add(k);
       renderNetworkPane();
     }));
-    el.querySelectorAll('[data-adp-copy-tok]').forEach((btn) => btn.addEventListener('click', () => copyText(findAdapter(btn.dataset.adpCopyTok).item?.token || '', '已复制适配器 Token')));
+    el.querySelectorAll('[data-adp-copy-tok]').forEach((btn) => btn.addEventListener('click', () => {
+      const adp = findAdapter(btn.dataset.adpCopyTok).item;
+      const meta = getAdapterTokenMeta(adp);
+      if (meta.isRedacted) {
+        showToast('Token 已由服务端脱敏，如需完整明文请直接查看本地 onebot11.json', 'info');
+        return;
+      }
+      copyText(meta.raw, '已复制适配器 Token');
+    }));
     el.querySelectorAll('[data-adp-edit]').forEach((btn) => btn.addEventListener('click', () => {
       const { typeKey, idx, item } = findAdapter(btn.dataset.adpEdit);
       if (item) openAdapterEditorModal({ mode: 'edit', typeKey, index: idx, initialItem: item });
@@ -1438,19 +1565,21 @@ export async function mount(container, ctx) {
     el.querySelector('#napcat-core-cfg-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (ui.coreSaving) return;
+      // Read all 8 form values BEFORE calling renderNetworkPane() so edits are not wiped by stale DOM
+      const payload = {
+        consoleLog: Boolean(el.querySelector('#core-console-log')?.checked),
+        consoleLogLevel: String(el.querySelector('#core-console-lvl')?.value || 'info'),
+        fileLog: Boolean(el.querySelector('#core-file-log')?.checked),
+        fileLogLevel: String(el.querySelector('#core-file-lvl')?.value || 'debug'),
+        autoTimeSync: Boolean(el.querySelector('#core-time-sync')?.checked),
+        o3HookMode: Number(el.querySelector('#core-o3-mode')?.value) || 0,
+        packetBackend: String(el.querySelector('#core-pkt-backend')?.value || 'auto').trim(),
+        packetServer: String(el.querySelector('#core-pkt-server')?.value || '').trim(),
+      };
       ui.coreSaving = true;
       renderNetworkPane();
       try {
-        const res = await apiPut('/api/napcat/core-config', {
-          consoleLog: Boolean(el.querySelector('#core-console-log')?.checked),
-          consoleLogLevel: String(el.querySelector('#core-console-lvl')?.value || 'info'),
-          fileLog: Boolean(el.querySelector('#core-file-log')?.checked),
-          fileLogLevel: String(el.querySelector('#core-file-lvl')?.value || 'debug'),
-          autoTimeSync: Boolean(el.querySelector('#core-time-sync')?.checked),
-          o3HookMode: Number(el.querySelector('#core-o3-mode')?.value) || 0,
-          packetBackend: String(el.querySelector('#core-pkt-backend')?.value || 'auto').trim(),
-          packetServer: String(el.querySelector('#core-pkt-server')?.value || '').trim(),
-        });
+        const res = await apiPut('/api/napcat/core-config', payload);
         if (destroyed) return;
         if (ui.info) ui.info.napcat_config = res;
         showToast(res?.message || 'NapCat 核心配置已保存', 'success');
@@ -1462,11 +1591,13 @@ export async function mount(container, ctx) {
       }
     });
     el.querySelectorAll('[data-plugin-toggle]').forEach((chk) => chk.addEventListener('change', async () => {
+      if (ui.pluginBusyId) return;
       const pid = chk.dataset.pluginToggle;
+      const nextEnable = Boolean(chk.checked);
       ui.pluginBusyId = pid;
       renderNetworkPane();
       try {
-        const res = await apiPost('/api/napcat/plugins/status', { id: pid, enable: Boolean(chk.checked) });
+        const res = await apiPost('/api/napcat/plugins/status', { id: pid, enable: nextEnable });
         if (destroyed) return;
         if (res?.plugins && ui.info) ui.info.plugins = res.plugins;
         showToast(res?.message || '插件状态已更新', 'success');
@@ -1486,18 +1617,38 @@ export async function mount(container, ctx) {
       try { logEventSource.close(); } catch (_) {}
       logEventSource = null;
     }
+    if (logReconnectTimer) {
+      window.clearTimeout(logReconnectTimer);
+      logReconnectTimer = null;
+    }
+    logReconnectDelay = 2000;
     ui.rtConnected = false;
   }
 
   function syncRtLogStream() {
     const shouldRun = !destroyed && ui.tab === 'logs' && ui.logMode === 'realtime' && !ui.rtPaused && getWebuiMeta().authenticated;
     if (!shouldRun) { stopRtLogStream(); updateRtLogBadge(); return; }
-    if (logEventSource) return;
+    if (logEventSource) {
+      if (logEventSource.readyState !== EventSource.CLOSED) return;
+      try { logEventSource.close(); } catch (_) {}
+      logEventSource = null;
+    }
+    if (logReconnectTimer) {
+      window.clearTimeout(logReconnectTimer);
+      logReconnectTimer = null;
+    }
 
     try {
       const es = new EventSource('/api/napcat/log-stream');
       logEventSource = es;
-      es.onopen = () => { if (!destroyed && logEventSource === es) { ui.rtConnected = true; ui.rtError = ''; updateRtLogBadge(); } };
+      es.onopen = () => {
+        if (!destroyed && logEventSource === es) {
+          logReconnectDelay = 2000;
+          ui.rtConnected = true;
+          ui.rtError = '';
+          updateRtLogBadge();
+        }
+      };
       es.onmessage = (ev) => {
         if (destroyed || logEventSource !== es || ui.rtPaused) return;
         try {
@@ -1514,7 +1665,22 @@ export async function mount(container, ctx) {
         ui.rtConnected = false;
         updateRtLogBadge();
       });
-      es.onerror = () => { if (!destroyed && logEventSource === es) { ui.rtConnected = false; updateRtLogBadge(); } };
+      es.onerror = () => {
+        if (destroyed || logEventSource !== es) return;
+        ui.rtConnected = false;
+        if (es.readyState === EventSource.CLOSED) {
+          try { es.close(); } catch (_) {}
+          logEventSource = null;
+          const delay = logReconnectDelay;
+          logReconnectDelay = Math.min(30000, Math.round(logReconnectDelay * 1.6));
+          if (logReconnectTimer) window.clearTimeout(logReconnectTimer);
+          logReconnectTimer = window.setTimeout(() => {
+            logReconnectTimer = null;
+            if (!destroyed) syncRtLogStream();
+          }, delay);
+        }
+        updateRtLogBadge();
+      };
     } catch (err) {
       ui.rtError = err?.message || String(err);
     }
@@ -1550,34 +1716,38 @@ export async function mount(container, ctx) {
 
   async function loadLogFilesList() {
     if (destroyed) return;
+    const seq = ++logFilesListSeq;
     try {
       const res = await apiGet('/api/napcat/log-files');
-      if (destroyed) return;
+      if (destroyed || seq !== logFilesListSeq) return;
       ui.logFiles = Array.isArray(res?.files) ? res.files : [];
       ui.logFilesLoaded = true;
       if (!ui.selectedLogFile && ui.logFiles.length) ui.selectedLogFile = ui.logFiles[ui.logFiles.length - 1];
       renderLogsPane();
       if (ui.selectedLogFile) await loadSingleLogFile(ui.selectedLogFile);
     } catch (err) {
-      if (!destroyed) showToast(`获取历史日志列表失败: ${err?.message || String(err)}`, 'error');
+      if (!destroyed && seq === logFilesListSeq) showToast(`获取历史日志列表失败: ${err?.message || String(err)}`, 'error');
     }
   }
 
   async function loadSingleLogFile(logId) {
     if (!logId || destroyed) return;
+    const seq = ++logFileSeq;
     ui.selectedLogFile = logId;
     ui.logFileLoading = true;
     renderLogFileContent();
     try {
       const res = await apiGet(`/api/napcat/log-file?id=${encodeURIComponent(logId)}`);
-      if (destroyed) return;
+      if (destroyed || seq !== logFileSeq) return;
       ui.logFileLines = Array.isArray(res?.lines) ? res.lines : [];
       ui.logFileContent = String(res?.text || '');
     } catch (err) {
-      if (!destroyed) { ui.logFileLines = []; ui.logFileContent = ''; showToast(`读取日志文件失败: ${err?.message || String(err)}`, 'error'); }
+      if (!destroyed && seq === logFileSeq) { ui.logFileLines = []; ui.logFileContent = ''; showToast(`读取日志文件失败: ${err?.message || String(err)}`, 'error'); }
     } finally {
-      ui.logFileLoading = false;
-      if (!destroyed) renderLogFileContent();
+      if (seq === logFileSeq) {
+        ui.logFileLoading = false;
+        if (!destroyed) renderLogFileContent();
+      }
     }
   }
 
@@ -1782,12 +1952,13 @@ export async function mount(container, ctx) {
 
   async function loadLogs({ scrollBottom = false, silent = false, notify = false } = {}) {
     if (destroyed) return;
+    const seq = ++dockerLogsSeq;
     ui.logsLoading = true;
     ui.logsError = '';
     if (!ui.logsLoaded) renderDockerLogsContent();
     try {
       const data = await apiGet(`/api/napcat/logs?lines=${encodeURIComponent(String(ui.logsLineLimit))}`);
-      if (destroyed) return;
+      if (destroyed || seq !== dockerLogsSeq) return;
       ui.logsLines = Array.isArray(data?.lines) ? data.lines : [];
       ui.logsRaw = typeof data?.raw === 'string' ? data.raw : '';
       ui.hasQrHint = Boolean(data?.has_qr_hint);
@@ -1799,12 +1970,12 @@ export async function mount(container, ctx) {
       renderDockerLogsContent({ scrollBottom });
       if (notify) showToast('容器日志已更新', 'success');
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || seq !== dockerLogsSeq) return;
       ui.logsError = err?.message || String(err);
       renderDockerLogsContent();
       if (!silent) showToast(`读取容器日志失败: ${ui.logsError}`, 'error');
     } finally {
-      ui.logsLoading = false;
+      if (seq === dockerLogsSeq) ui.logsLoading = false;
     }
   }
 
@@ -1898,6 +2069,7 @@ export async function mount(container, ctx) {
                   <span class="napcat-wl-toggle-label ${isAllowed ? 'on' : 'off'}">${isAllowed ? '允许' : '静音'}</span>
                   <span class="switch"><input type="checkbox" data-toggle-group-wl="${escapeHtml(gid)}" ${isAllowed ? 'checked' : ''} ${ui.whitelistSaving ? 'disabled' : ''} /><span class="switch-track"></span></span>
                 </label>
+                <button type="button" class="btn btn-ghost btn-sm" data-open-group-perm="${escapeHtml(gid)}">${icon('sliders', 12)} 群设置</button>
                 <button type="button" class="btn btn-secondary btn-sm" data-open-group-session="${escapeHtml(gid)}">${icon('chat', 12)} 会话</button>
               </div>
             </div>`;
@@ -1991,6 +2163,7 @@ export async function mount(container, ctx) {
     resultsEl.querySelectorAll('[data-remove-extra-wl]').forEach((b) => b.addEventListener('click', () => saveWhitelist(true, wlIds.filter((x) => x !== b.dataset.removeExtraWl), `已移出群号 #${b.dataset.removeExtraWl}`)));
     resultsEl.querySelector('#napcat-wl-restart-guard')?.addEventListener('click', restartWsGuardForWhitelist);
     resultsEl.querySelectorAll('[data-copy-id]').forEach((b) => b.addEventListener('click', () => copyText(b.dataset.copyId || '', `已复制号码: ${b.dataset.copyId}`)));
+    resultsEl.querySelectorAll('[data-open-group-perm]').forEach((b) => b.addEventListener('click', () => ctx.navigate('permissions', { tab: 'groups', group: b.dataset.openGroupPerm, sub: 'listening' })));
     resultsEl.querySelectorAll('[data-open-group-session]').forEach((b) => b.addEventListener('click', () => ctx.navigate('sessions', { sessionKey: `qq:g:${b.dataset.openGroupSession}` })));
     resultsEl.querySelectorAll('[data-open-user-memory]').forEach((b) => b.addEventListener('click', () => ctx.navigate('memory', { userId: b.dataset.openUserMemory })));
     resultsEl.querySelectorAll('[data-open-dm-session]').forEach((b) => b.addEventListener('click', () => ctx.navigate('sessions', { sessionKey: `qq:${b.dataset.openDmSession}` })));
@@ -2344,11 +2517,12 @@ export async function mount(container, ctx) {
   }
 
   async function loadInfo({ silent = false, force = false } = {}) {
+    const seq = ++infoLoadSeq;
     ui.infoLoading = true;
     ui.infoError = '';
     try {
       const data = await apiGet(force ? '/api/napcat/info?refresh=1' : '/api/napcat/info');
-      if (destroyed) return null;
+      if (destroyed || seq !== infoLoadSeq) return null;
       ui.info = data || {};
       if (ui.info.sys_status && !ui.sysStatus) pushSysSample(ui.info.sys_status);
       if (Array.isArray(ui.info.log_files)) ui.logFiles = ui.info.log_files;
@@ -2361,12 +2535,12 @@ export async function mount(container, ctx) {
       if (typeof ui.info.ws_guard_needs_restart === 'boolean') ui.wsGuardNeedsRestart = ui.info.ws_guard_needs_restart;
       return ui.info;
     } catch (err) {
-      if (destroyed) return null;
+      if (destroyed || seq !== infoLoadSeq) return null;
       ui.infoError = err?.message || String(err);
       if (!silent) showToast(`获取 NapCat 信息失败: ${ui.infoError}`, 'error');
       return null;
     } finally {
-      ui.infoLoading = false;
+      if (seq === infoLoadSeq) ui.infoLoading = false;
     }
   }
 
@@ -2412,12 +2586,15 @@ export async function mount(container, ctx) {
   return {
     cleanup() {
       destroyed = true;
+      infoLoadSeq += 1;
+      qrLoadSeq += 1;
       stopSysStream();
       stopRtLogStream();
       stopLoginPoll();
       if (activeModalCleanup) { activeModalCleanup(); activeModalCleanup = null; }
       if (logPollTimer) { window.clearInterval(logPollTimer); logPollTimer = null; }
       if (iframeLoadFallbackTimer) { window.clearTimeout(iframeLoadFallbackTimer); iframeLoadFallbackTimer = null; }
+      if (quickLoginTimer) { window.clearTimeout(quickLoginTimer); quickLoginTimer = null; }
       document.removeEventListener('keydown', onKeyDown);
       container.removeEventListener('error', onAvatarError, true);
       if (ui.fullscreen) document.body.style.overflow = '';

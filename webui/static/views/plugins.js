@@ -22,6 +22,7 @@ const VIEW_LINK_META = {
   sessions: { label: '会话与聊天', route: 'sessions' },
   napcat: { label: 'QQ 与 NapCat', route: 'napcat' },
   requests: { label: '入群监控', route: 'requests' },
+  stickers: { label: '表情包库', route: 'stickers' },
 };
 
 const PRESET_FALLBACK_LABELS = {
@@ -102,6 +103,7 @@ export async function mount(container, ctx) {
   let destroyed = false;
   let focusTimer = null;
   let scrolledToFocus = false;
+  let loadSeq = 0;
 
   const initialFocusPlugin = ctx?.params?.plugin ? String(ctx.params.plugin).trim() : '';
 
@@ -120,6 +122,50 @@ export async function mount(container, ctx) {
     expandedSettings: new Set(),
     focusedPluginId: initialFocusPlugin,
   };
+
+  // Persistent static shell so search input never loses Chinese IME composition state
+  container.innerHTML = `
+    <div class="stack-lg">
+      <div id="plug-status-slot"></div>
+      <div id="plug-main-content" class="stack-lg" style="display:none;">
+        <div id="plug-banners-slot"></div>
+        <div id="plug-budget-slot"></div>
+        <div id="plug-presets-slot"></div>
+        <section class="section" style="gap:28px;">
+          <div class="plug-toolbar">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">全部插件 <span class="text-muted" style="font-weight:500;" id="plug-total-count">0</span></h2>
+                <p class="section-desc">拨动开关可实时预估省流幅度，确认后在底部保存即可热生效。</p>
+              </div>
+              <div class="search-box" style="width:260px;max-width:100%;">
+                <span class="search-icon">${createIcon('search', 14)}</span>
+                <input type="text" id="plug-search-input" placeholder="搜索插件名、ID 或说明" value="" autocomplete="off" />
+                <button type="button" class="search-clear" id="plug-search-clear" aria-label="清空搜索" style="display:none;">${createIcon('x', 13)}</button>
+              </div>
+            </div>
+            <div class="plug-toolbar-row" id="plug-toolbar-row-slot"></div>
+          </div>
+          <div id="plug-groups-slot" class="stack-lg"></div>
+        </section>
+        <div id="plug-guide-slot"></div>
+        <div id="plug-sticky-slot"></div>
+      </div>
+    </div>
+  `;
+
+  const statusSlotEl = container.querySelector('#plug-status-slot');
+  const mainContentEl = container.querySelector('#plug-main-content');
+  const bannersSlotEl = container.querySelector('#plug-banners-slot');
+  const budgetSlotEl = container.querySelector('#plug-budget-slot');
+  const presetsSlotEl = container.querySelector('#plug-presets-slot');
+  const totalCountEl = container.querySelector('#plug-total-count');
+  const toolbarRowSlotEl = container.querySelector('#plug-toolbar-row-slot');
+  const groupsSlotEl = container.querySelector('#plug-groups-slot');
+  const guideSlotEl = container.querySelector('#plug-guide-slot');
+  const stickySlotEl = container.querySelector('#plug-sticky-slot');
+  const searchInputEl = container.querySelector('#plug-search-input');
+  const searchClearEl = container.querySelector('#plug-search-clear');
 
   function hydrateFromData(data) {
     state.data = data || {};
@@ -323,18 +369,19 @@ export async function mount(container, ctx) {
   }
 
   async function loadPlugins({ refresh = false } = {}) {
+    const seq = ++loadSeq;
     state.loading = !state.data;
     state.error = null;
     if (state.loading) render();
     try {
       const data = await apiGet(`/api/plugins${refresh ? '?refresh=1' : ''}`);
-      if (destroyed) return;
+      if (destroyed || seq !== loadSeq) return;
       hydrateFromData(data);
       state.loading = false;
       render();
       scrollToFocusedPluginIfNeeded();
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || seq !== loadSeq) return;
       state.loading = false;
       state.error = err?.message || '加载插件配置失败';
       render();
@@ -641,7 +688,7 @@ export async function mount(container, ctx) {
     return blocks.join('');
   }
 
-  function renderToolbar(plugins, categories) {
+  function renderToolbarFilterRow(plugins, categories) {
     const catCounts = {};
     plugins.forEach((p) => {
       const c = p.category || 'other';
@@ -653,37 +700,22 @@ export async function mount(container, ctx) {
     const filtering = state.categoryFilter !== 'all' || state.quickFilter !== 'all' || state.search.trim();
 
     return `
-      <div class="plug-toolbar">
-        <div class="section-head">
-          <div>
-            <h2 class="section-title">全部插件 <span class="text-muted" style="font-weight:500;">${plugins.length}</span></h2>
-            <p class="section-desc">拨动开关可实时预估省流幅度，确认后在底部保存即可热生效。</p>
-          </div>
-          <div class="search-box" style="width:260px;max-width:100%;">
-            <span class="search-icon">${createIcon('search', 14)}</span>
-            <input type="text" id="plug-search-input" placeholder="搜索插件名、ID 或说明" value="${escapeHtml(state.search)}" autocomplete="off" />
-            ${state.search ? `<button type="button" class="search-clear" data-action="clear-search" aria-label="清空搜索">${createIcon('x', 13)}</button>` : ''}
-          </div>
+      <div class="tabs" role="tablist" aria-label="按分类筛选">
+        <button type="button" class="tab-btn ${state.categoryFilter === 'all' ? 'active' : ''}" data-action="cat-filter" data-val="all">全部</button>
+        ${categories.map((cat) => {
+          const cnt = catCounts[cat.id] || 0;
+          if (cnt === 0) return '';
+          return `<button type="button" class="tab-btn ${state.categoryFilter === cat.id ? 'active' : ''}" data-action="cat-filter" data-val="${escapeHtml(cat.id)}">${escapeHtml(cat.title || cat.id)}</button>`;
+        }).join('')}
+      </div>
+      <div class="row-sm wrap">
+        <div class="filter-pills" aria-label="状态筛选">
+          <button type="button" class="pill-btn ${state.quickFilter === 'all' ? 'active' : ''}" data-action="quick-filter" data-val="all">全部状态</button>
+          <button type="button" class="pill-btn ${state.quickFilter === 'high_token' ? 'active' : ''}" data-action="quick-filter" data-val="high_token">高耗 ${highCount}</button>
+          <button type="button" class="pill-btn ${state.quickFilter === 'enabled' ? 'active' : ''}" data-action="quick-filter" data-val="enabled">已启用 ${enabledCount}</button>
+          <button type="button" class="pill-btn ${state.quickFilter === 'disabled' ? 'active' : ''}" data-action="quick-filter" data-val="disabled">已关闭 ${disabledCount}</button>
         </div>
-        <div class="plug-toolbar-row">
-          <div class="tabs" role="tablist" aria-label="按分类筛选">
-            <button type="button" class="tab-btn ${state.categoryFilter === 'all' ? 'active' : ''}" data-action="cat-filter" data-val="all">全部</button>
-            ${categories.map((cat) => {
-              const cnt = catCounts[cat.id] || 0;
-              if (cnt === 0) return '';
-              return `<button type="button" class="tab-btn ${state.categoryFilter === cat.id ? 'active' : ''}" data-action="cat-filter" data-val="${escapeHtml(cat.id)}">${escapeHtml(cat.title || cat.id)}</button>`;
-            }).join('')}
-          </div>
-          <div class="row-sm wrap">
-            <div class="filter-pills" aria-label="状态筛选">
-              <button type="button" class="pill-btn ${state.quickFilter === 'all' ? 'active' : ''}" data-action="quick-filter" data-val="all">全部状态</button>
-              <button type="button" class="pill-btn ${state.quickFilter === 'high_token' ? 'active' : ''}" data-action="quick-filter" data-val="high_token">高耗 ${highCount}</button>
-              <button type="button" class="pill-btn ${state.quickFilter === 'enabled' ? 'active' : ''}" data-action="quick-filter" data-val="enabled">已启用 ${enabledCount}</button>
-              <button type="button" class="pill-btn ${state.quickFilter === 'disabled' ? 'active' : ''}" data-action="quick-filter" data-val="disabled">已关闭 ${disabledCount}</button>
-            </div>
-            ${filtering ? '<button type="button" class="btn btn-ghost btn-xs" data-action="reset-filters">清除筛选</button>' : ''}
-          </div>
-        </div>
+        ${filtering ? '<button type="button" class="btn btn-ghost btn-xs" data-action="reset-filters">清除筛选</button>' : ''}
       </div>
     `;
   }
@@ -1036,10 +1068,88 @@ export async function mount(container, ctx) {
     if (countEl) countEl.textContent = `已修改 ${changedIds.length} 个插件`;
   }
 
+  function bindActionsIn(root) {
+    root?.querySelectorAll('[data-action]').forEach((el) => {
+      el.addEventListener('click', () => handleActionClick(el));
+    });
+  }
+
+  function bindGroupCards(root) {
+    if (!root) return;
+    bindActionsIn(root);
+
+    // Main plugin enable/disable switches (re-render to update KPIs & token budget live)
+    root.querySelectorAll('[data-plug-toggle]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const pid = cb.dataset.plugToggle;
+        if (!pid) return;
+        const cur = state.draftPlugins[pid] || { enabled: false, settings: {} };
+        cur.enabled = Boolean(cb.checked);
+        state.draftPlugins[pid] = cur;
+        render();
+      });
+    });
+
+    // Plugin settings boolean switches
+    root.querySelectorAll('[data-plug-setting-bool]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const pid = cb.dataset.plugSettingBool;
+        const key = cb.dataset.settingKey;
+        if (!pid || !key) return;
+        const cur = state.draftPlugins[pid] || { enabled: getDraftEnabled(pid), settings: {} };
+        cur.settings = { ...(cur.settings || {}), [key]: Boolean(cb.checked) };
+        state.draftPlugins[pid] = cur;
+        syncDirtyUiInPlace(pid);
+      });
+    });
+
+    // Plugin settings text / number / select inputs (update in-place to preserve typing focus!)
+    root.querySelectorAll('[data-plug-setting-input]').forEach((inp) => {
+      const pid = inp.dataset.plugSettingInput;
+      const key = inp.dataset.settingKey;
+      const type = inp.dataset.settingType || 'str';
+      const evt = inp.tagName === 'SELECT' ? 'change' : 'input';
+
+      inp.addEventListener(evt, () => {
+        if (!pid || !key) return;
+        const cur = state.draftPlugins[pid] || { enabled: getDraftEnabled(pid), settings: {} };
+        let parsed = inp.value;
+        if (type === 'int') {
+          if (inp.value === '' || inp.value === '-') return;
+          const n = Number(inp.value);
+          if (!Number.isFinite(n)) return;
+          parsed = Math.round(n);
+        } else if (type === 'float') {
+          if (inp.value === '' || inp.value === '-' || inp.value.endsWith('.')) return;
+          const n = Number(inp.value);
+          if (!Number.isFinite(n)) return;
+          parsed = n;
+        }
+        cur.settings = { ...(cur.settings || {}), [key]: parsed };
+        state.draftPlugins[pid] = cur;
+        syncDirtyUiInPlace(pid);
+      });
+    });
+  }
+
+  function renderFilterRowAndGroups() {
+    if (destroyed || !state.data) return;
+    const plugins = Array.isArray(state.data?.plugins) ? state.data.plugins : [];
+    const categories = Array.isArray(state.data?.categories) ? state.data.categories : [];
+    if (searchClearEl) searchClearEl.style.display = state.search ? '' : 'none';
+    if (toolbarRowSlotEl) {
+      toolbarRowSlotEl.innerHTML = renderToolbarFilterRow(plugins, categories);
+      bindActionsIn(toolbarRowSlotEl);
+    }
+    if (groupsSlotEl) {
+      groupsSlotEl.innerHTML = renderPluginGroups(plugins, categories);
+      bindGroupCards(groupsSlotEl);
+    }
+  }
+
   function render() {
     if (destroyed) return;
     const plugins = Array.isArray(state.data?.plugins) ? state.data.plugins : [];
-    const categories = Array.isArray(state.data?.categories) ? state.data.categories : [];
     const sum = state.data ? computeLiveSummary() : null;
     const busy = state.saving || state.scanning || Boolean(state.applyingPreset);
 
@@ -1049,19 +1159,26 @@ export async function mount(container, ctx) {
         <span class="${state.scanning ? 'spin' : ''}">${createIcon('refresh', 15)}</span>${state.scanning ? '扫描中…' : '重新扫描'}
       </button>
     `);
-    actionsEl?.querySelectorAll('[data-action]').forEach((el) => {
-      el.addEventListener('click', () => handleActionClick(el));
-    });
+    bindActionsIn(actionsEl);
 
-    container.innerHTML = `
-      <div class="stack-lg">
-        ${state.loading ? `
+    if (state.loading) {
+      if (mainContentEl) mainContentEl.style.display = 'none';
+      if (statusSlotEl) {
+        statusSlotEl.innerHTML = `
           <div class="stack">
             <div class="loading-skeleton" style="height:150px;"></div>
             <div class="loading-skeleton" style="height:140px;"></div>
             <div class="loading-skeleton" style="height:260px;"></div>
           </div>
-        ` : state.error ? `
+        `;
+      }
+      return;
+    }
+
+    if (state.error) {
+      if (mainContentEl) mainContentEl.style.display = 'none';
+      if (statusSlotEl) {
+        statusSlotEl.innerHTML = `
           <div class="alert-banner alert-danger">
             <div class="row-sm">
               <span class="text-danger">${createIcon('alert', 16)}</span>
@@ -1069,21 +1186,33 @@ export async function mount(container, ctx) {
             </div>
             <button type="button" class="btn btn-secondary btn-sm" data-action="retry-load">重试</button>
           </div>
-        ` : `
-          ${renderLoadErrorsBanner()}
-          ${renderTokenBudgetCard(sum)}
-          ${renderPresetsCard()}
-          <section class="section" style="gap:28px;">
-            ${renderToolbar(plugins, categories)}
-            ${renderPluginGroups(plugins, categories)}
-          </section>
-          ${renderExtendGuideCard()}
-          ${renderStickyBar(sum)}
-        `}
-      </div>
-    `;
+        `;
+        bindActionsIn(statusSlotEl);
+      }
+      return;
+    }
 
-    bindEvents();
+    if (statusSlotEl) statusSlotEl.innerHTML = '';
+    if (mainContentEl) mainContentEl.style.display = '';
+    if (bannersSlotEl) {
+      bannersSlotEl.innerHTML = renderLoadErrorsBanner();
+      bindActionsIn(bannersSlotEl);
+    }
+    if (budgetSlotEl) budgetSlotEl.innerHTML = renderTokenBudgetCard(sum);
+    if (presetsSlotEl) {
+      presetsSlotEl.innerHTML = renderPresetsCard();
+      bindActionsIn(presetsSlotEl);
+    }
+    if (totalCountEl) totalCountEl.textContent = String(plugins.length);
+    if (searchInputEl && searchInputEl.value !== state.search) {
+      searchInputEl.value = state.search;
+    }
+    renderFilterRowAndGroups();
+    if (guideSlotEl) guideSlotEl.innerHTML = renderExtendGuideCard();
+    if (stickySlotEl) {
+      stickySlotEl.innerHTML = renderStickyBar(sum);
+      bindActionsIn(stickySlotEl);
+    }
   }
 
   async function handleActionClick(el) {
@@ -1099,25 +1228,29 @@ export async function mount(container, ctx) {
           if (preset) await handleApplyPreset(preset);
         } else if (action === 'cat-filter') {
           state.categoryFilter = el.dataset.val || 'all';
-          render();
+          renderFilterRowAndGroups();
         } else if (action === 'quick-filter') {
           state.quickFilter = el.dataset.val || 'all';
-          render();
+          renderFilterRowAndGroups();
         } else if (action === 'clear-search') {
           state.search = '';
-          render();
-          container.querySelector('#plug-search-input')?.focus();
+          if (searchInputEl) {
+            searchInputEl.value = '';
+            searchInputEl.focus();
+          }
+          renderFilterRowAndGroups();
         } else if (action === 'reset-filters') {
           state.categoryFilter = 'all';
           state.quickFilter = 'all';
           state.search = '';
-          render();
+          if (searchInputEl) searchInputEl.value = '';
+          renderFilterRowAndGroups();
         } else if (action === 'toggle-settings') {
           const pid = el.dataset.pluginId;
           if (!pid) return;
           if (state.expandedSettings.has(pid)) state.expandedSettings.delete(pid);
           else state.expandedSettings.add(pid);
-          render();
+          renderFilterRowAndGroups();
         } else if (action === 'enable-requires') {
           const pid = el.dataset.pluginId;
           const plugins = Array.isArray(state.data?.plugins) ? state.data.plugins : [];
@@ -1151,82 +1284,19 @@ export async function mount(container, ctx) {
         }
   }
 
-  function bindEvents() {
-    container.querySelectorAll('[data-action]').forEach((el) => {
-      el.addEventListener('click', () => handleActionClick(el));
-    });
-
-    // Main plugin enable/disable switches (re-render to update KPIs & token budget live)
-    container.querySelectorAll('[data-plug-toggle]').forEach((cb) => {
-      cb.addEventListener('change', () => {
-        const pid = cb.dataset.plugToggle;
-        if (!pid) return;
-        const cur = state.draftPlugins[pid] || { enabled: false, settings: {} };
-        cur.enabled = Boolean(cb.checked);
-        state.draftPlugins[pid] = cur;
-        render();
-      });
-    });
-
-    // Plugin settings boolean switches
-    container.querySelectorAll('[data-plug-setting-bool]').forEach((cb) => {
-      cb.addEventListener('change', () => {
-        const pid = cb.dataset.plugSettingBool;
-        const key = cb.dataset.settingKey;
-        if (!pid || !key) return;
-        const cur = state.draftPlugins[pid] || { enabled: getDraftEnabled(pid), settings: {} };
-        cur.settings = { ...(cur.settings || {}), [key]: Boolean(cb.checked) };
-        state.draftPlugins[pid] = cur;
-        syncDirtyUiInPlace(pid);
-      });
-    });
-
-    // Plugin settings text / number / select inputs (update in-place to preserve typing focus!)
-    container.querySelectorAll('[data-plug-setting-input]').forEach((inp) => {
-      const pid = inp.dataset.plugSettingInput;
-      const key = inp.dataset.settingKey;
-      const type = inp.dataset.settingType || 'str';
-      const evt = inp.tagName === 'SELECT' ? 'change' : 'input';
-
-      inp.addEventListener(evt, () => {
-        if (!pid || !key) return;
-        const cur = state.draftPlugins[pid] || { enabled: getDraftEnabled(pid), settings: {} };
-        let parsed = inp.value;
-        if (type === 'int') {
-          if (inp.value === '' || inp.value === '-') return;
-          const n = Number(inp.value);
-          if (!Number.isFinite(n)) return;
-          parsed = Math.round(n);
-        } else if (type === 'float') {
-          if (inp.value === '' || inp.value === '-' || inp.value.endsWith('.')) return;
-          const n = Number(inp.value);
-          if (!Number.isFinite(n)) return;
-          parsed = n;
-        }
-        cur.settings = { ...(cur.settings || {}), [key]: parsed };
-        state.draftPlugins[pid] = cur;
-        syncDirtyUiInPlace(pid);
-      });
-    });
-
-    // Search input (preserve focus & selection range cleanly across re-renders)
-    const searchInp = container.querySelector('#plug-search-input');
-    if (searchInp) {
-      searchInp.addEventListener('input', () => {
-        const start = searchInp.selectionStart;
-        const end = searchInp.selectionEnd;
-        state.search = searchInp.value;
-        render();
-        const next = container.querySelector('#plug-search-input');
-        if (next) {
-          next.focus();
-          try {
-            next.setSelectionRange(start, end);
-          } catch (_) {}
-        }
-      });
+  // Persistent search listeners on static shell (preserves Chinese IME composition)
+  searchInputEl?.addEventListener('input', () => {
+    state.search = searchInputEl.value;
+    renderFilterRowAndGroups();
+  });
+  searchClearEl?.addEventListener('click', () => {
+    state.search = '';
+    if (searchInputEl) {
+      searchInputEl.value = '';
+      searchInputEl.focus();
     }
-  }
+    renderFilterRowAndGroups();
+  });
 
   const onKeyDown = (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {

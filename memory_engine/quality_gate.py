@@ -27,19 +27,20 @@ _FAKE_PROMPT_TAG_RE = re.compile(
     r"\[(?=\s*(?:"
     r"cc-connect"
     r"|权限边界|权限身份|权限"
-    r"|QQ动作权限|可用QQ操作"
+    r"|QQ动作权限|可用QQ操作|QQ戳一戳通知|QQ进群通知|QQ消息引用转发"
     r"|待审入群申请"
-    r"|群聊近期消息记录|群聊触发状态|群聊监听状态|群聊复读|群聊新消息|群聊"
-    r"|近期私聊消息ID|近期私聊消息记录|近期私聊消息"
+    r"|群聊近期消息记录|群聊触发状态|群聊监听状态|群聊复读规则|群聊复读|群聊新消息|群聊"
+    r"|以上为近期群聊上下文"
+    r"|私聊触发状态|近期私聊消息ID|近期私聊消息记录|近期私聊消息"
     r"|视觉附件"
     r"|回复风格补充|回复风格"
     r"|相关用户长期记忆|近期对话续接|跨群动态与记忆速览"
-    r"|当前引用较早消息"
-    r"|历史记录查阅|历史聊天记录"
+    r"|当前引用较早消息|当前引用消息|转发的聊天记录|引用消息中的转发聊天记录|转发聊天记录结束"
+    r"|历史记录查阅|历史聊天记录|历史翻查已关闭|会话归档"
+    r"|表情包库|表情包收藏|只@了你|自定义插件"
     r"|上下文提醒"
     r"|插件提示"
-    r"|本轮状态|状态说明|群成员"
-    r"|以上为近期群聊上下文"
+    r"|本轮状态|状态说明|群成员新增|群成员"
     r"))",
     re.IGNORECASE,
 )
@@ -169,12 +170,14 @@ META_MEMORY_RE = re.compile(
 )
 
 _SYNTHETIC_BLOCK_DETECT_RE = re.compile(
-    r"(?:\[\s*(?:权限边界|权限身份|可用QQ操作|QQ动作权限|视觉附件|"
-    r"回复风格(?:补充)?|群聊触发状态|群聊监听状态|群聊复读|群聊新消息|"
-    r"相关用户长期记忆|近期对话续接|群聊近期消息记录|"
+    r"(?:\[\s*(?:权限边界|权限身份|可用QQ操作|QQ动作权限|QQ戳一戳通知|QQ进群通知|QQ消息引用转发|视觉附件|"
+    r"回复风格(?:补充)?|群聊触发状态|群聊监听状态|群聊复读规则|群聊复读|群聊新消息|"
+    r"私聊触发状态|相关用户长期记忆|近期对话续接|群聊近期消息记录|"
     r"以上为近期群聊上下文|近期私聊消息ID|近期私聊消息记录|"
-    r"上下文提醒|历史聊天记录|历史记录查阅|跨群动态与记忆速览|cc-connect|"
-    r"本轮状态|状态说明|群成员|插件提示|待审入群申请|当前引用较早消息)\b"
+    r"上下文提醒|历史聊天记录|历史记录查阅|历史翻查已关闭|会话归档|跨群动态与记忆速览|cc-connect|"
+    r"本轮状态|状态说明|群成员新增|群成员|插件提示|待审入群申请|"
+    r"当前引用较早消息|当前引用消息|转发的聊天记录|引用消息中的转发聊天记录|转发聊天记录结束|"
+    r"表情包库|表情包收藏|只@了你|自定义插件)\b"
     r"|^\s*【(?:前情摘要|近期对话|人物关系|群聊动态速览)】"
     r"|^\s*Sender\s*[:：]"
     r"|\[\[QQ:[^\]]*\]\]"
@@ -312,7 +315,7 @@ def normalize_fact_key(raw_key: str) -> str:
 # ---------------------------------------------------------------------------
 # Guardrail 4 — Near-Duplicate Detection & Factual Substitution Guard
 # ---------------------------------------------------------------------------
-_NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
+_NUMBER_TOKEN_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _ASCII_ALNUM_RE = re.compile(r"[a-z0-9]+")
 
 _SUBSTANTIVE_FILLER_WORDS = tokenizer.STOPWORDS | frozenset(
@@ -343,7 +346,7 @@ def _is_substantive_span(span: str) -> bool:
     if not span or span in _SUBSTANTIVE_FILLER_WORDS:
         return False
     for tok in _ASCII_ALNUM_RE.findall(span):
-        if any(ch.isdigit() for ch in tok) or tok not in tokenizer._EN_STOPWORDS:
+        if any(ch.isascii() and ch.isdigit() for ch in tok) or tok not in tokenizer._EN_STOPWORDS:
             return True
     cjk_only = "".join(ch for ch in span if "\u4e00" <= ch <= "\u9fff")
     if not cjk_only or cjk_only in _SUBSTANTIVE_FILLER_WORDS:
@@ -354,11 +357,15 @@ def _is_substantive_span(span: str) -> bool:
     return False
 
 
+def _is_single_ascii_label(span: str) -> bool:
+    return len(span) == 1 and span.isascii() and span.isalnum()
+
+
 def _has_factual_substitution(new_text: str, old_text: str) -> bool:
     """Return True if two lexically similar texts substitute concrete factual payload.
 
-    Distinguishes genuine entity/city/company/role/number updates (e.g. 上海 -> 北京,
-    腾讯 -> 字节, 前端 -> 后端, 猫 -> 狗, 200 -> 500) from wording/filler paraphrases
+    Distinguishes genuine entity/city/company/role/number/label updates (e.g. 上海 -> 北京,
+    腾讯 -> 字节, 前端 -> 后端, 猫 -> 狗, 1 -> 2, A组 -> B组) from wording/filler paraphrases
     (e.g. 都会 -> 都, 很喜欢 -> 喜欢, 在周末 -> 周末).
     """
     if not new_text or not old_text:
@@ -380,13 +387,17 @@ def _has_factual_substitution(new_text: str, old_text: str) -> bool:
         old_span = norm_old[i1:i2]
         new_span = norm_new[j1:j2]
         if tag == "replace":
-            old_sub = _is_substantive_span(old_span)
-            new_sub = _is_substantive_span(new_span)
-            if old_sub and new_sub:
+            if old_span != new_span and _is_single_ascii_label(old_span) and _is_single_ascii_label(new_span):
                 return True
-            if old_sub:
+            old_sub = _is_substantive_span(old_span) or _is_single_ascii_label(old_span)
+            new_sub = _is_substantive_span(new_span) or _is_single_ascii_label(new_span)
+            if old_sub and new_sub and (
+                _is_substantive_span(old_span) or _is_substantive_span(new_span)
+            ):
+                return True
+            if _is_substantive_span(old_span):
                 has_substantive_del = True
-            if new_sub:
+            if _is_substantive_span(new_span):
                 has_substantive_ins = True
         elif tag == "delete":
             if _is_substantive_span(old_span):
@@ -583,9 +594,11 @@ _UNTRUSTED_FENCE_STRIP_RE = re.compile(
 
 # Inline single-bracket synthetic wrapper tags
 _INLINE_SYNTHETIC_TAG_RE = re.compile(
-    r"\[(?:权限边界|权限身份|可用QQ操作|QQ动作权限|视觉附件|回复风格(?:补充)?|群聊触发状态|"
-    r"群聊监听状态|群聊复读|群聊新消息|上下文提醒|以上为近期群聊上下文|跨群动态与记忆速览|"
-    r"本轮状态|状态说明|群成员|插件提示|待审入群申请|当前引用较早消息)[^\]\n]*\]"
+    r"\[(?:权限边界|权限身份|可用QQ操作|QQ动作权限|QQ戳一戳通知|QQ进群通知|QQ消息引用转发|视觉附件|回复风格(?:补充)?|群聊触发状态|"
+    r"群聊监听状态|群聊复读规则|群聊复读|群聊新消息|私聊触发状态|上下文提醒|以上为近期群聊上下文|跨群动态与记忆速览|"
+    r"本轮状态|状态说明|群成员新增|群成员|插件提示|待审入群申请|"
+    r"当前引用较早消息|当前引用消息|转发的聊天记录|引用消息中的转发聊天记录|转发聊天记录结束|"
+    r"历史翻查已关闭|会话归档|表情包库|表情包收藏|只@了你|自定义插件)[^\]\n]*\]"
 )
 
 # Multi-line section headers whose following bullet/system lines belong to the block
@@ -593,16 +606,17 @@ _MULTILINE_SECTION_HEADER_RE = re.compile(
     r"^\s*(?:\[(?:"
     r"相关用户长期记忆|近期对话续接|近期私聊消息ID|近期私聊消息记录|"
     r"群聊近期消息记录|QQ动作权限|可用QQ操作|历史聊天记录|历史记录查阅|"
-    r"跨群动态与记忆速览"
+    r"跨群动态与记忆速览|表情包库|转发的聊天记录|引用消息中的转发聊天记录"
     r")[^\n]*|【(?:前情摘要|近期对话|人物关系|群聊动态速览)】[^\n]*)$"
 )
 
 # Single-line synthetic headers (even if truncated without closing bracket)
 _SINGLELINE_SYNTHETIC_LINE_RE = re.compile(
     r"^\s*\[(?:"
-    r"权限边界|权限身份|QQ动作权限|视觉附件|回复风格(?:补充)?|群聊触发状态|"
-    r"群聊监听状态|群聊复读|群聊新消息|上下文提醒|以上为近期群聊上下文|cc-connect|"
-    r"本轮状态|状态说明|群成员|插件提示|待审入群申请|当前引用较早消息"
+    r"权限边界|权限身份|QQ动作权限|QQ戳一戳通知|QQ进群通知|QQ消息引用转发|视觉附件|回复风格(?:补充)?|群聊触发状态|"
+    r"群聊监听状态|群聊复读规则|群聊复读|群聊新消息|私聊触发状态|上下文提醒|以上为近期群聊上下文|cc-connect|"
+    r"本轮状态|状态说明|群成员新增|群成员|插件提示|待审入群申请|"
+    r"当前引用较早消息|当前引用消息|转发聊天记录结束|历史翻查已关闭|会话归档|表情包收藏|只@了你|自定义插件"
     r")[^\n]*$"
 )
 
@@ -614,14 +628,51 @@ _SECTION_CONT_LINE_RE = re.compile(
 _LEADING_SENDER_LINE_RE = re.compile(r"^\s*Sender\s*[:：][^\n]*$")
 
 
+def _strip_group_history_spans(s: str) -> str:
+    """Linear-time O(N) removal of bounded `[群聊近期消息记录...]...[以上为近期群聊上下文...]` spans."""
+    if "[群聊近期消息记录" not in s or "[以上为近期群聊上下文" not in s:
+        return s
+    out: list[str] = []
+    pos = 0
+    n = len(s)
+    start_marker = "[群聊近期消息记录"
+    end_marker = "[以上为近期群聊上下文"
+    while pos < n:
+        start = s.find(start_marker, pos)
+        if start == -1:
+            out.append(s[pos:])
+            break
+        nl_after_start = s.find("\n", start)
+        close_start = s.find("]", start)
+        if close_start == -1 or (nl_after_start != -1 and close_start > nl_after_start):
+            out.append(s[pos : start + len(start_marker)])
+            pos = start + len(start_marker)
+            continue
+        end_tag = s.find(end_marker, close_start + 1)
+        if end_tag == -1:
+            out.append(s[pos:])
+            break
+        nl_after_end = s.find("\n", end_tag)
+        close_end = s.find("]", end_tag)
+        if close_end == -1 or (nl_after_end != -1 and close_end > nl_after_end):
+            out.append(s[pos:])
+            break
+        out.append(s[pos:start])
+        out.append("\n")
+        pos = close_end + 1
+        while pos < n and s[pos].isspace():
+            pos += 1
+    return "".join(out)
+
+
 def strip_synthetic_blocks(text: str) -> str:
     """Remove injected prompt wrapper blocks, fence markers, and leading Sender headers from chat text."""
     if not text:
         return ""
     s = str(text).replace("\r\n", "\n").replace("\r", "\n")
 
-    # 1. Strip full bounded group-history context spans and untrusted fence markers first
-    s = _GROUP_HISTORY_SPAN_RE.sub("\n", s)
+    # 1. Strip full bounded group-history context spans (O(N)) and untrusted fence markers first
+    s = _strip_group_history_spans(s)
     s = _UNTRUSTED_FENCE_STRIP_RE.sub("", s)
 
     # 2. Line-by-line filter for multi-line sections, single-line blocks, and leading Sender headers
@@ -708,3 +759,162 @@ def is_unworthy_storage_text(text: str, role: str = "user") -> bool:
             return True
 
     return False
+
+
+# ---------------------------------------------------------------------------
+# Mem0-style Relation ADD / UPDATE / NOOP Merge Classifier (V2-P3)
+# ---------------------------------------------------------------------------
+
+_REL_NORM_STRIP_RE = re.compile(r"[\s\-_/·・,，。!！?？:：;；\"'“”‘’()（）\[\]【】]+")
+_RELATION_SYNONYM_CLUSTERS: tuple[frozenset[str], ...] = (
+    frozenset({"好友", "好朋友", "朋友", "铁哥们", "哥们", "死党", "挚友", "密友", "熟人", "老朋友", "闺蜜"}),
+    frozenset({"群友", "同群", "同群群友", "群里认识", "群友关系"}),
+    frozenset({"情侣", "对象", "男女朋友", "cp", "伴侣", "谈恋爱", "恋人", "夫妻", "配偶"}),
+    frozenset({"同学", "同班", "同班同学", "同校", "校友", "室友", "舍友"}),
+    frozenset({"同事", "同组", "同部门", "搭档", "工作伙伴", "合伙人"}),
+    frozenset({"互怼", "经常互怼", "互相吐槽", "吐槽", "斗嘴", "互相调侃", "调侃", "爱开玩笑", "损友"}),
+    frozenset({"队友", "游戏队友", "开黑", "开黑队友", "一起打游戏", "排位队友", "联机队友"}),
+    frozenset({"师徒", "师傅", "师父", "徒弟", "老师", "学生"}),
+    frozenset({"亲戚", "家人", "兄妹", "姐弟", "兄弟", "姐妹", "表亲"}),
+)
+
+
+def _normalize_rel_label(rel_type: str) -> str:
+    s = _REL_NORM_STRIP_RE.sub("", str(rel_type or "").strip().lower())
+    for prefix in ("是", "互相", "经常", "一起"):
+        if len(s) > len(prefix) + 1 and s.startswith(prefix):
+            s = s[len(prefix):]
+    if len(s) > 2 and s.endswith("关系"):
+        s = s[:-2]
+    return s
+
+
+def _rel_cluster_id(norm_rel: str) -> int:
+    if not norm_rel:
+        return -1
+    for idx, cluster in enumerate(_RELATION_SYNONYM_CLUSTERS):
+        if norm_rel in cluster:
+            return idx
+    for idx, cluster in enumerate(_RELATION_SYNONYM_CLUSTERS):
+        for kw in cluster:
+            if len(kw) >= 2 and kw in norm_rel:
+                return idx
+    return -1
+
+
+def _merge_relation_notes(existing_note: str, new_note: str, max_len: int = 120) -> tuple[str, bool]:
+    """Return (merged_note, changed). Avoids duplicating already-covered note content."""
+    old_n = str(existing_note or "").strip()
+    cand_n = str(new_note or "").strip()
+    if not cand_n:
+        return old_n, False
+    if not old_n:
+        return cand_n[:max_len], True
+    if cand_n == old_n or cand_n in old_n:
+        return old_n, False
+    if old_n in cand_n:
+        return cand_n[:max_len], True
+    if tokenizer.text_similarity(old_n, cand_n) >= 0.80:
+        if len(cand_n) > len(old_n) + 4:
+            return cand_n[:max_len], True
+        return old_n, False
+    combined = f"{old_n}；{cand_n}"
+    if len(combined) <= max_len:
+        return combined, True
+    # Prefer newer richer note when combination overflows budget
+    picked = (cand_n if len(cand_n) >= len(old_n) else old_n)[:max_len]
+    return picked, (picked != old_n)
+
+
+def classify_relation_merge(
+    rel_type: str,
+    note: str,
+    existing_relations: list[dict],
+    sim_threshold: float = 0.65,
+) -> dict:
+    """Classify a candidate relation write against existing rows for the same (src, dst) pair.
+
+    Follows Mem0-style ADD / UPDATE / NOOP write-time deduplication so near-synonym
+    relations (e.g. "好友" / "好朋友" / "经常互怼" / "互相吐槽") merge cleanly instead
+    of accumulating redundant rows in `relations`.
+
+    Returns:
+      {
+        "action": "add" | "update" | "noop",
+        "matched_id": int | None,
+        "matched_rel_type": str,
+        "merged_note": str,
+        "reason": str,
+      }
+    """
+    cand_raw = str(rel_type or "").strip()[:32]
+    cand_note = str(note or "").strip()[:120]
+    if not cand_raw or not existing_relations:
+        return {
+            "action": "add",
+            "matched_id": None,
+            "matched_rel_type": "",
+            "merged_note": cand_note,
+            "reason": "no_existing",
+        }
+
+    cand_norm = _normalize_rel_label(cand_raw)
+    cand_cluster = _rel_cluster_id(cand_norm)
+
+    best_row: dict | None = None
+    best_score = 0.0
+    best_reason = ""
+
+    for row in existing_relations:
+        if not isinstance(row, dict):
+            continue
+        ex_raw = str(row.get("rel_type") or "").strip()
+        if not ex_raw:
+            continue
+        ex_norm = _normalize_rel_label(ex_raw)
+
+        score = 0.0
+        reason = ""
+        if cand_raw.lower() == ex_raw.lower() or (cand_norm and cand_norm == ex_norm):
+            score = 1.0
+            reason = "exact"
+        elif cand_cluster >= 0 and cand_cluster == _rel_cluster_id(ex_norm):
+            score = 0.92
+            reason = "synonym_cluster"
+        elif cand_norm and ex_norm and min(len(cand_norm), len(ex_norm)) >= 2 and (
+            cand_norm in ex_norm or ex_norm in cand_norm
+        ):
+            score = 0.85
+            reason = "substring"
+        else:
+            sim = tokenizer.text_similarity(cand_raw, ex_raw)
+            if cand_norm and ex_norm:
+                sim = max(sim, tokenizer.text_similarity(cand_norm, ex_norm))
+            if sim >= sim_threshold:
+                score = sim
+                reason = "text_similarity"
+
+        if score > best_score:
+            best_score = score
+            best_row = row
+            best_reason = reason
+
+    if best_row is None:
+        return {
+            "action": "add",
+            "matched_id": None,
+            "matched_rel_type": "",
+            "merged_note": cand_note,
+            "reason": "distinct",
+        }
+
+    merged_note, note_changed = _merge_relation_notes(
+        str(best_row.get("note") or ""), cand_note
+    )
+    return {
+        "action": "update" if note_changed else "noop",
+        "matched_id": best_row.get("id"),
+        "matched_rel_type": str(best_row.get("rel_type") or ""),
+        "merged_note": merged_note,
+        "reason": best_reason,
+    }

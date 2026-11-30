@@ -1,17 +1,28 @@
 # === Secrets, local configs & personal files (NEVER commit) ===
 /bot.env
+*.env
+!/bot.env.example
+!/installer/templates/bot.env.example
 /config.toml
 /.config.toml.lock
+.*.lock
 /docker-compose.napcat.yml
 .build_secrets.local
 *.local
 *.secret
+*.key
+*.pem
 
 # === Runtime state, logs, databases & backups ===
 /data/
 /napcat/
 /backup/
 /chat-sandbox/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.pid
 
 # === Workspace: track persona GEMINI.md only; ignore all personal workspace files ===
 /workspace/*
@@ -34,7 +45,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# === OS / Editor clutter ===
+# === OS / Editor / AI tool clutter ===
+.claude/
 .DS_Store
 Thumbs.db
 desktop.ini

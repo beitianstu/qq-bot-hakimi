@@ -14,8 +14,10 @@ find_python() {
     "$(command -v python3 2>/dev/null || true)" \
     "/usr/bin/python3"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
-      printf '%s\n' "$cand"
-      return 0
+      if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
     fi
   done
   return 1
@@ -23,7 +25,7 @@ find_python() {
 
 PY="$(find_python || true)"
 if [ -z "$PY" ]; then
-  echo "[错误] 未找到 Python 3。"
+  echo "[错误] 未找到可用的 Python 3.9+。"
   read -r -p "按回车键关闭窗口..." _ || true
   exit 1
 fi

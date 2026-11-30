@@ -51,11 +51,17 @@ CORE_PY_FILES = [
     "qq_actions.py",
     "group_requests.py",
     "chat_history.py",
+    "sticker_library.py",
     "user_memory.py",
     "repeat_chain.py",
     "signal_filter.py",
     "prompt_diet.py",
+    "prompt_spec.py",
+    "silence_judge.py",
     "bot_env.py",
+    "agy_home.py",
+    "agy_oneshot.py",
+    "agy_session_alias.py",
     "file_lock.py",
     "bot_runner.py",
     "setup_wizard.py",
@@ -127,7 +133,7 @@ def _load_forbidden_strings():
             for item in obj:
                 _walk_json_secrets(item)
 
-    # 1. Local bot.env (tokens, bot/admin QQ IDs, private keys, group whitelist, local paths)
+    # 1. Local bot.env (tokens, keys, secrets, bot/admin QQ IDs, group whitelist, local paths)
     env_data = bot_env.parse_file(os.path.join(PROJECT_DIR, "bot.env"))
     _add(env_data.get("BOT_QQ_ID"))
     _add_csv(env_data.get("ADMIN_QQ_IDS"))
@@ -139,6 +145,10 @@ def _load_forbidden_strings():
     _add(env_data.get("FORWARD_NICKNAME"))
     _add_url_if_non_loopback(env_data.get("NAPCAT_HTTP_URL"))
     _add_url_if_non_loopback(env_data.get("NAPCAT_WS_URL"))
+    for k, v in env_data.items():
+        ku = str(k or "").strip().upper()
+        if ku.endswith(("_TOKEN", "_KEY", "_SECRET", "_PASSWORD", "_PASSWD")):
+            _add(v)
     for path_key in (
         "AGY_WORK_DIR",
         "CHAT_SANDBOX_DIR",
@@ -178,7 +188,7 @@ def _load_forbidden_strings():
             fpath = os.path.join(napcat_cfg_dir, fname)
             if not os.path.isfile(fpath) or not fname.endswith(".json"):
                 continue
-            m_qq = re.search(r"_(\d{6,})\.json$", fname)
+            m_qq = re.search(r"_([0-9]{6,})\.json$", fname)
             if m_qq:
                 _add(m_qq.group(1))
             try:
@@ -200,47 +210,84 @@ def _load_forbidden_strings():
             else:
                 _walk_json_secrets(obj)
 
-    # 4. Local runtime data/ (real group IDs & QQ UIDs >= 7 digits from sessions & memory.db)
+    # 4. Local runtime data/ (real group IDs & QQ UIDs >= 7 digits from sessions & all data/*.db)
     sessions_dir = os.path.join(PROJECT_DIR, "data", "sessions")
     if os.path.isdir(sessions_dir):
         for fname in sorted(os.listdir(sessions_dir)):
-            for m in re.finditer(r"(?:^|[^0-9])([1-9]\d{6,11})(?:[^0-9]|$)", fname):
+            for m in re.finditer(r"(?:^|[^0-9])([1-9][0-9]{6,11})(?:[^0-9]|$)", fname):
                 _add(m.group(1))
             if fname.endswith(".json"):
                 fpath = os.path.join(sessions_dir, fname)
                 try:
                     with open(fpath, "r", encoding="utf-8-sig") as f:
                         head = f.read(4096)
-                    for m in re.finditer(r"qq:[gu]:([1-9]\d{6,11})", head):
+                    for m in re.finditer(r"qq:[gu]:([1-9][0-9]{6,11})", head):
                         _add(m.group(1))
                 except OSError:
                     pass
 
-    mem_db = os.path.join(PROJECT_DIR, "data", "memory.db")
-    if os.path.isfile(mem_db):
-        conn = None
-        try:
-            conn = sqlite3.connect(f"file:{mem_db}?mode=ro", uri=True)
-            for sql in (
-                "SELECT DISTINCT group_id FROM groups",
-                "SELECT DISTINCT entity_id FROM profiles",
-                "SELECT DISTINCT owner_uid FROM memories",
-                "SELECT DISTINCT scope FROM memories",
-            ):
-                try:
-                    for (val,) in conn.execute(sql).fetchall():
-                        for m in re.finditer(r"([1-9]\d{6,11})", str(val or "")):
-                            _add(m.group(1))
-                except sqlite3.Error:
-                    pass
-        except Exception:
-            pass
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+    _DB_PRIVACY_COLS = frozenset({
+        "group_id",
+        "user_id",
+        "sender_id",
+        "owner_uid",
+        "entity_id",
+        "operator_id",
+        "invitor_id",
+        "chat_key",
+        "session_key",
+        "scope",
+    })
+    _QQ_ID_RE = re.compile(r"(?<![0-9])([1-9][0-9]{6,11})(?![0-9])")
+    data_dir = os.path.join(PROJECT_DIR, "data")
+    if os.path.isdir(data_dir):
+        for fname in sorted(os.listdir(data_dir)):
+            if not fname.lower().endswith((".db", ".sqlite", ".sqlite3")):
+                continue
+            db_path = os.path.join(data_dir, fname)
+            if not os.path.isfile(db_path):
+                continue
+            conn = None
+            try:
+                uri_path = urllib.parse.quote(os.path.abspath(db_path), safe="/:")
+                conn = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True)
+                tables = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    ).fetchall()
+                    if row and isinstance(row[0], str)
+                ]
+                for tbl in tables:
+                    if not re.fullmatch(r"[A-Za-z0-9_]+", tbl):
+                        continue
+                    try:
+                        cols = [
+                            col[1]
+                            for col in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+                            if len(col) > 1 and isinstance(col[1], str)
+                        ]
+                    except sqlite3.Error:
+                        continue
+                    for col_name in cols:
+                        if col_name.lower() not in _DB_PRIVACY_COLS:
+                            continue
+                        if not re.fullmatch(r"[A-Za-z0-9_]+", col_name):
+                            continue
+                        try:
+                            for (val,) in conn.execute(f'SELECT DISTINCT "{col_name}" FROM "{tbl}"').fetchall():
+                                for m in _QQ_ID_RE.finditer(str(val or "")):
+                                    _add(m.group(1))
+                        except sqlite3.Error:
+                            pass
+            except Exception:
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     # 5. Local project path, user home path & username
     _add(PROJECT_DIR)
@@ -316,14 +363,41 @@ def _load_binary_forbidden_bytes(forbidden_strings):
     return needles
 
 
-# Strings that MUST NEVER appear in any distributed package (loaded dynamically from local state).
-FORBIDDEN_STRINGS = _load_forbidden_strings()
-BINARY_FORBIDDEN_BYTES = _load_binary_forbidden_bytes(FORBIDDEN_STRINGS)
+# Strings that MUST NEVER appear in any distributed package (loaded lazily on demand
+# so importing build_packages in tests never reads live bot.env / napcat / data/*.db).
+_FORBIDDEN_STRINGS_CACHE = None
+_BINARY_FORBIDDEN_BYTES_CACHE = None
+
+
+def get_forbidden_strings(force_reload=False):
+    global _FORBIDDEN_STRINGS_CACHE
+    if _FORBIDDEN_STRINGS_CACHE is None or force_reload:
+        _FORBIDDEN_STRINGS_CACHE = _load_forbidden_strings()
+    return _FORBIDDEN_STRINGS_CACHE
+
+
+def get_binary_forbidden_bytes(force_reload=False):
+    global _BINARY_FORBIDDEN_BYTES_CACHE
+    if _BINARY_FORBIDDEN_BYTES_CACHE is None or force_reload:
+        _BINARY_FORBIDDEN_BYTES_CACHE = _load_binary_forbidden_bytes(
+            get_forbidden_strings(force_reload=force_reload)
+        )
+    return _BINARY_FORBIDDEN_BYTES_CACHE
+
+
+def __getattr__(name):
+    if name == "FORBIDDEN_STRINGS":
+        return get_forbidden_strings()
+    if name == "BINARY_FORBIDDEN_BYTES":
+        return get_binary_forbidden_bytes()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 FORBIDDEN_EXACT_NAMES = {
     "bot.env",
     "config.toml",
+    "onebot11.json",
     "webui.json",
+    "webui.token",
     "passkey.json",
     ".build_secrets.local",
     ".DS_Store",
@@ -382,6 +456,37 @@ def _touch_gitkeep(path):
             f.write("")
 
 
+def _verify_cc_connect_src_patched(cc_src, patch_file):
+    """Verify .tools/cc-connect-src has a valid git HEAD and patches/cc-connect-local.patch applied."""
+    if not os.path.isfile(patch_file):
+        raise RuntimeError(f"找不到本地补丁文件: {patch_file}")
+
+    head_res = subprocess.run(
+        ["git", "-C", cc_src, "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    if head_res.returncode != 0 or not head_res.stdout.strip():
+        raise RuntimeError(
+            f"cc-connect 源码目录不是有效的 Git 仓库或缺少 HEAD: {cc_src} ({head_res.stderr.strip()})"
+        )
+
+    check_res = subprocess.run(
+        ["git", "-C", cc_src, "apply", "--reverse", "--check", os.path.abspath(patch_file)],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    if check_res.returncode != 0:
+        detail = (check_res.stderr or check_res.stdout or "").strip()
+        raise RuntimeError(
+            f"检测到 {cc_src} 尚未完整应用本地补丁 {patch_file}（拒绝编译未打补丁的二进制）。\n"
+            f"请先执行: git -C \"{cc_src}\" apply \"{os.path.abspath(patch_file)}\"\n"
+            f"git apply --reverse --check 输出:\n{detail}"
+        )
+
+
 def _ensure_cc_connect_binaries(rebuild=False):
     mac_bin = os.path.join(BIN_DIR, "cc-connect-darwin-universal")
     win_bin = os.path.join(BIN_DIR, "cc-connect-windows-amd64.exe")
@@ -399,6 +504,8 @@ def _ensure_cc_connect_binaries(rebuild=False):
     cc_src = os.path.join(PROJECT_DIR, ".tools", "cc-connect-src")
     if not os.path.isdir(cc_src):
         raise RuntimeError(f"找不到 cc-connect 源码目录: {cc_src}")
+
+    _verify_cc_connect_src_patched(cc_src, patch_file)
 
     os.makedirs(BIN_DIR, exist_ok=True)
     ldflags = "-s -w -X main.version=1.5.3-qqfix -X main.commit=8f442161-patched"
@@ -470,7 +577,7 @@ def _stage_common(stage_root):
     _copy_file(gemini_md, os.path.join(stage_root, "workspace", "GEMINI.md"))
     _copy_file(gemini_md, os.path.join(stage_root, "chat-sandbox", "GEMINI.md"))
 
-    # 4. Sanitized docs & patches
+    # 4. Sanitized docs, patches & licenses (included when present)
     tpl_dir = os.path.join(INSTALLER_DIR, "templates")
     _copy_file(
         os.path.join(tpl_dir, "CHARACTER_CARD_PUBLIC.md"),
@@ -484,6 +591,15 @@ def _stage_common(stage_root):
         os.path.join(tpl_dir, "README_PACKAGE.md"),
         os.path.join(stage_root, "README.md"),
     )
+    license_file = os.path.join(PROJECT_DIR, "LICENSE")
+    if os.path.isfile(license_file):
+        _copy_file(license_file, os.path.join(stage_root, "LICENSE"))
+    tp_licenses_dir = os.path.join(PROJECT_DIR, "THIRD_PARTY_LICENSES")
+    if os.path.isdir(tp_licenses_dir):
+        _copy_tree_filtered(
+            tp_licenses_dir,
+            os.path.join(stage_root, "THIRD_PARTY_LICENSES"),
+        )
 
     # 5. Clean config templates
     _copy_file(
@@ -577,7 +693,7 @@ def audit_staged_package(stage_root, platform_name):
             if is_go_bin:
                 with open(fpath, "rb") as f:
                     raw_bin = f.read()
-                for label, needle_bytes in BINARY_FORBIDDEN_BYTES:
+                for label, needle_bytes in get_binary_forbidden_bytes():
                     if needle_bytes in raw_bin:
                         errors.append(f"[{platform_name}] 二进制检测到本机路径/敏感信息 '{label}' 于: {rel}")
                 continue
@@ -614,7 +730,7 @@ def audit_staged_package(stage_root, platform_name):
             except UnicodeDecodeError:
                 continue
 
-            for needle in FORBIDDEN_STRINGS:
+            for needle in get_forbidden_strings():
                 if needle in text:
                     errors.append(f"[{platform_name}] 检测到隐私/个人敏感词 '{needle}' 于: {rel}")
 

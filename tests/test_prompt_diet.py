@@ -15,20 +15,44 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
+import bot_env  # noqa: E402
+import bot_permissions  # noqa: E402
+import bot_plugins  # noqa: E402
+import chat_history  # noqa: E402
+import group_requests  # noqa: E402
 import prompt_diet  # noqa: E402
+import sticker_library  # noqa: E402
+import token_usage  # noqa: E402
+import user_memory  # noqa: E402
+from tests._isolation import IsolatedProjectMixin, build_subprocess_isolated_env  # noqa: E402
 
 
 def E(key, uid, name, text, t="12:00", tag=""):
     return prompt_diet.make_entry(key=key, uid=uid, name=name, text=text, time_str=t, tag=tag)
 
 
-class TestGroupHistory(unittest.TestCase):
+class _IsolatedDietTestCase(IsolatedProjectMixin, unittest.TestCase):
+    ISOLATION_STUB_SERVICES = True
+
     def setUp(self):
+        paths = self.start_project_isolation(stub_services=True)
+        self._env_file_patch = mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"])
+        self._env_file_patch.start()
+
+    def tearDown(self):
+        self._env_file_patch.stop()
+        self.stop_project_isolation()
+
+
+class TestGroupHistory(_IsolatedDietTestCase):
+    def setUp(self):
+        super().setUp()
         self.c = prompt_diet.GroupHistoryCursor()
         self.base = [
             E("1", "111", "甲", "早上好", "09:00"),
@@ -115,7 +139,7 @@ class TestGroupHistory(unittest.TestCase):
         self.assertIn("管=555(管理员)", text)
 
 
-class TestStaticBlocks(unittest.TestCase):
+class TestStaticBlocks(_IsolatedDietTestCase):
     def test_send_once_then_only_dynamic(self):
         s = prompt_diet.StaticBlockDedup()
         items = [(None, "动态"), ("style", "风格"), ("perm:member", "权限")]
@@ -235,8 +259,9 @@ def _gmsg(mid, uid, name, text, ts):
             "sender": {"nickname": name, "card": ""}, "message": [{"type": "text", "data": {"text": text}}]}
 
 
-class TestWrapperEndToEnd(unittest.TestCase):
+class TestWrapperEndToEnd(_IsolatedDietTestCase):
     def setUp(self):
+        super().setUp()
         self.tmp = tempfile.mkdtemp(prefix="prompt_diet_e2e_")
         shim_dir = os.path.join(self.tmp, "shim")
         os.makedirs(shim_dir)
@@ -263,33 +288,33 @@ class TestWrapperEndToEnd(unittest.TestCase):
         open(os.path.join(self.tmp, "empty.env"), "w").close()
         self.agent_log = os.path.join(self.tmp, "prompts.jsonl")
         env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
-        env.update({
-            "BOT_ENV_FILE": os.path.join(self.tmp, "empty.env"),
-            "AGY_BIN": agent,
-            "FAKE_AGENT_LOG": self.agent_log,
-            "AGY_WORK_DIR": work,
-            "CHAT_SANDBOX_DIR": os.path.join(self.tmp, "sandbox"),
-            "CC_SESSION_KEY": f"qq:g:{GID}",
-            "BOT_QQ_ID": str(BOT),
-            "ADMIN_QQ_IDS": "10000001",
-            "PYTHONPATH": shim_dir,
-            "FAKE_PROJECT_DIR": PROJECT_DIR,
-            "FAKE_NAPCAT_FILE": self.napcat_file,
-            "FAKE_UDP_FILE": self.udp_file,
-            "NAPCAT_HTTP_URL": "http://127.0.0.1:9",
-            "NAPCAT_TOKEN": "t",
-            "GUARD_UDP_PORT": "39999",
-            "BOT_PLUGINS_FILE": os.path.join(self.tmp, "plugins.json"),
-            "BOT_PERMISSIONS_FILE": os.path.join(self.tmp, "perms.json"),
-            "CHAT_HISTORY_DB": os.path.join(self.tmp, "chat_history.db"),
-            "MEMORY_DB_PATH": os.path.join(self.tmp, "memory.db"),
-            "USER_MEMORY_DIR": os.path.join(self.tmp, "mem"),
-            "USER_MEMORY_ENABLED": "0",
-            "TOKEN_USAGE_DB": os.path.join(self.tmp, "tokens.db"),
-            "GROUP_HISTORY_COUNT": "30",
-            "BOT_PROMPT_MODE": "lean",
-            "BOT_HISTORY_DELTA": "1",
-        })
+        env.update(
+            build_subprocess_isolated_env(
+                self.tmp,
+                extra={
+                    "BOT_ENV_FILE": os.path.join(self.tmp, "empty.env"),
+                    "AGY_BIN": agent,
+                    "FAKE_AGENT_LOG": self.agent_log,
+                    "AGY_WORK_DIR": work,
+                    "CHAT_SANDBOX_DIR": os.path.join(self.tmp, "sandbox"),
+                    "CC_SESSION_KEY": f"qq:g:{GID}",
+                    "BOT_QQ_ID": str(BOT),
+                    "ADMIN_QQ_IDS": "10000001",
+                    "PYTHONPATH": shim_dir,
+                    "FAKE_PROJECT_DIR": PROJECT_DIR,
+                    "FAKE_NAPCAT_FILE": self.napcat_file,
+                    "FAKE_UDP_FILE": self.udp_file,
+                    "NAPCAT_HTTP_URL": "http://127.0.0.1:9",
+                    "NAPCAT_TOKEN": "t",
+                    "GUARD_UDP_PORT": "39999",
+                    "BOT_PLUGINS_FILE": os.path.join(self.tmp, "plugins.json"),
+                    "USER_MEMORY_ENABLED": "0",
+                    "GROUP_HISTORY_COUNT": "30",
+                    "BOT_PROMPT_MODE": "lean",
+                    "BOT_HISTORY_DELTA": "1",
+                },
+            )
+        )
         self.stderr_path = os.path.join(self.tmp, "wrapper.stderr")
         self.stderr_f = open(self.stderr_path, "w")
         self.proc = subprocess.Popen(
@@ -312,15 +337,23 @@ class TestWrapperEndToEnd(unittest.TestCase):
 
     def tearDown(self):
         try:
-            self.proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-        self.stderr_f.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=2)
+            try:
+                self.proc.stdout.close()
+            except Exception:
+                pass
+            self.stderr_f.close()
+            shutil.rmtree(self.tmp, ignore_errors=True)
+        finally:
+            super().tearDown()
 
     def rpc(self, method, params, timeout=20):
         self.seq += 1

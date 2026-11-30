@@ -239,6 +239,19 @@ def _sync_live_memory_runtime_config(env):
         ks = str(k or "").strip()
         if ks == "USER_MEMORY_ENABLED" or ks.startswith("MEMORY_"):
             os.environ[ks] = str(v if v is not None else "")
+    for _arch_key in (
+        "BOT_AGY_HOME",
+        "MEMORY_AGY_TRANSPORT",
+        "BOT_LEAN_AGENT",
+        "BOT_LEAN_AGENT_ONLY",
+        "BOT_PROMPT_MODE",
+        "BOT_SILENCE_JUDGE_MODE",
+        "BOT_SILENCE_JUDGE_MODEL",
+    ):
+        if _arch_key in env:
+            os.environ[_arch_key] = str(env.get(_arch_key) or "")
+        else:
+            os.environ.pop(_arch_key, None)
     if "USER_MEMORY_ENABLED" in env:
         user_memory.MEMORY_ENABLED = _bool_flag(env.get("USER_MEMORY_ENABLED", "1"), True)
     else:
@@ -2410,19 +2423,55 @@ def resolve_memory_conflict(mem_id, action, partner_id=""):
         if row_a is None:
             raise NotFoundError(f"找不到记忆条目：{mid}")
 
-        pid = str(partner_id or "").strip()
-        if not pid:
-            pid, _, _ = _extract_conflict_info(row_a["history_json"])
-        if pid == mid:
-            pid = ""
+        if str(row_a["status"] or "") != "conflict_pending":
+            raise StoreError(
+                f"记忆条目 {mid} 当前不是待处理冲突状态（status={row_a['status']}），拒绝操作",
+                status_code=409,
+            )
+
+        recorded_pid, _, _ = _extract_conflict_info(row_a["history_json"])
+        if recorded_pid == mid:
+            recorded_pid = ""
+        req_pid = str(partner_id or "").strip()
+        if req_pid == mid:
+            raise StoreError("partner_id 不能与当前记忆 ID 相同", status_code=400)
+
+        if recorded_pid:
+            if req_pid and req_pid != recorded_pid:
+                raise StoreError("partner_id 与该记忆记录的冲突配对不匹配", status_code=400)
+            pid = recorded_pid
+        else:
+            pid = req_pid
 
         row_b = (
             conn.execute("SELECT * FROM memories WHERE id = ?", (pid,)).fetchone()
             if pid
             else None
         )
-        if act == "keep_partner" and row_b is None:
+        if pid and row_b is None:
+            if req_pid or act == "keep_partner":
+                raise NotFoundError("找不到对应的冲突配对记忆")
+        elif act == "keep_partner" and row_b is None:
             raise NotFoundError("找不到对应的冲突配对记忆，无法执行 keep_partner")
+
+        if row_b is not None:
+            if str(row_b["status"] or "") != "conflict_pending":
+                raise StoreError(
+                    f"冲突配对记忆 {pid} 当前不是待处理冲突状态（status={row_b['status']}），拒绝操作",
+                    status_code=409,
+                )
+            if (
+                str(row_b["scope"] or "") != str(row_a["scope"] or "")
+                or str(row_b["owner_uid"] or "") != str(row_a["owner_uid"] or "")
+                or str(row_b["group_id"] or "") != str(row_a["group_id"] or "")
+            ):
+                raise StoreError(
+                    "冲突配对记忆的归属（scope / owner_uid / group_id）不一致，拒绝跨用户或跨范围操作",
+                    status_code=400,
+                )
+            partner_recorded_pid, _, _ = _extract_conflict_info(row_b["history_json"])
+            if partner_recorded_pid and partner_recorded_pid != mid:
+                raise StoreError("冲突配对记忆已关联其他冲突条目，拒绝操作", status_code=400)
 
         def _sync_row_fts(row):
             db.sync_memory_fts(

@@ -7,9 +7,10 @@ call "%~dp0installer\find_python.bat"
 if errorlevel 1 goto :fail
 
 "%BOT_PY%" "%~dp0bot_runner.py" doctor
+set "EXIT_CODE=%ERRORLEVEL%"
 echo.
 pause
-exit /b 0
+exit /b %EXIT_CODE%
 
 :fail
 echo.

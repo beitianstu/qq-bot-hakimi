@@ -10,12 +10,24 @@ import {
   showToast,
 } from '../api.js';
 
+function safeAvatarUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'https:' || u.protocol === 'http:') return u.href;
+  } catch (_) {}
+  return '';
+}
+
 function getAvatarUrl(isGroup, targetId) {
   const id = String(targetId || '').replace(/\D/g, '');
   if (!id) return '';
-  return isGroup
-    ? `https://p.qlogo.cn/gh/${id}/${id}/100/`
-    : `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100`;
+  return safeAvatarUrl(
+    isGroup
+      ? `https://p.qlogo.cn/gh/${id}/${id}/100/`
+      : `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100`,
+  );
 }
 
 function normalizeSession(raw) {
@@ -94,6 +106,7 @@ export async function mount(container, ctx) {
   let loadingDetail = false;
   let detailError = '';
   let detailLoadSeq = 0;
+  let sessionsLoadSeq = 0;
 
   let composerText = '';
   let sendChannel = 'cc-connect';
@@ -174,13 +187,13 @@ export async function mount(container, ctx) {
         <button type="button" class="list-item${active}" data-sid="${escapeHtml(s.id)}">
           <span class="avatar">
             <span>${initials}</span>
-            ${avUrl ? `<img class="js-avatar-img" src="${escapeHtml(avUrl)}" alt="" loading="lazy" style="position:absolute;inset:0;" />` : ''}
+            ${avUrl ? `<img class="js-avatar-img" src="${escapeHtml(avUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" style="position:absolute;inset:0;" />` : ''}
             ${s.is_live ? '<span class="avatar-live" title="活跃中"></span>' : ''}
           </span>
           <div class="flex-1" style="min-width:0;">
             <div class="row-between" style="gap:8px;">
               <span class="truncate" style="font-size:13.5px;font-weight:550;">${escapeHtml(s.display_name)}</span>
-              <span class="text-xs text-muted" style="flex-shrink:0;">${formatRelativeTime(s.updated)}</span>
+              <span class="text-xs text-muted" style="flex-shrink:0;">${escapeHtml(formatRelativeTime(s.updated))}</span>
             </div>
             <div class="text-xs text-muted truncate" style="margin-top:2px;">${kind} · ${s.count} 条记录</div>
           </div>
@@ -216,7 +229,7 @@ export async function mount(container, ctx) {
         <div class="row" style="min-width:0;gap:12px;">
           <span class="avatar">
             <span>${escapeHtml((s.display_name || '?').slice(0, 1))}</span>
-            ${avUrl ? `<img class="js-avatar-img" src="${escapeHtml(avUrl)}" alt="" style="position:absolute;inset:0;" />` : ''}
+            ${avUrl ? `<img class="js-avatar-img" src="${escapeHtml(avUrl)}" alt="" referrerpolicy="no-referrer" style="position:absolute;inset:0;" />` : ''}
           </span>
           <div style="min-width:0;line-height:1.35;">
             <div class="row-sm" style="min-width:0;">
@@ -268,6 +281,7 @@ export async function mount(container, ctx) {
       ta.value = composerText;
       ta.addEventListener('input', () => { composerText = ta.value; });
       ta.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
           e.preventDefault();
           handleSend();
@@ -478,7 +492,7 @@ export async function mount(container, ctx) {
           <div class="chat-msg ${isBot ? 'bot' : 'user'}">
             <span class="avatar avatar-sm">
               <span>${escapeHtml(sname.slice(0, 1))}</span>
-              ${avUrl ? `<img class="js-avatar-img" src="${escapeHtml(avUrl)}" alt="" loading="lazy" style="position:absolute;inset:0;" />` : ''}
+              ${avUrl ? `<img class="js-avatar-img" src="${escapeHtml(avUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" style="position:absolute;inset:0;" />` : ''}
             </span>
             <div style="min-width:0;">
               <div class="chat-meta">
@@ -614,9 +628,10 @@ export async function mount(container, ctx) {
   }
 
   async function loadSessions() {
+    const seq = ++sessionsLoadSeq;
     try {
       const data = await apiGet('/api/sessions');
-      if (destroyed) return;
+      if (destroyed || seq !== sessionsLoadSeq) return;
       const list = Array.isArray(data?.sessions) ? data.sessions : [];
       sessions = list.map(normalizeSession);
 
@@ -637,7 +652,7 @@ export async function mount(container, ctx) {
       renderDetailShell();
       if (selectedId) await loadDetail(true);
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || seq !== sessionsLoadSeq) return;
       const body = container.querySelector('#sess-list-body');
       if (body) {
         body.innerHTML = `<div class="empty-state"><div class="text-sm text-danger">${escapeHtml(err.message)}</div></div>`;

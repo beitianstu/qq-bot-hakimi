@@ -18,15 +18,16 @@ import json
 import os
 import sqlite3
 import sys
+import urllib.parse
 from typing import Any
 
 if __package__:
-    from . import db, tokenizer
+    from . import db, quality_gate, tokenizer
 else:
     _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _ROOT not in sys.path:
         sys.path.insert(0, _ROOT)
-    from memory_engine import db, tokenizer
+    from memory_engine import db, quality_gate, tokenizer
 
 
 # ---------------------------------------------------------------------------
@@ -190,16 +191,75 @@ def _upsert_profile_idempotent(
     )
 
 
+def _sqlite_ro_uri(resolved_db: str) -> str:
+    """Build a percent-encoded SQLite read-only URI safe for paths with `#`, `?`, or `%`."""
+    if resolved_db.startswith("file:"):
+        if "mode=" in resolved_db:
+            return resolved_db
+        sep = "&" if "?" in resolved_db else "?"
+        return f"{resolved_db}{sep}mode=ro"
+    norm_path = os.path.abspath(resolved_db).replace("\\", "/")
+    quoted = urllib.parse.quote(norm_path, safe="/:")
+    if os.name == "nt" and not quoted.startswith("/"):
+        quoted = "/" + quoted
+    return f"file:{quoted}?mode=ro"
+
+
+def _sanitize_profile_field(text: str, max_len: int) -> str:
+    """Filter sensitive/meta-instruction content and sanitize profile summary/relationship."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    if (
+        quality_gate.is_sensitive(raw)
+        or quality_gate.META_MEMORY_RE.search(raw)
+        or quality_gate._SYNTHETIC_BLOCK_DETECT_RE.search(raw)
+    ):
+        return ""
+    cleaned = quality_gate.strip_synthetic_blocks(raw).strip()
+    if not cleaned or quality_gate.is_sensitive(cleaned) or quality_gate.META_MEMORY_RE.search(cleaned):
+        return ""
+    return quality_gate.sanitize_prompt_singleline(cleaned, max_len=max_len)
+
+
+def _filter_migrated_memory_text(text: str, scope: str) -> str:
+    """Validate and sanitize a v1 memory entry through `quality_gate`. Returns '' if rejected."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = quality_gate.strip_synthetic_blocks(raw).strip()
+    if not cleaned:
+        return ""
+    gate = quality_gate.check_write_candidate(text=cleaned, scope=scope)
+    if not gate.get("allowed"):
+        return ""
+    return quality_gate.sanitize_prompt_singleline(cleaned, max_len=180)
+
+
+def _filter_migrated_raw_text(text: str, role: str) -> str:
+    """Filter migrated pending raw messages through `quality_gate` hygiene checks."""
+    raw = str(text or "").strip()
+    if not raw or quality_gate.is_unworthy_storage_text(raw, role=role):
+        return ""
+    cleaned = quality_gate.strip_synthetic_blocks(raw).strip()
+    if not cleaned:
+        return ""
+    cleaned = quality_gate.neutralize_prompt_text(cleaned).strip()
+    if len(cleaned) > 1000:
+        cleaned = cleaned[:1000].rstrip()
+    return cleaned
+
+
 def _load_existing_ids_readonly(resolved_db: str) -> tuple[set[str], set[tuple[str, str]]]:
     """Inspect existing memory IDs and raw (chat_key, dedup_hash) pairs without modifying DB."""
-    if not resolved_db or resolved_db == ":memory:" or not os.path.exists(resolved_db):
+    if not resolved_db or resolved_db == ":memory:" or (not resolved_db.startswith("file:") and not os.path.exists(resolved_db)):
         return set(), set()
 
     mem_ids: set[str] = set()
     raw_keys: set[tuple[str, str]] = set()
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{resolved_db}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(_sqlite_ro_uri(resolved_db), uri=True, timeout=5.0)
         tables = {
             str(r[0])
             for r in conn.execute(
@@ -299,10 +359,12 @@ def migrate_v1_directory(
         "dm_jokes": 0,
         "memories_inserted": 0,
         "memories_skipped_existing": 0,
+        "memories_rejected_quality_gate": 0,
         "pending_public_msgs": 0,
         "pending_dm_msgs": 0,
         "raw_inserted": 0,
         "raw_skipped_existing": 0,
+        "raw_rejected_quality_gate": 0,
         "errors": [],
     }
 
@@ -382,7 +444,11 @@ def migrate_v1_directory(
                 stats["dm_profiles"] += 1
 
             def _sim_mem(scope: str, kind: str, text: str) -> None:
-                mid = _v1_mem_id(uid, scope, kind, text)
+                clean_text = _filter_migrated_memory_text(text, scope)
+                if not clean_text:
+                    stats["memories_rejected_quality_gate"] += 1
+                    return
+                mid = _v1_mem_id(uid, scope, kind, clean_text)
                 if mid in seen_mem_ids:
                     stats["memories_skipped_existing"] += 1
                 else:
@@ -423,7 +489,11 @@ def migrate_v1_directory(
                 _sim_mem(dm_scope, "joke", text)
 
             def _sim_raw(chat_key: str, scope: str, role: str, entry_id: str, text: str) -> None:
-                dh = _v1_raw_dedup(uid, scope, role, entry_id, text)
+                clean_text = _filter_migrated_raw_text(text, role)
+                if not clean_text:
+                    stats["raw_rejected_quality_gate"] += 1
+                    return
+                dh = _v1_raw_dedup(uid, scope, role, entry_id, clean_text)
                 rk = (chat_key, dh)
                 if rk in seen_raw_hashes:
                     stats["raw_skipped_existing"] += 1
@@ -519,6 +589,7 @@ def migrate_v1_directory(
 
             nicknames = _dedup_ordered(
                 obj.get("nicknames") if isinstance(obj.get("nicknames"), list) else [],
+                transform=lambda x: quality_gate.sanitize_prompt_singleline(str(x or ""), max_len=64),
                 limit=8,
             )
             seen_groups = _dedup_ordered(
@@ -548,8 +619,8 @@ def migrate_v1_directory(
                 entity_id=uid,
                 nicknames=nicknames,
                 seen_groups=seen_groups,
-                relationship=str(pub.get("relationship") or "").strip(),
-                summary=str(pub.get("summary") or "").strip(),
+                relationship=_sanitize_profile_field(str(pub.get("relationship") or ""), max_len=40),
+                summary=_sanitize_profile_field(str(pub.get("summary") or ""), max_len=160),
                 msg_count=msg_count,
                 first_seen_ts=first_seen_ts,
                 last_seen_ts=last_seen_ts,
@@ -559,12 +630,18 @@ def migrate_v1_directory(
             stats["public_profiles"] += 1
 
             # 2. Upsert DM profile if any DM data exists (strict DM isolation)
-            dm_summary = str(dm.get("summary") or "").strip()
-            dm_rel = str(dm.get("relationship") or "").strip()
+            dm_summary = _sanitize_profile_field(str(dm.get("summary") or ""), max_len=160)
+            dm_rel = _sanitize_profile_field(str(dm.get("relationship") or ""), max_len=40)
             dm_facts = dm.get("facts") if isinstance(dm.get("facts"), list) else []
             dm_jokes = dm.get("inside_jokes") if isinstance(dm.get("inside_jokes"), list) else []
             dm_scope = f"dm:{uid}"
-            if dm_summary or dm_rel or dm_facts or dm_jokes or pending_dm:
+            if (
+                str(dm.get("summary") or "").strip()
+                or str(dm.get("relationship") or "").strip()
+                or dm_facts
+                or dm_jokes
+                or pending_dm
+            ):
                 _upsert_profile_idempotent(
                     conn=conn,
                     profile_key=f"dm:{uid}",
@@ -592,7 +669,7 @@ def migrate_v1_directory(
                     (f"group:{gid}", f"group:{gid}", gid, first_seen_ts, last_seen_ts, last_seen_ts),
                 )
 
-            # Helper to insert one v1 memory idempotently + sync FTS5
+            # Helper to insert one v1 memory idempotently + sync FTS5 (filtered via quality_gate)
             def _insert_mem(
                 scope: str,
                 kind: str,
@@ -600,8 +677,12 @@ def migrate_v1_directory(
                 text: str,
                 occurred_at: str,
             ) -> None:
-                mem_id = _v1_mem_id(uid, scope, kind, text)
-                keywords = tokenizer.auto_keywords(text)
+                clean_text = _filter_migrated_memory_text(text, scope)
+                if not clean_text:
+                    stats["memories_rejected_quality_gate"] += 1
+                    return
+                mem_id = _v1_mem_id(uid, scope, kind, clean_text)
+                keywords = tokenizer.auto_keywords(clean_text)
                 keywords_json = db.json_dumps_compact(keywords)
                 item_ts = db.parse_ts(occurred_at, 0) or last_seen_ts or now
                 hist_json = db.json_dumps_compact([{"action": "migrated_v1", "ts": item_ts}])
@@ -619,7 +700,7 @@ def migrate_v1_directory(
                         uid,
                         kind,
                         category,
-                        text,
+                        clean_text,
                         keywords_json,
                         occurred_at,
                         item_ts,
@@ -635,7 +716,7 @@ def migrate_v1_directory(
                         scope=scope,
                         owner_uid=uid,
                         group_id="",
-                        text=text,
+                        text=clean_text,
                         keywords=keywords,
                     )
                     stats["memories_inserted"] += 1
@@ -710,39 +791,49 @@ def migrate_v1_directory(
                     )
                 chat_key = f"g:{gid}"
                 scope = f"group:{gid}"
-                sender_name = str(m.get("name") or default_nick).strip()
+                sender_name = quality_gate.sanitize_prompt_singleline(
+                    str(m.get("name") or default_nick).strip(), max_len=80
+                )
                 entry_id = str(m.get("id") or f"idx{idx}")
                 msg_ts = db.parse_ts(m.get("ts"), last_seen_ts) or last_seen_ts or now
-                user_dedup = _v1_raw_dedup(uid, scope, "user", entry_id, text)
-                pending_raw_rows.append(
-                    {
-                        "chat_key": chat_key,
-                        "scope": scope,
-                        "group_id": gid,
-                        "sender_uid": uid,
-                        "sender_name": sender_name,
-                        "role": "user",
-                        "text": text,
-                        "dedup_hash": user_dedup,
-                        "ts": msg_ts,
-                    }
-                )
-                bot_reply = str(m.get("bot_reply") or "").strip()
-                if bot_reply and bot_reply.upper() != "NO_REPLY":
-                    bot_dedup = _v1_raw_dedup(uid, scope, "assistant", entry_id, bot_reply)
+                clean_user_text = _filter_migrated_raw_text(text, "user")
+                if clean_user_text:
+                    user_dedup = _v1_raw_dedup(uid, scope, "user", entry_id, clean_user_text)
                     pending_raw_rows.append(
                         {
                             "chat_key": chat_key,
                             "scope": scope,
                             "group_id": gid,
-                            "sender_uid": "bot",
-                            "sender_name": "bot",
-                            "role": "assistant",
-                            "text": bot_reply,
-                            "dedup_hash": bot_dedup,
-                            "ts": msg_ts + 1,
+                            "sender_uid": uid,
+                            "sender_name": sender_name,
+                            "role": "user",
+                            "text": clean_user_text,
+                            "dedup_hash": user_dedup,
+                            "ts": msg_ts,
                         }
                     )
+                else:
+                    stats["raw_rejected_quality_gate"] += 1
+                bot_reply = str(m.get("bot_reply") or "").strip()
+                if bot_reply and bot_reply.upper() != "NO_REPLY":
+                    clean_bot_reply = _filter_migrated_raw_text(bot_reply, "assistant")
+                    if clean_bot_reply:
+                        bot_dedup = _v1_raw_dedup(uid, scope, "assistant", entry_id, clean_bot_reply)
+                        pending_raw_rows.append(
+                            {
+                                "chat_key": chat_key,
+                                "scope": scope,
+                                "group_id": gid,
+                                "sender_uid": "bot",
+                                "sender_name": "bot",
+                                "role": "assistant",
+                                "text": clean_bot_reply,
+                                "dedup_hash": bot_dedup,
+                                "ts": msg_ts + 1,
+                            }
+                        )
+                    else:
+                        stats["raw_rejected_quality_gate"] += 1
 
             # 7. Collect pending_dm_msgs for chronologically sorted insertion
             for idx, m in enumerate(pending_dm):
@@ -753,39 +844,49 @@ def migrate_v1_directory(
                     continue
                 stats["pending_dm_msgs"] += 1
                 chat_key = f"dm:{uid}"
-                sender_name = str(m.get("name") or default_nick).strip()
+                sender_name = quality_gate.sanitize_prompt_singleline(
+                    str(m.get("name") or default_nick).strip(), max_len=80
+                )
                 entry_id = str(m.get("id") or f"idx{idx}")
                 msg_ts = db.parse_ts(m.get("ts"), last_seen_ts) or last_seen_ts or now
-                user_dedup = _v1_raw_dedup(uid, dm_scope, "user", entry_id, text)
-                pending_raw_rows.append(
-                    {
-                        "chat_key": chat_key,
-                        "scope": dm_scope,
-                        "group_id": "",
-                        "sender_uid": uid,
-                        "sender_name": sender_name,
-                        "role": "user",
-                        "text": text,
-                        "dedup_hash": user_dedup,
-                        "ts": msg_ts,
-                    }
-                )
-                bot_reply = str(m.get("bot_reply") or "").strip()
-                if bot_reply and bot_reply.upper() != "NO_REPLY":
-                    bot_dedup = _v1_raw_dedup(uid, dm_scope, "assistant", entry_id, bot_reply)
+                clean_dm_text = _filter_migrated_raw_text(text, "user")
+                if clean_dm_text:
+                    user_dedup = _v1_raw_dedup(uid, dm_scope, "user", entry_id, clean_dm_text)
                     pending_raw_rows.append(
                         {
                             "chat_key": chat_key,
                             "scope": dm_scope,
                             "group_id": "",
-                            "sender_uid": "bot",
-                            "sender_name": "bot",
-                            "role": "assistant",
-                            "text": bot_reply,
-                            "dedup_hash": bot_dedup,
-                            "ts": msg_ts + 1,
+                            "sender_uid": uid,
+                            "sender_name": sender_name,
+                            "role": "user",
+                            "text": clean_dm_text,
+                            "dedup_hash": user_dedup,
+                            "ts": msg_ts,
                         }
                     )
+                else:
+                    stats["raw_rejected_quality_gate"] += 1
+                bot_reply = str(m.get("bot_reply") or "").strip()
+                if bot_reply and bot_reply.upper() != "NO_REPLY":
+                    clean_dm_reply = _filter_migrated_raw_text(bot_reply, "assistant")
+                    if clean_dm_reply:
+                        bot_dedup = _v1_raw_dedup(uid, dm_scope, "assistant", entry_id, clean_dm_reply)
+                        pending_raw_rows.append(
+                            {
+                                "chat_key": chat_key,
+                                "scope": dm_scope,
+                                "group_id": "",
+                                "sender_uid": "bot",
+                                "sender_name": "bot",
+                                "role": "assistant",
+                                "text": clean_dm_reply,
+                                "dedup_hash": bot_dedup,
+                                "ts": msg_ts + 1,
+                            }
+                        )
+                    else:
+                        stats["raw_rejected_quality_gate"] += 1
 
             # 8. Transfer non-zero consolidation timestamp metadata
             pub_cons = db.parse_ts(obj.get("last_consolidated_public_at"), 0)

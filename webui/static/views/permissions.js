@@ -28,6 +28,24 @@ const BOT_ROLE_META = {
   unknown: { label: '未知身份', cls: 'badge-muted' },
 };
 
+const LISTENING_SECTIONS = [
+  {
+    id: 'triggers',
+    title: '核心触发与唤醒开关',
+    desc: '按本群独立开关被动冒泡、热聊续接、模糊词软唤醒、戳一戳与新人进群欢迎。',
+  },
+  {
+    id: 'gateway',
+    title: '网关派发与唤醒冷却',
+    desc: '控制 ws-guard 向模型派发本群潜水消息的节流间隔、退避策略及戳一戳/迎新冷却。',
+  },
+  {
+    id: 'pacing',
+    title: '主动冒泡与热聊续接节奏',
+    desc: '控制 wrapper 层在本群主动插话与刚发言后热聊追问的频率上限。',
+  },
+];
+
 function deepClone(obj) {
   return JSON.parse(JSON.stringify(obj ?? {}));
 }
@@ -54,7 +72,15 @@ function flattenFiles(items, out = []) {
 
 export async function mount(container, ctx) {
   const validTabs = new Set(['global', 'groups', 'limits', 'sandbox']);
-  let activeTab = validTabs.has(ctx.params?.tab) ? ctx.params.tab : 'global';
+  const validGroupSubs = new Set(['listening', 'capabilities', 'limits']);
+  const deepLinkGid = /^\d{5,15}$/.test(String(ctx.params?.group || '').trim())
+    ? String(ctx.params.group).trim()
+    : '';
+  let activeTab = validTabs.has(ctx.params?.tab)
+    ? ctx.params.tab
+    : (deepLinkGid ? 'groups' : 'global');
+  let groupSubTab = validGroupSubs.has(ctx.params?.sub) ? ctx.params.sub : 'listening';
+  let deepLinkApplied = false;
 
   // Permissions state
   let permData = null;
@@ -68,10 +94,19 @@ export async function mount(container, ctx) {
   // Group override state
   let selectedGid = '';
   let groupQuery = '';
-  let baseGroupOverrides = {};
-  let draftGroupOverrides = {};
+  let groupCapQuery = '';
+  let baseGroupEnabled = true;
+  let draftGroupEnabled = true;
   let baseGroupLabel = '';
   let draftGroupLabel = '';
+  let baseGroupAdmins = [];
+  let draftGroupAdmins = [];
+  let baseGroupOverrides = {};
+  let draftGroupOverrides = {};
+  let baseGroupLimits = {};
+  let draftGroupLimits = {};
+  let baseGroupListening = {};
+  let draftGroupListening = {};
 
   // Simulator state
   let evalCap = '';
@@ -91,6 +126,9 @@ export async function mount(container, ctx) {
   let expandedBackups = new Set();
 
   let saving = false;
+  let loadSeq = 0;
+  let fileLoadSeq = 0;
+  let evalSeq = 0;
   let destroyed = false;
 
   container.innerHTML = `
@@ -114,8 +152,12 @@ export async function mount(container, ctx) {
   function isGroupDirty() {
     if (!selectedGid) return false;
     return (
+      Boolean(baseGroupEnabled) !== Boolean(draftGroupEnabled) ||
+      String(baseGroupLabel || '') !== String(draftGroupLabel || '') ||
+      stableJson(baseGroupAdmins) !== stableJson(draftGroupAdmins) ||
       stableJson(baseGroupOverrides) !== stableJson(draftGroupOverrides) ||
-      String(baseGroupLabel || '') !== String(draftGroupLabel || '')
+      stableJson(baseGroupLimits) !== stableJson(draftGroupLimits) ||
+      stableJson(baseGroupListening) !== stableJson(draftGroupListening)
     );
   }
 
@@ -123,13 +165,86 @@ export async function mount(container, ctx) {
     return (permData?.groups || []).find((g) => String(g.group_id) === String(gid)) || null;
   }
 
+  function ensureGroupEntry(gid) {
+    const clean = String(gid || '').trim();
+    if (!clean) return null;
+    let grp = getGroupObj(clean);
+    if (!grp && permData) {
+      permData.groups = permData.groups || [];
+      grp = {
+        group_id: clean,
+        group_name: `QQ 群 ${clean}`,
+        label: '',
+        member_count: 0,
+        bot_role: 'unknown',
+        enabled: true,
+        whitelist_blocked: Boolean(permData.whitelist?.enabled && !(permData.whitelist?.group_ids || []).includes(clean)),
+        admins: [],
+        override_count: 0,
+        overrides: {},
+        limits: {},
+        effective_limits: deepClone(permData.policy?.limits || {}),
+        listening: {},
+        effective_listening: deepClone(permData.global_listening || {}),
+      };
+      permData.groups.unshift(grp);
+    }
+    return grp;
+  }
+
   function loadGroupDraft(gid) {
     selectedGid = String(gid || '');
     const grp = getGroupObj(selectedGid);
-    baseGroupOverrides = deepClone(grp?.overrides || {});
-    draftGroupOverrides = deepClone(grp?.overrides || {});
+    baseGroupEnabled = grp ? grp.enabled !== false : true;
+    draftGroupEnabled = baseGroupEnabled;
     baseGroupLabel = String(grp?.label || '');
     draftGroupLabel = baseGroupLabel;
+    baseGroupAdmins = deepClone(Array.isArray(grp?.admins) ? grp.admins : []);
+    draftGroupAdmins = deepClone(baseGroupAdmins);
+    baseGroupOverrides = deepClone(grp?.overrides || {});
+    draftGroupOverrides = deepClone(baseGroupOverrides);
+    baseGroupLimits = deepClone(grp?.limits || {});
+    draftGroupLimits = deepClone(baseGroupLimits);
+    baseGroupListening = deepClone(grp?.listening || {});
+    draftGroupListening = deepClone(baseGroupListening);
+  }
+
+  function countDraftCustomRules() {
+    return (
+      Object.keys(draftGroupOverrides).length +
+      Object.keys(draftGroupLimits).length +
+      Object.keys(draftGroupListening).length +
+      (draftGroupEnabled ? 0 : 1) +
+      (draftGroupAdmins.length > 0 ? 1 : 0)
+    );
+  }
+
+  function effectiveListeningMap() {
+    const glob = permData?.global_listening || {};
+    const out = { ...glob };
+    for (const [k, v] of Object.entries(draftGroupListening || {})) {
+      if (v !== undefined && v !== null) out[k] = v;
+    }
+    return out;
+  }
+
+  function buildListeningSummary(eff) {
+    const winMins = Math.max(1, Math.round(Number(eff.ambient_window_secs ?? 600) / 60));
+    const ambMax = Number(eff.ambient_max_per_window ?? 4);
+    const acMax = Number(eff.active_conv_max_per_window ?? 4);
+    const pokeCd = Number(eff.poke_wakeup_cooldown_secs ?? 15);
+    const ambPart = eff.ambient_listen
+      ? `主动潜水冒泡已开启 · 每 ${winMins} 分钟最多冒泡 ${ambMax === 0 ? '不限' : ambMax} 次（间隔 ≥${eff.ambient_min_gap_secs ?? 45}s）`
+      : '主动潜水冒泡已关闭';
+    const acPart = eff.active_conv_followup
+      ? `热聊 ${eff.active_conv_window_secs ?? 60}s 内续聊 ${acMax === 0 ? '不限次' : `≤${acMax} 次`}`
+      : '热聊不续聊';
+    const softPart = `软呼${eff.soft_call_wakeup ? '已开' : '已关'}`;
+    const pokePart = eff.poke_listen
+      ? `戳一戳已开（${pokeCd === 0 ? '无冷却' : `冷却 ${pokeCd}s`}）`
+      : '戳一戳已关';
+    const joinPart = `迎新${eff.join_welcome ? '已开' : '已关'}`;
+    return `本群当前：${ambPart} · ${acPart} · ${softPart} · ${pokePart} · ${joinPart}`;
   }
 
   function resolveGroupEffectiveRule(cap, rawOverride) {
@@ -174,7 +289,7 @@ export async function mount(container, ctx) {
           全局能力 ${isGlobalDirty() ? '<span class="dirty-dot"></span>' : ''}
         </button>
         <button type="button" class="page-tab ${activeTab === 'groups' ? 'active' : ''}" data-ptab="groups">
-          按群覆写 <span class="count">${sum.override_groups ?? 0}/${groupsCount}</span>
+          分群独立管理 <span class="count">${sum.override_groups ?? 0}/${groupsCount}</span>
           ${isGroupDirty() ? '<span class="dirty-dot"></span>' : ''}
         </button>
         <button type="button" class="page-tab ${activeTab === 'limits' ? 'active' : ''}" data-ptab="limits">
@@ -186,7 +301,7 @@ export async function mount(container, ctx) {
       </div>
 
       <div class="metric-strip hide-xs" style="padding-bottom:12px;">
-        <span class="metric-chip">已启用 <strong>${sum.enabled_global ?? '--'}/${sum.total_capabilities ?? 19}</strong></span>
+        <span class="metric-chip">已启用 <strong>${sum.enabled_global ?? '--'}/${sum.total_capabilities ?? 20}</strong></span>
         <span class="metric-sep"></span>
         <span class="metric-chip">高危开启 <strong class="${(sum.high_risk_enabled || 0) > 2 ? 'text-amber' : ''}">${sum.high_risk_enabled ?? 0}</strong></span>
         <span class="metric-sep"></span>
@@ -196,6 +311,7 @@ export async function mount(container, ctx) {
 
     bar.querySelectorAll('[data-ptab]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (saving) return;
         activeTab = btn.dataset.ptab;
         renderTopBar();
         renderBody();
@@ -217,7 +333,7 @@ export async function mount(container, ctx) {
 
     const focusGroup = grpDirty && (activeTab === 'groups' || !gDirty);
     const label = focusGroup
-      ? `群 ${selectedGid} 的覆写规则未保存`
+      ? `群 ${selectedGid} 的独立权限与监听配置未保存`
       : '全局权限或安全限额未保存';
 
     root.innerHTML = `
@@ -258,11 +374,17 @@ export async function mount(container, ctx) {
 
   async function saveGlobalAndLimits() {
     if (saving) return;
+    const payload = {
+      global: deepClone(draftGlobal),
+      limits: deepClone(draftLimits),
+    };
     saving = true;
+    renderGroupList();
     renderStickyBar();
     try {
-      const res = await apiPut('/api/permissions', { global: draftGlobal, limits: draftLimits });
+      const res = await apiPut('/api/permissions', payload);
       if (destroyed) return;
+      loadSeq += 1;
       applyPermResponse(res, { resetGlobal: true, resetLimits: true, resetGroup: false });
       showToast('权限与限额已保存并热生效', 'success');
     } catch (err) {
@@ -279,16 +401,28 @@ export async function mount(container, ctx) {
 
   async function saveGroupOverrides() {
     if (saving || !selectedGid) return;
+    const targetGid = selectedGid;
+    const payload = {
+      label: String(draftGroupLabel || '').trim(),
+      enabled: Boolean(draftGroupEnabled),
+      admins: deepClone(draftGroupAdmins),
+      overrides: deepClone(draftGroupOverrides),
+      limits: deepClone(draftGroupLimits),
+      listening: deepClone(draftGroupListening),
+    };
     saving = true;
+    renderGroupList();
     renderStickyBar();
+    const clearBtn = container.querySelector('#perm-clear-grp-btn');
+    if (clearBtn) clearBtn.disabled = true;
+    const addGrpBtn = container.querySelector('#perm-add-grp-btn');
+    if (addGrpBtn) addGrpBtn.disabled = true;
     try {
-      const res = await apiPut(`/api/permissions/groups/${encodeURIComponent(selectedGid)}`, {
-        label: String(draftGroupLabel || '').trim(),
-        overrides: draftGroupOverrides,
-      });
+      const res = await apiPut(`/api/permissions/groups/${encodeURIComponent(targetGid)}`, payload);
       if (destroyed) return;
-      applyPermResponse(res, { resetGlobal: false, resetLimits: false, resetGroup: true });
-      showToast(`群 ${selectedGid} 的独立权限覆写已热生效`, 'success');
+      loadSeq += 1;
+      applyPermResponse(res, { resetGlobal: false, resetLimits: false, resetGroup: selectedGid === targetGid });
+      showToast(`群 ${targetGid} 的独立权限与冒泡监听设置已热生效`, 'success');
     } catch (err) {
       if (!destroyed) showToast(`保存失败: ${err.message}`, 'error');
     } finally {
@@ -324,23 +458,31 @@ export async function mount(container, ctx) {
 
   // ---------- Tab 1: Global Capabilities ----------
   async function handleResetDefault() {
+    if (saving) return;
     const ok = await confirmModal({
       title: '恢复权限出厂默认？',
-      message: '全部全局权限、单群覆写与安全限额都会重置为出厂默认值。',
+      message: '全部全局权限、单群覆写（含分群冒泡监听、群管与限额）都会重置为出厂默认值。',
       confirmText: '恢复默认',
       danger: true,
     });
-    if (!ok || destroyed) return;
+    if (!ok || destroyed || saving) return;
+    saving = true;
+    renderStickyBar();
     try {
       const res = await apiPost('/api/permissions/reset', { keep_groups: false });
       if (destroyed) return;
+      loadSeq += 1;
       applyPermResponse(res, { resetGlobal: true, resetLimits: true, resetGroup: true });
       showToast('已恢复出厂默认权限', 'success');
-      renderTopBar();
-      renderBody();
-      renderStickyBar();
     } catch (err) {
       if (!destroyed) showToast(`重置失败：${err.message}`, 'error');
+    } finally {
+      saving = false;
+      if (!destroyed) {
+        renderTopBar();
+        renderBody();
+        renderStickyBar();
+      }
     }
   }
 
@@ -399,6 +541,7 @@ export async function mount(container, ctx) {
 
     body.querySelectorAll('[data-perm-tpl]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        if (saving) return;
         const tplId = btn.dataset.permTpl;
         const tpl = templates.find((t) => t.id === tplId);
         const ok = await confirmModal({
@@ -406,23 +549,28 @@ export async function mount(container, ctx) {
           message: `${tpl?.desc || ''}\n将覆盖全局默认策略（保留单群覆写与限额），立即热生效。`,
           confirmText: '确认套用',
         });
-        if (!ok || destroyed) return;
+        if (!ok || destroyed || saving) return;
+        saving = true;
+        renderStickyBar();
         try {
           const res = await apiPost('/api/permissions/template', { template_id: tplId, keep_groups: true, keep_limits: true });
           if (destroyed) return;
+          loadSeq += 1;
           applyPermResponse(res, { resetGlobal: true, resetLimits: false, resetGroup: false });
           showToast(`已套用「${tpl?.name || tplId}」`, 'success');
-          renderTopBar();
-          renderGlobalMatrix();
-          renderStickyBar();
         } catch (err) {
           if (!destroyed) showToast(`套用失败: ${err.message}`, 'error');
+        } finally {
+          saving = false;
+          if (!destroyed) {
+            renderTopBar();
+            renderGlobalMatrix();
+            renderStickyBar();
+          }
         }
       });
     });
 
-
-    // IME-safe search updates ONLY #perm-global-matrix
     body.querySelector('#perm-global-search')?.addEventListener('input', (e) => {
       globalQuery = e.target.value;
       renderGlobalMatrix();
@@ -592,7 +740,7 @@ export async function mount(container, ctx) {
     });
   }
 
-  // ---------- Tab 2: Per-Group Overrides (Clean Split Layout, NO Card Wrapper!) ----------
+  // ---------- Tab 2: Per-Group Independent Management ----------
   function renderGroupsTab(body) {
     body.innerHTML = `
       <div class="split-layout split-viewport-with-bar">
@@ -620,23 +768,13 @@ export async function mount(container, ctx) {
     });
 
     body.querySelector('#perm-add-grp-btn')?.addEventListener('click', async () => {
+      if (saving) return;
       const gid = (body.querySelector('#perm-add-gid')?.value || '').trim();
       if (!/^\d{5,15}$/.test(gid)) {
         showToast('请输入 5~15 位纯数字 QQ 群号', 'warning');
         return;
       }
-      if (!getGroupObj(gid)) {
-        permData.groups = permData.groups || [];
-        permData.groups.unshift({
-          group_id: gid,
-          group_name: `QQ 群 ${gid}`,
-          label: '',
-          member_count: 0,
-          bot_role: 'unknown',
-          override_count: 0,
-          overrides: {},
-        });
-      }
+      ensureGroupEntry(gid);
       body.querySelector('#perm-add-gid').value = '';
       await switchGroup(gid);
     });
@@ -649,16 +787,17 @@ export async function mount(container, ctx) {
   }
 
   async function switchGroup(gid) {
+    if (saving || destroyed) return;
     const next = String(gid);
     if (next === selectedGid) return;
     if (isGroupDirty()) {
       const ok = await confirmModal({
-        title: '当前群有未保存的权限改动',
+        title: '当前群有未保存的独立配置改动',
         message: '切换群将放弃当前未保存的修改，是否继续？',
         confirmText: '放弃并切换',
         danger: true,
       });
-      if (!ok || destroyed) return;
+      if (!ok || destroyed || saving) return;
     }
     loadGroupDraft(next);
     renderTopBar();
@@ -681,19 +820,38 @@ export async function mount(container, ctx) {
     }
     listEl.innerHTML = groups.map((g) => {
       const gid = String(g.group_id);
-      const active = gid === selectedGid ? ' active' : '';
+      const isCur = gid === selectedGid;
+      const active = isCur ? ' active' : '';
       const role = BOT_ROLE_META[g.bot_role] || BOT_ROLE_META.unknown;
-      const ovCnt = Object.keys(g.overrides || {}).length;
+      const isEnabled = isCur ? draftGroupEnabled : (g.enabled !== false);
+      const customCnt = isCur ? countDraftCustomRules() : Number(g.override_count ?? Object.keys(g.overrides || {}).length);
+      const ambOn = isCur
+        ? Boolean(effectiveListeningMap().ambient_listen)
+        : Boolean((g.effective_listening || permData.global_listening || {}).ambient_listen);
+
+      let statusTag = '';
+      if (!isEnabled) {
+        statusTag = '<span class="badge badge-sm badge-danger">已停用</span>';
+      } else if (g.whitelist_blocked) {
+        statusTag = '<span class="badge badge-sm badge-amber">白名单外</span>';
+      } else {
+        statusTag = `<span class="badge badge-sm ${ambOn ? 'badge-success' : 'badge-muted'}">${ambOn ? '冒泡开' : '仅点名'}</span>`;
+      }
+
+      const displayName = isCur ? (draftGroupLabel || g.group_name || gid) : (g.label || g.group_name || gid);
       return `
-        <button type="button" class="list-item${active}" data-sel-gid="${escapeHtml(gid)}">
+        <button type="button" class="list-item${active}" data-sel-gid="${escapeHtml(gid)}" ${saving ? 'disabled' : ''}>
           <div class="flex-1" style="min-width:0;">
             <div class="row-between" style="gap:6px;">
-              <span class="font-semibold truncate">${escapeHtml(g.label || g.group_name || gid)}</span>
-              ${ovCnt > 0 ? `<span class="text-xs text-accent" style="flex-shrink:0;">${ovCnt} 条覆写</span>` : ''}
+              <span class="font-semibold truncate">${escapeHtml(displayName)}</span>
+              ${statusTag}
             </div>
             <div class="row-between mt-4 text-xs text-muted">
               <span class="mono">${escapeHtml(gid)}${g.member_count ? ` · ${g.member_count}人` : ''}</span>
-              <span class="badge badge-sm ${role.cls}">${role.label}</span>
+              <span class="row-sm" style="gap:4px;">
+                ${customCnt > 0 ? `<span class="text-accent">${customCnt} 项独立</span>` : ''}
+                <span class="badge badge-sm ${role.cls}">${role.label}</span>
+              </span>
             </div>
           </div>
         </button>
@@ -705,159 +863,92 @@ export async function mount(container, ctx) {
     });
   }
 
-  function renderGroupDetail() {
-    const pane = container.querySelector('#perm-grp-detail');
-    if (!pane || !permData) return;
-    const grp = getGroupObj(selectedGid);
-    if (!grp) {
-      pane.innerHTML = `<div class="empty-state" style="height:100%;"><div class="empty-state-title">选择一个 QQ 群配置独立覆写</div></div>`;
+  function renderGroupCapabilitiesRows(tbody, pane) {
+    const catalog = (permData.catalog || []).filter((c) => !c.dm_admin_only);
+    const pluginStatus = permData.plugin_status || {};
+    const q = groupCapQuery.trim().toLowerCase();
+    const filtered = catalog.filter((cap) => {
+      if (!q) return true;
+      return `${cap.label} ${cap.id} ${cap.desc || ''}`.toLowerCase().includes(q);
+    });
+    if (!filtered.length) {
+      tbody.innerHTML = `<tr><td colspan="6"><div class="empty-state" style="padding:24px;"><div class="text-sm text-muted">没有匹配的能力</div></div></td></tr>`;
       return;
     }
 
-    const role = BOT_ROLE_META[grp.bot_role] || BOT_ROLE_META.unknown;
-    const catalog = (permData.catalog || []).filter((c) => !c.dm_admin_only);
-    const pluginStatus = permData.plugin_status || {};
-    const ovCount = Object.keys(draftGroupOverrides).length;
-    const hasPersistedGroupEntry =
-      Object.keys(baseGroupOverrides).length > 0 || Boolean(String(baseGroupLabel || '').trim());
-    const grpPlaceholder = grp.group_name || `QQ 群 ${selectedGid}`;
+    tbody.innerHTML = filtered.map((cap) => {
+      const hasOv = Object.prototype.hasOwnProperty.call(draftGroupOverrides, cap.id);
+      const eff = resolveGroupEffectiveRule(cap, hasOv ? draftGroupOverrides[cap.id] : null);
+      const roles = eff.roles || {};
+      const locks = cap.role_locks || {};
+      const risk = RISK_META[cap.risk] || RISK_META.low;
+      const ps = pluginStatus[cap.id];
+      const pluginDisabled = Boolean(ps && ps.enabled === false);
 
-    pane.innerHTML = `
-      <div class="pane-header">
-        <div class="row-between wrap">
-          <div class="row-sm wrap">
-            <input type="text" class="input input-sm font-semibold" id="perm-grp-label-input" value="${escapeHtml(draftGroupLabel)}" placeholder="${escapeHtml(grpPlaceholder)}" style="width:220px;" title="自定义群备注名称（留空默认显示 ${escapeHtml(grpPlaceholder)}）" />
-            <span class="mono text-xs text-muted">${escapeHtml(selectedGid)}</span>
-            <span class="badge badge-sm ${role.cls}">${role.label}</span>
-            <span class="text-xs text-muted">${ovCount} 条独立规则</span>
-          </div>
-          <button type="button" class="btn btn-danger btn-xs" id="perm-clear-grp-btn" ${ovCount === 0 && !hasPersistedGroupEntry ? 'disabled' : ''}>
-            恢复全部继承
-          </button>
-        </div>
-        ${grp.bot_role === 'member' ? `
-          <div class="alert-banner" style="padding:8px 12px;">
-            <span class="text-xs text-secondary">机器人在此群当前为普通成员，需要群管权限的能力（撤回他人、禁言、踢人、改名片、设精华、@全体）即使开启也无法由 QQ 执行。</span>
-          </div>
-        ` : ''}
-      </div>
-      <div class="pane-scroll" style="padding:0;">
-        <table class="data-table perm-matrix-table">
-          <thead>
-            <tr>
-              <th>能力</th>
-              <th style="width:96px;">状态</th>
-              <th class="center">总开关</th>
-              <th class="center">管理员</th>
-              <th class="center">普通群友</th>
-              <th class="center">机器人自主</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${catalog.map((cap) => {
-              const hasOv = Object.prototype.hasOwnProperty.call(draftGroupOverrides, cap.id);
-              const eff = resolveGroupEffectiveRule(cap, hasOv ? draftGroupOverrides[cap.id] : null);
-              const roles = eff.roles || {};
-              const locks = cap.role_locks || {};
-              const risk = RISK_META[cap.risk] || RISK_META.low;
-              const ps = pluginStatus[cap.id];
-              const pluginDisabled = Boolean(ps && ps.enabled === false);
+      const roleCell = (rKey) => {
+        const locked = locks[rKey] !== undefined && locks[rKey] !== null;
+        const checked = locked ? Boolean(locks[rKey]) : Boolean(roles[rKey]);
+        return `
+          <td class="center">
+            <label class="switch switch-sm">
+              <input type="checkbox" data-ovcap="${escapeHtml(cap.id)}" data-ovfield="${rKey}" ${checked ? 'checked' : ''} ${!eff.enabled || locked ? 'disabled' : ''} />
+              <span class="switch-track"></span>
+            </label>
+          </td>
+        `;
+      };
 
-              const roleCell = (rKey) => {
-                const locked = locks[rKey] !== undefined && locks[rKey] !== null;
-                const checked = locked ? Boolean(locks[rKey]) : Boolean(roles[rKey]);
-                return `
-                  <td class="center">
-                    <label class="switch switch-sm">
-                      <input type="checkbox" data-ovcap="${escapeHtml(cap.id)}" data-ovfield="${rKey}" ${checked ? 'checked' : ''} ${!eff.enabled || locked ? 'disabled' : ''} />
-                      <span class="switch-track"></span>
-                    </label>
-                  </td>
-                `;
-              };
+      return `
+        <tr>
+          <td>
+            <div class="row-sm wrap">
+              <span class="font-semibold">${escapeHtml(cap.label)}</span>
+              ${cap.risk !== 'low' ? `<span class="badge badge-sm ${risk.cls}">${risk.label}</span>` : ''}
+              ${pluginDisabled ? `<button type="button" class="badge badge-sm badge-danger" data-goto-plugin="${escapeHtml(ps.plugin_id)}" style="cursor:pointer;border:none;" title="前往插件页开启「${escapeHtml(ps.plugin_name || ps.plugin_id)}」">插件已关闭</button>` : ''}
+            </div>
+            ${pluginDisabled ? `
+              <div class="text-xs text-danger mt-4">
+                对应插件「${escapeHtml(ps.plugin_name || ps.plugin_id)}」已关闭，此权限当前不会生效 ·
+                <button type="button" class="link-btn text-xs" data-goto-plugin="${escapeHtml(ps.plugin_id)}" style="color:var(--accent);">前往插件管理 →</button>
+              </div>
+            ` : ''}
+          </td>
+          <td>
+            ${hasOv
+              ? `<button type="button" class="btn btn-ghost btn-xs text-accent" data-reset-ov="${escapeHtml(cap.id)}" title="点击恢复继承全局">独立 · 还原</button>`
+              : '<span class="text-xs text-muted">继承全局</span>'}
+          </td>
+          <td class="center">
+            <label class="switch switch-sm">
+              <input type="checkbox" data-ovcap="${escapeHtml(cap.id)}" data-ovfield="enabled" ${eff.enabled ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </label>
+          </td>
+          ${roleCell('admin')}
+          ${roleCell('member')}
+          ${roleCell('autonomous')}
+        </tr>
+      `;
+    }).join('');
 
-              return `
-                <tr>
-                  <td>
-                    <div class="row-sm wrap">
-                      <span class="font-semibold">${escapeHtml(cap.label)}</span>
-                      ${cap.risk !== 'low' ? `<span class="badge badge-sm ${risk.cls}">${risk.label}</span>` : ''}
-                      ${pluginDisabled ? `<button type="button" class="badge badge-sm badge-danger" data-goto-plugin="${escapeHtml(ps.plugin_id)}" style="cursor:pointer;border:none;" title="前往插件页开启「${escapeHtml(ps.plugin_name || ps.plugin_id)}」">插件已关闭</button>` : ''}
-                    </div>
-                    ${pluginDisabled ? `
-                      <div class="text-xs text-danger mt-4">
-                        对应插件「${escapeHtml(ps.plugin_name || ps.plugin_id)}」已关闭，此权限当前不会生效 ·
-                        <button type="button" class="link-btn text-xs" data-goto-plugin="${escapeHtml(ps.plugin_id)}" style="color:var(--accent);">前往插件管理 →</button>
-                      </div>
-                    ` : ''}
-                  </td>
-                  <td>
-                    ${hasOv
-                      ? `<button type="button" class="btn btn-ghost btn-xs text-accent" data-reset-ov="${escapeHtml(cap.id)}" title="点击恢复继承全局">独立 · 还原</button>`
-                      : '<span class="text-xs text-muted">继承全局</span>'}
-                  </td>
-                  <td class="center">
-                    <label class="switch switch-sm">
-                      <input type="checkbox" data-ovcap="${escapeHtml(cap.id)}" data-ovfield="enabled" ${eff.enabled ? 'checked' : ''} />
-                      <span class="switch-track"></span>
-                    </label>
-                  </td>
-                  ${roleCell('admin')}
-                  ${roleCell('member')}
-                  ${roleCell('autonomous')}
-                </tr>
-              `;
-            }).join('')}
-          </tbody>
-        </table>
-      </div>
-    `;
-
-    pane.querySelectorAll('[data-goto-plugin]').forEach((btn) => {
+    tbody.querySelectorAll('[data-goto-plugin]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const pid = btn.dataset.gotoPlugin;
         ctx.navigate('plugins', pid ? { plugin: pid } : {});
       });
     });
 
-    pane.querySelector('#perm-grp-label-input')?.addEventListener('input', (e) => {
-      draftGroupLabel = e.target.value;
-      renderTopBar();
-      renderStickyBar();
-    });
-
-    pane.querySelector('#perm-clear-grp-btn')?.addEventListener('click', async () => {
-      const ok = await confirmModal({
-        title: `清空群 ${selectedGid} 的全部独立覆写？`,
-        message: '清空后该群所有能力都将继承全局默认策略。',
-        confirmText: '确认清空',
-        danger: true,
-      });
-      if (!ok || destroyed) return;
-      try {
-        const res = await apiDelete(`/api/permissions/groups/${encodeURIComponent(selectedGid)}`);
-        if (destroyed) return;
-        applyPermResponse(res, { resetGlobal: false, resetLimits: false, resetGroup: true });
-        showToast('已恢复全部继承', 'success');
+    tbody.querySelectorAll('[data-reset-ov]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        delete draftGroupOverrides[btn.dataset.resetOv];
         renderTopBar();
         renderGroupList();
         renderGroupDetail();
         renderStickyBar();
-      } catch (err) {
-        if (!destroyed) showToast(`操作失败: ${err.message}`, 'error');
-      }
-    });
-
-    pane.querySelectorAll('[data-reset-ov]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        delete draftGroupOverrides[btn.dataset.resetOv];
-        renderTopBar();
-        renderGroupDetail();
-        renderStickyBar();
       });
     });
 
-    pane.querySelectorAll('[data-ovcap]').forEach((cb) => {
+    tbody.querySelectorAll('[data-ovcap]').forEach((cb) => {
       cb.addEventListener('change', async () => {
         const capId = cb.dataset.ovcap;
         const field = cb.dataset.ovfield;
@@ -881,10 +972,581 @@ export async function mount(container, ctx) {
           draftGroupOverrides[capId].roles[field] = nextVal;
         }
         renderTopBar();
+        renderGroupList();
         renderGroupDetail();
         renderStickyBar();
       });
     });
+  }
+
+  function renderGroupListeningPane(scrollEl) {
+    const presets = permData.listening_presets || [];
+    const specs = permData.listening_specs || [];
+    const globalVals = permData.global_listening || {};
+    const eff = effectiveListeningMap();
+
+    const formatGlobalHint = (spec) => {
+      const gv = globalVals[spec.key];
+      if (spec.type === 'bool') {
+        return `全局当前：${gv ? '开' : '关'}`;
+      }
+      if (Number(gv) === 0 && spec.zero_label) {
+        return `全局当前：${spec.zero_label}`;
+      }
+      return `全局当前：${gv ?? spec.default} ${spec.unit || ''}`.trim();
+    };
+
+    scrollEl.innerHTML = `
+      <div class="stack-lg" style="padding:16px 20px 28px;">
+        <section class="stack-xs">
+          <div class="row-between wrap">
+            <div>
+              <div class="font-semibold text-sm">单群监听预设</div>
+              <div class="text-xs text-muted">一键切换本群冒泡与唤醒策略（仅写入草稿，点击底部保存条热生效）</div>
+            </div>
+          </div>
+          <div class="perm-listen-presets">
+            ${presets.map((p) => {
+              const isAct = stableJson(draftGroupListening) === stableJson(p.listening || {});
+              return `
+                <button type="button" class="perm-tpl-btn${isAct ? ' is-active' : ''}" data-glst-preset="${escapeHtml(p.id)}" title="${escapeHtml(p.desc || '')}">
+                  <div class="row-between" style="width:100%;">
+                    <span class="font-semibold" style="font-size:13.5px;">${escapeHtml(p.name)}</span>
+                    ${p.badge ? `<span class="badge badge-sm">${escapeHtml(p.badge)}</span>` : ''}
+                  </div>
+                  <span class="text-xs text-muted" style="line-height:1.45;">${escapeHtml(p.desc || '')}</span>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </section>
+
+        <div class="alert-banner alert-info" id="perm-grp-listen-summary">
+          <span class="text-xs">${escapeHtml(buildListeningSummary(eff))}</span>
+        </div>
+
+        ${LISTENING_SECTIONS.map((sec) => {
+          const secSpecs = specs.filter((s) => s.section === sec.id);
+          if (!secSpecs.length) return '';
+          return `
+            <section class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">${escapeHtml(sec.title)}</h3>
+                  <p class="card-subtitle">${escapeHtml(sec.desc)}</p>
+                </div>
+              </div>
+              <div class="setting-list">
+                ${secSpecs.map((spec) => {
+                  const hasOv = Object.prototype.hasOwnProperty.call(draftGroupListening, spec.key);
+                  const val = hasOv ? draftGroupListening[spec.key] : (globalVals[spec.key] ?? spec.default);
+                  const statusHtml = hasOv
+                    ? `<button type="button" class="btn btn-ghost btn-xs text-accent" data-reset-glst="${escapeHtml(spec.key)}" title="恢复继承全局">独立 · 还原</button>`
+                    : '<span class="text-xs text-muted">继承全局</span>';
+
+                  let ctrlHtml = '';
+                  if (spec.type === 'bool') {
+                    ctrlHtml = `
+                      <label class="switch switch-sm">
+                        <input type="checkbox" data-glst-bool="${escapeHtml(spec.key)}" ${val ? 'checked' : ''} />
+                        <span class="switch-track"></span>
+                      </label>
+                    `;
+                  } else {
+                    const isZero = Number(val) === 0;
+                    ctrlHtml = `
+                      ${spec.zero_label ? `<button type="button" class="pill-btn ${isZero ? 'active' : ''}" data-glst-zero="${escapeHtml(spec.key)}">${escapeHtml(spec.zero_label)}</button>` : ''}
+                      <input type="number" class="input input-sm mono" data-glst-num="${escapeHtml(spec.key)}" min="${spec.min ?? 0}" max="${spec.max ?? 999999}" value="${escapeHtml(val)}" style="width:88px;text-align:right;" />
+                      ${spec.unit ? `<span class="unit-label">${escapeHtml(spec.unit)}</span>` : ''}
+                    `;
+                  }
+
+                  return `
+                    <div class="setting-row${hasOv ? ' is-dirty' : ''}" data-glst-row="${escapeHtml(spec.key)}">
+                      <div class="setting-info">
+                        <div class="setting-title-line">
+                          <span class="setting-label">${escapeHtml(spec.label)}</span>
+                          <span class="setting-key">${escapeHtml(spec.key)}</span>
+                          <span id="perm-glst-status-${escapeHtml(spec.key)}">${statusHtml}</span>
+                        </div>
+                        <div class="setting-desc">${escapeHtml(spec.desc || '')}</div>
+                        <div class="text-xs text-muted mt-4">${escapeHtml(formatGlobalHint(spec))}</div>
+                      </div>
+                      <div class="setting-control" style="min-width:170px;">
+                        ${ctrlHtml}
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </section>
+          `;
+        }).join('')}
+      </div>
+    `;
+
+    const bindResetGlst = (btn) => {
+      btn?.addEventListener('click', () => {
+        delete draftGroupListening[btn.dataset.resetGlst];
+        renderTopBar();
+        renderGroupList();
+        renderGroupDetail();
+        renderStickyBar();
+      });
+    };
+
+    const syncListeningInPlace = (key) => {
+      const hasOv = Object.prototype.hasOwnProperty.call(draftGroupListening, key);
+      const row = scrollEl.querySelector(`[data-glst-row="${CSS.escape(key)}"]`);
+      if (row) row.classList.toggle('is-dirty', hasOv);
+      const statusSlot = scrollEl.querySelector(`#perm-glst-status-${CSS.escape(key)}`);
+      if (statusSlot) {
+        statusSlot.innerHTML = hasOv
+          ? `<button type="button" class="btn btn-ghost btn-xs text-accent" data-reset-glst="${escapeHtml(key)}" title="恢复继承全局">独立 · 还原</button>`
+          : '<span class="text-xs text-muted">继承全局</span>';
+        bindResetGlst(statusSlot.querySelector('[data-reset-glst]'));
+      }
+      const zeroBtn = scrollEl.querySelector(`[data-glst-zero="${CSS.escape(key)}"]`);
+      if (zeroBtn) {
+        const effVal = effectiveListeningMap()[key];
+        zeroBtn.classList.toggle('active', Number(effVal) === 0);
+      }
+      const sumEl = scrollEl.querySelector('#perm-grp-listen-summary span');
+      if (sumEl) sumEl.textContent = buildListeningSummary(effectiveListeningMap());
+      const subBadge = container.querySelector('[data-gsub="listening"] .count');
+      if (subBadge) subBadge.textContent = String(Object.keys(draftGroupListening).length);
+      renderTopBar();
+      renderGroupList();
+      renderStickyBar();
+    };
+
+    scrollEl.querySelectorAll('[data-glst-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pid = btn.dataset.glstPreset;
+        const preset = presets.find((p) => p.id === pid);
+        if (!preset) return;
+        draftGroupListening = deepClone(preset.listening || {});
+        renderTopBar();
+        renderGroupList();
+        renderGroupDetail();
+        renderStickyBar();
+      });
+    });
+
+    scrollEl.querySelectorAll('[data-reset-glst]').forEach((btn) => bindResetGlst(btn));
+
+    scrollEl.querySelectorAll('[data-glst-bool]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        draftGroupListening[cb.dataset.glstBool] = Boolean(cb.checked);
+        renderTopBar();
+        renderGroupList();
+        renderGroupDetail();
+        renderStickyBar();
+      });
+    });
+
+    scrollEl.querySelectorAll('[data-glst-zero]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.glstZero;
+        const spec = specs.find((s) => s.key === key);
+        const effVal = Number(effectiveListeningMap()[key] ?? spec?.default ?? 0);
+        const gv = Number(globalVals[key] ?? spec?.default ?? 10);
+        const nextVal = effVal === 0 ? (gv > 0 ? gv : Number(spec?.default || 10)) : 0;
+        draftGroupListening[key] = nextVal;
+        const inp = scrollEl.querySelector(`[data-glst-num="${CSS.escape(key)}"]`);
+        if (inp) inp.value = String(nextVal);
+        syncListeningInPlace(key);
+      });
+    });
+
+    scrollEl.querySelectorAll('[data-glst-num]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const key = inp.dataset.glstNum;
+        const spec = specs.find((s) => s.key === key);
+        if (inp.value === '') {
+          delete draftGroupListening[key];
+        } else {
+          const parsed = Number(inp.value);
+          if (Number.isFinite(parsed)) {
+            const clamped = Math.max(spec?.min ?? 0, Math.min(spec?.max ?? 999999, Math.trunc(parsed)));
+            draftGroupListening[key] = clamped;
+          }
+        }
+        syncListeningInPlace(key);
+      });
+    });
+  }
+
+  function renderGroupLimitsAndAdminsPane(scrollEl) {
+    const specs = permData.group_limit_specs || [];
+    const globalLimits = permData.policy?.limits || {};
+
+    scrollEl.innerHTML = `
+      <div class="stack-lg" style="padding:16px 20px 28px;">
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">本群专属管理员</h3>
+              <p class="card-subtitle">为当前群聊单独指定管理员 QQ 号（5~15 位数字）</p>
+            </div>
+            <span class="text-xs text-muted tabular">${draftGroupAdmins.length} 人</span>
+          </div>
+          <div class="card-body stack">
+            <div class="alert-banner alert-info text-xs">
+              <span>在此添加的 QQ 号<strong>仅在当前群聊内</strong>享有「管理员」触发角色（可使用本群对管理员开放的群管/动作能力），绝不会获得管理员私聊的本地文件读写或命令执行权限。全局管理员（ADMIN_QQ_IDS）默认在所有群生效，无需重复添加。</span>
+            </div>
+            <div class="chip-editor" id="perm-grp-admins-editor">
+              ${draftGroupAdmins.map((qq, idx) => `
+                <span class="chip mono">${escapeHtml(qq)} <button type="button" class="chip-remove" data-del-gadmin="${idx}">×</button></span>
+              `).join('')}
+              <input type="text" id="perm-grp-admin-input" placeholder="输入 5~15 位 QQ 号按回车添加..." inputmode="numeric" />
+            </div>
+            <div class="row-sm">
+              <button type="button" class="btn btn-secondary btn-sm" id="perm-grp-admin-add">${createIcon('plus', 13)}添加群管理员</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">本群安全限额覆写</h3>
+              <p class="card-subtitle">单独调整本群的单轮动作数、@人数上限、发图张数、禁言时长与戳一戳冷却（本地图片目录仅支持全局设置）</p>
+            </div>
+          </div>
+          <div class="setting-list">
+            ${specs.map((spec) => {
+              const hasOv = Object.prototype.hasOwnProperty.call(draftGroupLimits, spec.key);
+              const val = hasOv ? draftGroupLimits[spec.key] : (globalLimits[spec.key] ?? '');
+              const statusHtml = hasOv
+                ? `<button type="button" class="btn btn-ghost btn-xs text-accent" data-reset-glim="${escapeHtml(spec.key)}" title="恢复继承全局">独立 · 还原</button>`
+                : '<span class="text-xs text-muted">继承全局</span>';
+
+              return `
+                <div class="setting-row${hasOv ? ' is-dirty' : ''}" data-glim-row="${escapeHtml(spec.key)}">
+                  <div class="setting-info">
+                    <div class="setting-title-line">
+                      <span class="setting-label">${escapeHtml(spec.label)}</span>
+                      <span class="setting-key">${escapeHtml(spec.key)}</span>
+                      <span id="perm-glim-status-${escapeHtml(spec.key)}">${statusHtml}</span>
+                    </div>
+                    <div class="setting-desc">${escapeHtml(spec.desc || '')}</div>
+                    <div class="text-xs text-muted mt-4">全局默认：${escapeHtml(globalLimits[spec.key] ?? '--')} ${escapeHtml(spec.unit || '')}</div>
+                  </div>
+                  <div class="setting-control" style="min-width:150px;">
+                    <input type="number" class="input input-sm mono" data-glim-num="${escapeHtml(spec.key)}" min="${spec.min ?? 0}" max="${spec.max ?? 9999999}" value="${escapeHtml(val)}" style="width:96px;text-align:right;" />
+                    ${spec.unit ? `<span class="unit-label">${escapeHtml(spec.unit)}</span>` : ''}
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </section>
+      </div>
+    `;
+
+    const addGroupAdmin = () => {
+      const inp = scrollEl.querySelector('#perm-grp-admin-input');
+      const val = String(inp?.value || '').trim();
+      if (!val) return;
+      if (!/^\d{5,15}$/.test(val)) {
+        showToast('请输入 5~15 位纯数字 QQ 号', 'warning');
+        return;
+      }
+      if (draftGroupAdmins.includes(val)) {
+        showToast(`QQ ${val} 已在本群管理员列表中`, 'info');
+        if (inp) inp.value = '';
+        return;
+      }
+      draftGroupAdmins = [...draftGroupAdmins, val];
+      renderTopBar();
+      renderGroupList();
+      renderGroupDetail();
+      renderStickyBar();
+    };
+
+    const adminInp = scrollEl.querySelector('#perm-grp-admin-input');
+    scrollEl.querySelector('#perm-grp-admins-editor')?.addEventListener('click', () => adminInp?.focus());
+    adminInp?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
+        e.preventDefault();
+        addGroupAdmin();
+      }
+    });
+    scrollEl.querySelector('#perm-grp-admin-add')?.addEventListener('click', addGroupAdmin);
+    scrollEl.querySelectorAll('[data-del-gadmin]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.delGadmin);
+        const next = [...draftGroupAdmins];
+        next.splice(idx, 1);
+        draftGroupAdmins = next;
+        renderTopBar();
+        renderGroupList();
+        renderGroupDetail();
+        renderStickyBar();
+      });
+    });
+
+    const bindResetGlim = (btn) => {
+      btn?.addEventListener('click', () => {
+        delete draftGroupLimits[btn.dataset.resetGlim];
+        renderTopBar();
+        renderGroupList();
+        renderGroupDetail();
+        renderStickyBar();
+      });
+    };
+
+    scrollEl.querySelectorAll('[data-reset-glim]').forEach((btn) => bindResetGlim(btn));
+
+    scrollEl.querySelectorAll('[data-glim-num]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const key = inp.dataset.glimNum;
+        const spec = specs.find((s) => s.key === key);
+        if (inp.value === '') {
+          delete draftGroupLimits[key];
+        } else {
+          const parsed = Number(inp.value);
+          if (Number.isFinite(parsed)) {
+            const clamped = Math.max(spec?.min ?? 0, Math.min(spec?.max ?? 9999999, Math.trunc(parsed)));
+            draftGroupLimits[key] = clamped;
+          }
+        }
+        const hasOv = Object.prototype.hasOwnProperty.call(draftGroupLimits, key);
+        const row = scrollEl.querySelector(`[data-glim-row="${CSS.escape(key)}"]`);
+        if (row) row.classList.toggle('is-dirty', hasOv);
+        const statusSlot = scrollEl.querySelector(`#perm-glim-status-${CSS.escape(key)}`);
+        if (statusSlot) {
+          statusSlot.innerHTML = hasOv
+            ? `<button type="button" class="btn btn-ghost btn-xs text-accent" data-reset-glim="${escapeHtml(key)}" title="恢复继承全局">独立 · 还原</button>`
+            : '<span class="text-xs text-muted">继承全局</span>';
+          bindResetGlim(statusSlot.querySelector('[data-reset-glim]'));
+        }
+        const subBadge = container.querySelector('[data-gsub="limits"] .count');
+        if (subBadge) subBadge.textContent = String(draftGroupAdmins.length + Object.keys(draftGroupLimits).length);
+        renderTopBar();
+        renderGroupList();
+        renderStickyBar();
+      });
+    });
+  }
+
+  function renderGroupDetail() {
+    const pane = container.querySelector('#perm-grp-detail');
+    if (!pane || !permData) return;
+    const grp = getGroupObj(selectedGid);
+    if (!grp) {
+      pane.innerHTML = `<div class="empty-state" style="height:100%;"><div class="empty-state-title">选择一个 QQ 群独立配置权限与冒泡监听</div></div>`;
+      return;
+    }
+
+    const role = BOT_ROLE_META[grp.bot_role] || BOT_ROLE_META.unknown;
+    const customCnt = countDraftCustomRules();
+    const hasPersistedGroupEntry =
+      !baseGroupEnabled ||
+      Boolean(String(baseGroupLabel || '').trim()) ||
+      baseGroupAdmins.length > 0 ||
+      Object.keys(baseGroupOverrides).length > 0 ||
+      Object.keys(baseGroupLimits).length > 0 ||
+      Object.keys(baseGroupListening).length > 0;
+    const grpPlaceholder = grp.group_name || `QQ 群 ${selectedGid}`;
+    const listenOvCnt = Object.keys(draftGroupListening).length;
+    const capOvCnt = Object.keys(draftGroupOverrides).length;
+    const adminLimitCnt = draftGroupAdmins.length + Object.keys(draftGroupLimits).length;
+
+    pane.innerHTML = `
+      <div class="pane-header" style="gap:10px;">
+        <div class="row-between wrap">
+          <div class="row-sm wrap">
+            <input type="text" class="input input-sm font-semibold" id="perm-grp-label-input" value="${escapeHtml(draftGroupLabel)}" placeholder="${escapeHtml(grpPlaceholder)}" style="width:200px;" title="自定义群备注名称（留空默认显示 ${escapeHtml(grpPlaceholder)}）" />
+            <span class="mono text-xs text-muted">${escapeHtml(selectedGid)}</span>
+            <span class="badge badge-sm ${role.cls}">${role.label}</span>
+            <span class="text-xs text-muted" id="perm-grp-custom-count">${customCnt} 项独立配置</span>
+          </div>
+          <div class="row-sm wrap">
+            <label class="row-sm" style="cursor:pointer;gap:6px;" title="关闭后将静默忽略本群消息、戳一戳与新人欢迎">
+              <span class="switch switch-sm">
+                <input type="checkbox" id="perm-grp-enabled-cb" ${draftGroupEnabled ? 'checked' : ''} />
+                <span class="switch-track"></span>
+              </span>
+              <span class="text-xs font-semibold ${draftGroupEnabled ? 'text-secondary' : 'text-danger'}" id="perm-grp-enabled-text">${draftGroupEnabled ? '启用本群响应' : '本群已静默停用'}</span>
+            </label>
+            <button type="button" class="btn btn-danger btn-xs" id="perm-clear-grp-btn" ${customCnt === 0 && !hasPersistedGroupEntry ? 'disabled' : ''}>
+              恢复全部默认
+            </button>
+          </div>
+        </div>
+
+        ${!draftGroupEnabled ? `
+          <div class="alert-banner alert-danger" style="padding:8px 12px;">
+            <span class="text-xs">本群响应总开关已关闭，机器人将静默忽略本群的发言、戳一戳与进群欢迎（不影响其他群聊与私聊）。</span>
+          </div>
+        ` : ''}
+        ${grp.whitelist_blocked ? `
+          <div class="alert-banner alert-warning" style="padding:8px 12px;">
+            <span class="text-xs">全局群聊白名单（GROUP_WHITELIST_ENABLED=1）当前未放行此群，消息仍会被网关拦截。</span>
+            <button type="button" class="btn btn-secondary btn-xs" id="perm-goto-napcat-wl">前往 QQ 连接放行白名单 →</button>
+          </div>
+        ` : ''}
+        ${permData.env_flags?.require_mention ? `
+          <div class="alert-banner alert-warning" style="padding:8px 12px;">
+            <span class="text-xs">config.toml 当前开启了严格仅 @ 模式（require_mention = true），无人 @ 时消息不会送达网关。</span>
+            <button type="button" class="btn btn-secondary btn-xs" id="perm-goto-settings-listen">前往行为配置 →</button>
+          </div>
+        ` : ''}
+        ${grp.bot_role === 'member' ? `
+          <div class="alert-banner" style="padding:8px 12px;">
+            <span class="text-xs text-secondary">机器人在此群当前为普通成员，需要群管权限的能力（撤回他人、禁言、踢人、改名片、设精华、@全体）即使开启也无法由 QQ 执行。</span>
+          </div>
+        ` : ''}
+
+        <div class="tabs" id="perm-grp-subtabs">
+          <button type="button" class="tab-btn ${groupSubTab === 'listening' ? 'active' : ''}" data-gsub="listening">
+            冒泡与监听 <span class="count">${listenOvCnt}</span>
+          </button>
+          <button type="button" class="tab-btn ${groupSubTab === 'capabilities' ? 'active' : ''}" data-gsub="capabilities">
+            能力权限 <span class="count">${capOvCnt}</span>
+          </button>
+          <button type="button" class="tab-btn ${groupSubTab === 'limits' ? 'active' : ''}" data-gsub="limits">
+            群管与安全限额 <span class="count">${adminLimitCnt}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="pane-scroll" id="perm-grp-subbody" style="padding:0;"></div>
+    `;
+
+    pane.querySelector('#perm-grp-label-input')?.addEventListener('input', (e) => {
+      draftGroupLabel = e.target.value;
+      renderTopBar();
+      renderGroupList();
+      renderStickyBar();
+    });
+
+    pane.querySelector('#perm-grp-enabled-cb')?.addEventListener('change', (e) => {
+      draftGroupEnabled = Boolean(e.target.checked);
+      renderTopBar();
+      renderGroupList();
+      renderGroupDetail();
+      renderStickyBar();
+    });
+
+    pane.querySelector('#perm-goto-napcat-wl')?.addEventListener('click', () => {
+      ctx.navigate('napcat', { tab: 'contacts' });
+    });
+
+    pane.querySelector('#perm-goto-settings-listen')?.addEventListener('click', () => {
+      ctx.navigate('settings', { tab: 'listening' });
+    });
+
+    pane.querySelectorAll('[data-gsub]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        groupSubTab = btn.dataset.gsub;
+        renderGroupDetail();
+      });
+    });
+
+    pane.querySelector('#perm-clear-grp-btn')?.addEventListener('click', async () => {
+      if (saving || !selectedGid) return;
+      const targetGid = selectedGid;
+      const ok = await confirmModal({
+        title: `恢复群 ${targetGid} 全部默认设置？`,
+        message: '清空后该群的能力权限、冒泡监听、专属群管、安全限额与停用状态都将恢复继承全局。',
+        confirmText: '确认恢复',
+        danger: true,
+      });
+      if (!ok || destroyed || saving || selectedGid !== targetGid) return;
+      saving = true;
+      renderGroupList();
+      renderStickyBar();
+      try {
+        const res = await apiDelete(`/api/permissions/groups/${encodeURIComponent(targetGid)}`);
+        if (destroyed) return;
+        loadSeq += 1;
+        applyPermResponse(res, { resetGlobal: false, resetLimits: false, resetGroup: selectedGid === targetGid });
+        showToast(`已恢复群 ${targetGid} 全部默认配置`, 'success');
+      } catch (err) {
+        if (!destroyed) showToast(`操作失败: ${err.message}`, 'error');
+      } finally {
+        saving = false;
+        if (!destroyed) {
+          renderTopBar();
+          renderGroupList();
+          renderGroupDetail();
+          renderStickyBar();
+        }
+      }
+    });
+
+    const subBody = pane.querySelector('#perm-grp-subbody');
+    if (!subBody) return;
+    if (groupSubTab === 'listening') {
+      renderGroupListeningPane(subBody);
+    } else if (groupSubTab === 'limits') {
+      renderGroupLimitsAndAdminsPane(subBody);
+    } else {
+      const templates = permData.templates || [];
+      subBody.innerHTML = `
+        <div style="padding:14px 16px;border-bottom:1px solid var(--border-subtle);" class="stack">
+          <div class="row-between wrap">
+            <div class="text-xs text-muted">快速套用模板到本群（仅修改草稿，可再微调后保存）：</div>
+            <div class="search-box" style="width:200px;">
+              <span class="search-icon">${createIcon('search', 13)}</span>
+              <input type="text" id="perm-grp-cap-search" value="${escapeHtml(groupCapQuery)}" placeholder="筛选能力" autocomplete="off" />
+            </div>
+          </div>
+          <div class="row-sm wrap">
+            ${templates.map((t) => `
+              <button type="button" class="btn btn-secondary btn-xs" data-grp-cap-tpl="${escapeHtml(t.id)}" title="${escapeHtml(t.desc || '')}">
+                套用「${escapeHtml(t.name)}」
+              </button>
+            `).join('')}
+          </div>
+        </div>
+        <table class="data-table perm-matrix-table">
+          <thead>
+            <tr>
+              <th>能力</th>
+              <th style="width:96px;">状态</th>
+              <th class="center">总开关</th>
+              <th class="center">管理员</th>
+              <th class="center">普通群友</th>
+              <th class="center">机器人自主</th>
+            </tr>
+          </thead>
+          <tbody id="perm-grp-cap-tbody"></tbody>
+        </table>
+      `;
+
+      subBody.querySelectorAll('[data-grp-cap-tpl]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const tpl = templates.find((t) => t.id === btn.dataset.grpCapTpl);
+          if (!tpl || !tpl.global) return;
+          const nextOv = {};
+          for (const cap of (permData.catalog || [])) {
+            if (cap.dm_admin_only) continue;
+            if (tpl.global[cap.id]) {
+              nextOv[cap.id] = deepClone(tpl.global[cap.id]);
+            }
+          }
+          draftGroupOverrides = nextOv;
+          renderTopBar();
+          renderGroupList();
+          renderGroupDetail();
+          renderStickyBar();
+        });
+      });
+
+      const tbody = subBody.querySelector('#perm-grp-cap-tbody');
+      renderGroupCapabilitiesRows(tbody, pane);
+
+      subBody.querySelector('#perm-grp-cap-search')?.addEventListener('input', (e) => {
+        groupCapQuery = e.target.value;
+        renderGroupCapabilitiesRows(tbody, pane);
+      });
+    }
   }
 
   // ---------- Tab 3: Safety Limits & Simulator ----------
@@ -895,6 +1557,7 @@ export async function mount(container, ctx) {
     if (!evalCap && catalog.length) evalCap = catalog[0].id;
     const dirs = Array.isArray(draftLimits.allowed_local_image_dirs) ? draftLimits.allowed_local_image_dirs : [];
     const hasUnsaved = isGlobalDirty() || isLimitsDirty() || isGroupDirty();
+    const evalGrpObj = evalScope !== 'dm' ? groups.find((g) => String(g.group_id) === String(evalScope)) : null;
 
     body.innerHTML = `
       <div class="grid-2">
@@ -954,6 +1617,7 @@ export async function mount(container, ctx) {
           </div>
           <div class="card-body stack">
             ${hasUnsaved ? `<div class="alert-banner alert-warning text-xs">试算基于已保存的策略，你还有未保存的草稿，保存后再试算才能看到最新效果。</div>` : ''}
+            ${evalGrpObj && evalGrpObj.enabled === false ? `<div class="alert-banner alert-danger text-xs">群 ${escapeHtml(evalGrpObj.group_id)} 当前已关闭本群响应总开关（enabled=false），所有群内能力都会被拦截。</div>` : ''}
             <div class="stack-xs">
               <label class="text-xs text-muted">目标能力</label>
               <select class="select" id="perm-eval-cap">
@@ -973,7 +1637,7 @@ export async function mount(container, ctx) {
                 <label class="text-xs text-muted">发生场景</label>
                 <select class="select" id="perm-eval-scope">
                   <option value="dm" ${evalScope === 'dm' ? 'selected' : ''}>私聊 (DM)</option>
-                  ${groups.map((g) => `<option value="${escapeHtml(g.group_id)}" ${String(evalScope) === String(g.group_id) ? 'selected' : ''}>群聊：${escapeHtml(g.label || g.group_name || g.group_id)}</option>`).join('')}
+                  ${groups.map((g) => `<option value="${escapeHtml(g.group_id)}" ${String(evalScope) === String(g.group_id) ? 'selected' : ''}>群聊：${escapeHtml(g.label || g.group_name || g.group_id)}${g.enabled === false ? ' [已停用]' : ''}</option>`).join('')}
                 </select>
               </div>
             </div>
@@ -1010,7 +1674,8 @@ export async function mount(container, ctx) {
       });
     });
     dirsInp?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ',') {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
         e.preventDefault();
         const v = dirsInp.value.trim();
         if (!v) return;
@@ -1030,6 +1695,7 @@ export async function mount(container, ctx) {
     const runEval = async () => {
       const resBox = body.querySelector('#perm-eval-result');
       if (!resBox || !evalCap) return;
+      const seq = ++evalSeq;
       try {
         const res = await apiPost('/api/permissions/evaluate', {
           capability: evalCap,
@@ -1037,7 +1703,7 @@ export async function mount(container, ctx) {
           is_dm: evalScope === 'dm',
           group_id: evalScope === 'dm' ? '' : evalScope,
         });
-        if (destroyed) return;
+        if (destroyed || seq !== evalSeq) return;
         evalResult = res;
         const ok = Boolean(res?.allowed);
         resBox.innerHTML = `
@@ -1052,18 +1718,18 @@ export async function mount(container, ctx) {
           </div>
         `;
       } catch (err) {
-        if (!destroyed) showToast(`试算失败: ${err.message}`, 'error');
+        if (!destroyed && seq === evalSeq) showToast(`试算失败: ${err.message}`, 'error');
       }
     };
 
     body.querySelector('#perm-eval-cap')?.addEventListener('change', (e) => { evalCap = e.target.value; runEval(); });
     body.querySelector('#perm-eval-role')?.addEventListener('change', (e) => { evalRole = e.target.value; runEval(); });
-    body.querySelector('#perm-eval-scope')?.addEventListener('change', (e) => { evalScope = e.target.value; runEval(); });
+    body.querySelector('#perm-eval-scope')?.addEventListener('change', (e) => { evalScope = e.target.value; renderLimitsTab(body); });
     body.querySelector('#perm-run-eval')?.addEventListener('click', runEval);
     runEval();
   }
 
-  // ---------- Tab 4: Sandbox Isolation & Read-Only File Browser (merged from workspace.js!) ----------
+  // ---------- Tab 4: Sandbox Isolation & Read-Only File Browser ----------
   function renderSandboxTab(body) {
     if (!wsData) {
       body.innerHTML = `<div class="loading-skeleton" style="height:260px;border-radius:12px;"></div>`;
@@ -1131,7 +1797,6 @@ export async function mount(container, ctx) {
           </div>
         </section>
 
-        <!-- Clean full-width split file browser (NO outer card!) -->
         <div class="split-layout" style="height:560px;">
           <aside class="list-pane">
             <div class="pane-header">
@@ -1174,7 +1839,6 @@ export async function mount(container, ctx) {
       });
     });
 
-    // IME-safe file search
     body.querySelector('#ws-file-search')?.addEventListener('input', (e) => {
       fileQuery = e.target.value;
       renderFileList();
@@ -1237,7 +1901,7 @@ export async function mount(container, ctx) {
                 ${createIcon('file', 14)}
                 <div class="flex-1" style="min-width:0;">
                   <div class="text-sm font-semibold truncate">${escapeHtml(rel)}</div>
-                  <div class="text-xs text-muted">${formatBytes(f.size)} · ${formatTime(f.mtime)}</div>
+                  <div class="text-xs text-muted">${escapeHtml(formatBytes(f.size))} · ${escapeHtml(formatTime(f.mtime))}</div>
                 </div>
               </button>
             `;
@@ -1260,17 +1924,21 @@ export async function mount(container, ctx) {
   }
 
   async function openFile(root, path) {
+    const seq = ++fileLoadSeq;
     selectedFile = { root, path };
     loadingFile = true;
     fileContent = null;
     renderFileList();
     renderFileViewer();
     try {
-      fileContent = await apiGet(`/api/workspace/file?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`);
+      const res = await apiGet(`/api/workspace/file?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`);
+      if (destroyed || seq !== fileLoadSeq) return;
+      fileContent = res;
     } catch (err) {
+      if (destroyed || seq !== fileLoadSeq) return;
       fileContent = { error: err.message };
     } finally {
-      if (!destroyed) {
+      if (!destroyed && seq === fileLoadSeq) {
         loadingFile = false;
         renderFileViewer();
       }
@@ -1387,19 +2055,25 @@ export async function mount(container, ctx) {
   }
 
   async function loadAll(forceGroups = false) {
+    const seq = ++loadSeq;
     try {
       const [pData, wData] = await Promise.all([
         apiGet(forceGroups ? '/api/permissions?refresh=1' : '/api/permissions'),
         apiGet('/api/workspace').catch(() => null),
       ]);
-      if (destroyed) return;
+      if (destroyed || seq !== loadSeq) return;
       applyPermResponse(pData);
+      if (!deepLinkApplied && deepLinkGid) {
+        deepLinkApplied = true;
+        ensureGroupEntry(deepLinkGid);
+        loadGroupDraft(deepLinkGid);
+      }
       wsData = wData;
       renderTopBar();
       renderBody();
       renderStickyBar();
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || seq !== loadSeq) return;
       container.querySelector('#perm-body').innerHTML = `
         <div class="card"><div class="empty-state">
           <div class="empty-state-title">加载权限与沙盒失败</div>

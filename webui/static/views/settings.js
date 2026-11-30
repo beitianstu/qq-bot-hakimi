@@ -133,7 +133,7 @@ const TOML_SPECS = [
     step: 1,
     unit: '分',
     restart: 'full',
-    desc: '群聊或私聊长时间无消息后开启全新对话上下文（0 = 关闭自动重置）。',
+    desc: '群聊或私聊冷场超过此时长后自动开一个新会话（WebUI 里会多出一条同名对话）。0 = 关闭：永远沿用原来的会话窗口，重启也不换新，上下文由自动压缩控制长度。',
   },
 ];
 
@@ -156,6 +156,14 @@ const ENV_TAB_MAP = {
   // Listening & pacing
   GUARD_AMBIENT_LISTEN: 'listening',
   GUARD_AMBIENT_GAP_SECS: 'listening',
+  GUARD_AMBIENT_TRAILING: 'listening',
+  GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS: 'listening',
+  GUARD_AMBIENT_MAX_AGE_SECS: 'listening',
+  GUARD_POKE_LISTEN: 'listening',
+  GUARD_POKE_COOLDOWN_SECS: 'listening',
+  GUARD_JOIN_LISTEN: 'listening',
+  GUARD_JOIN_BATCH_SECS: 'listening',
+  GUARD_JOIN_COOLDOWN_SECS: 'listening',
   AMBIENT_MAX_PER_WINDOW: 'listening',
   AMBIENT_WINDOW_SECS: 'listening',
   AMBIENT_MIN_GAP_SECS: 'listening',
@@ -170,6 +178,9 @@ const ENV_TAB_MAP = {
   MEMORY_EFFORT: 'reasoning',
   MEMORY_MODEL: 'reasoning',
   // Repeat & forward
+  VISION_QUOTED_IMAGES: 'repeat',
+  FORWARD_MSG_READ_ENABLED: 'repeat',
+  FORWARD_MSG_READ_IMAGES: 'repeat',
   REPEAT_ENABLED: 'repeat',
   REPEAT_PHOTOS: 'repeat',
   REPEAT_MIN_COUNT: 'repeat',
@@ -267,7 +278,12 @@ const FULL_RESTART_GUARD_KEYS = new Set([
 
 function isWsGuardOnlyKey(key) {
   if (FULL_RESTART_GUARD_KEYS.has(key)) return false;
-  return key.startsWith('GUARD_') || key.startsWith('FORWARD_') || key.startsWith('GROUP_WHITELIST_');
+  return (
+    key.startsWith('GUARD_')
+    || key.startsWith('FORWARD_')
+    || key.startsWith('GROUP_WHITELIST_')
+    || key === 'VISION_QUOTED_IMAGES'
+  );
 }
 
 export async function mount(container, ctx) {
@@ -290,6 +306,21 @@ export async function mount(container, ctx) {
   let revealedSecrets = new Set();
   let lastPositiveVals = new Map();
   let saving = false;
+  let loadSeq = 0;
+
+  function isFieldReadonly(field) {
+    return Boolean(field && (field.readonly || field.read_only));
+  }
+
+  function filterWritableEnv(envObj) {
+    const out = {};
+    for (const [k, v] of Object.entries(envObj || {})) {
+      const f = fieldMap.get(`env:${k}`);
+      if (f && isFieldReadonly(f)) continue;
+      out[k] = v;
+    }
+    return out;
+  }
 
   function isZeroUnlimited(field, val) {
     if (!field?.zero_label) return false;
@@ -406,6 +437,7 @@ export async function mount(container, ctx) {
   }
 
   function setVal(field, val) {
+    if (isFieldReadonly(field)) return;
     if (field.source === 'toml') {
       draftToml[field.key] = val;
     } else {
@@ -419,6 +451,7 @@ export async function mount(container, ctx) {
     const tomlChanged = {};
     const items = [];
     for (const f of allFields) {
+      if (isFieldReadonly(f)) continue;
       const base = getVal(f, true);
       const cur = getVal(f, false);
       if (!valuesEqual(base, cur, f.type)) {
@@ -565,7 +598,9 @@ export async function mount(container, ctx) {
   function renderFieldRow(field) {
     const fid = `${field.source}:${field.key}`;
     const val = getVal(field, false);
-    const dirty = !valuesEqual(getVal(field, true), val, field.type);
+    const ro = isFieldReadonly(field);
+    const disAttr = ro ? ' disabled' : '';
+    const dirty = !ro && !valuesEqual(getVal(field, true), val, field.type);
     const isStack = field.type === 'tags' || field.key === 'MEMORY_MODEL';
 
     let controlHtml = '';
@@ -573,7 +608,7 @@ export async function mount(container, ctx) {
       const checked = toBool(val);
       controlHtml = `
         <label class="switch">
-          <input type="checkbox" data-fid="${escapeHtml(fid)}" ${checked ? 'checked' : ''} />
+          <input type="checkbox" data-fid="${escapeHtml(fid)}" ${checked ? 'checked' : ''}${disAttr} />
           <span class="switch-track"></span>
         </label>
       `;
@@ -585,7 +620,7 @@ export async function mount(container, ctx) {
       controlHtml = `
         <div class="segment-group" data-seg-fid="${escapeHtml(fid)}">
           ${opts.map((o) => `
-            <button type="button" class="segment-btn ${cur === o ? 'active' : ''}" data-seg-val="${escapeHtml(o)}">
+            <button type="button" class="segment-btn ${cur === o ? 'active' : ''}" data-seg-val="${escapeHtml(o)}"${disAttr}>
               ${escapeHtml(THOUGHT_LABELS[o] || o)}
             </button>
           `).join('')}
@@ -600,16 +635,16 @@ export async function mount(container, ctx) {
         <div class="stack-sm" style="width:100%;">
           <div class="filter-pills">
             ${presets.map((m) => `
-              <button type="button" class="pill-btn ${cur === m ? 'active' : ''}" data-model-pick="${escapeHtml(m)}">${escapeHtml(m)}</button>
+              <button type="button" class="pill-btn ${cur === m ? 'active' : ''}" data-model-pick="${escapeHtml(m)}"${disAttr}>${escapeHtml(m)}</button>
             `).join('')}
           </div>
-          <input type="text" class="input input-sm mono" data-fid="${escapeHtml(fid)}" value="${escapeHtml(cur)}" placeholder="或输入自定义模型 ID" style="max-width:340px;" />
+          <input type="text" class="input input-sm mono" data-fid="${escapeHtml(fid)}" value="${escapeHtml(cur)}" placeholder="或输入自定义模型 ID" style="max-width:340px;"${disAttr} />
         </div>
       `;
     } else if (field.type === 'select') {
       const opts = field.options || [];
       controlHtml = `
-        <select class="select select-sm" data-fid="${escapeHtml(fid)}" style="width:180px;">
+        <select class="select select-sm" data-fid="${escapeHtml(fid)}" style="width:180px;"${disAttr}>
           ${opts.map((o) => `<option value="${escapeHtml(o)}" ${String(val) === String(o) ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('')}
         </select>
       `;
@@ -623,9 +658,9 @@ export async function mount(container, ctx) {
       }
       controlHtml = `
         <div class="range-control${field.zero_label ? ' has-zero-toggle' : ''}${zeroOn ? ' is-unlimited' : ''}" data-zero-wrap="${escapeHtml(fid)}">
-          ${field.zero_label ? `<button type="button" class="pill-btn range-unlimited-btn${zeroOn ? ' active' : ''}" data-zero-toggle="${escapeHtml(fid)}" aria-pressed="${zeroOn ? 'true' : 'false'}" title="设为 0 表示${escapeHtml(field.zero_label)}">${escapeHtml(field.zero_label)}</button>` : ''}
-          ${hasRange ? `<input type="range" data-range-fid="${escapeHtml(fid)}" min="${field.min}" max="${field.max}" step="${step}" value="${numVal === '' ? field.min : Math.min(field.max, Math.max(field.min, numVal))}" />` : ''}
-          <input type="number" class="input input-sm mono" data-fid="${escapeHtml(fid)}" ${field.min !== undefined ? `min="${field.min}"` : ''} ${field.max !== undefined ? `max="${field.max}"` : ''} step="${step}" value="${escapeHtml(numVal)}" />
+          ${field.zero_label ? `<button type="button" class="pill-btn range-unlimited-btn${zeroOn ? ' active' : ''}" data-zero-toggle="${escapeHtml(fid)}" aria-pressed="${zeroOn ? 'true' : 'false'}" title="设为 0 表示${escapeHtml(field.zero_label)}"${disAttr}>${escapeHtml(field.zero_label)}</button>` : ''}
+          ${hasRange ? `<input type="range" data-range-fid="${escapeHtml(fid)}" min="${field.min}" max="${field.max}" step="${step}" value="${numVal === '' ? field.min : Math.min(field.max, Math.max(field.min, numVal))}"${disAttr} />` : ''}
+          <input type="number" class="input input-sm mono" data-fid="${escapeHtml(fid)}" ${field.min !== undefined ? `min="${field.min}"` : ''} ${field.max !== undefined ? `max="${field.max}"` : ''} step="${step}" value="${escapeHtml(numVal)}"${disAttr} />
           ${field.unit ? `<span class="unit-label">${escapeHtml(field.unit)}</span>` : ''}
         </div>
       `;
@@ -635,7 +670,7 @@ export async function mount(container, ctx) {
       const isMasked = strVal.includes('•');
       controlHtml = `
         <div class="row-sm" style="width:280px;">
-          <input type="${shown ? 'text' : 'password'}" class="input input-sm mono flex-1" data-fid="${escapeHtml(fid)}" value="${escapeHtml(strVal)}" placeholder="${isMasked ? '已脱敏，输入新值可覆盖' : '输入密钥'}" autocomplete="off" />
+          <input type="${shown ? 'text' : 'password'}" class="input input-sm mono flex-1" data-fid="${escapeHtml(fid)}" value="${escapeHtml(strVal)}" placeholder="${ro ? '仅限本地 bot.env 修改' : isMasked ? '已脱敏，输入新值可覆盖' : '输入密钥'}" autocomplete="off"${disAttr} />
           <button type="button" class="btn btn-ghost btn-icon btn-sm" data-toggle-secret="${escapeHtml(fid)}" title="${shown ? '隐藏' : '显示'}">${createIcon(shown ? 'eyeOff' : 'eye', 14)}</button>
           <button type="button" class="btn btn-ghost btn-icon btn-sm" data-copy-secret="${escapeHtml(fid)}" title="${isMasked ? '密钥已脱敏' : '复制'}">${createIcon('copy', 14)}</button>
         </div>
@@ -647,15 +682,15 @@ export async function mount(container, ctx) {
           ${tags.map((t, idx) => `
             <span class="chip">
               <span>${escapeHtml(t)}</span>
-              <button type="button" class="chip-remove" data-chip-del="${idx}" aria-label="删除">×</button>
+              ${ro ? '' : `<button type="button" class="chip-remove" data-chip-del="${idx}" aria-label="删除">×</button>`}
             </span>
           `).join('')}
-          <input type="text" data-chip-input="${escapeHtml(fid)}" placeholder="输入后按回车或逗号添加" />
+          ${ro ? (tags.length ? '' : '<span class="text-xs text-muted">(空)</span>') : `<input type="text" data-chip-input="${escapeHtml(fid)}" placeholder="输入后按回车或逗号添加" />`}
         </div>
       `;
     } else {
       controlHtml = `
-        <input type="text" class="input input-sm mono" data-fid="${escapeHtml(fid)}" value="${escapeHtml(val ?? '')}" style="width:280px;" />
+        <input type="text" class="input input-sm mono" data-fid="${escapeHtml(fid)}" value="${escapeHtml(val ?? '')}" style="width:280px;"${ro ? ' readonly disabled title="出于安全策略，该参数仅支持在本地 bot.env 中修改"' : ''} />
       `;
     }
 
@@ -669,6 +704,7 @@ export async function mount(container, ctx) {
           <div class="setting-title-line">
             <span class="setting-label">${escapeHtml(field.label || field.key)}</span>
             <span class="setting-key">${escapeHtml(field.source === 'toml' ? `config.toml · ${field.key}` : field.key)}</span>
+            ${ro ? '<span class="badge badge-sm badge-muted" title="出于安全限制，此项仅支持在本地 bot.env 中手动修改">只读</span>' : ''}
           </div>
           ${field.desc ? `<div class="setting-desc">${escapeHtml(field.desc)}</div>` : ''}
           ${extraAction}
@@ -680,6 +716,11 @@ export async function mount(container, ctx) {
 
   function renderPacingSummary() {
     const ambientOn = toBool(draftEnv.GUARD_AMBIENT_LISTEN);
+    const trailingOn = toBool(draftEnv.GUARD_AMBIENT_TRAILING ?? '1');
+    const pokeOn = toBool(draftEnv.GUARD_POKE_LISTEN ?? '1');
+    const pokeCd = numOr(draftEnv.GUARD_POKE_COOLDOWN_SECS, 15);
+    const joinOn = toBool(draftEnv.GUARD_JOIN_LISTEN ?? '1');
+    const joinCd = numOr(draftEnv.GUARD_JOIN_COOLDOWN_SECS, 60);
     const reqMention = toBool(draftToml.require_mention);
     const winMin = Math.max(1, Math.round(numOr(draftEnv.AMBIENT_WINDOW_SECS, 600) / 60));
     const maxBubble = numOr(draftEnv.AMBIENT_MAX_PER_WINDOW, 4);
@@ -692,11 +733,18 @@ export async function mount(container, ctx) {
     const acText = acMax > 0
       ? `热聊 ${acWin}s 内最多追问 ${acMax} 次`
       : `热聊 ${acWin}s 内追问不限次数`;
+    const trailingText = trailingOn ? '尾沿补看已开' : '尾沿补看已关';
+    const pokeText = pokeOn
+      ? (pokeCd > 0 ? `戳一戳唤醒已开（冷却 ${pokeCd}s）` : '戳一戳唤醒已开（无冷却）')
+      : '戳一戳唤醒已关';
+    const joinText = joinOn
+      ? (joinCd > 0 ? `进群感知已开（冷却 ${joinCd}s）` : '进群感知已开（无冷却）')
+      : '进群感知已关';
     const modeText = reqMention
-      ? '严格仅 @ 模式（群里只回显式 @机器人，被动冒泡已屏蔽）'
+      ? `严格仅 @ 模式（被动冒泡已屏蔽）· ${pokeText} · ${joinText}`
       : ambientOn
-        ? `全群被动监听已开 · ${bubbleText}（间隔 ≥${minGap}s）· ${acText}`
-        : '被动监听已关闭（仅回复 @机器人 / 点名唤起）';
+        ? `全群被动监听已开 · ${bubbleText}（间隔 ≥${minGap}s）· ${acText} · ${trailingText} · ${pokeText} · ${joinText}`
+        : `被动监听已关闭（仅回复 @机器人 / 点名唤起）· ${pokeText} · ${joinText}`;
     return `
       <div class="alert-banner ${reqMention ? 'alert-warning' : ''}" id="set-pacing-summary">
         <div class="row-sm">
@@ -905,16 +953,37 @@ export async function mount(container, ctx) {
     if (activeTab === 'presets') {
       html = renderPresetsTab();
     } else if (activeTab === 'listening') {
-      const fields = allFields.filter((f) => f.tab === 'listening');
-      html = `<div class="stack-lg">${renderPacingSummary()}${renderFieldsCard('监听与群聊冒泡节流', '控制全群被动监听、主动接话频率与热聊连续追问节奏', fields, 'ambient_listen')}</div>`;
+      const pokeFields = allFields.filter((f) => f.tab === 'listening' && f.key.startsWith('GUARD_POKE_'));
+      const joinFields = allFields.filter((f) => f.tab === 'listening' && f.key.startsWith('GUARD_JOIN_'));
+      const fields = allFields.filter(
+        (f) => f.tab === 'listening' && !f.key.startsWith('GUARD_POKE_') && !f.key.startsWith('GUARD_JOIN_'),
+      );
+      html = `
+        <div class="stack-lg">
+          ${renderPacingSummary()}
+          <div class="alert-banner">
+            <div class="text-sm text-secondary">需要让不同 QQ 群使用不同的冒泡开关、唤醒方式或发言频率？</div>
+            <button type="button" class="btn btn-secondary btn-sm" id="set-goto-group-listening">按群独立管理权限与冒泡 →</button>
+          </div>
+          ${renderFieldsCard('戳一戳感知与唤醒', '控制群聊或私聊中有人戳机器人时是否唤醒回应，以及防连戳冷却时间', pokeFields, 'poke_wakeup')}
+          ${renderFieldsCard('新人进群感知与欢迎', '控制群里有新成员进群时是否通知机器人并主动欢迎，以及批量合并与冷却时间', joinFields, 'group_join_welcome')}
+          ${renderFieldsCard('监听与群聊冒泡节流', '控制全群被动监听、主动接话频率与热聊连续追问节奏', fields, 'ambient_listen')}
+        </div>
+      `;
     } else if (activeTab === 'reasoning') {
       const fields = allFields.filter((f) => f.tab === 'reasoning');
       html = renderFieldsCard('思考强度与记忆模型', '按场景分层调节思考深度（潜水 / 闲聊 / 复杂任务），平衡智商与响应速度', fields);
     } else if (activeTab === 'repeat') {
+      const mediaReadFields = allFields.filter(
+        (f) => f.tab === 'repeat' && (f.key === 'VISION_QUOTED_IMAGES' || f.key.startsWith('FORWARD_MSG_READ_')),
+      );
       const repeatFields = allFields.filter((f) => f.tab === 'repeat' && f.key.startsWith('REPEAT_'));
-      const fwdFields = allFields.filter((f) => f.tab === 'repeat' && f.key.startsWith('FORWARD_'));
+      const fwdFields = allFields.filter(
+        (f) => f.tab === 'repeat' && f.key.startsWith('FORWARD_') && !f.key.startsWith('FORWARD_MSG_READ_'),
+      );
       html = `
         <div class="stack-lg">
+          ${renderFieldsCard('引用图片与转发聊天记录读取', '控制机器人能否看见被引用消息里的图片，以及展开阅读收到的 QQ 合并转发聊天记录（保存后热生效）', mediaReadFields, 'forward_msg_read')}
           ${renderFieldsCard('群聊复读机制', '控制复读阈值、窗口、冷却与屏蔽词', repeatFields, 'repeat_chain')}
           ${renderRepeatTesterCard()}
           ${renderFieldsCard('长消息合并转发', '长回复自动转为 QQ 合并转发卡片，避免刷屏', fwdFields, 'long_msg_forward')}
@@ -951,7 +1020,10 @@ export async function mount(container, ctx) {
       const consistency = cfgData.consistency || {};
       const problems = Array.isArray(consistency.problems) ? consistency.problems : [];
       const idFields = allFields.filter((f) => f.tab === 'system' && f.schemaGroup === 'identity');
-      const connFields = allFields.filter((f) => f.tab === 'system' && f.schemaGroup !== 'identity');
+      const advFields = allFields.filter((f) => f.tab === 'system' && f.schemaGroup === 'advanced');
+      const connFields = allFields.filter(
+        (f) => f.tab === 'system' && f.schemaGroup !== 'identity' && f.schemaGroup !== 'advanced',
+      );
 
       const consistencyHtml = consistency.valid === false || problems.length > 0
         ? `
@@ -978,6 +1050,7 @@ export async function mount(container, ctx) {
           ${consistencyHtml}
           ${renderFieldsCard('身份、管理员与群白名单', '配置机器人 QQ、管理员白名单与忽略的其他机器人', idFields)}
           ${renderFieldsCard('NapCat 连接、端口与路径', '修改端口或连接地址后需重启对应服务生效', connFields)}
+          ${renderFieldsCard('高级', '默认不需要改动的底层选项（修改后需重启机器人）', advFields)}
           <details class="card accordion-card">
             <summary>
               <div>
@@ -1056,7 +1129,7 @@ export async function mount(container, ctx) {
         const pid = card.dataset.presetPreview;
         const p = (wbData?.presets || []).find((x) => x.id === pid);
         if (!p) return;
-        draftEnv = { ...baseEnv, ...(p.env || {}) };
+        draftEnv = { ...baseEnv, ...filterWritableEnv(p.env || {}) };
         draftToml = { ...baseToml, ...(p.toml || {}) };
         selectedPresetId = pid;
         renderBody();
@@ -1071,7 +1144,7 @@ export async function mount(container, ctx) {
         const pid = btn.dataset.presetApply;
         const p = (wbData?.presets || []).find((x) => x.id === pid);
         if (!p) return;
-        const pEnv = p.env || {};
+        const pEnv = filterWritableEnv(p.env || {});
         const pToml = p.toml || {};
         const needsFull = Object.keys(pToml).length > 0 || !Object.keys(pEnv).every(isWsGuardOnlyKey);
         await saveChanges(needsFull ? 'restart-bot' : 'ws-guard', { env: pEnv, toml: pToml });
@@ -1108,11 +1181,15 @@ export async function mount(container, ctx) {
       });
     });
 
+    body.querySelector('#set-goto-group-listening')?.addEventListener('click', () => {
+      ctx.navigate('permissions', { tab: 'groups', sub: 'listening' });
+    });
+
     // Standard inputs & switches
     body.querySelectorAll('[data-fid]').forEach((el) => {
       const fid = el.dataset.fid;
       const field = fieldMap.get(fid);
-      if (!field) return;
+      if (!field || isFieldReadonly(field)) return;
 
       const onChange = () => {
         if (field.type === 'boolean') {
@@ -1255,7 +1332,7 @@ export async function mount(container, ctx) {
     body.querySelectorAll('[data-chip-fid]').forEach((editor) => {
       const fid = editor.dataset.chipFid;
       const field = fieldMap.get(fid);
-      if (!field) return;
+      if (!field || isFieldReadonly(field)) return;
       const inp = editor.querySelector('input');
 
       const commitTokens = (raw) => {
@@ -1289,6 +1366,7 @@ export async function mount(container, ctx) {
       });
 
       inp?.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
           e.preventDefault();
           const v = inp.value.trim();
@@ -1340,6 +1418,7 @@ export async function mount(container, ctx) {
     const rInput = body.querySelector('#set-repeat-test-input');
     rInput?.addEventListener('input', () => { repeatInput = rInput.value; });
     rInput?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') { e.preventDefault(); runRepeatTest(rInput.value); }
     });
     body.querySelector('#set-repeat-test-btn')?.addEventListener('click', () => runRepeatTest(rInput?.value));
@@ -1369,11 +1448,12 @@ export async function mount(container, ctx) {
   }
 
   async function loadAll({ keepTab = true, wbOverride = null } = {}) {
+    const seq = ++loadSeq;
     try {
       const [wb, cfg] = wbOverride
         ? [wbOverride, await apiGet('/api/config')]
         : await Promise.all([apiGet('/api/workbench'), apiGet('/api/config')]);
-      if (destroyed) return;
+      if (destroyed || seq !== loadSeq) return;
       wbData = wb;
       cfgData = cfg;
       buildFieldCatalog();
@@ -1386,7 +1466,7 @@ export async function mount(container, ctx) {
       renderBody();
       updateTabDirtyDots();
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || seq !== loadSeq) return;
       const body = container.querySelector('#set-body');
       if (body) {
         body.innerHTML = `

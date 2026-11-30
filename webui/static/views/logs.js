@@ -6,15 +6,31 @@ import {
 } from '../api.js';
 
 const MAX_BUFFER = 600;
+const MAX_SEEN_IDS = 5000;
 const ANSI_RE = /\x1b\[[0-9;?]*[a-zA-Z]/g;
 const QR_ROW_RE = /[█▀▄▌▐░▒▓■□▪▫]{6,}/;
 
 function highlightText(raw, query) {
-  const safe = escapeHtml(raw);
+  const text = String(raw ?? '');
   const q = String(query || '').trim();
-  if (!q) return safe;
+  if (!q) return escapeHtml(text);
   const escapedQ = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return safe.replace(new RegExp(escapedQ, 'gi'), (m) => `<mark class="log-mark">${m}</mark>`);
+  const re = new RegExp(escapedQ, 'gi');
+  let out = '';
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > lastIdx) {
+      out += escapeHtml(text.slice(lastIdx, m.index));
+    }
+    out += `<mark class="log-mark">${escapeHtml(m[0])}</mark>`;
+    lastIdx = m.index + m[0].length;
+    if (m[0].length === 0) re.lastIndex += 1;
+  }
+  if (lastIdx < text.length) {
+    out += escapeHtml(text.slice(lastIdx));
+  }
+  return out;
 }
 
 function normalizeEntry(raw) {
@@ -104,6 +120,8 @@ export async function mount(container, ctx) {
   let eventSource = null;
   let reconnectTimer = null;
   let napcatPollTimer = null;
+  let napcatLoading = false;
+  let connectSeq = 0;
   let destroyed = false;
 
   const actionsEl = ctx.setActions(`
@@ -298,15 +316,27 @@ export async function mount(container, ctx) {
     }
   }
 
+  function rememberSeenId(id) {
+    seenIds.add(id);
+    while (seenIds.size > MAX_SEEN_IDS) {
+      const oldest = seenIds.values().next().value;
+      if (oldest === undefined) break;
+      seenIds.delete(oldest);
+    }
+  }
+
   function pushEntries(list) {
     let added = false;
     for (const raw of list) {
       const e = normalizeEntry(raw);
       if (!e || seenIds.has(e.id)) continue;
-      seenIds.add(e.id);
+      rememberSeenId(e.id);
       if (paused) {
         pauseQueue.push(e);
-        if (pauseQueue.length > MAX_BUFFER) pauseQueue.shift();
+        if (pauseQueue.length > MAX_BUFFER) {
+          const dropped = pauseQueue.shift();
+          if (dropped) seenIds.delete(dropped.id);
+        }
       } else {
         entries.push(e);
         if (entries.length > MAX_BUFFER) {
@@ -324,11 +354,12 @@ export async function mount(container, ctx) {
     }
   }
 
-  async function loadNapcatLogs() {
-    if (paused) return;
+  async function loadNapcatLogs(expectedSeq = connectSeq) {
+    if (paused || destroyed || napcatLoading || expectedSeq !== connectSeq || source !== 'napcat') return;
+    napcatLoading = true;
     try {
       const data = await apiGet('/api/napcat/logs?lines=180');
-      if (destroyed || source !== 'napcat') return;
+      if (destroyed || expectedSeq !== connectSeq || source !== 'napcat') return;
       if (data && data.ok === false) {
         napcatLines = [];
         napcatError = String(data.error || '无法读取 NapCat 容器日志');
@@ -353,48 +384,63 @@ export async function mount(container, ctx) {
       setConnBadge('容器日志 · 5s 轮询', 'badge-success');
       renderConsole();
     } catch (err) {
-      if (destroyed || source !== 'napcat') return;
+      if (destroyed || expectedSeq !== connectSeq || source !== 'napcat') return;
       napcatError = err.message;
       setConnBadge('拉取失败', 'badge-danger');
       renderConsole();
+    } finally {
+      napcatLoading = false;
     }
   }
 
   async function connectSource() {
+    const seq = ++connectSeq;
+    const targetSource = source;
     closeStreams();
+    napcatLoading = false;
     entries = [];
     seenIds = new Set();
     pauseQueue = [];
 
-    if (source === 'napcat') {
+    if (targetSource === 'napcat') {
       setConnBadge('拉取中…', 'badge-muted');
-      await loadNapcatLogs();
+      await loadNapcatLogs(seq);
+      if (destroyed || seq !== connectSeq || source !== 'napcat') return;
       napcatPollTimer = setInterval(() => {
-        if (!destroyed && !document.hidden && source === 'napcat') loadNapcatLogs();
+        if (!destroyed && seq === connectSeq && !document.hidden && source === 'napcat') {
+          loadNapcatLogs(seq);
+        }
       }, 5000);
       return;
     }
 
     setConnBadge('连接中…', 'badge-muted');
     try {
-      const tail = await apiGet(`/api/logs/tail?source=${encodeURIComponent(source)}&lines=200`);
-      if (destroyed) return;
+      const tail = await apiGet(`/api/logs/tail?source=${encodeURIComponent(targetSource)}&lines=200`);
+      if (destroyed || seq !== connectSeq || source !== targetSource) return;
       const list = Array.isArray(tail?.entries) ? tail.entries : (Array.isArray(tail) ? tail : []);
       pushEntries(list);
       renderConsole();
     } catch (err) {
-      if (!destroyed) showToast(`拉取日志失败: ${err.message}`, 'error');
+      if (destroyed || seq !== connectSeq) return;
+      showToast(`拉取日志失败: ${err.message}`, 'error');
     }
 
-    if (destroyed) return;
+    if (destroyed || seq !== connectSeq || source !== targetSource) return;
     const startSSE = () => {
-      if (destroyed || source === 'napcat') return;
-      const es = new EventSource(`/api/logs/stream?source=${encodeURIComponent(source)}&initial=0`);
+      if (destroyed || seq !== connectSeq || source !== targetSource || source === 'napcat') return;
+      if (eventSource) {
+        try { eventSource.close(); } catch (_) {}
+        eventSource = null;
+      }
+      const es = new EventSource(`/api/logs/stream?source=${encodeURIComponent(targetSource)}&initial=0`);
       eventSource = es;
       es.onopen = () => {
+        if (destroyed || seq !== connectSeq || eventSource !== es) return;
         if (!paused) setConnBadge('实时连接中', 'badge-success');
       };
       es.onmessage = (ev) => {
+        if (destroyed || seq !== connectSeq || eventSource !== es) return;
         if (!ev.data || ev.data === 'ping' || ev.data === ':ping') return;
         try {
           const obj = JSON.parse(ev.data);
@@ -403,9 +449,14 @@ export async function mount(container, ctx) {
       };
       es.onerror = () => {
         try { es.close(); } catch (_) {}
-        if (destroyed || source === 'napcat') return;
+        if (eventSource === es) eventSource = null;
+        if (destroyed || seq !== connectSeq || source !== targetSource || source === 'napcat') return;
         setConnBadge('重连中…', 'badge-amber');
-        reconnectTimer = setTimeout(startSSE, 2500);
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          startSSE();
+        }, 2500);
       };
     };
     startSSE();
@@ -521,6 +572,7 @@ export async function mount(container, ctx) {
   return {
     cleanup() {
       destroyed = true;
+      connectSeq += 1;
       closeStreams();
     },
     async refresh() {

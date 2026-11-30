@@ -32,6 +32,7 @@ Security & privacy guarantees:
 Python 3.9 standard library only.
 """
 
+import atexit
 import datetime
 import json
 import os
@@ -114,9 +115,10 @@ HISTORY_DIRECTIVE_RE = re.compile(
 _MSG_ID_RE = re.compile(r"^-?\d{1,20}$")
 _CQ_CODE_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,([^\]]*))?\]")
 _CC_HEADER_RE = re.compile(
-    r'^\[cc-connect\s+sender_id=(\S+)(?:\s+sender_name="([^"]*)")?\s+platform=(\S+)\s+chat_id=([^\]]+)\]\s*',
-    re.DOTALL,
+    r'^\[cc-connect\s+sender_id=(\S+)(?:\s+sender_name="(.*)")?\s+platform=(\S+)\s+chat_id=([^\s\]]+)\]$'
 )
+_SENDER_NAME_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\r\n]+")
+_MAX_RENDER_FORWARD_DEPTH = 3
 _ISO_FRAC_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$"
 )
@@ -148,13 +150,16 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_msg_chat_ts ON messages(chat_key, ts, id);
 CREATE INDEX IF NOT EXISTS idx_msg_chat_seq ON messages(chat_key, message_seq, ts);
 CREATE INDEX IF NOT EXISTS idx_msg_chat_user ON messages(chat_key, user_id, ts);
+CREATE INDEX IF NOT EXISTS idx_msg_ts ON messages(ts);
 """
 
 _init_lock = threading.Lock()
 _initialized_dbs = set()
+_upsert_lock = threading.Lock()
 _writer_lock = threading.Lock()
 _writer_queue = None
 _writer_thread = None
+_atexit_registered = False
 _last_prune_ts = 0.0
 _last_napcat_sync = {}  # chat_key -> monotonic ts
 _last_napcat_sync_lock = threading.Lock()
@@ -192,25 +197,48 @@ def _next_synthetic_id(prefix="out"):
     return f"{prefix}:{int(time.time() * 1000)}:{seq}"
 
 
+def _sanitize_sender_name(name, max_len=80):
+    """Strip CR/LF and ASCII control chars from untrusted sender names."""
+    if name is None:
+        return ""
+    s = _SENDER_NAME_CTRL_RE.sub(" ", str(name))
+    s = re.sub(r"[ \t]+", " ", s).strip()
+    return s[:max_len] if max_len > 0 else s
+
+
+def _is_ascii_digits(val, allow_negative=False):
+    if val is None:
+        return False
+    s = str(val).strip()
+    if allow_negative and s.startswith("-"):
+        s = s[1:]
+    return bool(s) and s.isascii() and s.isdigit()
+
+
 def _connect(db_path=None):
     path = db_path or HISTORY_DB_PATH
-    parent = os.path.dirname(os.path.abspath(path))
+    norm_path = os.path.abspath(path)
+    parent = os.path.dirname(norm_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(path, timeout=5.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except sqlite3.DatabaseError:
+        pass
     conn.execute("PRAGMA temp_store=MEMORY")
-    if path not in _initialized_dbs:
+    if norm_path not in _initialized_dbs or not os.path.isfile(norm_path):
         with _init_lock:
-            if path not in _initialized_dbs:
+            if norm_path not in _initialized_dbs or not os.path.isfile(norm_path):
                 try:
                     conn.execute("PRAGMA journal_mode=WAL")
                     conn.execute("PRAGMA synchronous=NORMAL")
                 except sqlite3.DatabaseError:
                     pass
                 conn.executescript(_SCHEMA_SQL)
-                _initialized_dbs.add(path)
+                _initialized_dbs.add(norm_path)
     return conn
 
 
@@ -252,7 +280,7 @@ def _parse_cq_params(param_str):
     return onebot_common.parse_cq_params(param_str)
 
 
-def render_onebot_message(segments, member_map=None, bot_qq_id=""):
+def render_onebot_message(segments, member_map=None, bot_qq_id="", _depth=0):
     """Render OneBot v11 message segments (or CQ string) into verbatim searchable text.
 
     Returns dict: {"text": str, "reply_to_id": str, "image_urls": [str, ...]}
@@ -360,13 +388,54 @@ def render_onebot_message(segments, member_map=None, bot_qq_id=""):
             fname = str(dt.get("name") or dt.get("file") or "").strip()
             parts.append(f"[文件:{fname}]" if fname else "[文件]")
         elif st == "forward":
-            parts.append("[合并转发]")
+            inline_nodes = dt.get("content") if isinstance(dt.get("content"), list) else None
+            if inline_nodes and _depth < _MAX_RENDER_FORWARD_DEPTH:
+                previews = []
+                for nd in inline_nodes[:4]:
+                    if not isinstance(nd, dict):
+                        continue
+                    nd_data = nd.get("data") if isinstance(nd.get("data"), dict) else nd
+                    nd_sender = nd_data.get("sender") if isinstance(nd_data.get("sender"), dict) else {}
+                    who = _sanitize_sender_name(
+                        nd_sender.get("card")
+                        or nd_sender.get("nickname")
+                        or nd_data.get("nickname")
+                        or nd_data.get("user_id")
+                        or "",
+                        max_len=80,
+                    )
+                    nd_content = nd_data.get("message")
+                    if nd_content is None:
+                        nd_content = nd_data.get("content")
+                    sub = render_onebot_message(
+                        nd_content,
+                        member_map=member_map,
+                        bot_qq_id=bot_qq_id,
+                        _depth=_depth + 1,
+                    )
+                    if sub["text"]:
+                        one_line = re.sub(r"\s+", " ", sub["text"]).strip()[:60]
+                        previews.append(f"{who}: {one_line}" if who else one_line)
+                    for u in sub.get("image_urls") or ():
+                        if u not in image_urls and len(image_urls) < 4:
+                            image_urls.append(u)
+                if previews:
+                    parts.append(f"[合并转发({len(inline_nodes)}条): {' / '.join(previews)}]")
+                else:
+                    parts.append("[合并转发]")
+            else:
+                parts.append("[合并转发]")
         elif st == "json":
             parts.append(_extract_json_card_summary(dt.get("data")))
         elif st == "node":
             content = dt.get("content")
-            if isinstance(content, (list, str)):
-                sub = render_onebot_message(content, member_map=member_map, bot_qq_id=bot_qq_id)
+            if _depth < _MAX_RENDER_FORWARD_DEPTH and isinstance(content, (list, str)):
+                sub = render_onebot_message(
+                    content,
+                    member_map=member_map,
+                    bot_qq_id=bot_qq_id,
+                    _depth=_depth + 1,
+                )
                 if sub["text"]:
                     parts.append(sub["text"])
 
@@ -384,11 +453,12 @@ def onebot_msg_to_record(msg_obj, chat_key, bot_qq_id="", member_map=None, sourc
 
     uid = str(msg_obj.get("user_id") or "").strip()
     sender = msg_obj.get("sender") if isinstance(msg_obj.get("sender"), dict) else {}
-    sender_name = (
+    sender_name = _sanitize_sender_name(
         str(sender.get("card") or "").strip()
         or str(sender.get("nickname") or "").strip()
         or (member_map or {}).get(uid, "")
-        or uid
+        or uid,
+        max_len=80,
     )
     is_bot = 1 if (bot_qq_id and uid == str(bot_qq_id)) else 0
 
@@ -401,7 +471,7 @@ def onebot_msg_to_record(msg_obj, chat_key, bot_qq_id="", member_map=None, sourc
     if raw_seq is None:
         raw_seq = msg_obj.get("real_seq")
     try:
-        seq = int(raw_seq) if raw_seq is not None and str(raw_seq).strip().lstrip("-").isdigit() else 0
+        seq = int(raw_seq) if _is_ascii_digits(raw_seq, allow_negative=True) else 0
     except (TypeError, ValueError):
         seq = 0
 
@@ -449,81 +519,97 @@ def upsert_records(records, db_path=None):
     if not valid:
         return 0
 
-    conn = None
-    try:
-        conn = _connect(db_path=db_path)
-        conn.execute("BEGIN IMMEDIATE")
-        sql = """
-        INSERT INTO messages (
-            chat_key, message_id, message_seq, ts, user_id, sender_name,
-            is_bot, reply_to_id, text, has_image, image_urls, source
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(chat_key, message_id) DO UPDATE SET
-            message_seq = CASE WHEN excluded.message_seq > 0 THEN excluded.message_seq ELSE messages.message_seq END,
-            ts = CASE WHEN excluded.ts > 0 AND messages.ts <= 0 THEN excluded.ts ELSE messages.ts END,
-            sender_name = CASE
-                WHEN excluded.sender_name != '' AND excluded.sender_name != excluded.user_id THEN excluded.sender_name
-                WHEN messages.sender_name = '' THEN excluded.sender_name
-                ELSE messages.sender_name
-            END,
-            reply_to_id = CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
-            text = CASE WHEN length(excluded.text) > length(messages.text) THEN excluded.text ELSE messages.text END,
-            has_image = CASE WHEN excluded.has_image = 1 THEN 1 ELSE messages.has_image END,
-            image_urls = CASE WHEN excluded.image_urls != '' THEN excluded.image_urls ELSE messages.image_urls END
-        """
-        params = [
-            (
-                r["chat_key"],
-                str(r["message_id"]),
-                int(r.get("message_seq") or 0),
-                int(r.get("ts") or int(time.time())),
-                str(r.get("user_id") or ""),
-                str(r.get("sender_name") or ""),
-                int(r.get("is_bot") or 0),
-                str(r.get("reply_to_id") or ""),
-                str(r.get("text") or ""),
-                int(r.get("has_image") or 0),
-                str(r.get("image_urls") or ""),
-                str(r.get("source") or "live"),
-            )
-            for r in valid
-        ]
-        conn.executemany(sql, params)
+    sql = """
+    INSERT INTO messages (
+        chat_key, message_id, message_seq, ts, user_id, sender_name,
+        is_bot, reply_to_id, text, has_image, image_urls, source
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(chat_key, message_id) DO UPDATE SET
+        message_seq = CASE WHEN excluded.message_seq > 0 THEN excluded.message_seq ELSE messages.message_seq END,
+        ts = CASE WHEN excluded.ts > 0 AND messages.ts <= 0 THEN excluded.ts ELSE messages.ts END,
+        sender_name = CASE
+            WHEN excluded.sender_name != '' AND excluded.sender_name != excluded.user_id THEN excluded.sender_name
+            WHEN messages.sender_name = '' THEN excluded.sender_name
+            ELSE messages.sender_name
+        END,
+        reply_to_id = CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
+        text = CASE WHEN length(excluded.text) > length(messages.text) THEN excluded.text ELSE messages.text END,
+        has_image = CASE WHEN excluded.has_image = 1 THEN 1 ELSE messages.has_image END,
+        image_urls = CASE WHEN excluded.image_urls != '' THEN excluded.image_urls ELSE messages.image_urls END
+    """
+    params = [
+        (
+            r["chat_key"],
+            str(r["message_id"]),
+            int(r.get("message_seq") or 0),
+            int(r.get("ts") or int(time.time())),
+            str(r.get("user_id") or ""),
+            _sanitize_sender_name(r.get("sender_name"), max_len=80),
+            int(r.get("is_bot") or 0),
+            str(r.get("reply_to_id") or ""),
+            str(r.get("text") or ""),
+            int(r.get("has_image") or 0),
+            str(r.get("image_urls") or ""),
+            str(r.get("source") or "live"),
+        )
+        for r in valid
+    ]
 
-        # Clean up any temporary synthetic outbound rows superseded by real NapCat bot messages
-        for r in valid:
-            if r.get("is_bot") and _MSG_ID_RE.match(str(r["message_id"])):
-                ts_val = int(r.get("ts") or 0)
-                if ts_val > 0:
-                    conn.execute(
-                        """
-                        DELETE FROM messages
-                        WHERE chat_key = ?
-                          AND is_bot = 1
-                          AND message_id LIKE 'out:%'
-                          AND abs(ts - ?) <= 10
-                          AND text = ?
-                        """,
-                        (r["chat_key"], ts_val, str(r.get("text") or "")),
-                    )
+    with _upsert_lock:
+        for attempt in range(5):
+            conn = None
+            try:
+                conn = _connect(db_path=db_path)
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany(sql, params)
 
-        conn.execute("COMMIT")
-        _maybe_prune_locked(conn)
-        return len(valid)
-    except Exception as exc:
-        if conn is not None:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-        _log(f"upsert_records failed: {exc}")
-        return 0
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+                # Clean up any temporary synthetic outbound rows superseded by real NapCat bot messages
+                for r in valid:
+                    if r.get("is_bot") and _MSG_ID_RE.match(str(r["message_id"])):
+                        ts_val = int(r.get("ts") or 0)
+                        if ts_val > 0:
+                            conn.execute(
+                                """
+                                DELETE FROM messages
+                                WHERE chat_key = ?
+                                  AND is_bot = 1
+                                  AND message_id LIKE 'out:%'
+                                  AND abs(ts - ?) <= 10
+                                  AND text = ?
+                                """,
+                                (r["chat_key"], ts_val, str(r.get("text") or "")),
+                            )
+
+                conn.execute("COMMIT")
+                _maybe_prune_locked(conn)
+                return len(valid)
+            except sqlite3.OperationalError as exc:
+                if conn is not None:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 4:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                _log(f"upsert_records failed: {exc}")
+                return 0
+            except Exception as exc:
+                if conn is not None:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                _log(f"upsert_records failed: {exc}")
+                return 0
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+    return 0
 
 
 def _maybe_prune_locked(conn):
@@ -570,8 +656,32 @@ def _maybe_prune_locked(conn):
             pass
 
 
+def flush_writer(timeout=3.0):
+    """Drain any queued async history records and flush them synchronously to SQLite."""
+    q = _writer_queue
+    if q is None:
+        return 0
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    flushed = 0
+    while time.monotonic() < deadline:
+        batch = []
+        while len(batch) < 200:
+            try:
+                batch.append(q.get_nowait())
+            except queue.Empty:
+                break
+        if not batch:
+            break
+        by_db = {}
+        for db_p, rec in batch:
+            by_db.setdefault(db_p, []).append(rec)
+        for db_p, recs in by_db.items():
+            flushed += upsert_records(recs, db_path=db_p)
+    return flushed
+
+
 def _ensure_writer_thread():
-    global _writer_queue, _writer_thread
+    global _writer_queue, _writer_thread, _atexit_registered
     if _writer_thread is not None and _writer_thread.is_alive():
         return _writer_queue
     with _writer_lock:
@@ -601,6 +711,9 @@ def _ensure_writer_thread():
 
         _writer_thread = threading.Thread(target=_loop, name="chat-history-writer", daemon=True)
         _writer_thread.start()
+        if not _atexit_registered:
+            atexit.register(flush_writer)
+            _atexit_registered = True
         return _writer_queue
 
 
@@ -666,7 +779,7 @@ def record_outbound_bot_message_async(
         "message_seq": 0,
         "ts": int(ts) if ts else int(time.time()),
         "user_id": str(bot_qq_id or ""),
-        "sender_name": str(bot_name or "哈基米")[:80],
+        "sender_name": _sanitize_sender_name(bot_name or "哈基米", max_len=80),
         "is_bot": 1,
         "reply_to_id": str(reply_to_id or "").strip(),
         "text": clean[:4000],
@@ -861,7 +974,7 @@ def backfill_from_napcat(
             key=lambda m: (
                 int(m.get("time") or 0),
                 int(m.get("message_seq") or 0)
-                if str(m.get("message_seq") or "").lstrip("-").isdigit()
+                if _is_ascii_digits(m.get("message_seq"), allow_negative=True)
                 else 0,
             ),
         )
@@ -872,10 +985,10 @@ def backfill_from_napcat(
         seq_raw = first.get("message_seq")
         if seq_raw is None:
             seq_raw = first.get("real_seq")
-        if seq_raw is not None and str(seq_raw).strip().isdigit() and int(seq_raw) > 0:
+        if _is_ascii_digits(seq_raw) and int(seq_raw) > 0:
             return int(seq_raw), ts_val
         mid_raw = first.get("message_id")
-        if mid_raw is not None and str(mid_raw).strip().isdigit() and int(mid_raw) > 0:
+        if _is_ascii_digits(mid_raw) and int(mid_raw) > 0:
             return int(mid_raw), ts_val
         return 0, ts_val
 
@@ -1105,16 +1218,18 @@ def _load_cc_session_messages(is_group, group_id="", dm_user_id="", bot_qq_id=""
                     sender_id = str(bot_qq_id or "")
                     sender_name = "你自己"
                 else:
-                    hm = _CC_HEADER_RE.match(content)
+                    first_line, has_nl, rest = content.partition("\n")
+                    hm = _CC_HEADER_RE.match(first_line.rstrip("\r"))
                     if hm:
                         sender_id = hm.group(1) or ""
-                        sender_name = hm.group(2) or sender_id
-                        content = content[hm.end() :].strip()
+                        sender_name = _sanitize_sender_name(hm.group(2) or sender_id, max_len=80)
+                        content = rest.strip() if has_nl else ""
                     elif not is_group:
                         sender_id = str(dm_user_id or "")
                         sender_name = "对方"
                     else:
                         sender_name = "群友"
+                    content = onebot_common.strip_context_wire_markers(content)
 
                 if not content:
                     continue
@@ -1152,7 +1267,7 @@ def parse_time_expr(raw, is_end=False, now_dt=None):
     low = s.lower()
 
     # Pure unix timestamp
-    if s.isdigit() and len(s) in (10, 13):
+    if s.isascii() and s.isdigit() and len(s) in (10, 13):
         val = int(s)
         return val // 1000 if len(s) == 13 else val
 
@@ -1376,6 +1491,7 @@ def normalize_history_query(raw_args):
     ).strip()
     sender = str(
         a.get("sender")
+        or a.get("who")
         or a.get("user")
         or a.get("qq")
         or a.get("from")
@@ -1383,7 +1499,14 @@ def normalize_history_query(raw_args):
         or a.get("name")
         or ""
     ).strip()
-    msg_id = str(a.get("msg_id") or a.get("id") or a.get("message_id") or "").strip().lstrip("#")
+    around_raw = str(a.get("around") or "").strip().lstrip("#")
+    msg_id = str(
+        a.get("msg_id")
+        or a.get("id")
+        or a.get("message_id")
+        or around_raw
+        or ""
+    ).strip().lstrip("#")
     before_id = str(a.get("before_id") or a.get("before") or a.get("cursor") or "").strip().lstrip("#")
     start = str(a.get("start") or a.get("since") or a.get("from_time") or "").strip()
     end = str(a.get("end") or a.get("until") or a.get("to_time") or "").strip()
@@ -1419,7 +1542,9 @@ def normalize_history_query(raw_args):
         action = "time"
 
     if action not in ("search", "recent", "around", "msg", "time"):
-        if msg_id and window > 0:
+        if around_raw:
+            action = "around"
+        elif msg_id and window > 0:
             action = "around"
         elif msg_id and not query and not before_id:
             action = "msg"
@@ -1552,7 +1677,7 @@ def _format_row_line(row, bot_qq_id="", admin_qq_ids=None, max_text_len=300, hig
     admins = admin_qq_ids or set()
     uid = str(row.get("user_id") or "").strip()
     is_bot = bool(row.get("is_bot")) or (bool(bot_qq_id) and uid == str(bot_qq_id))
-    name = str(row.get("sender_name") or "").strip() or ("你自己" if is_bot else (uid or "未知"))
+    name = _sanitize_sender_name(row.get("sender_name"), max_len=80) or ("你自己" if is_bot else (uid or "未知"))
     role_tag = "(你自己)" if is_bot else ("(管理员)" if uid and uid in admins else "")
     if uid and name != "你自己":
         sender_label = f"{name}({uid}){role_tag}"

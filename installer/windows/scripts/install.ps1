@@ -14,15 +14,18 @@ try {
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 
-# 启用 TLS 1.2（避免部分 Windows 10 PowerShell 5.1 默认 TLS 版本过旧导致下载失败）
+# 启用 TLS 1.2（如系统支持同时启用 TLS 1.3，避免部分 Windows 10 PowerShell 5.1 默认 TLS 版本过旧）
 try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $proto = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    try { $proto = $proto -bor ([Net.SecurityProtocolType]3072) } catch {}
+    try { $proto = $proto -bor ([Net.SecurityProtocolType]12288) } catch {}
+    [Net.ServicePointManager]::SecurityProtocol = $proto
 } catch {}
 
 # 定位项目根目录（本脚本位于 <项目根目录>\installer\install.ps1）
 $ProjectDir = Split-Path -Parent $PSScriptRoot
-if (-not (Test-Path (Join-Path $ProjectDir "setup_wizard.py"))) {
-    if (Test-Path (Join-Path $PSScriptRoot "setup_wizard.py")) {
+if (-not (Test-Path -LiteralPath (Join-Path $ProjectDir "setup_wizard.py"))) {
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "setup_wizard.py")) {
         $ProjectDir = $PSScriptRoot
     }
 }
@@ -78,7 +81,7 @@ function Refresh-SessionPath {
         (Join-Path $env:ProgramFiles "Docker\Docker\resources\bin")
     )
     foreach ($d in $extraDirs) {
-        if (Test-Path $d) { & $addDir $d }
+        if (Test-Path -LiteralPath $d) { & $addDir $d }
     }
 
     $env:Path = ($parts -join ';')
@@ -95,6 +98,20 @@ function Test-ValidPython([string]$ExePath) {
     } catch {
         return $false
     }
+}
+
+function Get-PythonDirVersionScore([string]$DirName) {
+    if ($DirName -match '^Python(\d+)\.(\d+)') {
+        $maj = [int]$Matches[1]
+        $min = [int]$Matches[2]
+    } elseif ($DirName -match '^Python(\d)(\d+)') {
+        $maj = [int]$Matches[1]
+        $min = [int]$Matches[2]
+    } else {
+        return 0
+    }
+    $archBonus = if ($DirName -match '-32$') { 0 } else { 1 }
+    return ($maj * 100000) + ($min * 100) + $archBonus
 }
 
 function Find-Python([bool]$PreferVenv = $true) {
@@ -124,17 +141,30 @@ function Find-Python([bool]$PreferVenv = $true) {
         }
     }
 
-    # 4. 扫描常见本地安装路径（按目录名倒序优先高版本）
-    $patterns = @(
-        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python3*\python.exe"),
-        (Join-Path $env:ProgramFiles "Python3*\python.exe"),
-        "C:\Python3*\python.exe"
+    # 4. 扫描常见本地安装路径（按主次版本号数值倒序，优先高版本如 Python312 > Python39）
+    $searchBases = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Python"),
+        $env:ProgramFiles,
+        "C:\"
     )
-    foreach ($pat in $patterns) {
-        $items = Get-ChildItem -Path $pat -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
-        foreach ($item in $items) {
-            if (Test-ValidPython $item.FullName) { return $item.FullName }
+    $candidates = New-Object System.Collections.Generic.List[object]
+    foreach ($baseDir in $searchBases) {
+        if ([string]::IsNullOrWhiteSpace($baseDir)) { continue }
+        if (-not (Test-Path -LiteralPath $baseDir -PathType Container)) { continue }
+        $dirs = @(Get-ChildItem -LiteralPath $baseDir -Directory -Filter "Python3*" -ErrorAction SilentlyContinue)
+        foreach ($d in $dirs) {
+            $exe = Join-Path $d.FullName "python.exe"
+            if (Test-Path -LiteralPath $exe -PathType Leaf) {
+                $candidates.Add([PSCustomObject]@{
+                    ExePath = $exe
+                    Score   = (Get-PythonDirVersionScore $d.Name)
+                })
+            }
         }
+    }
+    $sorted = @($candidates | Sort-Object -Property Score -Descending)
+    foreach ($cand in $sorted) {
+        if (Test-ValidPython $cand.ExePath) { return $cand.ExePath }
     }
 
     return $null
@@ -212,27 +242,46 @@ if (-not $SysPython) {
             if ($SysPython) { $installed = $true }
         }
 
-        # winget 不可用或失败时，回退下载官方 Python 3.12.8 amd64 安装包静默安装
+        # winget 不可用或失败时，回退下载官方 Python 3.12.8 amd64 安装包（校验 SHA256 与 Authenticode 签名）
         if (-not $installed) {
             Write-Info "正在从 python.org 下载官方 Python 3.12.8 (64位) 安装程序..."
             $pyUrl = "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe"
-            $pyInstaller = Join-Path $env:TEMP "python-3.12.8-amd64.exe"
+            $expectedPySha256 = "71bd44e6b0e91c17558963557e4cdb80b483de9b0a0a9717f06cf896f95ab598"
+            $pyInstaller = Join-Path $env:TEMP ("python-3.12.8-amd64-" + $PID + ".exe")
             try {
                 $oldProgress = $ProgressPreference
                 $ProgressPreference = "SilentlyContinue"
-                Invoke-WebRequest -Uri $pyUrl -OutFile $pyInstaller -UseBasicParsing
-                $ProgressPreference = $oldProgress
+                try {
+                    Invoke-WebRequest -Uri $pyUrl -OutFile $pyInstaller -UseBasicParsing
+                } finally {
+                    $ProgressPreference = $oldProgress
+                }
 
-                Write-Info "下载完成，正在静默安装 Python 3.12.8（请稍候 20~60 秒）..."
+                # 1. 强制校验官方 SHA256
+                $actualHash = (Get-FileHash -LiteralPath $pyInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualHash -ne $expectedPySha256) {
+                    throw "Python 安装包 SHA256 校验失败（期望 $expectedPySha256，实际 $actualHash），已拒绝执行！"
+                }
+                # 2. 强制校验 Authenticode 数字签名（Python Software Foundation）
+                $authSig = Get-AuthenticodeSignature -LiteralPath $pyInstaller
+                if (-not $authSig -or $authSig.Status -ne 'Valid' -or (-not $authSig.SignerCertificate) -or ($authSig.SignerCertificate.Subject -notmatch 'Python Software Foundation')) {
+                    $sigStatus = if ($authSig) { $authSig.Status } else { "Missing" }
+                    throw "Python 安装包 Authenticode 数字签名校验未通过（状态：$sigStatus），已拒绝执行！"
+                }
+
+                Write-Info "SHA256 与数字签名校验通过，正在静默安装 Python 3.12.8（请稍候 20~60 秒）..."
                 $proc = Start-Process -FilePath $pyInstaller -ArgumentList "/quiet", "InstallAllUsers=0", "PrependPath=1", "Include_test=0", "Include_pip=1" -Wait -PassThru
-                Remove-Item -LiteralPath $pyInstaller -Force -ErrorAction SilentlyContinue
                 if ($proc.ExitCode -ne 0) {
                     Write-Warn "安装程序返回退出码：$($proc.ExitCode)"
                 }
                 Refresh-SessionPath
                 $SysPython = Find-Python -PreferVenv $false
             } catch {
-                Write-Err "下载或安装 Python 失败：$($_.Exception.Message)"
+                Write-Err "下载、校验或安装 Python 失败：$($_.Exception.Message)"
+            } finally {
+                if (Test-Path -LiteralPath $pyInstaller) {
+                    Remove-Item -LiteralPath $pyInstaller -Force -ErrorAction SilentlyContinue
+                }
             }
         }
     }
@@ -276,12 +325,12 @@ if ($LASTEXITCODE -eq 0) {
     Write-Ok "已检测到 Pillow（支持 QQ 动图/GIF 表情包识别）"
 } else {
     Write-Info "正在安装可选组件 Pillow（用于支持 QQ 动图/GIF 表情包识别）..."
-    & $PythonExe -m pip install --disable-pip-version-check --default-timeout=15 --quiet Pillow *> $null
+    & $PythonExe -m pip install --disable-pip-version-check --default-timeout=15 --quiet "Pillow>=10.4,<12" *> $null
     if ($LASTEXITCODE -eq 0) {
         Write-Ok "Pillow 安装完成"
     } else {
         Write-Warn "默认 PyPI 源较慢或不可达，尝试切换清华大学镜像源安装 Pillow..."
-        & $PythonExe -m pip install --disable-pip-version-check --default-timeout=15 --quiet -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn Pillow *> $null
+        & $PythonExe -m pip install --disable-pip-version-check --default-timeout=15 --quiet -i https://pypi.tuna.tsinghua.edu.cn/simple "Pillow>=10.4,<12" *> $null
         if ($LASTEXITCODE -eq 0) {
             Write-Ok "Pillow（清华镜像源）安装完成"
         } else {
@@ -300,13 +349,46 @@ $AgyExe = Find-Agy
 if (-not $AgyExe) {
     Write-Warn "未检测到 Antigravity CLI (agy)。机器人需要通过 agy 调用大模型。"
     if (Ask-YesNo "是否现在一键安装官方 Antigravity CLI (agy)？" $true) {
-        Write-Info "正在执行官方安装命令：irm https://antigravity.google/cli/install.ps1 | iex"
+        $agyUrl = "https://antigravity.google/cli/install.ps1"
+        $agyTmpScript = Join-Path $env:TEMP ("agy-install-" + $PID + "-" + ([guid]::NewGuid().ToString("N")) + ".ps1")
+        Write-Info "正在通过 HTTPS (TLS 1.2+) 下载官方安装脚本到临时文件并在隔离进程中执行..."
         try {
-            $scriptText = Invoke-RestMethod -Uri "https://antigravity.google/cli/install.ps1"
-            Invoke-Expression $scriptText
+            $downloaded = $false
+            $curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+            if ($curlCmd) {
+                & $curlCmd.Source --proto '=https' --tlsv1.2 -fsSL $agyUrl -o $agyTmpScript
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $agyTmpScript -PathType Leaf) -and ((Get-Item -LiteralPath $agyTmpScript).Length -gt 0)) {
+                    $downloaded = $true
+                }
+            }
+            if (-not $downloaded) {
+                $oldProgress = $ProgressPreference
+                $ProgressPreference = "SilentlyContinue"
+                try {
+                    Invoke-WebRequest -Uri $agyUrl -OutFile $agyTmpScript -UseBasicParsing
+                } finally {
+                    $ProgressPreference = $oldProgress
+                }
+                if ((Test-Path -LiteralPath $agyTmpScript -PathType Leaf) -and ((Get-Item -LiteralPath $agyTmpScript).Length -gt 0)) {
+                    $downloaded = $true
+                }
+            }
+            if (-not $downloaded) {
+                throw "下载 agy 安装脚本失败或文件为空"
+            }
+            $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+            if (-not (Test-Path -LiteralPath $psExe -PathType Leaf)) { $psExe = "powershell.exe" }
+            & $psExe -NoProfile -ExecutionPolicy Bypass -File $agyTmpScript
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warn "agy 安装脚本返回退出码：$LASTEXITCODE"
+            }
         } catch {
             Write-Warn "安装 agy 时出现异常：$($_.Exception.Message)"
             Write-Warn "请确认当前网络可以访问 Google 服务（如使用代理，请先开启系统代理或 TUN 模式）。"
+        } finally {
+            if (Test-Path -LiteralPath $agyTmpScript) {
+                Remove-Item -LiteralPath $agyTmpScript -Force -ErrorAction SilentlyContinue
+            }
         }
         Refresh-SessionPath
         $AgyExe = Find-Agy
@@ -316,7 +398,7 @@ if (-not $AgyExe) {
 if ($AgyExe) {
     Write-Ok "检测到 agy：$AgyExe"
     $agyCredDir = Join-Path $env:USERPROFILE ".gemini\antigravity-cli"
-    $hasCred = (Test-Path $agyCredDir) -and (@(Get-ChildItem -LiteralPath $agyCredDir -ErrorAction SilentlyContinue).Count -gt 0)
+    $hasCred = (Test-Path -LiteralPath $agyCredDir) -and (@(Get-ChildItem -LiteralPath $agyCredDir -ErrorAction SilentlyContinue).Count -gt 0)
     if ($hasCred) {
         Write-Ok "检测到本地已有 agy 登录目录（$agyCredDir）"
         if (Ask-YesNo "是否仍要打开 agy 检查或切换 Google 账号登录？" $false) {
@@ -336,8 +418,7 @@ if ($AgyExe) {
         }
     }
 } else {
-    Write-Warn "暂未检测到 agy。你可先继续配置，稍后在 PowerShell 运行："
-    Write-Host "    irm https://antigravity.google/cli/install.ps1 | iex"
+    Write-Warn "暂未检测到 agy。你可先继续配置，稍后手动下载并运行官方脚本：https://antigravity.google/cli/install.ps1"
 }
 Write-Host ""
 
@@ -379,7 +460,7 @@ if (-not (Test-Path -LiteralPath $WizardPath)) {
     exit 1
 }
 
-Push-Location $ProjectDir
+Push-Location -LiteralPath $ProjectDir
 try {
     & $PythonExe $WizardPath
     $wizardExit = $LASTEXITCODE
@@ -405,7 +486,9 @@ $NapcatCfgDir = Join-Path $ProjectDir "napcat\config"
 
 # 自动判断配置向导生成的是 Docker 模式（0.0.0.0）还是 Windows 原生模式（127.0.0.1）
 $IsNativeMode = $false
-$onebotFiles = @(Get-ChildItem -Path (Join-Path $NapcatCfgDir "onebot11*.json") -ErrorAction SilentlyContinue)
+$onebotFiles = if (Test-Path -LiteralPath $NapcatCfgDir -PathType Container) {
+    @(Get-ChildItem -LiteralPath $NapcatCfgDir -Filter "onebot11*.json" -File -ErrorAction SilentlyContinue)
+} else { @() }
 if ($onebotFiles.Count -gt 0) {
     try {
         $obJson = Get-Content -LiteralPath $onebotFiles[0].FullName -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -429,7 +512,7 @@ if (Test-Path -LiteralPath $webuiJsonPath) {
 if ((-not $IsNativeMode) -and $DockerReady -and (Test-Path -LiteralPath $ComposeFile)) {
     if (Ask-YesNo "是否立即通过 Docker 启动 NapCat 容器并打开扫码页面？" $true) {
         Write-Info "正在启动 NapCat 容器（首次启动会拉取镜像，可能需要 1~3 分钟）..."
-        Push-Location $ProjectDir
+        Push-Location -LiteralPath $ProjectDir
         try {
             & docker compose -f $ComposeFile up -d
             $upCode = $LASTEXITCODE
@@ -499,14 +582,14 @@ if ((-not $IsNativeMode) -and $DockerReady -and (Test-Path -LiteralPath $Compose
                         if (Test-Path -LiteralPath $subCfg -PathType Container) {
                             $targetCfg = $subCfg
                         } else {
-                            # 检查 NapCat.Shell\config 或直接创建 config
+                            # 检查 NapCat.Shell\config 或直接创建 config（兼容含方括号路径）
                             $targetCfg = $subCfg
-                            New-Item -ItemType Directory -Path $targetCfg -Force | Out-Null
+                            [void][System.IO.Directory]::CreateDirectory($targetCfg)
                         }
                     }
 
                     $toCopy = @()
-                    $toCopy += @(Get-ChildItem -Path (Join-Path $NapcatCfgDir "onebot11*.json") -ErrorAction SilentlyContinue)
+                    $toCopy += @(Get-ChildItem -LiteralPath $NapcatCfgDir -Filter "onebot11*.json" -File -ErrorAction SilentlyContinue)
                     if (Test-Path -LiteralPath $webuiJsonPath) {
                         $toCopy += (Get-Item -LiteralPath $webuiJsonPath)
                     }
@@ -536,7 +619,7 @@ $EnvPath = Join-Path $ProjectDir "bot.env"
 if ((Test-Path -LiteralPath $RunnerPath) -and (Test-Path -LiteralPath $EnvPath)) {
     Write-Host ""
     if (Ask-YesNo "是否现在在后台启动 QQ 机器人并打开本地 Web 控制台？" $true) {
-        Push-Location $ProjectDir
+        Push-Location -LiteralPath $ProjectDir
         try {
             & $PythonExe $RunnerPath start-bg
             if ($LASTEXITCODE -eq 0) {

@@ -590,6 +590,11 @@ export async function mount(container, ctx) {
               <div class="stat-label"><span>行为模式</span>${createIcon('arrowUpRight', 14)}</div>
               <div class="row-sm wrap" style="margin:4px 0 2px;">
                 <span class="badge ${rt.ambient_listen_enabled ? 'badge-accent' : ''}">${rt.ambient_listen_enabled ? '全群监听' : '仅点名回复'}</span>
+                <span class="badge ${(rt.ambient_trailing_enabled ?? rt.ambient_listen_enabled) ? 'badge-accent' : ''}">尾沿补看${(rt.ambient_trailing_enabled ?? rt.ambient_listen_enabled) ? '开启' : '关闭'}</span>
+                <span class="badge ${rt.poke_listen_enabled !== false ? 'badge-accent' : ''}">戳一戳${rt.poke_listen_enabled !== false ? '开启' : '关闭'}</span>
+                <span class="badge ${rt.join_listen_enabled !== false ? 'badge-accent' : ''}">进群感知${rt.join_listen_enabled !== false ? '开启' : '关闭'}</span>
+                <span class="badge ${rt.quoted_image_vision_enabled !== false ? 'badge-accent' : ''}">引用识图${rt.quoted_image_vision_enabled !== false ? '开启' : '关闭'}</span>
+                <span class="badge ${rt.forward_msg_read_enabled !== false ? 'badge-accent' : ''}">转发解析${rt.forward_msg_read_enabled !== false ? '开启' : '关闭'}</span>
                 <span class="badge ${rt.repeat_enabled ?? bot.repeat_enabled ? 'badge-accent' : ''}">复读${(rt.repeat_enabled ?? bot.repeat_enabled) ? '开启' : '关闭'}</span>
                 <span class="badge ${rt.admin_dm_turbo ?? bot.admin_dm_turbo ? 'badge-accent' : ''}">Turbo ${(rt.admin_dm_turbo ?? bot.admin_dm_turbo) ? '开启' : '关闭'}</span>
               </div>

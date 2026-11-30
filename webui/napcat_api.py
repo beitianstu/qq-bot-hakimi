@@ -9,6 +9,8 @@ the user never needs to manually log into NapCat WebUI.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import concurrent.futures
+import copy
 import hashlib
 import json
 import os
@@ -27,6 +29,41 @@ _CREDENTIAL_TTL = 45 * 60.0  # NapCat credentials are valid for 60 minutes; refr
 _VERSIONS_TTL = 30.0
 _SYS_SNAPSHOT_TTL = 5.0
 _SCHEMAS_TTL = 120.0
+_MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MB response cap
+_MAX_SSE_LINE_BYTES = 65536
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP 3xx redirects so local NapCat Bearer credentials can never be forwarded."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"重定向已被安全策略拦截 ({code})", headers, fp
+        )
+
+
+_LOCAL_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _is_ascii_digits(val: Any) -> bool:
+    s = str(val or "")
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _is_masked_secret_value(val: Any) -> bool:
+    s = str(val or "").strip()
+    if not s:
+        return False
+    if "•" in s or "●" in s:
+        return True
+    if set(s) == {"*"}:
+        return True
+    if re.fullmatch(r"[^\s]{0,6}\*{3,}[^\s]{0,6}", s):
+        return True
+    return s in ("[REDACTED]", "<redacted>")
 
 _auth_lock = threading.Lock()
 _auth_state: Dict[str, Any] = {
@@ -107,6 +144,8 @@ def _get_meta() -> Dict[str, Any]:
 def _base_url(meta: Optional[Dict[str, Any]] = None) -> str:
     m = meta or _get_meta()
     port = int(m.get("port") or 6099)
+    if not (1 <= port <= 65535):
+        port = 6099
     return f"http://127.0.0.1:{port}"
 
 
@@ -130,13 +169,16 @@ def _raw_http_json(
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        with _LOCAL_HTTP_OPENER.open(req, timeout=timeout) as resp:
+            raw_bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > _MAX_HTTP_RESPONSE_BYTES:
+                return False, "NapCat WebUI 响应体积超过 4MB 上限", resp.status
+            raw = raw_bytes.decode("utf-8", errors="replace")
             return True, (json.loads(raw) if raw.strip() else {}), resp.status
     except urllib.error.HTTPError as e:
         err_body = ""
         try:
-            err_body = e.read().decode("utf-8", errors="replace")[:300]
+            err_body = e.read(4096).decode("utf-8", errors="replace")[:300]
         except Exception:
             pass
         try:
@@ -341,24 +383,40 @@ def api_request(
 
 
 def open_sse(path: str, timeout: float = 15.0):
-    """Open an authenticated upstream SSE response stream from NapCat WebUI."""
+    """Open an authenticated upstream SSE response stream from NapCat WebUI (with 1x 401 re-auth retry)."""
     meta = _get_meta()
     base = _base_url(meta)
-    cred, auth_meta = get_credential(force=False, timeout=2.5)
-    if not cred:
-        raise RuntimeError(auth_meta.get("error") or "NapCat WebUI 未鉴权")
-
     url = f"{base}{path}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {cred}",
-            "Accept": "text/event-stream",
-            "Cache-Control": "no-cache",
-        },
-        method="GET",
-    )
-    return urllib.request.urlopen(req, timeout=timeout)
+
+    for attempt in range(2):
+        cred, auth_meta = get_credential(force=(attempt == 1), timeout=2.5)
+        if not cred:
+            raise RuntimeError(auth_meta.get("error") or "NapCat WebUI 未鉴权")
+
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {cred}",
+                "Accept": "text/event-stream",
+                "Cache-Control": "no-cache",
+            },
+            method="GET",
+        )
+        try:
+            return _LOCAL_HTTP_OPENER.open(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                with _auth_lock:
+                    _auth_state["credential"] = ""
+                    _auth_state["acquired_at"] = 0.0
+                continue
+            raise
+
+    raise RuntimeError("NapCat WebUI SSE 鉴权重试失败")
 
 
 # ---------------------------------------------------------------------------
@@ -439,7 +497,7 @@ def sample_sys_status(force: bool = False, timeout: float = 4.5) -> Optional[Dic
         try:
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
-                raw_line = resp.readline()
+                raw_line = resp.readline(_MAX_SSE_LINE_BYTES)
                 if not raw_line:
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
@@ -615,7 +673,7 @@ def refresh_qrcode() -> Dict[str, Any]:
 
 def quick_login(uin: str) -> Dict[str, Any]:
     uin_s = str(uin or "").strip()
-    if not uin_s.isdigit():
+    if not _is_ascii_digits(uin_s):
         raise stores.StoreError("QQ 号必须是纯数字", status_code=400)
     ok, _, err = api_request("POST", "/api/QQLogin/SetQuickLogin", payload={"uin": uin_s}, timeout=6.0)
     if not ok:
@@ -625,7 +683,7 @@ def quick_login(uin: str) -> Dict[str, Any]:
 
 def set_auto_login_qq(uin: str) -> Dict[str, Any]:
     uin_s = str(uin or "").strip()
-    if uin_s and not uin_s.isdigit():
+    if uin_s and not _is_ascii_digits(uin_s):
         raise stores.StoreError("自动登录 QQ 号必须是纯数字或留空", status_code=400)
     ok, _, err = api_request("POST", "/api/QQLogin/SetQuickLoginQQ", payload={"uin": uin_s}, timeout=3.0)
     if not ok:
@@ -634,20 +692,63 @@ def set_auto_login_qq(uin: str) -> Dict[str, Any]:
     return {"ok": True, "auto_login_qq": uin_s, "message": msg}
 
 
-def get_ob11_config(bot_qq: str = "") -> Dict[str, Any]:
-    """Fetch OneBot 11 network & global config via NapCat API, with disk fallback."""
+_OB11_SECRET_FIELDS = ("token", "secret")
+_OB11_MASK_META_KEYS = (
+    "token_masked",
+    "token_redacted",
+    "has_token",
+    "secret_masked",
+    "secret_redacted",
+    "has_secret",
+)
+
+
+def _mask_ob11_config(cfg: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Deep-copy OB11 config and mask every network adapter's token/secret fields."""
+    if not isinstance(cfg, dict):
+        return cfg
+    masked_cfg = copy.deepcopy(cfg)
+    for k in list(masked_cfg.keys()):
+        kl = str(k).lower()
+        if (kl in _OB11_SECRET_FIELDS or kl.endswith(("_token", "_secret", "_password", "_api_key"))) and isinstance(masked_cfg[k], str) and masked_cfg[k].strip():
+            masked_cfg[k] = stores._mask_secret(masked_cfg[k])
+
+    network = masked_cfg.get("network")
+    if isinstance(network, dict):
+        for sec in _OB11_NETWORK_SECTIONS:
+            items = network.get(sec)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                for sf in _OB11_SECRET_FIELDS:
+                    if sf in item and isinstance(item[sf], str) and item[sf].strip():
+                        mval = stores._mask_secret(item[sf])
+                        item[sf] = mval
+                        item[f"{sf}_masked"] = mval
+                        item[f"{sf}_redacted"] = True
+                        item[f"has_{sf}"] = True
+                for k in list(item.keys()):
+                    if k in _OB11_SECRET_FIELDS or k in _OB11_MASK_META_KEYS:
+                        continue
+                    kl = str(k).lower()
+                    if kl.endswith(("_token", "_secret", "_password", "_api_key")) and isinstance(item[k], str) and item[k].strip():
+                        item[k] = stores._mask_secret(item[k])
+    return masked_cfg
+
+
+def _fetch_raw_ob11_config(bot_qq: str = "") -> Tuple[Optional[Dict[str, Any]], str, str, str]:
+    """Internal helper returning unmasked OB11 config: (cfg_or_None, source, file_name, error)."""
     ok, data, err = api_request("POST", "/api/OB11Config/GetConfig", payload={}, timeout=2.5)
     if ok and isinstance(data, dict):
-        out = _summarize_ob11_config(data)
-        out["source"] = "api"
-        out["error"] = ""
-        return out
+        return data, "api", "", ""
 
-    # Fallback to local disk config file
     cfg_dir = _napcat_config_dir()
     candidates = []
-    if bot_qq and str(bot_qq).strip().isdigit():
-        candidates.append(os.path.join(cfg_dir, f"onebot11_{str(bot_qq).strip()}.json"))
+    bot_qq_s = str(bot_qq or "").strip()
+    if bot_qq_s and _is_ascii_digits(bot_qq_s):
+        candidates.append(os.path.join(cfg_dir, f"onebot11_{bot_qq_s}.json"))
     candidates.append(os.path.join(cfg_dir, "onebot11.json"))
     if os.path.isdir(cfg_dir):
         for fname in sorted(os.listdir(cfg_dir)):
@@ -658,11 +759,143 @@ def get_ob11_config(bot_qq: str = "") -> Dict[str, Any]:
     for path in candidates:
         disk_cfg = _read_json_file(path)
         if disk_cfg is not None:
-            out = _summarize_ob11_config(disk_cfg)
-            out["source"] = "disk"
-            out["file"] = os.path.basename(path)
-            out["error"] = err
-            return out
+            return disk_cfg, "disk", os.path.basename(path), err
+
+    return None, "none", "", err
+
+
+def _match_existing_adapter(
+    item: Dict[str, Any],
+    idx: int,
+    existing_items: List[Dict[str, Any]],
+    used_indices: set,
+) -> Optional[Dict[str, Any]]:
+    """Find the corresponding existing OB11 adapter to preserve masked/blank secrets."""
+    name = str(item.get("name") or "").strip()
+    endpoint = str(item.get("url") or "").strip() or (
+        f"{item.get('host', '')}:{item.get('port', '')}" if item.get("port") is not None else ""
+    )
+
+    # 1. Exact (name, endpoint) match
+    if name and endpoint:
+        for j, ex in enumerate(existing_items):
+            if j in used_indices or not isinstance(ex, dict):
+                continue
+            ex_name = str(ex.get("name") or "").strip()
+            ex_ep = str(ex.get("url") or "").strip() or (
+                f"{ex.get('host', '')}:{ex.get('port', '')}" if ex.get("port") is not None else ""
+            )
+            if ex_name == name and ex_ep == endpoint:
+                used_indices.add(j)
+                return ex
+
+    # 2. Match by name
+    if name:
+        for j, ex in enumerate(existing_items):
+            if j in used_indices or not isinstance(ex, dict):
+                continue
+            if str(ex.get("name") or "").strip() == name:
+                used_indices.add(j)
+                return ex
+
+    # 3. Match by port/url endpoint
+    if endpoint:
+        for j, ex in enumerate(existing_items):
+            if j in used_indices or not isinstance(ex, dict):
+                continue
+            ex_ep = str(ex.get("url") or "").strip() or (
+                f"{ex.get('host', '')}:{ex.get('port', '')}" if ex.get("port") is not None else ""
+            )
+            if ex_ep == endpoint:
+                used_indices.add(j)
+                return ex
+
+    # 4. Same positional index fallback (e.g. user renamed & changed port while editing)
+    if 0 <= idx < len(existing_items) and idx not in used_indices and isinstance(existing_items[idx], dict):
+        used_indices.add(idx)
+        return existing_items[idx]
+
+    return None
+
+
+def _restore_ob11_secrets(submitted_cfg: Dict[str, Any], existing_cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Restore existing plaintext tokens/secrets whenever submitted values are blank or masked sentinels."""
+    out = copy.deepcopy(submitted_cfg)
+    ex_cfg = existing_cfg if isinstance(existing_cfg, dict) else {}
+
+    for k in list(out.keys()):
+        kl = str(k).lower()
+        if (kl in _OB11_SECRET_FIELDS or kl.endswith(("_token", "_secret", "_password", "_api_key"))) and isinstance(out[k], str):
+            ex_val = str(ex_cfg.get(k) or "")
+            val = out[k].strip()
+            if ex_val and (val == "" or _is_masked_secret_value(val) or val == stores._mask_secret(ex_val)):
+                out[k] = ex_val
+            elif _is_masked_secret_value(val):
+                out[k] = ""
+
+    net = out.get("network")
+    ex_net = ex_cfg.get("network") if isinstance(ex_cfg.get("network"), dict) else {}
+    if isinstance(net, dict):
+        for sec in _OB11_NETWORK_SECTIONS:
+            items = net.get(sec)
+            if not isinstance(items, list):
+                continue
+            ex_items = ex_net.get(sec) if isinstance(ex_net.get(sec), list) else []
+            used_indices = set()
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    continue
+                ex_item = _match_existing_adapter(item, idx, ex_items, used_indices) or {}
+                for mk in _OB11_MASK_META_KEYS:
+                    item.pop(mk, None)
+                for sf in _OB11_SECRET_FIELDS:
+                    if sf not in item:
+                        continue
+                    raw_sub = item.get(sf)
+                    if raw_sub is None:
+                        sub_s = ""
+                    elif isinstance(raw_sub, str):
+                        sub_s = raw_sub.strip()
+                    else:
+                        continue
+                    ex_secret = str(ex_item.get(sf) or "") if isinstance(ex_item.get(sf), str) else ""
+                    if ex_secret and (
+                        sub_s == ""
+                        or _is_masked_secret_value(sub_s)
+                        or sub_s == stores._mask_secret(ex_secret)
+                    ):
+                        item[sf] = ex_secret
+                    elif _is_masked_secret_value(sub_s):
+                        item[sf] = ""
+                for k in list(item.keys()):
+                    if k in _OB11_SECRET_FIELDS:
+                        continue
+                    kl = str(k).lower()
+                    if kl.endswith(("_token", "_secret", "_password", "_api_key")) and isinstance(item[k], str):
+                        ex_secret = str(ex_item.get(k) or "") if isinstance(ex_item.get(k), str) else ""
+                        sub_s = item[k].strip()
+                        if ex_secret and (
+                            sub_s == ""
+                            or _is_masked_secret_value(sub_s)
+                            or sub_s == stores._mask_secret(ex_secret)
+                        ):
+                            item[k] = ex_secret
+                        elif _is_masked_secret_value(sub_s):
+                            item[k] = ""
+    return out
+
+
+def get_ob11_config(bot_qq: str = "") -> Dict[str, Any]:
+    """Fetch OneBot 11 network & global config via NapCat API (with disk fallback), with all secrets masked."""
+    raw_cfg, source, fname, err = _fetch_raw_ob11_config(bot_qq=bot_qq)
+    if raw_cfg is not None:
+        masked_cfg = _mask_ob11_config(raw_cfg)
+        out = _summarize_ob11_config(masked_cfg)
+        out["source"] = source
+        if fname:
+            out["file"] = fname
+        out["error"] = "" if source == "api" else err
+        return out
 
     out = _summarize_ob11_config(None)
     out["error"] = err
@@ -670,7 +903,7 @@ def get_ob11_config(bot_qq: str = "") -> Dict[str, Any]:
 
 
 def set_ob11_config(config_obj: Dict[str, Any]) -> Dict[str, Any]:
-    """Save OneBot 11 config via NapCat API (`OB11Config/SetConfig`)."""
+    """Save OneBot 11 config via NapCat API (`OB11Config/SetConfig`), preserving masked/blank secrets."""
     if not isinstance(config_obj, dict):
         raise stores.StoreError("OneBot 配置必须是 JSON 对象", status_code=400)
     network = config_obj.get("network")
@@ -680,7 +913,11 @@ def set_ob11_config(config_obj: Dict[str, Any]) -> Dict[str, Any]:
         if sec in network and not isinstance(network[sec], list):
             raise stores.StoreError(f"network.{sec} 必须是列表", status_code=400)
 
-    payload_str = json.dumps(config_obj, ensure_ascii=False)
+    env = stores.parse_bot_env()
+    existing_cfg, _, _, _ = _fetch_raw_ob11_config(bot_qq=str(env.get("BOT_QQ_ID") or ""))
+    merged_cfg = _restore_ob11_secrets(config_obj, existing_cfg)
+
+    payload_str = json.dumps(merged_cfg, ensure_ascii=False)
     ok, _, err = api_request("POST", "/api/OB11Config/SetConfig", payload={"config": payload_str}, timeout=4.0)
     if not ok:
         raise stores.StoreError(f"保存 OneBot 网络配置失败：{err}", status_code=502)
@@ -705,8 +942,9 @@ def get_core_config(bot_qq: str = "") -> Dict[str, Any]:
 
     cfg_dir = _napcat_config_dir()
     candidates = []
-    if bot_qq and str(bot_qq).strip().isdigit():
-        candidates.append(os.path.join(cfg_dir, f"napcat_{str(bot_qq).strip()}.json"))
+    bot_qq_s = str(bot_qq or "").strip()
+    if bot_qq_s and _is_ascii_digits(bot_qq_s):
+        candidates.append(os.path.join(cfg_dir, f"napcat_{bot_qq_s}.json"))
     candidates.append(os.path.join(cfg_dir, "napcat.json"))
     for path in candidates:
         disk_cfg = _read_json_file(path)
@@ -853,7 +1091,7 @@ def get_log_file_content(log_id: str) -> Dict[str, Any]:
     if not ok:
         raise stores.StoreError(f"读取 NapCat 日志文件失败：{err}", status_code=502)
     raw = str(data or "")
-    clean = _ANSI_ESCAPE_RE.sub("", raw)
+    clean = stores.redact_log_secrets(_ANSI_ESCAPE_RE.sub("", raw))
     lines = clean.splitlines()
     return {
         "ok": True,
@@ -964,13 +1202,23 @@ def get_dashboard_snapshot(bot_qq: str = "", include_sys: bool = False) -> Dict[
         tasks["sys_status"] = lambda: sample_sys_status(force=False, timeout=4.5)
 
     results: Dict[str, Any] = {}
-    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+    deadline = time.monotonic() + (4.5 if include_sys else 4.0)
+    pool = ThreadPoolExecutor(max_workers=len(tasks))
+    try:
         futs = {k: pool.submit(fn) for k, fn in tasks.items()}
+        remaining = max(0.0, deadline - time.monotonic())
+        done, not_done = concurrent.futures.wait(futs.values(), timeout=remaining)
         for k, fut in futs.items():
-            try:
-                results[k] = fut.result(timeout=4.0)
-            except Exception as e:
-                results[k] = {"ok": False, "error": str(e)} if k != "sys_status" else None
+            if fut in done:
+                try:
+                    results[k] = fut.result(timeout=0)
+                except Exception as e:
+                    results[k] = {"ok": False, "error": str(e)} if k != "sys_status" else None
+            else:
+                fut.cancel()
+                results[k] = {"ok": False, "error": "timeout"} if k != "sys_status" else None
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     lf = results.get("log_files")
     log_files_list = lf.get("files", []) if isinstance(lf, dict) else []

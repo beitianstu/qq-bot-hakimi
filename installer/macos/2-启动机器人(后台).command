@@ -45,9 +45,53 @@ fi
 
 cd "$PROJECT_DIR"
 
-# 如果存在 docker-compose.napcat.yml 且 Docker 正在运行，但 napcat 容器尚未启动，则自动拉起
+# 检测是否为本机原生 NapCat 模式（NAPCAT_MODE=native 或 onebot11*.json 仅绑定 127.0.0.1）
+is_native_napcat=0
+if [ -f "$PROJECT_DIR/bot.env" ]; then
+  if "$PY" -c '
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import bot_env
+env = bot_env.parse_file(os.path.join(sys.argv[1], "bot.env"))
+mode = (os.environ.get("NAPCAT_MODE") or env.get("NAPCAT_MODE") or "").strip().lower()
+raise SystemExit(0 if mode == "native" else 1)
+' "$PROJECT_DIR" 2>/dev/null; then
+    is_native_napcat=1
+  fi
+fi
+
+if [ "$is_native_napcat" -eq 0 ]; then
+  if "$PY" -c '
+import glob, json, os, sys
+cfg_dir = os.path.join(sys.argv[1], "napcat", "config")
+files = sorted(glob.glob(os.path.join(cfg_dir, "onebot11*.json")))
+hosts = []
+for fpath in files:
+    try:
+        with open(fpath, "r", encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        net = data.get("network") if isinstance(data, dict) else None
+        if not isinstance(net, dict):
+            continue
+        for key in ("websocketServers", "httpServers"):
+            for srv in (net.get(key) or []):
+                if isinstance(srv, dict):
+                    h = str(srv.get("host") or "").strip()
+                    if h:
+                        hosts.append(h)
+    except Exception:
+        continue
+raise SystemExit(0 if (hosts and all(h == "127.0.0.1" for h in hosts)) else 1)
+' "$PROJECT_DIR" 2>/dev/null; then
+    is_native_napcat=1
+  fi
+fi
+
+# 如果处于 Docker 模式且存在 docker-compose.napcat.yml、Docker 正在运行、napcat 容器尚未启动，则自动拉起
 COMPOSE_FILE="$PROJECT_DIR/docker-compose.napcat.yml"
-if [ -f "$COMPOSE_FILE" ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+if [ "$is_native_napcat" -eq 1 ]; then
+  echo "[信息] 检测到本机原生 NapCat 模式，跳过 Docker 容器启动。"
+elif [ -f "$COMPOSE_FILE" ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   running_cid="$(docker compose -f "$COMPOSE_FILE" ps --status running -q 2>/dev/null || true)"
   if [ -z "$running_cid" ]; then
     echo "[信息] 检测到 NapCat 容器未运行，正在自动启动..."

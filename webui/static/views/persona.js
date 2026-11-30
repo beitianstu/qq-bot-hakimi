@@ -35,6 +35,7 @@ export async function mount(container, ctx) {
   let backupReqSeq = 0;
 
   let saving = false;
+  let syncingSandbox = false;
   let loadSeq = 0;
   let previewTimer = null;
   let destroyed = false;
@@ -93,13 +94,21 @@ export async function mount(container, ctx) {
     });
 
     bar.querySelector('#per-sync-btn')?.addEventListener('click', async () => {
+      if (syncingSandbox) return;
+      syncingSandbox = true;
+      const syncBtn = bar.querySelector('#per-sync-btn');
+      if (syncBtn) syncBtn.disabled = true;
       try {
         await apiPost('/api/control/sync-sandbox', {});
+        if (destroyed) return;
         showToast('已同步 workspace/GEMINI.md 到 chat-sandbox', 'success');
         await loadData({ preserveDrafts: true });
         ctx.refreshGlobalStatus?.({ silent: true });
       } catch (err) {
-        showToast(`同步失败：${err.message}`, 'error');
+        if (!destroyed) showToast(`同步失败：${err.message}`, 'error');
+      } finally {
+        syncingSandbox = false;
+        if (!destroyed) renderTopBar();
       }
     });
   }
@@ -168,7 +177,7 @@ export async function mount(container, ctx) {
                 <button type="button" class="tab-btn ${mode === 'preview' ? 'active' : ''}" data-emode="preview">预览</button>
               </div>
               <span class="mono text-xs text-muted hide-xs">${isGemini ? 'workspace/GEMINI.md' : 'docs/CHARACTER_CARD.md'}</span>
-              <span class="text-xs text-muted tabular" id="per-editor-stats">${lines} 行 · ${text.length} 字符${mtime ? ` · 更新于 ${formatTime(mtime)}` : ''}</span>
+              <span class="text-xs text-muted tabular" id="per-editor-stats">${lines} 行 · ${text.length} 字符${mtime ? ` · 更新于 ${escapeHtml(formatTime(mtime))}` : ''}</span>
               <span class="text-xs ${dirty ? 'text-amber' : 'text-muted'}" id="per-pane-state">${dirty ? '已修改' : '已保存'}</span>
             </div>
             <div class="row-sm wrap">
@@ -482,6 +491,7 @@ export async function mount(container, ctx) {
       });
 
       ta.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Tab') {
           e.preventDefault();
           const start = ta.selectionStart;

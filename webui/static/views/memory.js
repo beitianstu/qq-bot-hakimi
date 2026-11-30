@@ -133,6 +133,11 @@ export async function mount(container, ctx) {
   let conflicts = [];
   let loadingConflicts = false;
 
+  let usersListSeq = 0;
+  let groupsListSeq = 0;
+  let conflictsSeq = 0;
+  let tracesLoadSeq = 0;
+
   let busyMaint = '';
   let saving = false;
   let searchDebounce = null;
@@ -783,7 +788,7 @@ export async function mount(container, ctx) {
                 <button type="button" class="btn btn-ghost btn-xs mono text-muted" style="height:auto;padding:0 4px;" id="mem-copy-uid" title="复制 QQ 号">${escapeHtml(selectedUid)}</button>
               </div>
               <div class="text-xs text-muted mt-4">
-                累计 ${rec.msg_count ?? 0} 消息 · 最近活跃 ${formatRelativeTime(rec.last_seen)}
+                累计 ${rec.msg_count ?? 0} 消息 · 最近活跃 ${escapeHtml(formatRelativeTime(rec.last_seen))}
                 ${Object.keys(groupNames).length ? ` · 活跃群：${Object.values(groupNames).slice(0, 3).map(escapeHtml).join('、')}` : ''}
               </div>
             </div>
@@ -873,7 +878,7 @@ export async function mount(container, ctx) {
     });
     pane.querySelectorAll('[data-nick-input]').forEach((input) => {
       input.addEventListener('keydown', (e) => {
-        if (e.isComposing || (e.key !== 'Enter' && e.key !== ',')) return;
+        if (e.isComposing || e.keyCode === 229 || (e.key !== 'Enter' && e.key !== ',' && e.key !== '，')) return;
         e.preventDefault();
         const name = input.value.trim();
         const names = userDraft[`${input.dataset.nickInput}_nicknames`];
@@ -1029,17 +1034,19 @@ export async function mount(container, ctx) {
   }
 
   async function loadUserTraces() {
-    if (!selectedUid || loadingTraces) return;
+    if (!selectedUid) return;
     const seq = userLoadSeq;
+    const tSeq = ++tracesLoadSeq;
+    const targetUid = selectedUid;
     loadingTraces = true;
     renderUserDetailPane();
     try {
-      const data = await apiGet(`/api/memories/${encodeURIComponent(selectedUid)}/traces?limit=20`);
-      if (!destroyed && seq === userLoadSeq) tracesData = data;
+      const data = await apiGet(`/api/memories/${encodeURIComponent(targetUid)}/traces?limit=20`);
+      if (!destroyed && seq === userLoadSeq && tSeq === tracesLoadSeq) tracesData = data;
     } catch (err) {
-      if (!destroyed && seq === userLoadSeq) showToast(`加载召回轨迹失败: ${err.message}`, 'error');
+      if (!destroyed && seq === userLoadSeq && tSeq === tracesLoadSeq) showToast(`加载召回轨迹失败: ${err.message}`, 'error');
     } finally {
-      if (!destroyed && seq === userLoadSeq) {
+      if (!destroyed && seq === userLoadSeq && tSeq === tracesLoadSeq) {
         loadingTraces = false;
         renderUserDetailPane();
       }
@@ -1048,9 +1055,10 @@ export async function mount(container, ctx) {
 
   async function saveUserMemory() {
     if (saving || loadingUser || !selectedUid || !userDraft || !isUserDirty()) return;
+    const targetUid = selectedUid;
     const pane = container.querySelector('#mem-user-detail');
     saving = true;
-    pane.inert = true;
+    if (pane) pane.inert = true;
     try {
       const changes = {
         clear_pending_public: clearPendingPublic,
@@ -1061,22 +1069,24 @@ export async function mount(container, ctx) {
       for (const key of Object.keys(userDraft)) {
         if (stableJson(userDraft[key]) !== stableJson(baseUserDraft[key])) changes[key] = userDraft[key];
       }
-      const det = await apiPut(`/api/memories/${encodeURIComponent(selectedUid)}`, changes);
+      const det = await apiPut(`/api/memories/${encodeURIComponent(targetUid)}`, changes);
       if (destroyed) return;
-      userDetail = det;
-      userLoadedAt = Number(det.loaded_at || Math.floor(Date.now() / 1000));
-      const fresh = normalizeUserDraft(det.record || {});
-      baseUserDraft = deepClone(fresh);
-      userDraft = deepClone(fresh);
-      clearPendingPublic = false;
-      clearPendingDm = false;
+      if (selectedUid === targetUid) {
+        userDetail = det;
+        userLoadedAt = Number(det.loaded_at || Math.floor(Date.now() / 1000));
+        const fresh = normalizeUserDraft(det.record || {});
+        baseUserDraft = deepClone(fresh);
+        userDraft = deepClone(fresh);
+        clearPendingPublic = false;
+        clearPendingDm = false;
+      }
       showToast('用户长期记忆已保存', 'success');
       await loadUsersList({ keepSelection: true });
     } catch (err) {
       if (!destroyed) showToast(`保存失败: ${err.message}`, 'error');
     } finally {
       saving = false;
-      pane.inert = false;
+      if (pane) pane.inert = false;
       if (!destroyed) renderUserDetailPane();
     }
   }
@@ -1200,7 +1210,7 @@ export async function mount(container, ctx) {
             <span class="font-semibold">${escapeHtml(groupDetail.group_name || selectedGid)}</span>
             <span class="mono text-xs text-muted" style="margin-left:8px;">group:${escapeHtml(selectedGid)}</span>
           </div>
-          <span class="text-xs text-muted">最近更新 ${formatRelativeTime(groupDetail.last_seen)}</span>
+          <span class="text-xs text-muted">最近更新 ${escapeHtml(formatRelativeTime(groupDetail.last_seen))}</span>
         </div>
       </div>
       <div class="pane-scroll stack" style="padding:12px 14px;">
@@ -1306,22 +1316,25 @@ export async function mount(container, ctx) {
 
   async function saveGroupMemory() {
     if (saving || loadingGroup || String(groupDetail?.group_id) !== selectedGid || !isGroupDirty()) return;
+    const targetGid = selectedGid;
     const pane = container.querySelector('#mem-grp-detail');
     saving = true;
-    pane.inert = true;
+    if (pane) pane.inert = true;
     try {
-      const det = await apiPut(`/api/memories/groups/${encodeURIComponent(selectedGid)}`, {
+      const det = await apiPut(`/api/memories/groups/${encodeURIComponent(targetGid)}`, {
         ...groupDraft,
         loaded_at: groupLoadedAt,
         revision: groupDetail.revision,
       });
       if (destroyed) return;
-      groupDetail = det;
-      groupLoadedAt = Number(det.loaded_at || Math.floor(Date.now() / 1000));
-      const freshDraft = normalizeGroupDraft(det);
-      baseGroupDraft = deepClone(freshDraft);
-      groupDraft = deepClone(freshDraft);
-      const grpEntry = groupsList.find((g) => String(g.group_id) === String(selectedGid));
+      if (selectedGid === targetGid) {
+        groupDetail = det;
+        groupLoadedAt = Number(det.loaded_at || Math.floor(Date.now() / 1000));
+        const freshDraft = normalizeGroupDraft(det);
+        baseGroupDraft = deepClone(freshDraft);
+        groupDraft = deepClone(freshDraft);
+      }
+      const grpEntry = groupsList.find((g) => String(g.group_id) === String(targetGid));
       if (grpEntry) {
         grpEntry.summary = det.summary || '';
         grpEntry.active_count = Array.isArray(det.items) ? det.items.length : 0;
@@ -1333,7 +1346,7 @@ export async function mount(container, ctx) {
       if (!destroyed) showToast(`保存失败: ${err.message}`, 'error');
     } finally {
       saving = false;
-      pane.inert = false;
+      if (pane) pane.inert = false;
       if (!destroyed) renderGroupDetailPane();
     }
   }
@@ -1428,6 +1441,7 @@ export async function mount(container, ctx) {
   }
 
   async function loadUsersList({ keepSelection = true } = {}) {
+    const seq = ++usersListSeq;
     try {
       const qs = new URLSearchParams({
         q: userQuery,
@@ -1435,8 +1449,9 @@ export async function mount(container, ctx) {
         group_id: userGroupFilter,
         sort: userSort,
       });
-      listData = await apiGet(`/api/memories?${qs.toString()}`);
-      if (destroyed) return;
+      const res = await apiGet(`/api/memories?${qs.toString()}`);
+      if (destroyed || seq !== usersListSeq) return;
+      listData = res;
       renderTopBar();
       if (topTab === 'users') {
         if (!container.querySelector('#mem-user-list')) {
@@ -1451,38 +1466,42 @@ export async function mount(container, ctx) {
         }
       }
     } catch (err) {
-      if (!destroyed) showToast(`加载用户记忆列表失败: ${err.message}`, 'error');
+      if (!destroyed && seq === usersListSeq) showToast(`加载用户记忆列表失败: ${err.message}`, 'error');
     }
   }
 
   async function loadGroupsList() {
+    const seq = ++groupsListSeq;
     try {
       const data = await apiGet('/api/memories/groups');
-      if (destroyed) return;
+      if (destroyed || seq !== groupsListSeq) return;
       groupsList = data?.groups || [];
       renderGroupListItems();
       if (topTab === 'groups' && !loadingGroup) {
         await selectGroupMemory(selectedGid || groupsList[0]?.group_id);
       }
     } catch (err) {
-      if (!destroyed) showToast(`加载群共享记忆失败: ${err.message}`, 'error');
+      if (!destroyed && seq === groupsListSeq) showToast(`加载群共享记忆失败: ${err.message}`, 'error');
     }
   }
 
   async function loadConflicts() {
+    const seq = ++conflictsSeq;
     loadingConflicts = true;
     if (topTab === 'conflicts') renderConflictsTab(container.querySelector('#mem-body'));
     try {
       const data = await apiGet('/api/memories/conflicts');
-      if (destroyed) return;
+      if (destroyed || seq !== conflictsSeq) return;
       conflicts = data?.conflicts || [];
     } catch (err) {
-      if (!destroyed) showToast(`加载冲突列表失败: ${err.message}`, 'error');
+      if (!destroyed && seq === conflictsSeq) showToast(`加载冲突列表失败: ${err.message}`, 'error');
     } finally {
-      loadingConflicts = false;
-      if (!destroyed) {
-        renderTopBar();
-        if (topTab === 'conflicts') renderConflictsTab(container.querySelector('#mem-body'));
+      if (seq === conflictsSeq) {
+        loadingConflicts = false;
+        if (!destroyed) {
+          renderTopBar();
+          if (topTab === 'conflicts') renderConflictsTab(container.querySelector('#mem-body'));
+        }
       }
     }
   }

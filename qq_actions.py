@@ -15,7 +15,9 @@ Works together with ``bot_permissions.py`` to provide defense-in-depth:
 
 import base64
 import os
+import posixpath
 import re
+import secrets
 import sys
 import threading
 import time
@@ -38,6 +40,11 @@ try:
     import group_requests  # noqa: E402
 except Exception:
     group_requests = None
+
+try:
+    import sticker_library  # noqa: E402
+except Exception:
+    sticker_library = None
 
 
 def _plugin_enabled(plugin_id, default=True):
@@ -68,8 +75,14 @@ INBOUND_DIRECTIVE_RE = re.compile(r"\[\[\s*(?=QQ\s*:)", re.IGNORECASE)
 # Raw CQ code pattern
 CQ_CODE_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,([^\]]*))?\]")
 
-_QQ_NUM_RE = re.compile(r"^\d{5,15}$")
-_MSG_ID_RE = re.compile(r"^-?\d{1,20}$")
+_QQ_NUM_RE = re.compile(r"^[0-9]{5,15}$")
+_MSG_ID_RE = re.compile(r"^-?[0-9]{1,20}$")
+# ASCII digits only (str.isdigit() also accepts "²"/"①", which int() rejects)
+_ASCII_INT_RE = re.compile(r"^[0-9]{1,9}$")
+_SAFE_MEDIA_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,128}$")
+_FENCED_CODE_BLOCK_RE = re.compile(
+    r"(?m)(^[ \t]*(`{3,}|~{3,})[^\n]*\n(?:[\s\S]*?\n)?[ \t]*\2[ \t]*(?=\r?\n|$))"
+)
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _QQ_CDN_HOST_SUFFIXES = (
     ".qpic.cn",
@@ -138,6 +151,9 @@ EMOJI_ALIASES = {
 _poke_lock = threading.Lock()
 _last_poke_ts = {}
 
+_meme_lock = threading.Lock()
+_last_meme_ts = {}
+
 
 def _log(msg):
     sys.stderr.write(f"[qq-actions] {msg}\n")
@@ -177,16 +193,27 @@ def should_include_message_ids(actor_role, group_id=None, is_dm=False, policy=No
     return False
 
 
-def build_action_prompt_block(actor_role, group_id=None, is_dm=False, policy=None):
+def build_action_prompt_block(
+    actor_role,
+    group_id=None,
+    is_dm=False,
+    policy=None,
+    is_global_admin=None,
+):
     """Build dynamic prompt instructions describing ONLY permitted QQ actions."""
     if not _plugin_enabled("qq_actions"):
         return ""
     pol = policy or bot_permissions.load_policy()
-    limits = bot_permissions.get_limits(pol)
+    limits = bot_permissions.get_limits(pol, group_id=None if is_dm else group_id)
 
     def _ok(cap):
         return bot_permissions.is_allowed(
-            cap, actor_role=actor_role, group_id=group_id, is_dm=is_dm, policy=pol
+            cap,
+            actor_role=actor_role,
+            group_id=group_id,
+            is_dm=is_dm,
+            policy=pol,
+            is_global_admin=is_global_admin,
         )
 
     allowed_specs = []
@@ -326,14 +353,24 @@ def is_valid_image_bytes(raw):
 
 
 def download_public_image(url, timeout=6.0):
-    """Download & validate a public remote image with strict redirect SSRF protection."""
+    """Download & validate a public remote image with strict IP-pinned redirect SSRF protection."""
     if not is_safe_public_url(url, resolve_dns=True):
         return None, "图片链接不安全或指向内网/本机地址"
-    raw, err = onebot_common.download_safe_public_bytes(
-        url,
-        max_bytes=MAX_IMAGE_BYTES,
-        timeout=timeout,
-    )
+    dl_fn = onebot_common.download_safe_public_bytes
+    if getattr(dl_fn, "_supports_content_type_check", False):
+        raw, err = dl_fn(
+            url,
+            max_bytes=MAX_IMAGE_BYTES,
+            timeout=timeout,
+            allowed_content_types=("image/", "application/octet-stream", "binary/octet-stream", ""),
+            blocked_content_types=("image/svg+xml",),
+        )
+    else:
+        raw, err = dl_fn(
+            url,
+            max_bytes=MAX_IMAGE_BYTES,
+            timeout=timeout,
+        )
     if not raw:
         return None, f"下载网络图片失败: {err or '未知错误'}"
     if not is_valid_image_bytes(raw):
@@ -349,6 +386,47 @@ def resolve_allowed_local_image(raw_path, project_dir, allowed_dirs):
 
     dirs = allowed_dirs if isinstance(allowed_dirs, list) and allowed_dirs else ["workspace"]
     proj_real = os.path.realpath(project_dir)
+    proj_real_nc = os.path.normcase(proj_real)
+    forbidden_dirs = getattr(bot_permissions, "_FORBIDDEN_LOCAL_DIRS", frozenset())
+
+    valid_dirs = []
+    allowed_roots = []
+    for raw_d in dirs:
+        ds = str(raw_d or "").strip()
+        if not ds or "\x00" in ds or ":" in ds:
+            continue
+        raw_posix = ds.replace("\\", "/")
+        if raw_posix.startswith("/") or raw_posix.startswith("."):
+            continue
+        raw_parts = [p for p in raw_posix.split("/") if p != ""]
+        if not raw_parts or any(p in (".", "..") for p in raw_parts):
+            continue
+        norm_d = posixpath.normpath(raw_posix).strip("/")
+        if not norm_d or norm_d in (".", "..") or norm_d.startswith("/") or norm_d.startswith("."):
+            continue
+        parts = norm_d.split("/")
+        if any(not p or p in (".", "..") for p in parts):
+            continue
+        if parts[0].lower() in forbidden_dirs:
+            continue
+        root = os.path.realpath(os.path.join(proj_real, *parts))
+        root_nc = os.path.normcase(root)
+        try:
+            if os.path.commonpath([proj_real_nc, root_nc]) != proj_real_nc:
+                continue
+        except ValueError:
+            continue
+        if root_nc == proj_real_nc:
+            continue
+        rel_after_real = os.path.relpath(root, proj_real).replace("\\", "/")
+        top_real = rel_after_real.split("/", 1)[0].lower()
+        if not top_real or top_real in (".", "..") or top_real in forbidden_dirs:
+            continue
+        valid_dirs.append(norm_d)
+        allowed_roots.append(root)
+
+    if not allowed_roots:
+        return None, "未配置合法的本地图片允许目录"
 
     candidates = []
     if os.path.isabs(s):
@@ -357,17 +435,17 @@ def resolve_allowed_local_image(raw_path, project_dir, allowed_dirs):
         norm_rel = s.replace("\\", "/").lstrip("/")
         # Allow both "workspace/foo.png" and "foo.png" (resolved inside each allowed dir)
         candidates.append(os.path.join(proj_real, norm_rel))
-        for d in dirs:
+        for d in valid_dirs:
             candidates.append(os.path.join(proj_real, d, norm_rel))
-
-    allowed_roots = [os.path.realpath(os.path.join(proj_real, d)) for d in dirs]
 
     for cand in candidates:
         real_cand = os.path.realpath(cand)
+        real_cand_nc = os.path.normcase(real_cand)
         confined = False
         for root in allowed_roots:
+            root_nc = os.path.normcase(root)
             try:
-                if os.path.commonpath([os.path.normcase(root), os.path.normcase(real_cand)]) == os.path.normcase(root):
+                if os.path.commonpath([root_nc, real_cand_nc]) == root_nc and real_cand_nc != root_nc:
                     confined = True
                     break
             except ValueError:
@@ -479,7 +557,7 @@ def _resolve_emoji_id(raw_val):
     s = str(raw_val or "").strip()
     if not s:
         return ""
-    if s.isdigit():
+    if s.isascii() and s.isdigit():
         return s
     low = s.lower()
     if low in EMOJI_ALIASES:
@@ -519,6 +597,24 @@ def _collapse_extra_blank_lines(text):
 # Main Model-Output Directive Processor (runs in agy-acp-wrapper.py)
 # ---------------------------------------------------------------------------
 
+def _global_admin_ids_from_env():
+    raw = os.environ.get("ADMIN_QQ_IDS", "")
+    return {x.strip() for x in re.split(r"[\s,;]+", raw) if x.strip()}
+
+
+def _whitelist_allows_group(gid):
+    if not bot_env.env_bool("GROUP_WHITELIST_ENABLED", False):
+        return True
+    raw = os.environ.get("GROUP_WHITELIST_IDS", "")
+    wl = {x.strip() for x in re.split(r"[\s,;]+", raw) if x.strip()}
+    return bool(gid) and (gid in wl)
+
+
+def _is_ascii_digits(val):
+    s = str(val or "")
+    return bool(s) and s.isascii() and s.isdigit()
+
+
 def process_model_output(
     text,
     actor_role,
@@ -531,6 +627,8 @@ def process_model_output(
     policy=None,
     napcat_call=None,
     text_postprocessor=None,
+    turn_images=None,
+    is_global_admin=None,
 ):
     """Parse, authorize, and execute ``[[QQ:...]]`` directives in a bot reply.
 
@@ -539,7 +637,7 @@ def process_model_output(
         actor_role: ``"admin"`` | ``"member"`` | ``"autonomous"``.
         is_group: Whether this turn is in a QQ group.
         group_id: Group ID string (when ``is_group`` is True).
-        dm_user_id: User ID string (when ``is_group`` is False).
+        dm_user_id: User ID string (when ``is_group`` is False, or sender QQ in group).
         bot_qq_id: Bot's own QQ ID string.
         admin_qq_ids: Iterable/set of admin QQ ID strings.
         project_dir: Root directory of the bot project.
@@ -547,31 +645,69 @@ def process_model_output(
         napcat_call: Optional callable ``(endpoint, payload, timeout=...) -> (ok, data, err)``.
         text_postprocessor: Optional callable ``(plain_text) -> str`` applied ONLY to
             the non-directive prose (never corrupting validated CQ tokens).
+        turn_images: Optional sequence of raw image bytes attached to the current turn
+            in the exact order shown to the model (1-based: 图1..图N).
+        is_global_admin: Optional bool indicating whether the triggering user is a true
+            global admin (distinguishes global admin from per-group admins).
 
     Returns dict with keys:
         final_text, executed, blocked, failed, any_action_executed
     """
     pol = policy if isinstance(policy, dict) else bot_permissions.load_policy()
-    limits = bot_permissions.get_limits(pol)
     call_api = napcat_call or _default_napcat_post
     admins = {str(x).strip() for x in (admin_qq_ids or ()) if str(x).strip()}
     bot_qq = str(bot_qq_id or "").strip()
     gid = str(group_id or "").strip() if is_group else ""
     uid = str(dm_user_id or "").strip()
     is_dm = not is_group
+    limits = bot_permissions.get_limits(pol, group_id=gid if is_group else None)
+    turn_img_list = list(turn_images) if isinstance(turn_images, (list, tuple)) else []
+
+    if is_global_admin is not None:
+        eff_is_global_admin = bool(is_global_admin)
+    elif is_dm:
+        eff_is_global_admin = str(actor_role or "").strip().lower() == "admin"
+    else:
+        env_global_admins = _global_admin_ids_from_env()
+        eff_is_global_admin = bool(uid and uid in env_global_admins)
 
     executed = []
     blocked = []
     failed = []
 
-    raw_text = str(text or "")
+    # Strip NUL bytes first so user/model output can never forge internal nonce placeholders
+    raw_text = str(text or "").replace("\x00", "")
+    turn_nonce = secrets.token_hex(8)
 
-    # Strip raw model-emitted [CQ:...] BEFORE we inject our own validated CQ tokens
-    cleaned_input = _strip_raw_cq_codes(raw_text)
+    # Mask Markdown fenced code blocks BEFORE directive extraction so code examples
+    # containing [[QQ:...]] are never executed.
+    fenced_blocks = []
+
+    def _mask_fence(match):
+        idx = len(fenced_blocks)
+        fenced_blocks.append(match.group(1))
+        return f"\x00FENCE_{turn_nonce}_{idx}\x00"
+
+    work_text = _FENCED_CODE_BLOCK_RE.sub(_mask_fence, raw_text)
+    fence_restore_re = re.compile(rf"\x00FENCE_{turn_nonce}_([0-9]+)\x00")
+    cq_restore_re = re.compile(rf"\x00QQCQ_{turn_nonce}_([0-9]+)\x00")
+
+    def _restore_fences(s):
+        if not fenced_blocks or not s:
+            return s
+        return fence_restore_re.sub(
+            lambda m: fenced_blocks[int(m.group(1))]
+            if int(m.group(1)) < len(fenced_blocks)
+            else "",
+            s,
+        )
 
     if not _plugin_enabled("qq_actions"):
-        prose = _collapse_extra_blank_lines(DIRECTIVE_RE.sub("", cleaned_input))
+        prose = _collapse_extra_blank_lines(DIRECTIVE_RE.sub("", work_text))
         out_text = text_postprocessor(prose) if (prose and text_postprocessor) else prose.strip()
+        out_text = _restore_fences(out_text)
+        # Run raw CQ stripping AFTER directive removal & postprocessor (defeats tag-splitting smuggling)
+        out_text = _strip_raw_cq_codes(out_text).strip()
         return {
             "final_text": out_text,
             "executed": executed,
@@ -580,10 +716,12 @@ def process_model_output(
             "any_action_executed": False,
         }
 
-    has_directives = bool(DIRECTIVE_RE.search(raw_text))
+    has_directives = bool(DIRECTIVE_RE.search(work_text))
 
     if not has_directives:
-        out_text = text_postprocessor(cleaned_input) if text_postprocessor else cleaned_input.strip()
+        out_text = text_postprocessor(work_text) if (work_text and text_postprocessor) else work_text.strip()
+        out_text = _restore_fences(out_text)
+        out_text = _strip_raw_cq_codes(out_text).strip()
         return {
             "final_text": out_text,
             "executed": executed,
@@ -601,6 +739,7 @@ def process_model_output(
 
     side_actions_used = 0
     images_sent = 0
+    memes_sent = 0
     at_count = 0
     reply_cq = ""
     cq_placeholders = []
@@ -613,6 +752,7 @@ def process_model_output(
             group_id=gid or None,
             is_dm=is_dm,
             policy=pol,
+            is_global_admin=eff_is_global_admin,
         )
 
     def _replace_directive(match):
@@ -632,7 +772,7 @@ def process_model_output(
                 idx = len(cq_placeholders)
                 cq_placeholders.append(token)
                 executed.append({"action": "at_all", "target": "all"})
-                return f"\u0000QQCQ{idx}\u0000"
+                return f"\x00QQCQ_{turn_nonce}_{idx}\x00"
             if not _QQ_NUM_RE.match(target_qq):
                 failed.append({"action": "at", "reason": f"无效的 QQ 号: {target_qq}"})
                 return ""
@@ -650,7 +790,7 @@ def process_model_output(
             idx = len(cq_placeholders)
             cq_placeholders.append(token)
             executed.append({"action": "at_member", "target": target_qq})
-            return f"\u0000QQCQ{idx}\u0000"
+            return f"\x00QQCQ_{turn_nonce}_{idx}\x00"
 
         if action == "reply":
             mid = _clean_msg_id(args.get("msg_id") or args.get("id") or "")
@@ -681,7 +821,7 @@ def process_model_output(
         side_effect_queue.append((action, args))
         return ""
 
-    prose = DIRECTIVE_RE.sub(_replace_directive, cleaned_input)
+    prose = DIRECTIVE_RE.sub(_replace_directive, work_text)
     prose = _collapse_extra_blank_lines(prose)
 
     # Execute side-effect actions in order
@@ -887,6 +1027,213 @@ def process_model_output(
             else:
                 failed.append({"action": "send_sticker_reply", "msg_id": mid, "reason": err})
 
+        elif action in ("meme", "sticker_lib"):
+            if sticker_library is None or not _plugin_enabled("sticker_library", default=False):
+                failed.append({"action": "send_sticker_library", "blocked": True, "reason": "表情包库插件未启用"})
+                _log(f"BLOCKED send_sticker_library ({actor_role}@{chat_key}): plugin disabled or unavailable")
+                continue
+            if images_sent >= max_images:
+                failed.append({"action": "send_sticker_library", "blocked": True, "reason": f"超过单轮发图上限 ({max_images} 张)"})
+                continue
+            res = _perm("send_sticker_library")
+            if not res["allowed"]:
+                failed.append({"action": "send_sticker_library", "blocked": True, "reason": res["reason"]})
+                _log(f"BLOCKED send_sticker_library ({actor_role}@{chat_key}): {res['reason']}")
+                continue
+            raw_mpt = _plugin_setting("sticker_library", "max_per_turn", 1)
+            try:
+                max_per_turn = max(1, min(3, int(raw_mpt)))
+            except (TypeError, ValueError):
+                max_per_turn = 1
+            if memes_sent >= max_per_turn:
+                failed.append({"action": "send_sticker_library", "reason": "超过单轮表情包上限"})
+                _log(f"FAILED send_sticker_library ({chat_key}): exceeded max_per_turn={max_per_turn}")
+                continue
+            raw_cd = _plugin_setting("sticker_library", "send_cooldown_secs", 30)
+            try:
+                meme_cd = max(0, int(raw_cd))
+            except (TypeError, ValueError):
+                meme_cd = 30
+            now_mono = time.monotonic()
+            # Atomically check and reserve cooldown slot inside _meme_lock (prevents concurrent race)
+            with _meme_lock:
+                prev_meme_ts = _last_meme_ts.get(chat_key)
+                last_ts = prev_meme_ts if prev_meme_ts is not None else -1e9
+                if meme_cd > 0 and (now_mono - last_ts) < meme_cd:
+                    failed.append({"action": "send_sticker_library", "reason": "表情包冷却中"})
+                    _log(f"FAILED send_sticker_library ({chat_key}): cooldown {meme_cd}s")
+                    continue
+                _last_meme_ts[chat_key] = now_mono
+
+            def _rollback_meme_slot(_prev=prev_meme_ts, _reserved=now_mono):
+                with _meme_lock:
+                    if _last_meme_ts.get(chat_key) == _reserved:
+                        if _prev is None:
+                            _last_meme_ts.pop(chat_key, None)
+                        else:
+                            _last_meme_ts[chat_key] = _prev
+
+            sid_raw = str(args.get("id") or args.get("sid") or "").strip().lstrip("#")
+            entry = None
+            if _ASCII_INT_RE.match(sid_raw):
+                cand = sticker_library.get_sticker(int(sid_raw))
+                if (
+                    isinstance(cand, dict)
+                    and cand.get("status") == "ready"
+                    and cand.get("enabled", True)
+                    and not cand.get("unsafe", False)
+                ):
+                    entry = cand
+            if entry is None:
+                q_str = str(args.get("q") or args.get("query") or args.get("keyword") or "").strip()
+                if q_str:
+                    entry = sticker_library.find_sticker(q_str)
+            if not isinstance(entry, dict):
+                _rollback_meme_slot()
+                failed.append({"action": "send_sticker_library", "reason": "表情包库里没有这个表情"})
+                _log(f"FAILED send_sticker_library ({chat_key}): not found id={sid_raw!r}")
+                continue
+            raw_img, _mime = sticker_library.read_sticker_image(entry["id"])
+            if not raw_img:
+                _rollback_meme_slot()
+                failed.append({"action": "send_sticker_library", "sticker_id": entry["id"], "reason": "读取表情包图片失败"})
+                _log(f"FAILED send_sticker_library id={entry['id']}: missing image bytes")
+                continue
+            send_after = bool(_plugin_setting("sticker_library", "send_after_text", True))
+            if send_after and prose.strip():
+                delay_secs = 1.2 + (0.6 * memes_sent)
+
+                def _deferred_send(_img=raw_img, _sid=entry["id"]):
+                    try:
+                        ok_d, _, err_d = _send_image_bytes(_img, is_group, gid, uid, call_api)
+                        if not ok_d:
+                            _log(f"FAILED deferred send_sticker_library id={_sid}: {err_d}")
+                    except Exception as exc:
+                        _log(f"FAILED deferred send_sticker_library id={_sid}: {exc}")
+
+                timer = threading.Timer(delay_secs, _deferred_send)
+                timer.daemon = True
+                timer.start()
+                side_actions_used += 1
+                images_sent += 1
+                memes_sent += 1
+                executed.append({"action": "send_sticker_library", "sticker_id": entry["id"], "deferred": True})
+                try:
+                    sticker_library.record_use(entry["id"], chat_key)
+                except Exception:
+                    pass
+                _log(f"EXECUTED send_sticker_library id={entry['id']} deferred=True ({actor_role}@{chat_key})")
+            else:
+                ok, _, err = _send_image_bytes(raw_img, is_group, gid, uid, call_api)
+                if ok:
+                    side_actions_used += 1
+                    images_sent += 1
+                    memes_sent += 1
+                    executed.append({"action": "send_sticker_library", "sticker_id": entry["id"]})
+                    try:
+                        sticker_library.record_use(entry["id"], chat_key)
+                    except Exception:
+                        pass
+                    _log(f"EXECUTED send_sticker_library id={entry['id']} ({actor_role}@{chat_key})")
+                else:
+                    _rollback_meme_slot()
+                    failed.append({"action": "send_sticker_library", "sticker_id": entry["id"], "reason": err})
+                    _log(f"FAILED send_sticker_library id={entry['id']}: {err}")
+
+        elif action in ("meme_save", "save_meme", "collect_meme"):
+            if sticker_library is None or not _plugin_enabled("sticker_library", default=False):
+                failed.append({"action": "collect_sticker", "blocked": True, "reason": "表情包库插件未启用"})
+                _log(f"BLOCKED collect_sticker ({actor_role}@{chat_key}): plugin disabled or unavailable")
+                continue
+            res = _perm("collect_sticker")
+            if not res["allowed"]:
+                failed.append({"action": "collect_sticker", "blocked": True, "reason": res["reason"]})
+                _log(f"BLOCKED collect_sticker ({actor_role}@{chat_key}): {res['reason']}")
+                continue
+            if not bool(_plugin_setting("sticker_library", "auto_collect", True)):
+                failed.append({"action": "collect_sticker", "blocked": True, "reason": "已关闭聊天中收藏表情包"})
+                _log(f"BLOCKED collect_sticker ({actor_role}@{chat_key}): auto_collect=False")
+                continue
+            raw_daily = _plugin_setting("sticker_library", "collect_daily_limit", 20)
+            try:
+                daily_limit = max(0, int(raw_daily))
+            except (TypeError, ValueError):
+                daily_limit = 20
+            try:
+                today_cnt = sticker_library.count_collected_today()
+            except Exception:
+                today_cnt = 0
+            if today_cnt >= daily_limit:
+                failed.append({"action": "collect_sticker", "reason": "今日收藏表情包已达上限"})
+                _log(f"FAILED collect_sticker ({chat_key}): daily limit {today_cnt}/{daily_limit}")
+                continue
+            img_arg = str(args.get("img") or args.get("image") or args.get("index") or "").strip().lstrip("图").strip()
+            mid_arg = _clean_msg_id(args.get("msg_id") or args.get("id") or "")
+            raw_save = None
+            if _ASCII_INT_RE.match(img_arg):
+                img_idx = int(img_arg)
+                if 1 <= img_idx <= len(turn_img_list):
+                    raw_save = turn_img_list[img_idx - 1]
+                else:
+                    failed.append({"action": "collect_sticker", "reason": f"图片序号超出范围: {img_arg}"})
+                    _log(f"FAILED collect_sticker ({chat_key}): img index out of range {img_arg}/{len(turn_img_list)}")
+                    continue
+            elif mid_arg:
+                ok_msg, mobj, err = _verify_msg_in_chat(mid_arg, is_group, gid, uid, bot_qq, call_api)
+                if not ok_msg:
+                    failed.append({"action": "collect_sticker", "msg_id": mid_arg, "reason": err})
+                    _log(f"FAILED collect_sticker msg_id={mid_arg}: {err}")
+                    continue
+                s_url = _extract_first_image_url(mobj)
+                if not s_url:
+                    failed.append({"action": "collect_sticker", "msg_id": mid_arg, "reason": "目标消息不含图片或表情包"})
+                    continue
+                raw_save, err = download_public_image(s_url)
+                if not raw_save:
+                    failed.append({"action": "collect_sticker", "msg_id": mid_arg, "reason": err})
+                    continue
+            else:
+                failed.append({"action": "collect_sticker", "reason": "缺少 img 序号或 msg_id"})
+                continue
+            raw_max_lib = _plugin_setting("sticker_library", "max_library_size", 500)
+            try:
+                max_lib = max(20, int(raw_max_lib))
+            except (TypeError, ValueError):
+                max_lib = 500
+            src_chat = ("group:" + gid if gid else "") if is_group else ("dm:" + uid if uid else "")
+            hint_val = str(args.get("note") or args.get("name") or "")
+            add_res = sticker_library.add_sticker_bytes(
+                raw_save,
+                source="chat",
+                source_chat=src_chat,
+                source_user="",
+                hint=hint_val,
+                max_library_size=max_lib,
+            )
+            if isinstance(add_res, dict) and add_res.get("ok"):
+                st_entry = add_res.get("sticker") or {}
+                side_actions_used += 1
+                executed.append(
+                    {
+                        "action": "collect_sticker",
+                        "sticker_id": st_entry.get("id"),
+                        "duplicate": bool(add_res.get("duplicate")),
+                    }
+                )
+                _log(
+                    f"EXECUTED collect_sticker id={st_entry.get('id')} dup={bool(add_res.get('duplicate'))} "
+                    f"({actor_role}@{chat_key})"
+                )
+                if add_res.get("created") and bool(_plugin_setting("sticker_library", "auto_annotate", True)):
+                    try:
+                        sticker_library.start_annotation_worker()
+                    except Exception as exc:
+                        _log(f"WARN collect_sticker start_annotation_worker failed: {exc}")
+            else:
+                err_msg = (add_res.get("error") if isinstance(add_res, dict) else "") or "收藏表情包失败"
+                failed.append({"action": "collect_sticker", "reason": str(err_msg)})
+                _log(f"FAILED collect_sticker ({chat_key}): {err_msg}")
+
         elif action == "ban":
             res = _perm("group_ban")
             if not res["allowed"]:
@@ -1011,7 +1358,7 @@ def process_model_output(
                 continue
 
             req_ref = str(args.get("id") or args.get("request_id") or args.get("flag") or "").strip()
-            if req_ref.startswith("#") and req_ref[1:].isdigit():
+            if req_ref.startswith("#") and _is_ascii_digits(req_ref[1:]):
                 req_ref = req_ref[1:]
             target_qq = _clean_qq(args.get("qq") or args.get("user_id") or "")
             target_gid = str(args.get("group_id") or args.get("group") or "").strip()
@@ -1056,11 +1403,15 @@ def process_model_output(
 
                 def _req_recency_key(item):
                     seq_v = item.get("seq")
-                    seq_i = int(seq_v) if isinstance(seq_v, int) else (int(seq_v) if str(seq_v or "").isdigit() else 0)
+                    seq_i = int(seq_v) if isinstance(seq_v, int) and not isinstance(seq_v, bool) else (
+                        int(seq_v) if _is_ascii_digits(seq_v) else 0
+                    )
                     ts_v = item.get("created_at") or item.get("updated_at") or item.get("ts") or item.get("time") or ""
                     ts_s = f"{ts_v:020.3f}" if isinstance(ts_v, (int, float)) else str(ts_v)
                     rid_v = item.get("id")
-                    rid_i = int(rid_v) if isinstance(rid_v, int) else (int(rid_v) if str(rid_v or "").isdigit() else 0)
+                    rid_i = int(rid_v) if isinstance(rid_v, int) and not isinstance(rid_v, bool) else (
+                        int(rid_v) if _is_ascii_digits(rid_v) else 0
+                    )
                     return (ts_s, seq_i, rid_i)
 
                 req = max(matches, key=_req_recency_key)
@@ -1073,6 +1424,56 @@ def process_model_output(
                 reason = "目标入群申请不属于当前群聊，已拒绝跨群审批"
                 blocked.append({"action": action, "request_id": str(req.get("id") or req_ref), "reason": reason})
                 _log(f"BLOCKED {action} id={req.get('id') or req_ref}: cross-group ({req_gid} != {gid})")
+                continue
+
+            if not req_gid:
+                reason = "入群申请缺少有效目标群号，已拒绝审批"
+                blocked.append({"action": action, "request_id": str(req.get("id") or req_ref), "reason": reason})
+                continue
+
+            if not bot_permissions.is_group_enabled(req_gid, policy=pol):
+                reason = f"目标群 {req_gid} 已关闭本群响应总开关，已拒绝审批"
+                blocked.append({"action": action, "request_id": str(req.get("id") or req_ref), "reason": reason})
+                _log(f"BLOCKED {action} id={req.get('id') or req_ref}: target group {req_gid} disabled")
+                continue
+
+            if not _whitelist_allows_group(req_gid):
+                reason = f"目标群 {req_gid} 不在群白名单内，已拒绝审批"
+                blocked.append({"action": action, "request_id": str(req.get("id") or req_ref), "reason": reason})
+                _log(f"BLOCKED {action} id={req.get('id') or req_ref}: target group {req_gid} not whitelisted")
+                continue
+
+            if is_dm:
+                target_perm = bot_permissions.check_permission(
+                    "group_join_approve",
+                    actor_role=actor_role,
+                    group_id=req_gid,
+                    is_dm=False,
+                    policy=pol,
+                    is_global_admin=eff_is_global_admin,
+                )
+                if not target_perm["allowed"]:
+                    blocked.append(
+                        {
+                            "action": action,
+                            "request_id": str(req.get("id") or req_ref),
+                            "reason": target_perm["reason"],
+                        }
+                    )
+                    _log(f"BLOCKED {action} id={req.get('id') or req_ref} (dm->g:{req_gid}): {target_perm['reason']}")
+                    continue
+
+            try:
+                gr_eff = group_requests.resolve_group_policy(req_gid)
+            except Exception as exc:
+                reason = f"校验入群审批策略失败，已按默认拒绝拦截: {exc}"
+                blocked.append({"action": action, "request_id": str(req.get("id") or req_ref), "reason": reason})
+                _log(f"BLOCKED {action} id={req.get('id') or req_ref}: policy error {exc}")
+                continue
+            if isinstance(gr_eff, dict) and gr_eff.get("master_enabled") is False:
+                reason = "入群审批总开关已关闭，已拒绝审批"
+                blocked.append({"action": action, "request_id": str(req.get("id") or req_ref), "reason": reason})
+                _log(f"BLOCKED {action} id={req.get('id') or req_ref}: group_requests master disabled")
                 continue
 
             req_status = str(req.get("status") or "").strip().lower()
@@ -1124,23 +1525,37 @@ def process_model_output(
         else:
             blocked.append({"action": action, "reason": f"不支持的 QQ 动作: {action}"})
 
-    # Post-process visible prose ONLY (preserving placeholders intact)
+    # Post-process visible prose ONLY (preserving nonce placeholders & fenced code blocks intact)
     if prose and text_postprocessor:
         prose = text_postprocessor(prose)
 
-    # Restore inline CQ placeholders
-    for idx, tok in enumerate(cq_placeholders):
-        prose = prose.replace(f"\u0000QQCQ{idx}\u0000", tok)
+    # Restore Markdown fenced code blocks (single-pass regex)
+    prose = _restore_fences(prose)
+
+    # Strip any raw [CQ:...] AFTER directive removal, postprocessing, and fence restoration
+    # (prevents CQ tag-splitting smuggling like [CQ:im[[QQ:unknown]]age,...]), BEFORE injecting
+    # our own validated inline CQ tokens.
+    prose = _strip_raw_cq_codes(prose)
+
+    # Restore validated inline CQ placeholders in a single regex pass
+    if cq_placeholders:
+        prose = cq_restore_re.sub(
+            lambda m: cq_placeholders[int(m.group(1))]
+            if int(m.group(1)) < len(cq_placeholders)
+            else "",
+            prose,
+        )
 
     # Hoist reply CQ tag to the very beginning if present
+    prose_stripped = prose.strip()
     if reply_cq:
-        if prose:
-            final_text = f"{reply_cq}{prose}"
+        if prose_stripped:
+            final_text = f"{reply_cq}{prose_stripped}"
         else:
             # A reply quote without body text is invalid in QQ; drop bare reply
             final_text = ""
     else:
-        final_text = prose.strip()
+        final_text = prose_stripped
 
     return {
         "final_text": final_text,
@@ -1226,6 +1641,7 @@ def filter_outbound_onebot_send(
     is_dm=False,
     is_repeat_follow=False,
     policy=None,
+    is_global_admin=None,
 ):
     """Enforce bot_permissions on EVERY outbound OneBot send_*_msg request.
 
@@ -1234,19 +1650,25 @@ def filter_outbound_onebot_send(
       segments and treats all other text literally without CQ injection).
     - Blocks unauthorized ``at_all``, ``at_member``, ``reply_quote``, and ``image``
       segments/CQ codes.
-    - Never permits raw ``file://`` local file CQ injection or out-of-workspace local image segments.
+    - Never permits raw ``file://`` local file CQ injection, unauthorized bare filenames,
+      or out-of-workspace local image segments.
 
     Returns ``(new_obj, drop_entirely, audit_notes)``.
     """
     pol = policy if isinstance(policy, dict) else bot_permissions.load_policy()
-    limits = bot_permissions.get_limits(pol)
-    max_at = int(limits.get("max_at_per_msg", 3))
     gid = "" if is_dm else str(group_id or "").strip()
+    limits = bot_permissions.get_limits(pol, group_id=gid or None)
+    max_at = int(limits.get("max_at_per_msg", 3))
     notes = []
 
     def _ok(cap):
         return bot_permissions.is_allowed(
-            cap, actor_role=actor_role, group_id=gid or None, is_dm=is_dm, policy=pol
+            cap,
+            actor_role=actor_role,
+            group_id=gid or None,
+            is_dm=is_dm,
+            policy=pol,
+            is_global_admin=is_global_admin,
         )
 
     params = obj.get("params") or {}
@@ -1305,7 +1727,7 @@ def filter_outbound_onebot_send(
                     url_allowed = _ok("send_image_url") or (
                         _is_qq_cdn_url(fval) and _ok("send_sticker_reply")
                     )
-                    if url_allowed and is_safe_public_url(fval, resolve_dns=False):
+                    if url_allowed and is_safe_public_url(fval, resolve_dns=True):
                         segments.append({"type": "image", "data": {"file": fval}})
                     else:
                         notes.append("blocked:send_image_url")
@@ -1394,7 +1816,7 @@ def filter_outbound_onebot_send(
                                     all_ok = False
                                     break
                             elif v.lower().startswith(("http://", "https://")):
-                                if not is_safe_public_url(v, resolve_dns=False):
+                                if not is_safe_public_url(v, resolve_dns=True):
                                     all_ok = False
                                     break
                         if all_ok:
@@ -1404,18 +1826,24 @@ def filter_outbound_onebot_send(
                             notes.append("blocked:local_file_image")
                 elif is_repeat_follow:
                     url_ok = all(
-                        is_safe_public_url(v, resolve_dns=False)
+                        is_safe_public_url(v, resolve_dns=True)
                         for v in vals
                         if v.lower().startswith(("http://", "https://"))
                     )
-                    if _ok("send_sticker_reply") and url_ok:
+                    non_http_ok = all(
+                        v.lower().startswith("base64://")
+                        or ("://" not in v and bool(_SAFE_MEDIA_FILENAME_RE.match(v)) and ".." not in v)
+                        for v in vals
+                        if not v.lower().startswith(("http://", "https://"))
+                    )
+                    if _ok("send_sticker_reply") and url_ok and non_http_ok and vals:
                         filtered.append(seg)
                     else:
                         changed = True
                         notes.append("blocked:send_sticker_reply")
                 elif any(v.lower().startswith(("http://", "https://")) for v in vals):
                     http_vals = [v for v in vals if v.lower().startswith(("http://", "https://"))]
-                    all_public = all(is_safe_public_url(v, resolve_dns=False) for v in http_vals)
+                    all_public = all(is_safe_public_url(v, resolve_dns=True) for v in http_vals)
                     all_allowed = all(
                         _ok("send_image_url") or (_is_qq_cdn_url(v) and _ok("send_sticker_reply"))
                         for v in http_vals
@@ -1426,21 +1854,20 @@ def filter_outbound_onebot_send(
                         changed = True
                         notes.append("blocked:send_image_url")
                 elif target_val.lower().startswith("base64://"):
-                    if _ok("send_image_local") or _ok("send_image_url") or _ok("send_sticker_reply"):
+                    if (
+                        _ok("send_image_local")
+                        or _ok("send_image_url")
+                        or _ok("send_sticker_reply")
+                        or _ok("send_sticker_library")
+                    ):
                         filtered.append(seg)
                     else:
                         changed = True
                         notes.append("blocked:send_image_b64")
                 else:
-                    if (
-                        target_val
-                        and "://" not in target_val
-                        and (_ok("send_image_local") or _ok("send_image_url") or _ok("send_sticker_reply"))
-                    ):
-                        filtered.append(seg)
-                    else:
-                        changed = True
-                        notes.append("blocked:send_image")
+                    # Block unauthorized bare-filename or unknown-scheme image segments (Fail-Closed)
+                    changed = True
+                    notes.append("blocked:send_image_bare_filename")
             else:
                 filtered.append(seg)
 

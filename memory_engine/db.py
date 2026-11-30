@@ -384,6 +384,7 @@ def json_dumps_compact(obj) -> str:
 
 SCHEMA_VERSION = "2"
 USER_MEMORY_DELETE_GENERATION = "user_memory_delete_generation"
+USER_DELETED_WATERMARK_PREFIX = "deleted_user_ts:"
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -646,6 +647,8 @@ def checkpoint_wal(db_path: str | None = None, mode: str = "TRUNCATE") -> dict:
                     "busy": 1,
                     "log": -1,
                     "checkpointed": -1,
+                    "log_frames": -1,
+                    "checkpointed_frames": -1,
                 }
         else:
             return {
@@ -654,6 +657,8 @@ def checkpoint_wal(db_path: str | None = None, mode: str = "TRUNCATE") -> dict:
                 "busy": 1,
                 "log": -1,
                 "checkpointed": -1,
+                "log_frames": -1,
+                "checkpointed_frames": -1,
             }
     except sqlite3.Error:
         return {
@@ -662,6 +667,8 @@ def checkpoint_wal(db_path: str | None = None, mode: str = "TRUNCATE") -> dict:
             "busy": 1,
             "log": -1,
             "checkpointed": -1,
+            "log_frames": -1,
+            "checkpointed_frames": -1,
         }
 
     if row is None or len(row) < 3:
@@ -671,6 +678,8 @@ def checkpoint_wal(db_path: str | None = None, mode: str = "TRUNCATE") -> dict:
             "busy": 1,
             "log": -1,
             "checkpointed": -1,
+            "log_frames": -1,
+            "checkpointed_frames": -1,
         }
     busy = int(row[0])
     log_frames = int(row[1])
@@ -681,6 +690,8 @@ def checkpoint_wal(db_path: str | None = None, mode: str = "TRUNCATE") -> dict:
         "busy": busy,
         "log": log_frames,
         "checkpointed": checkpointed,
+        "log_frames": log_frames,
+        "checkpointed_frames": checkpointed,
     }
 
 
@@ -756,6 +767,9 @@ def _ensure_schema(conn: sqlite3.Connection, retries: int = 5) -> None:
                 for row in missing:
                     sync_memory_fts(conn, *row)
                 set_meta(conn, "mig:index_archived_memories", "1")
+            if not get_meta(conn, "mig:fts_rowid_aligned"):
+                rebuild_fts_index(conn)
+                set_meta(conn, "mig:fts_rowid_aligned", "1")
             if started:
                 conn.execute("COMMIT")
             return
@@ -1033,7 +1047,7 @@ def sync_memory_fts(
     keywords: list[str] | str,
     tokens_str: str = "",
 ) -> None:
-    """Replace the FTS5 index row for `mem_id`."""
+    """Replace the FTS5 index row for `mem_id`, aligned to `memories.rowid` for O(log N) deletes."""
     mid = str(mem_id or "").strip()
     if not mid:
         return
@@ -1043,6 +1057,26 @@ def sync_memory_fts(
     tokens_val = str(tokens_str or "").strip()
     if not tokens_val:
         tokens_val = _tokenize_for_fts_fallback(raw_text, kw_list)
+
+    row = conn.execute("SELECT rowid FROM memories WHERE id = ?", (mid,)).fetchone()
+    if row is not None:
+        mem_rowid = int(row[0])
+        conn.execute("DELETE FROM memories_fts WHERE rowid = ?", (mem_rowid,))
+        conn.execute(
+            "INSERT INTO memories_fts(rowid, mem_id, scope, owner_uid, group_id, tokens, keywords, raw_text) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                mem_rowid,
+                mid,
+                str(scope or ""),
+                str(owner_uid or ""),
+                str(group_id or ""),
+                tokens_val,
+                kw_text,
+                raw_text,
+            ),
+        )
+        return
 
     conn.execute("DELETE FROM memories_fts WHERE mem_id = ?", (mid,))
     conn.execute(
@@ -1061,35 +1095,44 @@ def sync_memory_fts(
 
 
 def delete_memory_fts(conn: sqlite3.Connection, mem_id: str) -> None:
-    """Remove `mem_id` from the FTS5 index."""
+    """Remove `mem_id` from the FTS5 index using exact `rowid = memories.rowid` lookup."""
     mid = str(mem_id or "").strip()
-    if mid:
-        conn.execute("DELETE FROM memories_fts WHERE mem_id = ?", (mid,))
+    if not mid:
+        return
+    row = conn.execute("SELECT rowid FROM memories WHERE id = ?", (mid,)).fetchone()
+    if row is not None:
+        conn.execute(
+            "DELETE FROM memories_fts WHERE rowid = ? AND mem_id = ?",
+            (int(row[0]), mid),
+        )
+        return
+    conn.execute("DELETE FROM memories_fts WHERE mem_id = ?", (mid,))
 
 
 def rebuild_fts_index(conn: sqlite3.Connection) -> int:
-    """Rebuild the FTS index, including ended rows for explicit historical recall."""
+    """Rebuild the FTS index with exact `memories.rowid` alignment, including ended rows."""
     conn.execute("DELETE FROM memories_fts")
     rows = conn.execute(
-        "SELECT id, scope, owner_uid, group_id, text, keywords_json "
+        "SELECT rowid, id, scope, owner_uid, group_id, text, keywords_json "
         "FROM memories WHERE status IN ('active', 'archived', 'ended')"
     ).fetchall()
     count = 0
     for row in rows:
-        mem_id = str(row[0] or "").strip()
+        mem_rowid = int(row[0])
+        mem_id = str(row[1] or "").strip()
         if not mem_id:
             continue
-        scope = str(row[1] or "")
-        owner_uid = str(row[2] or "")
-        group_id = str(row[3] or "")
-        raw_text = str(row[4] or "")
-        kw_list = _parse_keywords_list(row[5])
+        scope = str(row[2] or "")
+        owner_uid = str(row[3] or "")
+        group_id = str(row[4] or "")
+        raw_text = str(row[5] or "")
+        kw_list = _parse_keywords_list(row[6])
         kw_text = " ".join(kw_list)
         tokens_val = _tokenize_for_fts_fallback(raw_text, kw_list)
         conn.execute(
-            "INSERT INTO memories_fts(mem_id, scope, owner_uid, group_id, tokens, keywords, raw_text) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (mem_id, scope, owner_uid, group_id, tokens_val, kw_text, raw_text),
+            "INSERT INTO memories_fts(rowid, mem_id, scope, owner_uid, group_id, tokens, keywords, raw_text) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (mem_rowid, mem_id, scope, owner_uid, group_id, tokens_val, kw_text, raw_text),
         )
         count += 1
     return count
@@ -1098,6 +1141,46 @@ def rebuild_fts_index(conn: sqlite3.Connection) -> int:
 # ---------------------------------------------------------------------------
 # Audit Logs, Meta KV & Profile Touch Helpers
 # ---------------------------------------------------------------------------
+
+def record_user_deleted_watermark(
+    conn: sqlite3.Connection,
+    user_id: str,
+    ts: int | None = None,
+) -> None:
+    """Persist monotonic deletion watermark for `user_id` in `meta_kv` (survives audit pruning & restarts)."""
+    uid = sanitize_uid(user_id)
+    if not uid:
+        return
+    del_ts = now_ts() if ts is None else parse_ts(ts, now_ts())
+    key = f"{USER_DELETED_WATERMARK_PREFIX}{uid}"
+    prev = parse_ts(get_meta(conn, key, "0"), 0)
+    eff_ts = max(prev, int(del_ts))
+    set_meta(conn, key, str(eff_ts), updated_at=eff_ts)
+
+
+def get_user_deleted_watermarks(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return `{uid: deleted_ts}` merged from persistent `meta_kv` and `audit_logs`."""
+    watermarks: dict[str, int] = {}
+    pfx = USER_DELETED_WATERMARK_PREFIX
+    for row in conn.execute(
+        "SELECT key, value FROM meta_kv WHERE key LIKE ?",
+        (f"{pfx}%",),
+    ).fetchall():
+        uid = sanitize_uid(str(row[0] or "")[len(pfx) :])
+        ts_val = parse_ts(row[1], 0)
+        if uid and ts_val > 0:
+            watermarks[uid] = max(watermarks.get(uid, 0), ts_val)
+    for row in conn.execute(
+        "SELECT target_id, MAX(created_at) FROM audit_logs "
+        "WHERE action = 'delete_user_memory' AND target_id != '' "
+        "GROUP BY target_id"
+    ).fetchall():
+        uid = sanitize_uid(row[0])
+        ts_val = parse_ts(row[1], 0)
+        if uid and ts_val > 0:
+            watermarks[uid] = max(watermarks.get(uid, 0), ts_val)
+    return watermarks
+
 
 def log_audit(
     conn: sqlite3.Connection,
@@ -1125,18 +1208,22 @@ def log_audit(
     else:
         detail_json = json_dumps_compact(detail)
 
+    action_str = str(action or "")
+    target_str = str(target_id or "")
     cur = conn.execute(
         "INSERT INTO audit_logs(run_type, chat_key, action, target_id, detail_json, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         (
             str(run_type or ""),
             str(chat_key or ""),
-            str(action or ""),
-            str(target_id or ""),
+            action_str,
+            target_str,
             detail_json,
             int(ts),
         ),
     )
+    if action_str.strip() == "delete_user_memory" and target_str.strip():
+        record_user_deleted_watermark(conn, target_str, int(ts))
     return int(cur.lastrowid or 0)
 
 

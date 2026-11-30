@@ -32,13 +32,15 @@ import hashlib
 import os
 import re
 
+import onebot_common
+
 
 def _env_flag(name, default):
     return os.environ.get(name, default).strip().lower() not in ("", "0", "false", "no", "off")
 
 
 PROMPT_MODE = (os.environ.get("BOT_PROMPT_MODE", "lean").strip().lower() or "lean")
-if PROMPT_MODE not in ("lean", "full"):
+if PROMPT_MODE not in ("lean", "full", "v2"):
     PROMPT_MODE = "lean"
 HISTORY_DELTA = _env_flag("BOT_HISTORY_DELTA", "1")
 try:
@@ -47,6 +49,56 @@ except ValueError:
     REFRESH_TURNS = 30
 
 _WS_RE = re.compile(r"\s+")
+_CTRL_BIDI_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+")
+_QQ_DIRECTIVE_OPEN_RE = re.compile(r"\[\[\s*(?=QQ\s*:)", re.IGNORECASE)
+_SPOOFED_ROLE_TAG_RE = re.compile(
+    r"[\(\（\[\【⟦]\s*(?:管理员|群管|群主|你自己|机器人|系统|admin|owner|bot|self|system)\s*[\)\）\]\】⟧]",
+    re.IGNORECASE,
+)
+
+
+def sanitize_nickname(name, fallback="?", max_len=40):
+    """Sanitize a user nickname / display label for safe prompt interpolation.
+
+    Removes newlines, control/bidi characters, double quotes, brackets, roster
+    delimiters (`=`), fake system tags, `[[QQ:...]]` directives, and spoofed
+    role markers like `(管理员)` / `(你自己)`.
+    """
+    raw = "" if name is None else str(name)
+    s = _CTRL_BIDI_RE.sub(" ", raw)
+    # Strip spoofed role tags repeatedly to defeat nested wrappers like "((管理员))"
+    for _ in range(4):
+        cleaned = _SPOOFED_ROLE_TAG_RE.sub("", s)
+        if cleaned == s:
+            break
+        s = cleaned
+    s = _QQ_DIRECTIVE_OPEN_RE.sub("［［", s)
+    s = onebot_common.neutralize_fake_tags(s)
+    s = s.replace("<<<", "＜＜＜").replace(">>>", "＞＞＞")
+    s = s.replace('"', "").replace("[", "［").replace("]", "］").replace("=", "＝")
+    s = _WS_RE.sub(" ", s).strip()
+    if max_len and max_len > 0 and len(s) > max_len:
+        s = s[:max_len].rstrip()
+    if s:
+        return s
+    fb = _CTRL_BIDI_RE.sub(" ", "" if fallback is None else str(fallback))
+    fb = fb.replace('"', "").replace("[", "［").replace("]", "］").replace("=", "＝")
+    fb = _WS_RE.sub(" ", fb).strip()
+    return fb or "?"
+
+
+def sanitize_prompt_title(title, fallback="", max_len=80):
+    """Sanitize a group title or header label interpolated inside `[...]` tags."""
+    raw = "" if title is None else str(title)
+    s = _CTRL_BIDI_RE.sub(" ", raw)
+    s = _QQ_DIRECTIVE_OPEN_RE.sub("［［", s)
+    s = onebot_common.neutralize_fake_tags(s)
+    s = s.replace("<<<", "＜＜＜").replace(">>>", "＞＞＞")
+    s = s.replace("[", "［").replace("]", "］")
+    s = _WS_RE.sub(" ", s).strip()
+    if max_len and max_len > 0 and len(s) > max_len:
+        s = s[:max_len].rstrip()
+    return s or str(fallback or "")
 
 
 def digest(text):
@@ -64,14 +116,19 @@ def make_entry(key, uid, name, text, time_str="", tag="", mid_prefix=""):
     bot's own lines, "admin" for administrators, "" otherwise; mid_prefix:
     "[#123] " when message ids are shown to the model, else "".
     """
+    clean_uid = _CTRL_BIDI_RE.sub("", str(uid or "")).strip()
+    clean_tag = str(tag or "").strip()
+    clean_name = sanitize_nickname(name or clean_uid, fallback=clean_uid or "?")
+    if clean_tag != "self" and clean_name == "你":
+        clean_name = f"用户_{clean_uid[-4:]}" if clean_uid else "群友"
     return {
         "key": str(key),
-        "uid": str(uid or ""),
-        "name": _WS_RE.sub(" ", str(name or uid or "")).strip() or str(uid or "?"),
+        "uid": clean_uid,
+        "name": clean_name,
         "text": text,
-        "time": time_str or "",
-        "tag": tag or "",
-        "mid_prefix": mid_prefix or "",
+        "time": _CTRL_BIDI_RE.sub("", str(time_str or "")).strip(),
+        "tag": clean_tag,
+        "mid_prefix": _CTRL_BIDI_RE.sub("", str(mid_prefix or "")),
     }
 
 
@@ -106,6 +163,15 @@ class GroupHistoryCursor:
         self.needs_full = False
 
 
+def _entry_safe_name(entry):
+    uid = _CTRL_BIDI_RE.sub("", str(entry.get("uid") or "")).strip()
+    tag = str(entry.get("tag") or "").strip()
+    name = sanitize_nickname(entry.get("name") or uid, fallback=uid or "?")
+    if tag != "self" and name == "你":
+        name = f"用户_{uid[-4:]}" if uid else "群友"
+    return name
+
+
 def _assign_labels(entries, roster):
     """uid -> short label; names shared by several people get a #last-4 suffix."""
     uids_by_name = collections.defaultdict(set)
@@ -113,8 +179,9 @@ def _assign_labels(entries, roster):
     for e in entries:
         if e["tag"] == "self" or not e["uid"]:
             continue
-        name_of[e["uid"]] = e["name"]
-        uids_by_name[e["name"]].add(e["uid"])
+        safe_name = _entry_safe_name(e)
+        name_of[e["uid"]] = safe_name
+        uids_by_name[safe_name].add(e["uid"])
     for uid, label in roster.items():
         base = label.split("#", 1)[0]
         if uid not in name_of:
@@ -125,7 +192,7 @@ def _assign_labels(entries, roster):
     return labels
 
 
-def render_group_history(entries, cursor, title, current_key="", full_limit=30, delta=True):
+def render_group_history(entries, cursor, title, current_key="", full_limit=30, delta=True, v2=False):
     """Render the group-history section for one turn.
 
     Returns (text, pending). text may be "" (nothing new); pending must be
@@ -150,19 +217,23 @@ def render_group_history(entries, cursor, title, current_key="", full_limit=30, 
     for e in show:
         if e["tag"] == "self" or not e["uid"]:
             continue
-        label = labels.get(e["uid"], e["name"])
+        label = labels.get(e["uid"], _entry_safe_name(e))
         if full_mode or cursor.roster.get(e["uid"]) != label:
             roster_add[e["uid"]] = label
 
     prev_time = "" if full_mode else cursor.last_time
     lines = []
     for e in show:
-        who = "你" if e["tag"] == "self" else labels.get(e["uid"], e["name"])
+        who = "你" if e["tag"] == "self" else labels.get(e["uid"], _entry_safe_name(e))
         prefix = ""
         if e["time"] and e["time"] != prev_time:
             prefix = f"[{e['time']}] "
             prev_time = e["time"]
-        lines.append(f"- {prefix}{e['mid_prefix']}{who}: {e['text']}")
+        body_txt = e["text"]
+        if v2:
+            who = _neutralize_v2_data_line(who)
+            body_txt = _neutralize_v2_data_line(body_txt)
+        lines.append(f"- {prefix}{e['mid_prefix']}{who}: {body_txt}")
 
     pending = {
         "keys": [e["key"] for e in entries],
@@ -177,10 +248,27 @@ def render_group_history(entries, cursor, title, current_key="", full_limit=30, 
         f"{label}={uid}" + ("(管理员)" if any(x["uid"] == uid and x["tag"] == "admin" for x in show) else "")
         for uid, label in roster_add.items()
     )
+    safe_title = sanitize_prompt_title(title, fallback="群聊")
+    if v2:
+        safe_title = _neutralize_v2_data_line(safe_title)
+        roster_txt = _neutralize_v2_data_line(roster_txt)
+        out = ["<data src=chat>"]
+        if full_mode:
+            out.append(f"[群聊·{safe_title}]")
+            if roster_txt:
+                out.append(f"[成员: {roster_txt}]")
+        else:
+            note = "·前有遗漏可翻记录" if gap else ""
+            out.append(f"[新消息+{len(lines)}{note}]")
+            if roster_txt:
+                out.append(f"[成员+: {roster_txt}]")
+        out.extend(lines)
+        out.append("</data>")
+        return "\n".join(out), pending
     out = []
     if full_mode:
         out.append(
-            f"[群聊近期消息记录 — {title}，按时间先后排列，请严格区分不同发言者与对话对象；"
+            f"[群聊近期消息记录 — {safe_title}，按时间先后排列，请严格区分不同发言者与对话对象；"
             "“你”是你自己发的，名字对应的 QQ 号见群成员表]"
         )
         if roster_txt:
@@ -194,6 +282,175 @@ def render_group_history(entries, cursor, title, current_key="", full_limit=30, 
             out.append(f"[群成员新增: {roster_txt}]")
         out.extend(lines)
     return "\n".join(out), pending
+
+
+_V2_DATA_TAG_RE = re.compile(r"<\s*/?\s*data(?:\b|[^a-zA-Z0-9_])[^>]*>", re.IGNORECASE)
+
+
+def _neutralize_v2_data_line(text):
+    """Prevent untrusted data lines from closing `<data ...>` blocks or spoofing `⟦...⟧` headers."""
+    if not text:
+        return ""
+    s = str(text)
+    s = _V2_DATA_TAG_RE.sub(lambda m: m.group(0).replace("<", "＜").replace(">", "＞"), s)
+    s = s.replace("⟦", "〔").replace("⟧", "〕")
+    return s
+
+
+# ---------------------------------------------------------------------------
+# Incremental memory cursor (V2-P3)
+# ---------------------------------------------------------------------------
+
+class MemoryCursor:
+    """Per-session incremental memory cursor keyed by memory.db row id / profile digest."""
+
+    MAX_SEEN = 400
+
+    def __init__(self):
+        self.seen = collections.OrderedDict()  # key -> content digest
+
+    def reset(self):
+        self.seen.clear()
+
+    def commit(self, pending):
+        if not pending or not isinstance(pending, dict):
+            return
+        for k, v in (pending.get("items") or {}).items():
+            self.seen.pop(k, None)
+            self.seen[k] = v
+        while len(self.seen) > self.MAX_SEEN:
+            self.seen.popitem(last=False)
+
+
+def render_v2_memory_delta(
+    l0_block="",
+    selected=None,
+    relations=None,
+    cursor=None,
+    *,
+    briefing_block="",
+    is_group=True,
+    sender_id="",
+    sanitize_fn=None,
+):
+    """Render unseen L0 profiles, L2 memories, relations, and briefings as a compact `<data src=memory>` delta.
+
+    Each item is keyed by stable database ID (or L0 entity/digest) so unchanged items are
+    never re-sent within the same ACP session until reset (compaction or new session).
+    Returns ``(text, pending)``; ``text`` is ``""`` when everything is already in context.
+    """
+    seen = cursor.seen if cursor is not None else {}
+    pending_items = {}
+    out_lines = []
+
+    def _clean(raw_line):
+        s = str(raw_line or "").strip()
+        if not s:
+            return ""
+        if sanitize_fn is not None:
+            s = str(sanitize_fn(s) or "").strip()
+        s = _CTRL_BIDI_RE.sub(" ", s)
+        s = _QQ_DIRECTIVE_OPEN_RE.sub("［［", s)
+        s = onebot_common.neutralize_fake_tags(s)
+        s = _neutralize_v2_data_line(s)
+        return _WS_RE.sub(" ", s).strip()
+
+    # 1. L0 profile lines (skip verbose header line, track each bullet individually)
+    if l0_block:
+        for raw_ln in str(l0_block).splitlines():
+            s = raw_ln.strip()
+            if not s or s.startswith("[相关用户长期记忆") or s.startswith("[核心档案"):
+                continue
+            cleaned = _clean(s)
+            if not cleaned:
+                continue
+            body = cleaned[2:].strip() if cleaned.startswith("- ") else cleaned
+            entity_key = body.split(":", 1)[0].split("：", 1)[0].strip()[:40] if (":" in body or "：" in body) else digest(body)
+            k = ("l0", entity_key)
+            d = digest(cleaned)
+            if seen.get(k) == d:
+                continue
+            pending_items[k] = d
+            out_lines.append(cleaned if cleaned.startswith("- ") else f"- {cleaned}")
+
+    # 2. L2 selected memories keyed by memory.db row id
+    sender_uid = str(sender_id or "").strip()
+    for mem in selected or ():
+        if not isinstance(mem, dict):
+            continue
+        mid = str(mem.get("id") or "").strip()
+        text_raw = _clean(mem.get("text") or "")
+        if not text_raw:
+            continue
+        owner_uid = str(mem.get("owner_uid") or "").strip()
+        owner_name = _clean(mem.get("owner_name") or owner_uid or "")
+        anchor = _clean(mem.get("time_anchor") or "")
+        scope = str(mem.get("scope") or "")
+        scope_tag = "[私]" if (not is_group and scope.startswith("dm:")) else ""
+        time_tag = f"[{anchor}]" if anchor else ""
+        prefix = f"{scope_tag}{time_tag}"
+        omit_owner = (not is_group) and (
+            (bool(sender_uid) and owner_uid == sender_uid)
+            or (not owner_uid and scope.startswith("dm:"))
+        )
+        if omit_owner or not owner_name:
+            line = f"- {prefix} {text_raw}" if prefix else f"- {text_raw}"
+        else:
+            line = f"- {prefix} {owner_name}: {text_raw}" if prefix else f"- {owner_name}: {text_raw}"
+        k = ("m", mid) if mid else ("m_h", digest(line))
+        d = digest(line)
+        if seen.get(k) == d:
+            continue
+        pending_items[k] = d
+        out_lines.append(line)
+
+    # 3. Relations keyed by relation row id (or normalized triple)
+    for rel in relations or ():
+        if not isinstance(rel, dict):
+            continue
+        src = _clean(rel.get("src_name") or rel.get("src_id") or "")
+        rtype = _clean(rel.get("rel_type") or "")
+        dst = _clean(rel.get("dst_name") or rel.get("dst_id") or "")
+        if not (src and rtype and dst):
+            continue
+        note = _clean(rel.get("note") or "")
+        scope = str(rel.get("scope") or "")
+        scope_tag = "[私]" if (not is_group and scope.startswith("dm:")) else ""
+        note_sfx = f"（{note}）" if note else ""
+        line = f"- {scope_tag}[关系] {src} {rtype} {dst}{note_sfx}"
+        rid = str(rel.get("id") or "").strip()
+        k = ("r", rid) if rid else ("r_t", f"{rel.get('src_id', src)}|{rtype}|{rel.get('dst_id', dst)}")
+        d = digest(line)
+        if seen.get(k) == d:
+            continue
+        pending_items[k] = d
+        out_lines.append(line)
+
+    # 4. Admin cross-group briefing (if any, deduped by content digest)
+    if briefing_block:
+        b_lines = []
+        for raw_ln in str(briefing_block).splitlines():
+            s = raw_ln.strip()
+            if not s:
+                continue
+            if s.startswith("[跨群动态与记忆速览"):
+                b_lines.append("[跨群动态]")
+                continue
+            cleaned = _clean(s)
+            if cleaned:
+                b_lines.append(cleaned)
+        if b_lines:
+            joined_b = "\n".join(b_lines)
+            k = ("b", "briefing")
+            d = digest(joined_b)
+            if seen.get(k) != d:
+                pending_items[k] = d
+                out_lines.extend(b_lines)
+
+    if not out_lines:
+        return "", {}
+    block = "<data src=memory>\n[记忆+]\n" + "\n".join(out_lines) + "\n</data>"
+    return block, {"items": pending_items}
 
 
 # ---------------------------------------------------------------------------
@@ -249,13 +506,16 @@ class SessionDiet:
     def __init__(self):
         self.history = GroupHistoryCursor()
         self.static = StaticBlockDedup()
+        self.memory = MemoryCursor()
 
     def reset(self):
         self.history.reset()
         self.static.reset()
+        self.memory.reset()
 
     def commit(self, pending):
         if not pending:
             return
         self.history.commit(pending.get("history"))
         self.static.commit(pending.get("static"))
+        self.memory.commit(pending.get("memory"))

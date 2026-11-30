@@ -25,6 +25,7 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 from webui import config_schema, stores as webui_stores  # noqa: E402
+from tests._isolation import build_subprocess_isolated_env  # noqa: E402
 from tests.test_prompt_diet import BOT, GID, SHIM, _gmsg  # noqa: E402
 
 
@@ -131,37 +132,42 @@ class TestWrapperActiveConvUnlimited(unittest.TestCase):
                 )
             open(os.path.join(tmp, "empty.env"), "w").close()
             env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
-            env.update({
-                "BOT_ENV_FILE": os.path.join(tmp, "empty.env"),
-                "AGY_BIN": agent,
-                "FAKE_AGENT_LOG": agent_log,
-                "AGY_WORK_DIR": work,
-                "CHAT_SANDBOX_DIR": os.path.join(tmp, "sandbox"),
-                "CC_SESSION_KEY": f"qq:g:{GID}",
-                "BOT_QQ_ID": str(BOT),
-                "ADMIN_QQ_IDS": "10000001",
-                "PYTHONPATH": shim_dir,
-                "FAKE_PROJECT_DIR": PROJECT_DIR,
-                "FAKE_NAPCAT_FILE": napcat_file,
-                "FAKE_UDP_FILE": udp_file,
-                "NAPCAT_HTTP_URL": "http://127.0.0.1:9",
-                "NAPCAT_TOKEN": "t",
-                "GUARD_UDP_PORT": "39999",
-                "BOT_PLUGINS_FILE": os.path.join(tmp, "plugins.json"),
-                "BOT_PERMISSIONS_FILE": os.path.join(tmp, "perms.json"),
-                "CHAT_HISTORY_DB": os.path.join(tmp, "chat_history.db"),
-                "MEMORY_DB_PATH": os.path.join(tmp, "memory.db"),
-                "USER_MEMORY_DIR": os.path.join(tmp, "mem"),
-                "USER_MEMORY_ENABLED": "0",
-                "TOKEN_USAGE_DB": os.path.join(tmp, "tokens.db"),
-                "GROUP_HISTORY_COUNT": "20",
-                "AMBIENT_MIN_GAP_SECS": "0",
-                "AMBIENT_WINDOW_SECS": "600",
-                "AMBIENT_MAX_PER_WINDOW": "1",
-                "ACTIVE_CONV_WINDOW_SECS": "60",
-                "ACTIVE_CONV_MIN_GAP_SECS": "0",
-                "ACTIVE_CONV_MAX_PER_WINDOW": active_conv_max,
-            })
+            env.update(
+                build_subprocess_isolated_env(
+                    tmp,
+                    extra={
+                        "BOT_ENV_FILE": os.path.join(tmp, "empty.env"),
+                        "AGY_BIN": agent,
+                        "FAKE_AGENT_LOG": agent_log,
+                        "AGY_WORK_DIR": work,
+                        "CHAT_SANDBOX_DIR": os.path.join(tmp, "sandbox"),
+                        "CC_SESSION_KEY": f"qq:g:{GID}",
+                        "BOT_QQ_ID": str(BOT),
+                        "ADMIN_QQ_IDS": "10000001",
+                        "PYTHONPATH": shim_dir,
+                        "FAKE_PROJECT_DIR": PROJECT_DIR,
+                        "FAKE_NAPCAT_FILE": napcat_file,
+                        "FAKE_UDP_FILE": udp_file,
+                        "NAPCAT_HTTP_URL": "http://127.0.0.1:9",
+                        "NAPCAT_TOKEN": "t",
+                        "GUARD_UDP_PORT": "39999",
+                        "BOT_PLUGINS_FILE": os.path.join(tmp, "plugins.json"),
+                        "BOT_PERMISSIONS_FILE": os.path.join(tmp, "perms.json"),
+                        "CHAT_HISTORY_DB": os.path.join(tmp, "chat_history.db"),
+                        "MEMORY_DB_PATH": os.path.join(tmp, "memory.db"),
+                        "USER_MEMORY_DIR": os.path.join(tmp, "mem"),
+                        "USER_MEMORY_ENABLED": "0",
+                        "TOKEN_USAGE_DB": os.path.join(tmp, "tokens.db"),
+                        "GROUP_HISTORY_COUNT": "20",
+                        "AMBIENT_MIN_GAP_SECS": "0",
+                        "AMBIENT_WINDOW_SECS": "600",
+                        "AMBIENT_MAX_PER_WINDOW": "1",
+                        "ACTIVE_CONV_WINDOW_SECS": "60",
+                        "ACTIVE_CONV_MIN_GAP_SECS": "0",
+                        "ACTIVE_CONV_MAX_PER_WINDOW": active_conv_max,
+                    },
+                )
+            )
             stderr_path = os.path.join(tmp, "wrapper.stderr")
             stderr_f = open(stderr_path, "w", encoding="utf-8")
             proc = subprocess.Popen(

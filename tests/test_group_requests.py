@@ -2,6 +2,7 @@
 """Comprehensive tests for Group Member Join Request engine, runtime integration, WebUI API/SSE, and audit fixes."""
 
 import asyncio
+import contextlib
 import glob
 import importlib.util
 import json
@@ -21,16 +22,21 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+import bot_env  # noqa: E402
 import bot_permissions  # noqa: E402
 import bot_plugins  # noqa: E402
 import build_packages  # noqa: E402
+import chat_history  # noqa: E402
 import group_requests  # noqa: E402
 import onebot_common  # noqa: E402
 import qq_actions  # noqa: E402
+import token_usage  # noqa: E402
+import user_memory  # noqa: E402
 from webui import config_schema  # noqa: E402
 from webui import server as webui_server  # noqa: E402
 from webui import services as webui_services  # noqa: E402
 from webui import stores as webui_stores  # noqa: E402
+from tests._isolation import IsolatedProjectMixin  # noqa: E402
 
 
 def _load_module_from_file(name, rel_path):
@@ -41,14 +47,17 @@ def _load_module_from_file(name, rel_path):
     return mod
 
 
-class TestGroupRequestEngine(unittest.TestCase):
+class TestGroupRequestEngine(unittest.TestCase, IsolatedProjectMixin):
     def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.db_path = os.path.join(self.tmpdir.name, "group_requests.db")
-        self.policy_path = os.path.join(self.tmpdir.name, "group_requests_policy.json")
+        paths = self.start_project_isolation(stub_services=False)
+        self._stack = contextlib.ExitStack()
+        self._stack.enter_context(mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"]))
+        self.db_path = paths["group_requests_db"]
+        self.policy_path = paths["group_requests_policy"]
 
     def tearDown(self):
-        self.tmpdir.cleanup()
+        self._stack.close()
+        self.stop_project_isolation()
 
     def test_record_lookup_dedup_and_events(self):
         req1, is_new1 = group_requests.record_incoming_request(
@@ -346,23 +355,29 @@ class TestGroupRequestEngine(unittest.TestCase):
         self.assertEqual(len(dm_sent), 1)
 
 
-class TestRuntimeAndChatIntegration(unittest.TestCase):
+class TestRuntimeAndChatIntegration(unittest.TestCase, IsolatedProjectMixin):
     def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.db_path = os.path.join(self.tmpdir.name, "group_requests.db")
-        self.perm_path = os.path.join(self.tmpdir.name, "bot_permissions.json")
+        paths = self.start_project_isolation(stub_services=False)
+        self._stack = contextlib.ExitStack()
+        self._stack.enter_context(mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"]))
+        self.db_path = paths["group_requests_db"]
+        self.perm_path = paths["permissions_file"]
+        bot_plugins.discover_plugins(force=True)
+        bot_plugins.invalidate_cache()
 
     def tearDown(self):
-        self.tmpdir.cleanup()
+        self._stack.close()
+        self.stop_project_isolation()
+        bot_plugins.invalidate_cache()
 
     def test_permissions_plugins_and_packaging_wiring(self):
         self.assertIn("group_join_approve", bot_permissions.CAPABILITY_MAP)
-        self.assertEqual(len(bot_permissions.CAPABILITY_CATALOG), 20)
+        self.assertEqual(len(bot_permissions.CAPABILITY_CATALOG), 22)
         self.assertIn("group_requests.py", build_packages.CORE_PY_FILES)
 
-        # Plugin count stays 15 and qq_actions exposes group_join_approve + requests view
+        # Plugin count is 19 (including poke_wakeup, group_join_welcome, forward_msg_read & sticker_library) and qq_actions exposes group_join_approve + requests view
         plugins = bot_plugins.discover_plugins(force=True)
-        self.assertEqual(len(plugins), 15)
+        self.assertEqual(len(plugins), 19)
         qa = plugins["qq_actions"]
         self.assertIn("group_join_approve", qa.capabilities)
         self.assertIn("requests", qa.related_views)
@@ -452,11 +467,12 @@ class TestRuntimeAndChatIntegration(unittest.TestCase):
                 self.assertEqual(after_r2["reject_reason"], "资料不符")
 
 
-class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase):
+class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase, IsolatedProjectMixin):
     def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.db_path = os.path.join(self.tmpdir.name, "group_requests.db")
-        self.policy_path = os.path.join(self.tmpdir.name, "group_requests_policy.json")
+        paths = self.start_project_isolation(stub_services=False)
+        self._tmp_dir = paths["tmp_dir"]
+        self.db_path = paths["group_requests_db"]
+        self.policy_path = paths["group_requests_policy"]
         self.napcat_calls = []
 
         def fake_napcat_post(endpoint, payload, timeout=5.0):
@@ -481,18 +497,12 @@ class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase):
                 return True, {"retcode": 0}, ""
             return True, {}, ""
 
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
-                "GROUP_REQUESTS_DB": self.db_path,
-                "GROUP_REQUESTS_POLICY_FILE": self.policy_path,
-            },
+        self._stack = contextlib.ExitStack()
+        self._stack.enter_context(mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"]))
+        self._stack.enter_context(
+            mock.patch.object(webui_services, "_napcat_call_for_requests", side_effect=fake_napcat_post)
         )
-        self._env_patch.start()
-        self._patches = [
-            mock.patch.object(group_requests, "DEFAULT_DB_PATH", self.db_path),
-            mock.patch.object(group_requests, "DEFAULT_POLICY_FILE", self.policy_path),
-            mock.patch.object(webui_services, "_napcat_call_for_requests", side_effect=fake_napcat_post),
+        self._stack.enter_context(
             mock.patch.object(
                 webui_services,
                 "napcat_get_group_list",
@@ -501,15 +511,76 @@ class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase):
                     "groups": [{"group_id": "666001", "group_name": "盯盘测试群", "member_count": 42}],
                     "group_map": {"666001": "盯盘测试群"},
                 },
-            ),
+            )
+        )
+        self._stack.enter_context(
             mock.patch.object(
                 webui_services,
                 "napcat_get_bot_group_roles",
                 return_value={"666001": "admin"},
-            ),
-        ]
-        for p in self._patches:
-            p.start()
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services,
+                "inspect_processes",
+                return_value={
+                    "start_loop_pid": None,
+                    "ws_guard_supervisor": None,
+                    "ws_guard_worker": None,
+                    "cc_connect": None,
+                    "acp_wrappers": [],
+                    "acp_total_rss_mb": 0.0,
+                },
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services,
+                "napcat_get_login_info",
+                return_value={"ok": False, "user_id": "", "nickname": "", "error": "stubbed"},
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services,
+                "napcat_get_status",
+                return_value={"ok": False, "online": False, "good": False, "stat": {}, "error": "stubbed"},
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(webui_services, "napcat_get_friend_list", return_value=[])
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services,
+                "get_napcat_docker_status",
+                return_value={
+                    "container_name": "napcat",
+                    "available": False,
+                    "running": False,
+                    "status": "stubbed",
+                    "image": "",
+                    "started_at": "",
+                    "uptime_seconds": None,
+                },
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(webui_services, "_cc_call", return_value=(False, "stubbed", 0))
+        )
+        self._stack.enter_context(
+            mock.patch.object(webui_services, "_probe_http_reachable", return_value=False)
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services.napcat_api,
+                "get_versions",
+                return_value={"napcat": "", "qq": "", "platform": ""},
+            )
+        )
+        bot_plugins.discover_plugins(force=True)
+        bot_plugins.invalidate_cache()
 
         self.srv = webui_server.HajimiHTTPServer(("127.0.0.1", 0), webui_server.HajimiRequestHandler)
         self.port = self.srv.server_address[1]
@@ -523,14 +594,17 @@ class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase):
             self.srv.server_close()
         finally:
             webui_server._SHUTDOWN_EVENT.clear()
-        for p in reversed(self._patches):
-            p.stop()
-        self._env_patch.stop()
-        self.tmpdir.cleanup()
+        self._stack.close()
+        self.stop_project_isolation()
+        bot_plugins.invalidate_cache()
 
-    def _req(self, method, path, payload=None):
+    def _req(self, method, path, payload=None, *, auth=True, csrf=True):
         data = None
         headers = {}
+        if auth:
+            headers["X-WebUI-Token"] = self.srv.auth_token
+        if csrf and method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+            headers["X-Requested-With"] = "XMLHttpRequest"
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -545,6 +619,14 @@ class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase):
             return r.status, dict(r.headers.items()), raw
 
     def test_join_monitor_static_page_and_rest_api_flow(self):
+        # 0) Unauthenticated access rejected (401) and mutating call without CSRF header rejected (403)
+        with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+            self._req("GET", "/api/group-requests?status=pending", auth=False)
+        self.assertEqual(ctx_unauth.exception.code, 401)
+        with self.assertRaises(urllib.error.HTTPError) as ctx_nocsrf:
+            self._req("POST", "/api/group-requests/sync", {}, csrf=False)
+        self.assertEqual(ctx_nocsrf.exception.code, 403)
+
         # 1) Standalone monitor page serves HTML with CSP & zero inline script/event handlers
         status, headers, html = self._req("GET", "/join-monitor")
         self.assertEqual(status, 200)
@@ -602,7 +684,10 @@ class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase):
         ready = threading.Event()
 
         def reader():
-            req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/group-requests/stream?since=0")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/group-requests/stream?since=0",
+                headers={"X-WebUI-Token": self.srv.auth_token},
+            )
             try:
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     cur_event = ""
@@ -635,7 +720,7 @@ class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase):
 
     def test_audit_fixes_backend_and_static_integrity(self):
         # 1) auto_compress hard_max_tokens & hard_min_gap_mins preserved + min_gap_mins default=15
-        toml_path = os.path.join(self.tmpdir.name, "config.toml")
+        toml_path = os.path.join(self._tmp_dir, "config.toml")
         with open(toml_path, "w", encoding="utf-8") as f:
             f.write(
                 """

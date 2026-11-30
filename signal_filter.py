@@ -34,12 +34,13 @@ _FACE_PLACEHOLDER_RE = re.compile(
 
 # Pure reaction words: laughter, "草", "666", acknowledgements. Matched after
 # punctuation / emoji / spaces are removed, case-insensitive.
+# Strictly linear O(N) alternation (no overlapping quantifiers / ReDoS).
 FILLER_ONLY_RE = re.compile(
     r"^(?:"
-    r"[哈呵嘿嘻嗨h]{2,}|[哈呵]+[哈呵嘿嘻h]*"
+    r"[哈呵嘿嘻嗨h]{2,}|[哈呵]"
     r"|[草艹]+|w{2,}|6{2,}|1{3,}|2{3,}|0{3,}"
     r"|[嗯恩哦噢喔啊呃额诶欸唉哎嗷啧呜]+"
-    r"|ok+|okk+|好+|好的|行|收到|确实|对|是的|xs|hhh+|lol+|233+"
+    r"|ok+|好+|好的|行|收到|确实|对|是的|xs|lol+|233+"
     r")$",
     re.IGNORECASE,
 )

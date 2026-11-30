@@ -46,11 +46,21 @@ const COLOR_REPLY = 'var(--accent)';
 const COLOR_SILENT = 'var(--chart-muted)';
 const COLOR_MEMORY = 'var(--info)';
 
+function safeAvatarUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'https:' || u.protocol === 'http:') return u.href;
+  } catch (_) {}
+  return '';
+}
+
 function getAvatarUrl(chatType, targetId) {
   const id = String(targetId || '').replace(/\D/g, '');
   if (!id) return '';
-  if (chatType === 'group') return `https://p.qlogo.cn/gh/${id}/${id}/100/`;
-  if (chatType === 'dm') return `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100`;
+  if (chatType === 'group') return safeAvatarUrl(`https://p.qlogo.cn/gh/${id}/${id}/100/`);
+  if (chatType === 'dm') return safeAvatarUrl(`https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100`);
   return '';
 }
 
@@ -62,7 +72,7 @@ function renderAvatar(chatType, targetId, name, sizeCls = 'avatar-sm') {
   }
   return `
     <span class="avatar ${sizeCls}">
-      <img src="${escapeHtml(url)}" alt="" loading="lazy" data-tok-avatar="1" />
+      <img src="${escapeHtml(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-tok-avatar="1" />
       <span class="tok-avatar-fallback" style="display:none;">${initial}</span>
     </span>
   `;
@@ -168,14 +178,44 @@ export async function mount(container, ctx) {
   let hoveringChart = false;
   let destroyed = false;
   let pollTimer = null;
+  let dashboardReqSeq = 0;
   let detailReqSeq = 0;
 
   container.innerHTML = `
-    <div id="tok-main"></div>
+    <div id="tok-main" class="stack-lg">
+      <div id="tok-error-slot"></div>
+      <div id="tok-upper" class="stack-lg"></div>
+      <section class="section" id="tok-chats-section" style="display:none;">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">全部会话 <span class="text-muted" style="font-weight:500;" id="tok-chats-count">0</span></h2>
+            <p class="section-desc">点击任意一行，在右侧查看该会话的消耗明细。</p>
+          </div>
+          <div class="row-sm wrap">
+            <div class="search-box" style="width:220px;">
+              <span class="search-icon">${createIcon('search', 14)}</span>
+              <input type="text" id="tok-search-input" value="${escapeHtml(searchQuery)}" placeholder="搜索群名或 QQ 号" autocomplete="off" />
+              <button type="button" class="search-clear" id="tok-search-clear" title="清空" style="display:none;">${createIcon('x', 12)}</button>
+            </div>
+            <select class="select" id="tok-sort-select" style="width:132px;" aria-label="排序方式">
+              ${SORTS.map((s) => `<option value="${s.id}" ${sortBy === s.id ? 'selected' : ''}>${escapeHtml(s.label)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="card table-wrap" id="tok-chats-table-wrap"></div>
+      </section>
+    </div>
     <div class="drawer-backdrop" id="tok-drawer-backdrop"></div>
     <aside class="drawer" id="tok-drawer" aria-label="会话消耗明细" aria-hidden="true"></aside>
   `;
-  const mainEl = container.querySelector('#tok-main');
+  const errorSlotEl = container.querySelector('#tok-error-slot');
+  const upperEl = container.querySelector('#tok-upper');
+  const chatsSectionEl = container.querySelector('#tok-chats-section');
+  const chatsCountEl = container.querySelector('#tok-chats-count');
+  const chatsTableWrapEl = container.querySelector('#tok-chats-table-wrap');
+  const searchInputEl = container.querySelector('#tok-search-input');
+  const searchClearEl = container.querySelector('#tok-search-clear');
+  const sortSelectEl = container.querySelector('#tok-sort-select');
   const drawerEl = container.querySelector('#tok-drawer');
   const backdropEl = container.querySelector('#tok-drawer-backdrop');
 
@@ -201,28 +241,33 @@ export async function mount(container, ctx) {
   }
 
   async function fetchDashboard({ silent = false, loadSelectedDetail = true } = {}) {
+    const seq = ++dashboardReqSeq;
     try {
       const qs = new URLSearchParams({ range: rangeKey, filter: chatFilter, sort: sortBy });
       const data = await apiGet(`/api/tokens?${qs.toString()}`);
-      if (destroyed) return;
+      if (destroyed || seq !== dashboardReqSeq) return;
       dashboard = data;
       render();
       if (loadSelectedDetail && selectedChatKey) {
         await fetchChatDetail(selectedChatKey, { silent: true });
       }
     } catch (err) {
-      if (destroyed || silent) return;
-      mainEl.innerHTML = `
-        <div class="card">
-          <div class="empty-state">
-            <div class="empty-state-icon">${createIcon('alert', 20)}</div>
-            <div class="empty-state-title">加载 Token 统计失败</div>
-            <div class="text-sm">${escapeHtml(err.message)}</div>
-            <button type="button" class="btn btn-primary btn-sm mt-8" id="tok-retry-btn">${createIcon('refresh', 14)} 重试</button>
+      if (destroyed || seq !== dashboardReqSeq || silent) return;
+      if (upperEl) upperEl.innerHTML = '';
+      if (chatsSectionEl) chatsSectionEl.style.display = 'none';
+      if (errorSlotEl) {
+        errorSlotEl.innerHTML = `
+          <div class="card">
+            <div class="empty-state">
+              <div class="empty-state-icon">${createIcon('alert', 20)}</div>
+              <div class="empty-state-title">加载 Token 统计失败</div>
+              <div class="text-sm">${escapeHtml(err.message)}</div>
+              <button type="button" class="btn btn-primary btn-sm mt-8" id="tok-retry-btn">${createIcon('refresh', 14)} 重试</button>
+            </div>
           </div>
-        </div>
-      `;
-      mainEl.querySelector('#tok-retry-btn')?.addEventListener('click', () => fetchDashboard());
+        `;
+        errorSlotEl.querySelector('#tok-retry-btn')?.addEventListener('click', () => fetchDashboard());
+      }
     }
   }
 
@@ -497,13 +542,80 @@ export async function mount(container, ctx) {
   // -------------------------------------------------------------------------
   // Main page
   // -------------------------------------------------------------------------
+  function renderChatsTable() {
+    if (!dashboard || !chatsTableWrapEl) return;
+    const chats = getFilteredChats();
+    if (chatsCountEl) chatsCountEl.textContent = String(chats.length);
+    if (searchClearEl) searchClearEl.style.display = searchQuery ? '' : 'none';
+    if (sortSelectEl && sortSelectEl.value !== sortBy) sortSelectEl.value = sortBy;
+
+    chatsTableWrapEl.innerHTML = chats.length ? `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th style="min-width:220px;">会话</th>
+            <th style="min-width:170px;">消耗</th>
+            <th style="text-align:right;">单轮均值</th>
+            <th>调用</th>
+            <th style="text-align:right;">沉默占比</th>
+            <th style="text-align:right;">上下文峰值</th>
+            <th style="text-align:right;">最近活跃</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${chats.map((c) => {
+            const silPct = Number(c.silent_share_pct || 0);
+            return `
+              <tr class="clickable ${selectedChatKey === c.session_key ? 'tok-row-active' : ''}" data-tok-select="${escapeHtml(c.session_key)}">
+                <td>
+                  <div class="row" style="gap:10px;">
+                    ${renderAvatar(c.chat_type, c.target_id, c.name, 'avatar-sm')}
+                    <div style="min-width:0;line-height:1.35;">
+                      <div class="truncate font-semibold" style="max-width:220px;" title="${escapeHtml(c.name || c.session_key)}">${escapeHtml(c.name || c.session_key)}</div>
+                      <div class="text-xs text-muted">${escapeHtml(typeLabel(c.chat_type))}${c.target_id ? ` · <span class="mono">${escapeHtml(c.target_id)}</span>` : ''}</div>
+                    </div>
+                  </div>
+                </td>
+                <td>
+                  <div class="row-between tabular" style="margin-bottom:6px;">
+                    <strong title="${escapeHtml(formatTokensExact(c.total_tokens))} tokens">${escapeHtml(formatTokens(c.total_tokens))}</strong>
+                    <span class="text-xs text-muted">${Number(c.share_pct || 0).toFixed(1)}%</span>
+                  </div>
+                  ${renderStackedBar(c.reply_tokens, c.silent_tokens, c.memory_tokens, c.total_tokens)}
+                </td>
+                <td class="tabular text-secondary" style="text-align:right;">${escapeHtml(formatTokens(c.avg_tokens))}</td>
+                <td class="tabular text-sm text-secondary" style="white-space:nowrap;">${Number(c.calls || 0)} <span class="text-muted text-xs">回 ${Number(c.reply_calls || 0)} · 潜 ${Number(c.silent_calls || 0)}${Number(c.memory_calls || 0) > 0 ? ` · 记 ${Number(c.memory_calls)}` : ''}</span></td>
+                <td class="tabular ${silPct >= 75 ? 'text-amber' : 'text-secondary'}" style="text-align:right;">${silPct.toFixed(1)}%</td>
+                <td class="tabular text-muted" style="text-align:right;">${Number(c.max_context_used || 0) > 0 ? escapeHtml(formatTokens(c.max_context_used)) : '--'}</td>
+                <td class="text-sm text-muted" style="text-align:right;white-space:nowrap;">${c.last_active_iso ? escapeHtml(formatRelativeTime(c.last_active_iso)) : '--'}</td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    ` : `
+      <div class="empty-state">
+        <div class="empty-state-icon">${createIcon('barChart', 20)}</div>
+        <div class="empty-state-title">${searchQuery ? '没有匹配的会话' : '这个时间范围内没有消耗记录'}</div>
+        <div class="text-sm">${searchQuery ? '换个关键词试试，或清空搜索。' : '可以切换到「全部」查看历史，或点击右上角「同步日志」。'}</div>
+      </div>
+    `;
+
+    chatsTableWrapEl.querySelectorAll('[data-tok-select]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('button')) return;
+        const key = el.dataset.tokSelect;
+        if (key) fetchChatDetail(key);
+      });
+    });
+  }
+
   function render() {
     renderHeaderActions();
     if (!dashboard) return;
     const sum = dashboard.summary || {};
     const trend = Array.isArray(dashboard.trend) ? dashboard.trend : [];
     const groupShares = Array.isArray(dashboard.group_shares) ? dashboard.group_shares : [];
-    const chats = getFilteredChats();
 
     const totalTok = Number(sum.total_tokens || 0);
     const totalCalls = Number(sum.total_calls || 0);
@@ -516,170 +628,100 @@ export async function mount(container, ctx) {
     const cacheRate = sum.cache_hit_rate != null ? Number(sum.cache_hit_rate) : null;
     const topGroup = sum.top_group || null;
 
-    mainEl.innerHTML = `
-      <div class="stack-lg">
-        <div class="toolbar-bar">
-          <div class="tabs" role="tablist" aria-label="统计时间范围">
-            ${RANGES.map((r) => `<button type="button" class="tab-btn ${rangeKey === r.id ? 'active' : ''}" data-tok-range="${r.id}">${escapeHtml(r.label)}</button>`).join('')}
+    if (errorSlotEl) errorSlotEl.innerHTML = '';
+    if (chatsSectionEl) chatsSectionEl.style.display = '';
+
+    upperEl.innerHTML = `
+      <div class="toolbar-bar">
+        <div class="tabs" role="tablist" aria-label="统计时间范围">
+          ${RANGES.map((r) => `<button type="button" class="tab-btn ${rangeKey === r.id ? 'active' : ''}" data-tok-range="${r.id}">${escapeHtml(r.label)}</button>`).join('')}
+        </div>
+        <div class="row wrap">
+          ${exactCalls > 0 || logCalls > 0 ? `
+            <span class="text-xs text-muted" title="精确分项来自 agy-acp-wrapper 与后台记忆提炼；日志回溯来自历史 cc-connect.log">
+              ${exactCalls > 0 ? `精确记录 ${exactCalls.toLocaleString()}` : ''}${exactCalls > 0 && logCalls > 0 ? ' · ' : ''}${logCalls > 0 ? `日志回溯 ${logCalls.toLocaleString()}` : ''}
+            </span>
+          ` : ''}
+          <div class="filter-pills" role="group" aria-label="会话类型">
+            ${FILTERS.map((f) => `<button type="button" class="pill-btn ${chatFilter === f.id ? 'active' : ''}" data-tok-filter="${f.id}">${escapeHtml(f.label)}</button>`).join('')}
           </div>
-          <div class="row wrap">
-            ${exactCalls > 0 || logCalls > 0 ? `
-              <span class="text-xs text-muted" title="精确分项来自 agy-acp-wrapper 与后台记忆提炼；日志回溯来自历史 cc-connect.log">
-                ${exactCalls > 0 ? `精确记录 ${exactCalls.toLocaleString()}` : ''}${exactCalls > 0 && logCalls > 0 ? ' · ' : ''}${logCalls > 0 ? `日志回溯 ${logCalls.toLocaleString()}` : ''}
-              </span>
-            ` : ''}
-            <div class="filter-pills" role="group" aria-label="会话类型">
-              ${FILTERS.map((f) => `<button type="button" class="pill-btn ${chatFilter === f.id ? 'active' : ''}" data-tok-filter="${f.id}">${escapeHtml(f.label)}</button>`).join('')}
-            </div>
+        </div>
+      </div>
+
+      <section class="kpi-strip">
+        <div class="kpi">
+          <span class="kpi-label">总消耗 · ${escapeHtml(dashboard.range_label || '')}</span>
+          <span class="kpi-value" title="${escapeHtml(formatTokensExact(totalTok))} tokens">${escapeHtml(formatTokens(totalTok))}</span>
+          <span class="kpi-sub">${totalCalls.toLocaleString()} 次调用 · 均 ${escapeHtml(formatTokens(sum.avg_tokens_per_call))}/次</span>
+        </div>
+        <div class="kpi ${topGroup ? 'clickable' : ''}" ${topGroup ? `data-tok-select="${escapeHtml(topGroup.session_key)}" title="查看最高消耗群"` : ''}>
+          <span class="kpi-label"><span>群聊消耗</span>${topGroup ? createIcon('arrowUpRight', 14) : ''}</span>
+          <span class="kpi-value" title="${escapeHtml(formatTokensExact(groupTok))} tokens">${escapeHtml(formatTokens(groupTok))}</span>
+          <span class="kpi-sub">${topGroup
+            ? `占 ${groupPct.toFixed(1)}% · 最高 <span class="truncate" style="max-width:120px;display:inline-block;vertical-align:bottom;">${escapeHtml(topGroup.name)}</span>`
+            : `活跃群 ${Number(sum.active_groups_count || 0)} · 私聊 ${Number(sum.active_dms_count || 0)}`}</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">沉默监听</span>
+          <span class="kpi-value ${silentPct >= 70 ? 'text-amber' : ''}">${silentPct.toFixed(1)}<span class="kpi-unit">%</span></span>
+          <span class="kpi-sub">${escapeHtml(formatTokens(silentTok))} · ${Number(sum.silent_calls || 0)} 次潜水${silentPct >= 50 ? ` · <button type="button" class="link-btn" style="color:var(--accent);font-size:12.5px;" data-tok-nav="plugins">去省流</button>` : ''}</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">${exactCalls > 0 ? '新输入 / 缓存 / 输出' : '后台记忆'}</span>
+          <span class="kpi-value">${escapeHtml(formatTokens(exactCalls > 0 ? sum.input_tokens : sum.memory_tokens))}</span>
+          <span class="kpi-sub">${exactCalls > 0
+            ? `缓存 ${escapeHtml(formatTokens(sum.cached_read_tokens))} · 输出 ${escapeHtml(formatTokens(sum.output_tokens))}${cacheRate !== null ? ` · 命中 ${cacheRate.toFixed(1)}%` : ''}`
+            : '新会话将自动记录输入 / 缓存 / 思考分项'}</span>
+        </div>
+      </section>
+
+      <section class="overview-analytics-grid">
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">消耗趋势</h3>
+            ${legendHtml()}
+          </div>
+          <div class="card-body">
+            <div id="tok-main-chart-wrap">${renderTrendChart(trend, 'main')}</div>
+            <div class="chart-readout mt-8" id="tok-main-chart-readout">将鼠标移到柱上查看各时段消耗构成</div>
           </div>
         </div>
 
-        <section class="kpi-strip">
-          <div class="kpi">
-            <span class="kpi-label">总消耗 · ${escapeHtml(dashboard.range_label || '')}</span>
-            <span class="kpi-value" title="${escapeHtml(formatTokensExact(totalTok))} tokens">${escapeHtml(formatTokens(totalTok))}</span>
-            <span class="kpi-sub">${totalCalls.toLocaleString()} 次调用 · 均 ${escapeHtml(formatTokens(sum.avg_tokens_per_call))}/次</span>
+        <div class="card" style="display:flex;flex-direction:column;">
+          <div class="card-header">
+            <h3 class="card-title">各群占比</h3>
+            <span class="text-xs text-muted">点击查看明细</span>
           </div>
-          <div class="kpi ${topGroup ? 'clickable' : ''}" ${topGroup ? `data-tok-select="${escapeHtml(topGroup.session_key)}" title="查看最高消耗群"` : ''}>
-            <span class="kpi-label"><span>群聊消耗</span>${topGroup ? createIcon('arrowUpRight', 14) : ''}</span>
-            <span class="kpi-value" title="${escapeHtml(formatTokensExact(groupTok))} tokens">${escapeHtml(formatTokens(groupTok))}</span>
-            <span class="kpi-sub">${topGroup
-              ? `占 ${groupPct.toFixed(1)}% · 最高 <span class="truncate" style="max-width:120px;display:inline-block;vertical-align:bottom;">${escapeHtml(topGroup.name)}</span>`
-              : `活跃群 ${Number(sum.active_groups_count || 0)} · 私聊 ${Number(sum.active_dms_count || 0)}`}</span>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">沉默监听</span>
-            <span class="kpi-value ${silentPct >= 70 ? 'text-amber' : ''}">${silentPct.toFixed(1)}<span class="kpi-unit">%</span></span>
-            <span class="kpi-sub">${escapeHtml(formatTokens(silentTok))} · ${Number(sum.silent_calls || 0)} 次潜水${silentPct >= 50 ? ` · <button type="button" class="link-btn" style="color:var(--accent);font-size:12.5px;" data-tok-nav="plugins">去省流</button>` : ''}</span>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">${exactCalls > 0 ? '新输入 / 缓存 / 输出' : '后台记忆'}</span>
-            <span class="kpi-value">${escapeHtml(formatTokens(exactCalls > 0 ? sum.input_tokens : sum.memory_tokens))}</span>
-            <span class="kpi-sub">${exactCalls > 0
-              ? `缓存 ${escapeHtml(formatTokens(sum.cached_read_tokens))} · 输出 ${escapeHtml(formatTokens(sum.output_tokens))}${cacheRate !== null ? ` · 命中 ${cacheRate.toFixed(1)}%` : ''}`
-              : '新会话将自动记录输入 / 缓存 / 思考分项'}</span>
-          </div>
-        </section>
-
-        <section class="overview-analytics-grid">
-          <div class="card">
-            <div class="card-header">
-              <h3 class="card-title">消耗趋势</h3>
-              ${legendHtml()}
-            </div>
-            <div class="card-body">
-              <div id="tok-main-chart-wrap">${renderTrendChart(trend, 'main')}</div>
-              <div class="chart-readout mt-8" id="tok-main-chart-readout">将鼠标移到柱上查看各时段消耗构成</div>
-            </div>
-          </div>
-
-          <div class="card" style="display:flex;flex-direction:column;">
-            <div class="card-header">
-              <h3 class="card-title">各群占比</h3>
-              <span class="text-xs text-muted">点击查看明细</span>
-            </div>
-            <div style="padding:8px;flex:1;min-height:0;">
-              ${groupShares.length ? `
-                <div class="tok-share-list" style="max-height:268px;overflow-y:auto;">
-                  ${groupShares.map((g, idx) => `
-                    <div class="tok-share-item ${selectedChatKey === g.session_key ? 'is-selected' : ''}" data-tok-select="${escapeHtml(g.session_key)}">
-                      <div class="row-between">
-                        <div class="row-sm flex-1" style="min-width:0;">
-                          <span class="text-xs text-muted tabular" style="width:16px;">${idx + 1}</span>
-                          <span class="truncate text-sm">${escapeHtml(g.name || g.session_key)}</span>
-                        </div>
-                        <div class="row-sm tabular" style="flex-shrink:0;">
-                          <strong class="text-sm">${escapeHtml(formatTokens(g.total_tokens))}</strong>
-                          <span class="text-xs text-muted" style="min-width:42px;text-align:right;">${Number(g.share_pct || 0).toFixed(1)}%</span>
-                        </div>
+          <div style="padding:8px;flex:1;min-height:0;">
+            ${groupShares.length ? `
+              <div class="tok-share-list" style="max-height:268px;overflow-y:auto;">
+                ${groupShares.map((g, idx) => `
+                  <div class="tok-share-item ${selectedChatKey === g.session_key ? 'is-selected' : ''}" data-tok-select="${escapeHtml(g.session_key)}">
+                    <div class="row-between">
+                      <div class="row-sm flex-1" style="min-width:0;">
+                        <span class="text-xs text-muted tabular" style="width:16px;">${idx + 1}</span>
+                        <span class="truncate text-sm">${escapeHtml(g.name || g.session_key)}</span>
                       </div>
-                      <div class="row" style="gap:10px;padding-left:22px;">
-                        <div class="progress-bar flex-1" style="height:4px;"><div class="progress-fill" style="width:${Math.min(100, Math.max(2, Number(g.share_pct || 0))).toFixed(1)}%;"></div></div>
-                        <span class="text-xs text-muted tabular" style="flex-shrink:0;">${Number(g.calls || 0)} 次 · 潜水 ${Number(g.silent_share_pct || 0).toFixed(0)}%</span>
+                      <div class="row-sm tabular" style="flex-shrink:0;">
+                        <strong class="text-sm">${escapeHtml(formatTokens(g.total_tokens))}</strong>
+                        <span class="text-xs text-muted" style="min-width:42px;text-align:right;">${Number(g.share_pct || 0).toFixed(1)}%</span>
                       </div>
                     </div>
-                  `).join('')}
-                </div>
-              ` : '<div class="empty-state" style="padding:40px 12px;">该时间段暂无群聊记录</div>'}
-            </div>
-          </div>
-        </section>
-
-        <section class="section">
-          <div class="section-head">
-            <div>
-              <h2 class="section-title">全部会话 <span class="text-muted" style="font-weight:500;">${chats.length}</span></h2>
-              <p class="section-desc">点击任意一行，在右侧查看该会话的消耗明细。</p>
-            </div>
-            <div class="row-sm wrap">
-              <div class="search-box" style="width:220px;">
-                <span class="search-icon">${createIcon('search', 14)}</span>
-                <input type="text" id="tok-search-input" value="${escapeHtml(searchQuery)}" placeholder="搜索群名或 QQ 号" autocomplete="off" />
-                ${searchQuery ? `<button type="button" class="search-clear" id="tok-search-clear" title="清空">${createIcon('x', 12)}</button>` : ''}
+                    <div class="row" style="gap:10px;padding-left:22px;">
+                      <div class="progress-bar flex-1" style="height:4px;"><div class="progress-fill" style="width:${Math.min(100, Math.max(2, Number(g.share_pct || 0))).toFixed(1)}%;"></div></div>
+                      <span class="text-xs text-muted tabular" style="flex-shrink:0;">${Number(g.calls || 0)} 次 · 潜水 ${Number(g.silent_share_pct || 0).toFixed(0)}%</span>
+                    </div>
+                  </div>
+                `).join('')}
               </div>
-              <select class="select" id="tok-sort-select" style="width:132px;" aria-label="排序方式">
-                ${SORTS.map((s) => `<option value="${s.id}" ${sortBy === s.id ? 'selected' : ''}>${escapeHtml(s.label)}</option>`).join('')}
-              </select>
-            </div>
+            ` : '<div class="empty-state" style="padding:40px 12px;">该时间段暂无群聊记录</div>'}
           </div>
-          <div class="card table-wrap">
-            ${chats.length ? `
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th style="min-width:220px;">会话</th>
-                    <th style="min-width:170px;">消耗</th>
-                    <th style="text-align:right;">单轮均值</th>
-                    <th>调用</th>
-                    <th style="text-align:right;">沉默占比</th>
-                    <th style="text-align:right;">上下文峰值</th>
-                    <th style="text-align:right;">最近活跃</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${chats.map((c) => {
-                    const silPct = Number(c.silent_share_pct || 0);
-                    return `
-                      <tr class="clickable ${selectedChatKey === c.session_key ? 'tok-row-active' : ''}" data-tok-select="${escapeHtml(c.session_key)}">
-                        <td>
-                          <div class="row" style="gap:10px;">
-                            ${renderAvatar(c.chat_type, c.target_id, c.name, 'avatar-sm')}
-                            <div style="min-width:0;line-height:1.35;">
-                              <div class="truncate font-semibold" style="max-width:220px;" title="${escapeHtml(c.name || c.session_key)}">${escapeHtml(c.name || c.session_key)}</div>
-                              <div class="text-xs text-muted">${escapeHtml(typeLabel(c.chat_type))}${c.target_id ? ` · <span class="mono">${escapeHtml(c.target_id)}</span>` : ''}</div>
-                            </div>
-                          </div>
-                        </td>
-                        <td>
-                          <div class="row-between tabular" style="margin-bottom:6px;">
-                            <strong title="${escapeHtml(formatTokensExact(c.total_tokens))} tokens">${escapeHtml(formatTokens(c.total_tokens))}</strong>
-                            <span class="text-xs text-muted">${Number(c.share_pct || 0).toFixed(1)}%</span>
-                          </div>
-                          ${renderStackedBar(c.reply_tokens, c.silent_tokens, c.memory_tokens, c.total_tokens)}
-                        </td>
-                        <td class="tabular text-secondary" style="text-align:right;">${escapeHtml(formatTokens(c.avg_tokens))}</td>
-                        <td class="tabular text-sm text-secondary" style="white-space:nowrap;">${Number(c.calls || 0)} <span class="text-muted text-xs">回 ${Number(c.reply_calls || 0)} · 潜 ${Number(c.silent_calls || 0)}${Number(c.memory_calls || 0) > 0 ? ` · 记 ${Number(c.memory_calls)}` : ''}</span></td>
-                        <td class="tabular ${silPct >= 75 ? 'text-amber' : 'text-secondary'}" style="text-align:right;">${silPct.toFixed(1)}%</td>
-                        <td class="tabular text-muted" style="text-align:right;">${Number(c.max_context_used || 0) > 0 ? escapeHtml(formatTokens(c.max_context_used)) : '--'}</td>
-                        <td class="text-sm text-muted" style="text-align:right;white-space:nowrap;">${c.last_active_iso ? escapeHtml(formatRelativeTime(c.last_active_iso)) : '--'}</td>
-                      </tr>
-                    `;
-                  }).join('')}
-                </tbody>
-              </table>
-            ` : `
-              <div class="empty-state">
-                <div class="empty-state-icon">${createIcon('barChart', 20)}</div>
-                <div class="empty-state-title">${searchQuery ? '没有匹配的会话' : '这个时间范围内没有消耗记录'}</div>
-                <div class="text-sm">${searchQuery ? '换个关键词试试，或清空搜索。' : '可以切换到「全部」查看历史，或点击右上角「同步日志」。'}</div>
-              </div>
-            `}
-          </div>
-        </section>
-      </div>
+        </div>
+      </section>
     `;
 
-    bindEvents(trend);
+    bindUpperEvents(trend);
+    renderChatsTable();
   }
 
   function bindChartHover(root, wrapSel, readoutSel, buckets, defaultText) {
@@ -704,15 +746,15 @@ export async function mount(container, ctx) {
     });
   }
 
-  function bindEvents(mainTrend) {
-    mainEl.querySelectorAll('[data-tok-nav]').forEach((el) => {
+  function bindUpperEvents(mainTrend) {
+    upperEl.querySelectorAll('[data-tok-nav]').forEach((el) => {
       el.addEventListener('click', (e) => {
         e.stopPropagation();
         ctx.navigate(el.dataset.tokNav);
       });
     });
 
-    mainEl.querySelectorAll('[data-tok-range]').forEach((btn) => {
+    upperEl.querySelectorAll('[data-tok-range]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const next = btn.dataset.tokRange;
         if (next && next !== rangeKey) {
@@ -722,7 +764,7 @@ export async function mount(container, ctx) {
       });
     });
 
-    mainEl.querySelectorAll('[data-tok-filter]').forEach((btn) => {
+    upperEl.querySelectorAll('[data-tok-filter]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const next = btn.dataset.tokFilter;
         if (next && next !== chatFilter) {
@@ -732,28 +774,7 @@ export async function mount(container, ctx) {
       });
     });
 
-    const searchInput = mainEl.querySelector('#tok-search-input');
-    searchInput?.addEventListener('input', () => {
-      const pos = searchInput.selectionStart;
-      searchQuery = searchInput.value;
-      render();
-      const nextInput = mainEl.querySelector('#tok-search-input');
-      if (nextInput) {
-        nextInput.focus();
-        if (pos != null) nextInput.setSelectionRange(pos, pos);
-      }
-    });
-    mainEl.querySelector('#tok-search-clear')?.addEventListener('click', () => {
-      searchQuery = '';
-      render();
-    });
-
-    mainEl.querySelector('#tok-sort-select')?.addEventListener('change', (e) => {
-      sortBy = e.target.value || 'total_tokens';
-      fetchDashboard({ loadSelectedDetail: false });
-    });
-
-    mainEl.querySelectorAll('[data-tok-select]').forEach((el) => {
+    upperEl.querySelectorAll('[data-tok-select]').forEach((el) => {
       el.addEventListener('click', (e) => {
         if (e.target.closest('button')) return;
         const key = el.dataset.tokSelect;
@@ -761,8 +782,26 @@ export async function mount(container, ctx) {
       });
     });
 
-    bindChartHover(mainEl, '#tok-main-chart-wrap', '#tok-main-chart-readout', mainTrend, '将鼠标移到柱上查看各时段消耗构成');
+    bindChartHover(upperEl, '#tok-main-chart-wrap', '#tok-main-chart-readout', mainTrend, '将鼠标移到柱上查看各时段消耗构成');
   }
+
+  // Persistent static bindings so Chinese IME composition is never interrupted
+  searchInputEl?.addEventListener('input', () => {
+    searchQuery = searchInputEl.value;
+    renderChatsTable();
+  });
+  searchClearEl?.addEventListener('click', () => {
+    searchQuery = '';
+    if (searchInputEl) {
+      searchInputEl.value = '';
+      searchInputEl.focus();
+    }
+    renderChatsTable();
+  });
+  sortSelectEl?.addEventListener('change', (e) => {
+    sortBy = e.target.value || 'total_tokens';
+    fetchDashboard({ loadSelectedDetail: false });
+  });
 
   backdropEl.addEventListener('click', closeDetail);
   const onKeyDown = (e) => {

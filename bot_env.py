@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = _SCRIPT_DIR
@@ -32,6 +33,195 @@ _EXPORT_PREFIX_RE = re.compile(r"^export\s+")
 _WIN_EXEC_EXTS = (".exe", ".cmd", ".bat", ".com")
 _TRUTHY_STRS = frozenset({"1", "true", "yes", "on", "y"})
 _FALSY_STRS = frozenset({"0", "false", "no", "off", "n"})
+
+_DANGEROUS_ENV_KEYS = frozenset({
+    "PATH",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "FTP_PROXY",
+    "SOCKS_PROXY",
+    "CGI_HTTP_PROXY",
+    "BOT_PLUGINS_DIR",
+    "NAPCAT_CONFIG_DIR",
+    "BOT_ENV_FILE",
+    "WEBUI_HOST",
+    "WEBUI_PORT",
+    "WEBUI_AUTH_TOKEN",
+    "WEBUI_ALLOW_REMOTE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "SHELL",
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "FPATH",
+    "CDPATH",
+    "IFS",
+    "PROMPT_COMMAND",
+    "PS4",
+    "CLASSPATH",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GRADLE_OPTS",
+    "MAVEN_OPTS",
+    "RUBYOPT",
+    "PERL5OPT",
+    "PERL5LIB",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+})
+_DANGEROUS_ENV_PREFIXES = (
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "BASH_FUNC_",
+)
+_DANGEROUS_ENV_SUFFIXES = (
+    "_PROXY",
+)
+
+_SANDBOX_SAFE_EXACT_KEYS = frozenset({
+    "LANG",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "USER",
+    "LOGNAME",
+    "COLORTERM",
+    "NO_COLOR",
+    "FORCE_COLOR",
+})
+_SANDBOX_HOME_XDG_KEYS = frozenset({
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+})
+_SANDBOX_WIN_SAFE_KEYS = frozenset({
+    "SystemRoot",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "ComSpec",
+    "PATHEXT",
+    "WINDIR",
+    "windir",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "USERPROFILE",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "CommonProgramFiles",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+})
+_SANDBOX_FORBIDDEN_EXACT_KEYS = frozenset({
+    "NAPCAT_TOKEN",
+    "MEMORY_EMBED_API_KEY",
+    "ADMIN_QQ_IDS",
+    "WEBUI_AUTH_TOKEN",
+    "WEBUI_HOST",
+    "WEBUI_PORT",
+    "WEBUI_ALLOW_REMOTE",
+    "BOT_QQ_ID",
+    "BOT_ENV_FILE",
+    "BOT_PLUGINS_DIR",
+    "NAPCAT_CONFIG_DIR",
+    "AGY_BIN",
+    "AGY_WORK_DIR",
+    "CHAT_SANDBOX_DIR",
+    "USER_MEMORY_DIR",
+    "USER_MEMORY_ENABLED",
+    "NODE_OPTIONS",
+})
+_SANDBOX_FORBIDDEN_PREFIXES = (
+    "BOT_",
+    "MEMORY_",
+    "NAPCAT_",
+    "CC_",
+    "GUARD_",
+    "WEBUI_",
+    "ADMIN_",
+    "GROUP_REQUESTS_",
+    "STICKER_",
+    "LD_",
+    "DYLD_",
+    "BASH_FUNC_",
+)
+_SANDBOX_FORBIDDEN_SUFFIXES = (
+    "_TOKEN",
+    "_KEY",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_PROXY",
+)
+
+
+def _is_ascii_digits(value):
+    s = str(value or "")
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _has_unsafe_env_value(value):
+    s = str("" if value is None else value)
+    return ("\r" in s) or ("\n" in s) or ("\x00" in s)
+
+
+def is_dangerous_env_key(key):
+    """Return True if ``key`` is invalid or unsafe to load/write from bot.env."""
+    if not isinstance(key, str):
+        return True
+    k = key.strip()
+    if not k or not _ENV_KEY_RE.match(k):
+        return True
+    up = k.upper()
+    if up in _DANGEROUS_ENV_KEYS:
+        return True
+    if any(up.startswith(pfx) for pfx in _DANGEROUS_ENV_PREFIXES):
+        return True
+    if any(up.endswith(suf) for suf in _DANGEROUS_ENV_SUFFIXES):
+        return True
+    return False
+
+
+def _is_sandbox_forbidden_env_key(key):
+    if not isinstance(key, str):
+        return True
+    k = key.strip()
+    if not k:
+        return True
+    up = k.upper()
+    if up in _SANDBOX_FORBIDDEN_EXACT_KEYS:
+        return True
+    if any(up.startswith(pfx) for pfx in _SANDBOX_FORBIDDEN_PREFIXES):
+        return True
+    if any(up.endswith(suf) for suf in _SANDBOX_FORBIDDEN_SUFFIXES):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +329,7 @@ def parse_file(path=None):
 
 def format_env_value(value, force_quote=False):
     """Format a bot.env value cleanly so it round-trips with ``_parse_line`` and POSIX shells."""
-    s = str("" if value is None else value).replace("\r", "").replace("\n", "")
+    s = str("" if value is None else value).replace("\r", "").replace("\n", "").replace("\x00", "")
     if s == "":
         return ""
     needs_quote = force_quote or any(
@@ -188,8 +378,12 @@ def load(path=None):
         return False
     for line in lines:
         parsed = _parse_line(line)
-        if parsed:
-            os.environ.setdefault(parsed[0], parsed[1])
+        if not parsed:
+            continue
+        key, val = parsed
+        if is_dangerous_env_key(key) or _has_unsafe_env_value(val):
+            continue
+        os.environ.setdefault(key, val)
     return True
 
 
@@ -340,9 +534,9 @@ def _parse_toml_scalar(raw):
         return True
     if low == "false":
         return False
-    if re.fullmatch(r"-?\d+", s):
+    if re.fullmatch(r"-?[0-9]+", s):
         return int(s)
-    if re.fullmatch(r"-?\d+\.\d+", s):
+    if re.fullmatch(r"-?[0-9]+\.[0-9]+", s):
         return float(s)
     return s
 
@@ -420,14 +614,14 @@ def check_config_consistency(env, toml_cfg):
     bot_qq = str(env.get("BOT_QQ_ID") or "").strip()
     if not bot_qq:
         problems.append("bot.env 里 BOT_QQ_ID 为空")
-    elif not bot_qq.isdigit():
+    elif not _is_ascii_digits(bot_qq):
         problems.append(f"bot.env 里 BOT_QQ_ID=[{bot_qq}] 必须是纯数字 QQ 号")
 
     want_admins = _norm_id_csv(env.get("ADMIN_QQ_IDS", ""))
     if not want_admins:
         problems.append("bot.env 里 ADMIN_QQ_IDS 为空")
     else:
-        bad_admins = [x for x in want_admins.split(",") if not x.isdigit()]
+        bad_admins = [x for x in want_admins.split(",") if not _is_ascii_digits(x)]
         if bad_admins:
             problems.append(f"bot.env 里 ADMIN_QQ_IDS 包含非数字 QQ 号：{','.join(bad_admins)}")
 
@@ -468,14 +662,8 @@ def _is_executable_file(path):
     return os.access(path, os.X_OK)
 
 
-def build_subprocess_env(extra=None):
-    """Return a copy of os.environ with sensible cross-platform PATH additions.
-
-    Missing system directories are appended so active virtualenvs (e.g. .venv/bin)
-    keep precedence in PATH.
-    """
-    env = os.environ.copy()
-    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+def _build_standard_path(base_path="", local_app="", program_files=""):
+    path_parts = [p for p in str(base_path or "").split(os.pathsep) if p and not _has_unsafe_env_value(p)]
     seen = {os.path.normcase(os.path.normpath(p)) for p in path_parts}
 
     def _add(entry, prepend=False):
@@ -493,13 +681,11 @@ def build_subprocess_env(extra=None):
             seen.add(norm)
 
     if os.name == "nt":
-        local_app = env.get("LOCALAPPDATA", "")
-        program_files = env.get("ProgramFiles", r"C:\Program Files")
         if local_app:
             _add(os.path.join(local_app, "agy", "bin"))
             _add(os.path.join(local_app, "Programs", "antigravity"))
         _add(os.path.join(os.path.expanduser("~"), ".local", "bin"))
-        _add(os.path.join(program_files, "Docker", "Docker", "resources", "bin"))
+        _add(os.path.join(program_files or r"C:\Program Files", "Docker", "Docker", "resources", "bin"))
     else:
         for d in (
             os.path.join(os.path.expanduser("~"), ".local", "bin"),
@@ -512,12 +698,102 @@ def build_subprocess_env(extra=None):
         ):
             _add(d, prepend=False)
 
-    env["PATH"] = os.pathsep.join(path_parts)
+    return os.pathsep.join(path_parts)
+
+
+def build_subprocess_env(extra=None):
+    """Return a copy of os.environ with sensible cross-platform PATH additions.
+
+    Missing system directories are appended so active virtualenvs (e.g. .venv/bin)
+    keep precedence in PATH.
+    """
+    env = os.environ.copy()
+    env["PATH"] = _build_standard_path(
+        base_path=env.get("PATH", ""),
+        local_app=env.get("LOCALAPPDATA", ""),
+        program_files=env.get("ProgramFiles", r"C:\Program Files"),
+    )
     if os.name == "nt":
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
     if extra:
         env.update(extra)
+    return env
+
+
+def build_sandbox_subprocess_env(extra=None, isolated_home=None):
+    """Build a strictly whitelisted subprocess env stripped of all bot secrets & tokens.
+
+    Intended for unprivileged `agy acp`, vision annotation, and background memory
+    extractor subprocesses. Never leaks NAPCAT_TOKEN, MEMORY_EMBED_API_KEY,
+    ADMIN_QQ_IDS, WEBUI_AUTH_TOKEN, or any `*_TOKEN`/`*_KEY`/`*_SECRET`/`*_PASSWORD`/
+    `BOT_*`/`MEMORY_*`/`NAPCAT_*`/`CC_*`/`GUARD_*`/`WEBUI_*` variables.
+    """
+    src = os.environ
+    env = {}
+
+    for k in _SANDBOX_SAFE_EXACT_KEYS:
+        if k in src and not _has_unsafe_env_value(src[k]):
+            env[k] = src[k]
+
+    for k, v in src.items():
+        if (
+            isinstance(k, str)
+            and k.startswith("LC_")
+            and _ENV_KEY_RE.match(k)
+            and not _is_sandbox_forbidden_env_key(k)
+            and not _has_unsafe_env_value(v)
+        ):
+            env[k] = v
+
+    if os.name == "nt":
+        for k in _SANDBOX_WIN_SAFE_KEYS:
+            if k in src and not _has_unsafe_env_value(src[k]):
+                env[k] = src[k]
+
+    iso = str(isolated_home or "").strip()
+    if iso and not _has_unsafe_env_value(iso):
+        iso_abs = os.path.abspath(iso)
+        env["HOME"] = iso_abs
+        env["XDG_CONFIG_HOME"] = os.path.join(iso_abs, ".config")
+        env["XDG_CACHE_HOME"] = os.path.join(iso_abs, ".cache")
+        env["XDG_DATA_HOME"] = os.path.join(iso_abs, ".local", "share")
+        if os.name == "nt":
+            env["USERPROFILE"] = iso_abs
+            env["LOCALAPPDATA"] = os.path.join(iso_abs, "AppData", "Local")
+            env["APPDATA"] = os.path.join(iso_abs, "AppData", "Roaming")
+    else:
+        for k in _SANDBOX_HOME_XDG_KEYS:
+            if k in src and not _has_unsafe_env_value(src[k]):
+                env[k] = src[k]
+
+    env["PATH"] = _build_standard_path(
+        base_path=src.get("PATH", ""),
+        local_app=src.get("LOCALAPPDATA", ""),
+        program_files=src.get("ProgramFiles", r"C:\Program Files"),
+    )
+    if os.name == "nt":
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if not isinstance(k, str) or not _ENV_KEY_RE.match(k):
+                continue
+            if _is_sandbox_forbidden_env_key(k):
+                continue
+            if v is None:
+                continue
+            sv = str(v)
+            if _has_unsafe_env_value(sv):
+                continue
+            env[k] = sv
+
+    # Final defense-in-depth scrub guaranteeing zero secret/bot keys survive
+    for k in list(env.keys()):
+        if _is_sandbox_forbidden_env_key(k):
+            env.pop(k, None)
+
     return env
 
 
@@ -584,6 +860,120 @@ def resolve_agy_bin(explicit=""):
             return cand
 
     return raw or ("agy.exe" if os.name == "nt" else "agy")
+
+
+_BOT_AGY_HOME_WARNED = set()
+_BOT_AGY_HOME_PROTECTED_SUBDIRS = ("data", "backup", "napcat", "workspace", "chat-sandbox")
+
+
+def _has_control_chars(value):
+    """True if ``value`` holds a line break or any other control character."""
+    return any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value)
+
+
+def _norm_real_path(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _path_is_same_or_under(child_real, parent_real):
+    try:
+        return os.path.commonpath([child_real, parent_real]) == parent_real
+    except ValueError:
+        return False
+
+
+def _bot_agy_home_boundary_error(abs_path, project_dir=PROJECT_DIR):
+    """Return an error reason if ``abs_path`` is an unsafe root for ``BOT_AGY_HOME``."""
+    real_path = os.path.realpath(abs_path)
+    if _has_control_chars(real_path):
+        return "含有换行或控制字符"
+    abs_norm = os.path.normcase(abs_path)
+    cand_real = os.path.normcase(real_path)
+    if os.path.dirname(abs_norm) == abs_norm or os.path.dirname(cand_real) == cand_real:
+        return "不能是文件系统根目录"
+    user_home = os.path.expanduser("~")
+    if user_home and os.path.isabs(user_home):
+        home_real = _norm_real_path(user_home)
+        if cand_real == home_real:
+            return "不能直接使用用户主目录"
+        default_gemini = _norm_real_path(os.path.join(user_home, ".gemini"))
+        if _path_is_same_or_under(cand_real, default_gemini):
+            return "不能指向默认的 ~/.gemini 目录"
+    if project_dir:
+        proj_real = _norm_real_path(project_dir)
+        if _path_is_same_or_under(proj_real, cand_real):
+            return "不能指向项目目录或其上级目录"
+        for sub in _BOT_AGY_HOME_PROTECTED_SUBDIRS:
+            sub_real = _norm_real_path(os.path.join(project_dir, sub))
+            if _path_is_same_or_under(cand_real, sub_real):
+                return "不能放在项目受保护子目录内"
+    return ""
+
+
+def is_safe_bot_agy_home_for_project(path, project_dir=PROJECT_DIR):
+    """True when resolved ``path`` passes all safety boundary checks for ``project_dir``."""
+    if not path:
+        return False
+    return not _bot_agy_home_boundary_error(path, project_dir=project_dir)
+
+
+def validate_bot_agy_home(raw_value, *, project_dir=PROJECT_DIR):
+    """Pure validator for ``BOT_AGY_HOME``: return ``(abs_path, error_reason)``.
+
+    Empty / spaces-only returns ``("", "")``. Invalid values return ``("", reason)``
+    without touching ``os.environ`` or writing to stderr.
+    """
+    raw = "" if raw_value is None else str(raw_value)
+    if not raw:
+        return "", ""
+    if _has_control_chars(raw):
+        return "", "含有换行或控制字符"
+    value = raw.strip()
+    if not value:
+        return "", ""
+    expanded = os.path.expanduser(value)
+    if _has_control_chars(expanded):
+        return "", "含有换行或控制字符"
+    if not os.path.isabs(expanded):
+        return "", "必须是绝对路径或以 ~ 开头"
+    abs_path = os.path.abspath(expanded)
+    reason = _bot_agy_home_boundary_error(abs_path, project_dir=project_dir)
+    if reason:
+        return "", reason
+    return abs_path, ""
+
+
+def _warn_bot_agy_home(reason):
+    # The wrapper's stderr can end up quoted in a QQ chat, so the rejected value
+    # (a local path) is never echoed. One line per reason per process.
+    if reason in _BOT_AGY_HOME_WARNED:
+        return
+    _BOT_AGY_HOME_WARNED.add(reason)
+    try:
+        sys.stderr.write(f"[bot_env] BOT_AGY_HOME 无效（{reason}），已按未设置处理\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def resolve_bot_agy_home():
+    """Return the bot-only agy root (``BOT_AGY_HOME``) as an absolute path, or ``""``.
+
+    Empty means "not enabled": the bot keeps sharing agy's default ``~/.gemini``.
+    Relative paths, unsafe system/project roots, and values holding control characters
+    are treated as empty.
+    """
+    path, reason = validate_bot_agy_home(os.environ.get("BOT_AGY_HOME", ""))
+    if reason:
+        _warn_bot_agy_home(reason)
+        return ""
+    return path
+
+
+def agy_home_args():
+    """Return the ``agy acp`` arguments selecting the bot-only root (``[]`` if unset)."""
+    home = resolve_bot_agy_home()
+    return ["--gemini-dir", home] if home else []
 
 
 def resolve_python_bin(project_dir=_SCRIPT_DIR):

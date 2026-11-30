@@ -4,69 +4,130 @@ Runs on Python 3.9+ stdlib only (`python3 -m unittest tests/test_plugins.py -v`)
 Fully isolated via temporary directories and env vars — never mutates live `data/`.
 """
 
+import contextlib
 import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
+import bot_env  # noqa: E402
 import bot_permissions  # noqa: E402
 import bot_plugins  # noqa: E402
 import build_packages  # noqa: E402
 import chat_history  # noqa: E402
+import group_requests  # noqa: E402
 import qq_actions  # noqa: E402
+import token_usage  # noqa: E402
 import user_memory  # noqa: E402
 from webui import services as webui_services  # noqa: E402
 from webui import stores as webui_stores  # noqa: E402
+from tests._isolation import IsolatedProjectMixin  # noqa: E402
 
 
-class _PluginTestBase(unittest.TestCase):
+class _PluginTestBase(unittest.TestCase, IsolatedProjectMixin):
     def setUp(self):
-        self._tmpdir = tempfile.mkdtemp(prefix="hajimi_plugin_test_")
-        self._orig_env = {
-            k: os.environ.get(k)
-            for k in (
-                "BOT_PLUGINS_FILE",
-                "BOT_PLUGINS_DIR",
-                "BOT_PERMISSIONS_FILE",
-                "MEMORY_DB_PATH",
-                "USER_MEMORY_ENABLED",
-            )
-        }
-        self._orig_mem_enabled = user_memory.MEMORY_ENABLED
-        self._orig_mem_db_path = user_memory.MEMORY_DB_PATH
-
-        self.plugins_file = os.path.join(self._tmpdir, "bot_plugins.json")
-        self.perms_file = os.path.join(self._tmpdir, "bot_permissions.json")
-        self.mem_db = os.path.join(self._tmpdir, "memory.db")
-
-        os.environ["BOT_PLUGINS_FILE"] = self.plugins_file
+        self._orig_plugins_dir = os.environ.get("BOT_PLUGINS_DIR")
         os.environ.pop("BOT_PLUGINS_DIR", None)
-        os.environ["BOT_PERMISSIONS_FILE"] = self.perms_file
-        os.environ["MEMORY_DB_PATH"] = self.mem_db
-        os.environ["USER_MEMORY_ENABLED"] = "1"
-        user_memory.MEMORY_ENABLED = True
-        user_memory.MEMORY_DB_PATH = self.mem_db
+        paths = self.start_project_isolation(
+            stub_services=False,
+            extra_env={"USER_MEMORY_ENABLED": "1"},
+        )
+        self._tmpdir = paths["tmp_dir"]
+        self.plugins_file = paths["plugins_file"]
+        self.perms_file = paths["permissions_file"]
+        self.mem_db = paths["memory_db"]
+
+        self._stack = contextlib.ExitStack()
+        self._stack.enter_context(mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"]))
+        self._stack.enter_context(mock.patch.object(user_memory, "MEMORY_ENABLED", True))
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services,
+                "inspect_processes",
+                return_value={
+                    "start_loop_pid": None,
+                    "ws_guard_supervisor": None,
+                    "ws_guard_worker": None,
+                    "cc_connect": None,
+                    "acp_wrappers": [],
+                    "acp_total_rss_mb": 0.0,
+                },
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services,
+                "napcat_get_login_info",
+                return_value={"ok": False, "user_id": "", "nickname": "", "error": "stubbed"},
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services,
+                "napcat_get_status",
+                return_value={"ok": False, "online": False, "good": False, "stat": {}, "error": "stubbed"},
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services,
+                "napcat_get_group_list",
+                return_value={"ok": False, "groups": [], "group_map": {}, "cached": False, "error": "stubbed"},
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(webui_services, "napcat_get_friend_list", return_value=[])
+        )
+        self._stack.enter_context(
+            mock.patch.object(webui_services, "napcat_get_bot_group_roles", return_value={})
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services,
+                "get_napcat_docker_status",
+                return_value={
+                    "container_name": "napcat",
+                    "available": False,
+                    "running": False,
+                    "status": "stubbed",
+                    "image": "",
+                    "started_at": "",
+                    "uptime_seconds": None,
+                },
+            )
+        )
+        self._stack.enter_context(
+            mock.patch.object(webui_services, "_cc_call", return_value=(False, "stubbed", 0))
+        )
+        self._stack.enter_context(
+            mock.patch.object(webui_services, "_probe_http_reachable", return_value=False)
+        )
+        self._stack.enter_context(
+            mock.patch.object(
+                webui_services.napcat_api,
+                "get_versions",
+                return_value={"napcat": "", "qq": "", "platform": ""},
+            )
+        )
 
         bot_plugins.discover_plugins(force=True)
         bot_plugins.invalidate_cache()
 
     def tearDown(self):
-        for k, v in self._orig_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        user_memory.MEMORY_ENABLED = self._orig_mem_enabled
-        user_memory.MEMORY_DB_PATH = self._orig_mem_db_path
-        bot_plugins.discover_plugins(force=True)
+        self._stack.close()
+        if self._orig_plugins_dir is None:
+            os.environ.pop("BOT_PLUGINS_DIR", None)
+        else:
+            os.environ["BOT_PLUGINS_DIR"] = self._orig_plugins_dir
+        self.stop_project_isolation()
         bot_plugins.invalidate_cache()
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
 
 class TestPluginDiscoveryAndPersistence(_PluginTestBase):
@@ -74,19 +135,23 @@ class TestPluginDiscoveryAndPersistence(_PluginTestBase):
         plugins = bot_plugins.list_plugins(force_discover=True)
         errors = bot_plugins.get_load_errors()
         self.assertEqual(errors, [])
-        self.assertEqual(len(plugins), 15)
+        self.assertEqual(len(plugins), 19)
         ids = {p.id for p in plugins}
         for expected in (
             "ambient_listen",
             "soft_call_wakeup",
+            "poke_wakeup",
+            "group_join_welcome",
             "repeat_chain",
             "qq_actions",
+            "sticker_library",
             "memory_recall",
             "memory_continuity",
             "memory_extraction",
             "memory_sleep",
             "chat_history_lookup",
             "multimodal_vision",
+            "forward_msg_read",
             "web_search",
             "style_hygiene",
             "extended_group_context",
@@ -340,7 +405,7 @@ class TestRuntimeTokenGating(_PluginTestBase):
 class TestWebUIBackendAndPackaging(_PluginTestBase):
     def test_webui_store_and_cross_endpoint_fields(self):
         state = webui_stores.get_plugins_state(force=True)
-        self.assertEqual(state["summary"]["total_count"], 15)
+        self.assertEqual(state["summary"]["total_count"], 19)
         self.assertEqual(len(state["presets"]), 4)
         self.assertEqual(state["active_preset"], "full_featured")
 
@@ -365,7 +430,7 @@ class TestWebUIBackendAndPackaging(_PluginTestBase):
 
         ov = webui_services.get_overview()
         self.assertIn("plugins_summary", ov)
-        self.assertEqual(ov["plugins_summary"]["total_count"], 15)
+        self.assertEqual(ov["plugins_summary"]["total_count"], 19)
 
     def test_packaging_allowlist_and_secret_audit(self):
         self.assertIn("bot_plugins.py", build_packages.CORE_PY_FILES)
@@ -380,6 +445,26 @@ class TestWebUIBackendAndPackaging(_PluginTestBase):
                 content = f.read()
             for bad in build_packages.FORBIDDEN_STRINGS:
                 self.assertNotIn(bad, content, "Forbidden string {!r} found in {}".format(bad, fp))
+
+    def test_render_lean_chat_agent_md_frontmatter_and_body(self):
+        compiled = "# 人设标题\n\n保持猫娘语气。\n"
+        rendered = bot_plugins.render_lean_chat_agent_md(compiled)
+        self.assertTrue(rendered.startswith("---\n"))
+        head, _, body = rendered[4:].partition("\n---\n")
+        for line in (
+            "name: hajimi-chat",
+            "description:",
+            "mainAgent: true",
+            "subagent: false",
+            "hidden: true",
+            "excludeDefaultComponents: true",
+            "inheritMcp: false",
+            "tools: [search_web]",
+            "skills: []",
+            "agents: []",
+        ):
+            self.assertIn(line, head)
+        self.assertEqual(body.lstrip("\n"), compiled)
 
 
 if __name__ == "__main__":

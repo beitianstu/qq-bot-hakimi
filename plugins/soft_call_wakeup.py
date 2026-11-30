@@ -21,7 +21,7 @@ class SoftCallWakeupPlugin(BotPlugin):
     default_enabled = True
     hot_reload = True
     affects_sandbox_prompt = True
-    related_views = ("config",)
+    related_views = ("config", "permissions")
 
     token_impact = {
         "level": "high",

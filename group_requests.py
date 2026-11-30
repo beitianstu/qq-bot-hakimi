@@ -48,7 +48,9 @@ DEFAULT_POLICY_FILE = os.path.join(_SCRIPT_DIR, "data", "group_requests_policy.j
 
 VALID_MODES = ("manual", "auto_all", "keyword", "auto_reject")
 VALID_INVITE_MODES = ("manual", "auto_all", "auto_reject")
-VALID_STATUSES = ("pending", "approved", "rejected", "failed")
+VALID_STATUSES = ("pending", "processing", "approved", "rejected", "failed")
+_TERMINAL_STATUSES = frozenset(("approved", "rejected"))
+_PROCESSING_TIMEOUT_SECS = 60
 VALID_SUB_TYPES = ("add", "invite")
 
 _POLICY_RULE_KEYS = (
@@ -64,8 +66,15 @@ _POLICY_RULE_KEYS = (
     "welcome_message",
 )
 
-_GROUP_ID_RE = re.compile(r"^\d{5,15}$")
+_GROUP_ID_RE = re.compile(r"^[0-9]{5,15}$")
 _KEYWORD_SPLIT_RE = re.compile(r"[\r\n,，]+")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_QA_LINE_ANSWER_RE = re.compile(
+    r"(?:^|[\r\n])答案[0-9]*[：:]\s*([\s\S]*?)(?=(?:[\r\n]+(?:问题|答案)[0-9]*[：:])|\Z)"
+)
+_QA_INLINE_QA_RE = re.compile(
+    r"^问题[0-9]*[：:][^\r\n]*?\s+答案[0-9]*[：:]\s*([\s\S]*)$"
+)
 
 _MAX_EVENTS_KEEP = 2000
 _EVENTS_PRUNE_INTERVAL = 200
@@ -184,6 +193,39 @@ def _to_bool(val: Any, default: bool = False) -> bool:
     return default
 
 
+def _is_ascii_digits(val: Any) -> bool:
+    """Return True iff ``val`` is a non-empty ASCII decimal digit string."""
+    s = str(val or "")
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _sanitize_inline_text(val: Any, max_len: int = 0) -> str:
+    """Strip control characters (including CR/LF/NUL) from interpolated untrusted text."""
+    s = _CTRL_CHARS_RE.sub(" ", str(val or ""))
+    s = re.sub(r"[ \t]+", " ", s).strip()
+    if max_len > 0 and len(s) > max_len:
+        s = s[:max_len].strip()
+    return s
+
+
+def _extract_comment_for_matching(comment: str) -> str:
+    """Extract only the ``答案：`` portion(s) when QQ verification Q&A format is present.
+
+    Prevents group verification question text (e.g. ``问题：暗号不要含广告``) from
+    falsely matching ``approve_keywords`` or ``reject_keywords``.
+    """
+    text = str(comment or "").replace("\x00", "")
+    if not text:
+        return ""
+    line_matches = _QA_LINE_ANSWER_RE.findall(text)
+    if line_matches:
+        return "\n".join(m.strip() for m in line_matches).strip()
+    inline_m = _QA_INLINE_QA_RE.match(text.strip())
+    if inline_m:
+        return inline_m.group(1).strip()
+    return text
+
+
 def _parse_optional_int(val: Any) -> Optional[int]:
     """Parse a non-negative integer; return None for None/bool/empty/invalid."""
     if val is None or isinstance(val, bool):
@@ -196,8 +238,10 @@ def _parse_optional_int(val: Any) -> Optional[int]:
     if not s:
         return None
     try:
-        n = int(float(s))
-        return n if n >= 0 else None
+        f = float(s)
+        if not math.isfinite(f) or f < 0:
+            return None
+        return int(f)
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -263,9 +307,9 @@ def ensure_db(db_path: Optional[str] = None) -> str:
             os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(path, timeout=5.0)
         try:
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(_SCHEMA_SQL)
             conn.commit()
         finally:
@@ -388,7 +432,7 @@ def _find_request_row(conn: sqlite3.Connection, flag_or_id: Any) -> Optional[sql
     ).fetchone()
     if row is not None:
         return row
-    if s.isdigit():
+    if _is_ascii_digits(s):
         try:
             row_id = int(s)
         except ValueError:
@@ -622,8 +666,27 @@ def _lock_path_for(path: str) -> str:
     return path + ".lock"
 
 
+def _fail_closed_policy() -> Dict[str, Any]:
+    """Return a Fail-Closed policy (all requests stay manual; no auto-approve/reject)."""
+    pol = default_policy()
+    pol["enabled"] = False
+    pol["global"]["mode"] = "manual"
+    pol["global"]["handle_invite"] = "manual"
+    return pol
+
+
+def invalidate_policy_cache() -> None:
+    """Clear the in-process hot-reload policy cache."""
+    global _cached_policy, _cached_mtime, _cached_path, _last_stat_check
+    with _POLICY_CACHE_LOCK:
+        _cached_policy = None
+        _cached_mtime = None
+        _cached_path = None
+        _last_stat_check = -10.0
+
+
 def load_policy(path: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
-    """Load policy JSON with 0.8s mtime hot-reload cache and shared file lock."""
+    """Load policy JSON with 0.8s mtime hot-reload cache, shared file lock, and Fail-Closed fallback."""
     global _cached_policy, _cached_mtime, _cached_path, _last_stat_check
     target = get_policy_path(path)
     target_norm = os.path.abspath(target)
@@ -637,38 +700,57 @@ def load_policy(path: Optional[str] = None, force: bool = False) -> Dict[str, An
             and (now - _last_stat_check) < 0.8
         ):
             return copy.deepcopy(_cached_policy)
+        prev_policy = (
+            copy.deepcopy(_cached_policy)
+            if (_cached_policy is not None and _cached_path == target_norm)
+            else None
+        )
+        prev_mtime = (
+            _cached_mtime
+            if (_cached_policy is not None and _cached_path == target_norm)
+            else None
+        )
 
-        _last_stat_check = now
-        try:
-            st = os.stat(target)
-            mtime: Optional[Tuple[int, int]] = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            mtime = None
+    # Acquire file_lock BEFORE fstat and reading so mtime & content are consistent.
+    try:
+        with file_lock(_lock_path_for(target), exclusive=False):
+            try:
+                f = open(target, "r", encoding="utf-8-sig")
+            except FileNotFoundError:
+                pol = default_policy()
+                with _POLICY_CACHE_LOCK:
+                    _cached_policy = pol
+                    _cached_mtime = None
+                    _cached_path = target_norm
+                    _last_stat_check = time.monotonic()
+                return copy.deepcopy(pol)
 
-        if (
-            not force
-            and _cached_policy is not None
-            and _cached_path == target_norm
-            and _cached_mtime == mtime
-        ):
-            return copy.deepcopy(_cached_policy)
-
-    if mtime is None:
-        pol = default_policy()
-    else:
-        raw = None
-        try:
-            with file_lock(_lock_path_for(target), exclusive=False):
-                with open(target, "r", encoding="utf-8-sig") as f:
-                    raw = json.load(f)
-        except Exception:
-            raw = None
-        pol = normalize_policy(raw)
+            with f:
+                st = os.fstat(f.fileno())
+                mtime: Optional[Tuple[int, int]] = (st.st_mtime_ns, st.st_size)
+                if not force and prev_policy is not None and prev_mtime == mtime:
+                    with _POLICY_CACHE_LOCK:
+                        _last_stat_check = time.monotonic()
+                    return copy.deepcopy(prev_policy)
+                raw = json.load(f)
+                if not isinstance(raw, dict):
+                    raise ValueError("group_requests_policy.json root must be a JSON object")
+                pol = normalize_policy(raw)
+    except Exception:
+        # Fail-Closed on lock timeout / IO / JSON parse error:
+        # Retain previous valid cached policy if available, NEVER poison cache with current mtime.
+        with _POLICY_CACHE_LOCK:
+            if _cached_policy is not None and _cached_path == target_norm:
+                return copy.deepcopy(_cached_policy)
+        if prev_policy is not None:
+            return copy.deepcopy(prev_policy)
+        return _fail_closed_policy()
 
     with _POLICY_CACHE_LOCK:
         _cached_policy = pol
         _cached_mtime = mtime
         _cached_path = target_norm
+        _last_stat_check = time.monotonic()
     return copy.deepcopy(pol)
 
 
@@ -689,6 +771,7 @@ def save_policy(
         os.makedirs(parent, exist_ok=True)
     text = json.dumps(clean, ensure_ascii=False, indent=2) + "\n"
 
+    mtime: Optional[Tuple[int, int]] = None
     with file_lock(_lock_path_for(target), exclusive=True):
         fd, tmp = tempfile.mkstemp(prefix=".group_req_policy_", suffix=".tmp", dir=parent)
         fd_owned = True
@@ -711,12 +794,11 @@ def save_policy(
             except OSError:
                 pass
             raise
-
-    try:
-        st = os.stat(target)
-        mtime: Optional[Tuple[int, int]] = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        mtime = None
+        try:
+            st = os.stat(target)
+            mtime = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            mtime = None
 
     with _POLICY_CACHE_LOCK:
         _cached_policy = copy.deepcopy(clean)
@@ -823,10 +905,23 @@ def evaluate_request_policy(
         }
 
     # 2. Group join ('add') handling
-    comment = str(req_dict.get("comment") or "")
+    mode = str(eff.get("mode") or "manual")
+
+    # Step 1: Manual mode takes precedence over all auto rules (including reject_keywords)
+    if mode == "manual":
+        return {
+            "action": "manual",
+            "source": "manual",
+            "reason": "当前模式为人工审批",
+            "matched_keyword": "",
+            "delay_secs": 0.0,
+        }
+
+    # Extract only the verification answer segment when Q&A format (问题：...\n答案：...) is present
+    comment = _extract_comment_for_matching(str(req_dict.get("comment") or ""))
     comment_lower = comment.lower()
 
-    # Step 1: Reject keywords take highest priority
+    # Step 2: Reject keywords take highest priority among automatic modes
     for kw in eff.get("reject_keywords") or []:
         if kw and kw.lower() in comment_lower:
             return {
@@ -836,18 +931,6 @@ def evaluate_request_policy(
                 "matched_keyword": kw,
                 "delay_secs": delay_secs,
             }
-
-    mode = str(eff.get("mode") or "manual")
-
-    # Step 2: Manual mode
-    if mode == "manual":
-        return {
-            "action": "manual",
-            "source": "manual",
-            "reason": "当前模式为人工审批",
-            "matched_keyword": "",
-            "delay_secs": 0.0,
-        }
 
     # Step 3: Auto-reject mode
     if mode == "auto_reject":
@@ -1218,7 +1301,7 @@ def list_requests(
             f"""
             SELECT * FROM group_requests
             {item_where}
-            ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END,
+            ORDER BY CASE WHEN status IN ('pending', 'processing') THEN 0 ELSE 1 END,
                      created_at DESC,
                      id DESC
             LIMIT ? OFFSET ?
@@ -1229,6 +1312,7 @@ def list_requests(
 
         counts = {
             "pending": 0,
+            "processing": 0,
             "approved": 0,
             "rejected": 0,
             "failed": 0,
@@ -1274,7 +1358,6 @@ def get_summary(
         if (
             eff.get("mode") != "manual"
             or eff.get("handle_invite") != "manual"
-            or bool(eff.get("reject_keywords"))
         ):
             auto_groups_count += 1
 
@@ -1399,6 +1482,67 @@ def get_events_since(
         conn.close()
 
 
+def _claim_request_for_decision(
+    flag_or_id: Any,
+    decision_source: str = "",
+    operator_id: str = "",
+    db_path: Optional[str] = None,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Atomically claim a pending/failed (or stale processing) request via ``BEGIN IMMEDIATE``.
+
+    Returns ``(state, req_dict)`` where ``state`` is one of:
+    ``"claimed"``, ``"already_handled"``, ``"in_progress"``, or ``"not_found"``.
+    """
+    clean_source = str(decision_source or "").strip()[:40]
+    clean_op = str(operator_id or "").strip()[:40]
+    now_ts = _now_ts()
+    stale_cutoff = now_ts - _PROCESSING_TIMEOUT_SECS
+
+    def _tx(conn: sqlite3.Connection) -> Tuple[str, Optional[Dict[str, Any]]]:
+        row = _find_request_row(conn, flag_or_id)
+        if row is None:
+            return "not_found", None
+
+        cur_status = str(row["status"] or "pending").strip().lower()
+        if cur_status in _TERMINAL_STATUSES:
+            return "already_handled", _row_to_dict(row)
+
+        if cur_status == "processing":
+            updated_at = int(row["updated_at"] or 0)
+            if updated_at > stale_cutoff:
+                return "in_progress", _row_to_dict(row)
+
+        cur = conn.execute(
+            """
+            UPDATE group_requests
+            SET status = 'processing',
+                decision_source = ?,
+                operator_id = ?,
+                updated_at = ?
+            WHERE id = ?
+              AND (
+                  status IN ('pending', 'failed')
+                  OR (status = 'processing' AND updated_at <= ?)
+              )
+            """,
+            (clean_source, clean_op, now_ts, int(row["id"]), stale_cutoff),
+        )
+        updated = conn.execute(
+            "SELECT * FROM group_requests WHERE id = ? LIMIT 1",
+            (int(row["id"]),),
+        ).fetchone()
+        if updated is None:
+            return "not_found", None
+        req_dict = _row_to_dict(updated)
+        if int(cur.rowcount or 0) != 1:
+            if req_dict["status"] in _TERMINAL_STATUSES:
+                return "already_handled", req_dict
+            return "in_progress", req_dict
+        return "claimed", req_dict
+
+    return _run_write_tx(db_path, _tx)
+
+
 def mark_request_handled(
     flag_or_id: Any,
     status: str,
@@ -1407,8 +1551,12 @@ def mark_request_handled(
     reject_reason: str = "",
     error_msg: str = "",
     db_path: Optional[str] = None,
+    force: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Update request handling status and emit an SSE event."""
+    """Update request handling status and emit an SSE event.
+
+    Refuses to overwrite terminal ``approved``/``rejected`` states unless ``force=True``.
+    """
     clean_status = str(status or "").strip().lower()
     if clean_status not in VALID_STATUSES:
         raise ValueError(f"无效的入群申请状态: {status}")
@@ -1424,6 +1572,11 @@ def mark_request_handled(
         if row is None:
             return None
 
+        cur_status = str(row["status"] or "pending").strip().lower()
+        if not force and cur_status in _TERMINAL_STATUSES:
+            # Never overwrite terminal approved/rejected records unless explicitly forced.
+            return _row_to_dict(row)
+
         if clean_status in ("approved", "rejected"):
             handled_at = now_ts
             err_to_save = ""
@@ -1434,34 +1587,64 @@ def mark_request_handled(
             handled_at = int(row["handled_at"] or 0)
             err_to_save = clean_err
 
-        conn.execute(
-            """
-            UPDATE group_requests
-            SET status = ?,
-                decision_source = ?,
-                operator_id = ?,
-                reject_reason = ?,
-                error_msg = ?,
-                updated_at = ?,
-                handled_at = ?
-            WHERE id = ?
-            """,
-            (
-                clean_status,
-                clean_source,
-                clean_op,
-                clean_reason,
-                err_to_save,
-                now_ts,
-                handled_at,
-                int(row["id"]),
-            ),
-        )
+        if force:
+            cur = conn.execute(
+                """
+                UPDATE group_requests
+                SET status = ?,
+                    decision_source = ?,
+                    operator_id = ?,
+                    reject_reason = ?,
+                    error_msg = ?,
+                    updated_at = ?,
+                    handled_at = ?
+                WHERE id = ?
+                """,
+                (
+                    clean_status,
+                    clean_source,
+                    clean_op,
+                    clean_reason,
+                    err_to_save,
+                    now_ts,
+                    handled_at,
+                    int(row["id"]),
+                ),
+            )
+        else:
+            cur = conn.execute(
+                """
+                UPDATE group_requests
+                SET status = ?,
+                    decision_source = ?,
+                    operator_id = ?,
+                    reject_reason = ?,
+                    error_msg = ?,
+                    updated_at = ?,
+                    handled_at = ?
+                WHERE id = ?
+                  AND status NOT IN ('approved', 'rejected')
+                """,
+                (
+                    clean_status,
+                    clean_source,
+                    clean_op,
+                    clean_reason,
+                    err_to_save,
+                    now_ts,
+                    handled_at,
+                    int(row["id"]),
+                ),
+            )
         updated = conn.execute(
             "SELECT * FROM group_requests WHERE id = ? LIMIT 1",
             (int(row["id"]),),
         ).fetchone()
+        if updated is None:
+            return None
         req_dict = _row_to_dict(updated)
+        if int(cur.rowcount or 0) <= 0:
+            return req_dict
         ev_type = "handled" if clean_status in ("approved", "rejected", "failed") else "updated"
         _append_event(
             conn,
@@ -1507,7 +1690,7 @@ def mark_external_group_increase(
         count = 0
         for r in rows:
             rid = int(r["id"])
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE group_requests
                 SET status = 'approved',
@@ -1516,10 +1699,12 @@ def mark_external_group_increase(
                     error_msg = '',
                     updated_at = ?,
                     handled_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending'
                 """,
                 (op, now_ts, now_ts, rid),
             )
+            if int(cur.rowcount or 0) <= 0:
+                continue
             updated = conn.execute(
                 "SELECT * FROM group_requests WHERE id = ? LIMIT 1",
                 (rid,),
@@ -1557,11 +1742,11 @@ def clear_handled_requests(
         if days > 0:
             cutoff = int(now_ts - days * 86400.0)
             cur = conn.execute(
-                "DELETE FROM group_requests WHERE status != 'pending' AND updated_at < ?",
+                "DELETE FROM group_requests WHERE status NOT IN ('pending', 'processing') AND updated_at < ?",
                 (cutoff,),
             )
         else:
-            cur = conn.execute("DELETE FROM group_requests WHERE status != 'pending'")
+            cur = conn.execute("DELETE FROM group_requests WHERE status NOT IN ('pending', 'processing')")
         deleted = int(cur.rowcount or 0)
         if deleted > 0:
             _append_event(
@@ -1626,6 +1811,107 @@ def _extract_napcat_list(data: Any, *keys: str) -> List[Dict[str, Any]]:
     return []
 
 
+_NAPCAT_REJECT_TOKENS = frozenset(
+    {
+        "rejected",
+        "refused",
+        "refuse",
+        "reject",
+        "denied",
+        "deny",
+        "declined",
+        "decline",
+        "ignored",
+        "ignore",
+        "3",
+        "4",
+        "已拒绝",
+        "拒绝",
+        "已忽略",
+        "忽略",
+        "不通过",
+        "未通过",
+    }
+)
+_NAPCAT_APPROVE_TOKENS = frozenset(
+    {
+        "approved",
+        "approve",
+        "agreed",
+        "agree",
+        "accepted",
+        "accept",
+        "passed",
+        "pass",
+        "2",
+        "已同意",
+        "同意",
+        "已通过",
+        "通过",
+    }
+)
+_NAPCAT_PENDING_TOKENS = frozenset(
+    {"pending", "unhandled", "init", "waiting", "wait", "0", "1", "待处理", "未处理"}
+)
+_NAPCAT_REJECT_SUBSTRS = ("拒绝", "忽略", "不通过", "未通过", "reject", "refus", "deni", "declin")
+
+
+def _classify_napcat_sync_status(item: Dict[str, Any], checked: bool) -> str:
+    """Determine ``pending`` / ``approved`` / ``rejected`` from NapCat sync item fields."""
+    explicit_approve = False
+    explicit_pending = False
+
+    # 1. Inspect explicit status/action/result/state/operate/decision fields first
+    for key in (
+        "status",
+        "notify_status",
+        "state",
+        "action",
+        "result",
+        "operate",
+        "decision",
+        "sub_status",
+        "type_status",
+    ):
+        raw_val = item.get(key)
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        tok = str(raw_val).strip().lower()
+        if not tok:
+            continue
+        if tok in _NAPCAT_REJECT_TOKENS or any(sub in tok for sub in _NAPCAT_REJECT_SUBSTRS):
+            return "rejected"
+        if tok in _NAPCAT_APPROVE_TOKENS:
+            explicit_approve = True
+        elif tok in _NAPCAT_PENDING_TOKENS:
+            explicit_pending = True
+
+    # 2. Inspect explicit boolean reject/approve flags
+    for key in ("rejected", "refused", "is_rejected", "is_refused", "reject", "refuse"):
+        if key in item and item[key] is not None and _to_bool(item[key], False):
+            return "rejected"
+    if checked and item.get("ignored") is not None and _to_bool(item.get("ignored"), False):
+        return "rejected"
+
+    for key in ("approved", "approve", "is_agree", "agreed", "is_approved", "agree"):
+        if key in item and item[key] is not None:
+            if not _to_bool(item[key], True):
+                return "rejected"
+            if _to_bool(item[key], False):
+                explicit_approve = True
+
+    # 3. Non-empty reject/refuse reason implies rejection
+    for key in ("reject_reason", "refuse_reason", "refuse_msg"):
+        if str(item.get(key) or "").strip():
+            return "rejected"
+
+    if explicit_approve:
+        return "approved"
+    if checked and not explicit_pending:
+        return "approved"
+    return "pending"
+
+
 def _parse_napcat_sync_item(
     item: Dict[str, Any],
     sub_type: str,
@@ -1666,18 +1952,17 @@ def _parse_napcat_sync_item(
     if actor == "0":
         actor = ""
 
-    raw_status = str(item.get("status") or "").strip().lower()
-    if checked or raw_status in ("approved", "agreed", "accepted", "rejected", "refused", "refuse", "reject", "denied"):
-        if raw_status in ("rejected", "refused", "refuse", "reject", "denied"):
-            status = "rejected"
-        else:
-            status = "approved"
+    status = _classify_napcat_sync_status(item, checked)
+    reject_reason = str(
+        item.get("reject_reason") or item.get("refuse_reason") or item.get("refuse_msg") or ""
+    ).strip()[:200]
+    if status in ("approved", "rejected"):
         decision_source = "napcat_sync"
         operator_id = actor
     else:
-        status = "pending"
         decision_source = ""
         operator_id = ""
+        reject_reason = ""
 
     ts_val = (
         item.get("time")
@@ -1704,6 +1989,7 @@ def _parse_napcat_sync_item(
         "status": status,
         "decision_source": decision_source,
         "operator_id": operator_id,
+        "reject_reason": reject_reason,
         "source": "napcat_sync",
         "time": ts_val,
         "_napcat_raw": item,
@@ -1766,6 +2052,8 @@ def sync_from_napcat(
             existing["decision_source"] = parsed["decision_source"]
             if parsed.get("operator_id"):
                 existing["operator_id"] = parsed["operator_id"]
+            if parsed.get("reject_reason"):
+                existing["reject_reason"] = parsed["reject_reason"]
 
     if ok_sys and isinstance(data_sys, dict):
         for item in _extract_napcat_list(data_sys, "join_requests"):
@@ -1823,102 +2111,130 @@ def execute_decision(
     send_welcome: bool = True,
 ) -> Dict[str, Any]:
     """Execute approve/reject via NapCat ``set_group_add_request`` and persist outcome."""
-    req = get_request(flag_or_id, db_path=db_path)
-    if req is None:
+    claim_state, req = _claim_request_for_decision(
+        flag_or_id,
+        decision_source=decision_source,
+        operator_id=operator_id,
+        db_path=db_path,
+    )
+    if claim_state == "not_found" or req is None:
         raise ValueError("找不到对应的入群申请记录")
 
-    lock = _get_decision_lock(req["flag"])
-    with lock:
-        # Re-read under lock to prevent duplicate concurrent execution
-        req = get_request(req["id"], db_path=db_path)
-        if req is None:
-            raise ValueError("找不到对应的入群申请记录")
-
-        if req["status"] in ("approved", "rejected"):
-            return {
-                "ok": False,
-                "already_handled": True,
-                "request": req,
-                "error": "该申请已处理",
-                "welcome_sent": False,
-            }
-
-        approve_bool = bool(approve)
-        clean_reason = str(reason or "").strip()[:120]
-        payload: Dict[str, Any] = {
-            "flag": req["flag"],
-            "sub_type": req["sub_type"] or "add",
-            "approve": approve_bool,
+    if claim_state == "already_handled":
+        return {
+            "ok": False,
+            "already_handled": True,
+            "request": req,
+            "error": "该申请已处理",
+            "welcome_sent": False,
         }
-        if not approve_bool and clean_reason:
-            payload["reason"] = clean_reason
 
+    if claim_state == "in_progress":
+        return {
+            "ok": False,
+            "already_handled": True,
+            "in_progress": True,
+            "request": req,
+            "error": "该申请正在处理中",
+            "welcome_sent": False,
+        }
+
+    approve_bool = bool(approve)
+    clean_reason = str(reason or "").strip()[:120]
+    payload: Dict[str, Any] = {
+        "flag": req["flag"],
+        "sub_type": req["sub_type"] or "add",
+        "approve": approve_bool,
+    }
+    if not approve_bool and clean_reason:
+        payload["reason"] = clean_reason
+
+    try:
         ok, _, err = _invoke_napcat(
             napcat_call,
             "set_group_add_request",
             payload,
             timeout=6.0,
         )
-
-        if ok:
-            new_status = "approved" if approve_bool else "rejected"
-            updated_req = mark_request_handled(
-                req["id"],
-                status=new_status,
-                decision_source=decision_source,
-                operator_id=operator_id,
-                reject_reason="" if approve_bool else clean_reason,
-                error_msg="",
-                db_path=db_path,
-            ) or req
-
-            welcome_sent = False
-            if approve_bool and send_welcome and (req["sub_type"] or "add") == "add":
-                try:
-                    eff = resolve_group_policy(req["group_id"], policy_path=policy_path)
-                    tpl = str(eff.get("welcome_message") or "").strip()
-                    gid_str = str(req["group_id"] or "").strip()
-                    if tpl and gid_str.isdigit():
-                        display_user = req["user_name"] or req["user_id"] or "新成员"
-                        welcome_text = (
-                            tpl.replace("{user}", display_user)
-                            .replace("{qq}", req["user_id"] or "")
-                            .strip()
-                        )
-                        if welcome_text:
-                            w_ok, _, _ = _invoke_napcat(
-                                napcat_call,
-                                "send_group_msg",
-                                {"group_id": int(gid_str), "message": welcome_text},
-                                timeout=4.0,
-                            )
-                            welcome_sent = bool(w_ok)
-                except Exception:
-                    welcome_sent = False
-
-            return {
-                "ok": True,
-                "request": updated_req,
-                "error": "",
-                "welcome_sent": welcome_sent,
-            }
-
-        err_msg = str(err or "NapCat 审批调用失败")
-        updated_req = mark_request_handled(
+    except Exception as exc:
+        mark_request_handled(
             req["id"],
             status="failed",
             decision_source=decision_source,
             operator_id=operator_id,
             reject_reason="" if approve_bool else clean_reason,
-            error_msg=err_msg,
+            error_msg=str(exc),
+            db_path=db_path,
+        )
+        raise
+
+    if ok:
+        new_status = "approved" if approve_bool else "rejected"
+        updated_req = mark_request_handled(
+            req["id"],
+            status=new_status,
+            decision_source=decision_source,
+            operator_id=operator_id,
+            reject_reason="" if approve_bool else clean_reason,
+            error_msg="",
             db_path=db_path,
         ) or req
+
+        welcome_sent = False
+        if approve_bool and send_welcome and (req["sub_type"] or "add") == "add":
+            try:
+                eff = resolve_group_policy(req["group_id"], policy_path=policy_path)
+                tpl = str(eff.get("welcome_message") or "").strip()
+                gid_str = str(req["group_id"] or "").strip()
+                if tpl and _is_ascii_digits(gid_str):
+                    display_user = (
+                        _sanitize_inline_text(req["user_name"] or req["user_id"] or "新成员", 120)
+                        or "新成员"
+                    )
+                    clean_uid = _sanitize_inline_text(req["user_id"] or "", 40)
+                    welcome_text = (
+                        tpl.replace("{user}", display_user)
+                        .replace("{qq}", clean_uid)
+                        .replace("\x00", "")
+                        .strip()
+                    )
+                    if welcome_text:
+                        w_ok, _, _ = _invoke_napcat(
+                            napcat_call,
+                            "send_group_msg",
+                            {
+                                "group_id": int(gid_str),
+                                "message": [{"type": "text", "data": {"text": welcome_text}}],
+                            },
+                            timeout=4.0,
+                        )
+                        welcome_sent = bool(w_ok)
+            except Exception:
+                welcome_sent = False
+
         return {
-            "ok": False,
+            "ok": True,
             "request": updated_req,
-            "error": err_msg,
-            "welcome_sent": False,
+            "error": "",
+            "welcome_sent": welcome_sent,
         }
+
+    err_msg = str(err or "NapCat 审批调用失败")
+    updated_req = mark_request_handled(
+        req["id"],
+        status="failed",
+        decision_source=decision_source,
+        operator_id=operator_id,
+        reject_reason="" if approve_bool else clean_reason,
+        error_msg=err_msg,
+        db_path=db_path,
+    ) or req
+    return {
+        "ok": False,
+        "request": updated_req,
+        "error": err_msg,
+        "welcome_sent": False,
+    }
 
 
 def _format_admin_dm_notice(
@@ -1927,20 +2243,27 @@ def _format_admin_dm_notice(
     dec_res: Optional[Dict[str, Any]],
 ) -> str:
     kind = "邀群申请" if req.get("sub_type") == "invite" else "入群申请"
-    grp = f"{req['group_name']}({req['group_id']})" if req.get("group_name") else str(req.get("group_id") or "")
-    usr = f"{req['user_name']}({req['user_id']})" if req.get("user_name") else str(req.get("user_id") or "")
+    clean_gname = _sanitize_inline_text(req.get("group_name"), 120)
+    clean_gid = _sanitize_inline_text(req.get("group_id"), 40)
+    clean_uname = _sanitize_inline_text(req.get("user_name"), 120)
+    clean_uid = _sanitize_inline_text(req.get("user_id"), 40)
+    grp = f"{clean_gname}({clean_gid})" if clean_gname else clean_gid
+    usr = f"{clean_uname}({clean_uid})" if clean_uname else clean_uid
     if req.get("qq_level") is not None:
         usr += f" Lv.{req['qq_level']}"
 
     status = req.get("status") or "pending"
     if status == "approved":
-        state_line = f"处理结果：已自动通过（{(eval_res or {}).get('reason') or req.get('decision_source') or '自动规则'}）"
+        detail = _sanitize_inline_text((eval_res or {}).get("reason") or req.get("decision_source") or "自动规则", 120)
+        state_line = f"处理结果：已自动通过（{detail}）"
     elif status == "rejected":
-        state_line = f"处理结果：已自动拒绝（{(eval_res or {}).get('reason') or req.get('reject_reason') or '自动规则'}）"
+        detail = _sanitize_inline_text((eval_res or {}).get("reason") or req.get("reject_reason") or "自动规则", 120)
+        state_line = f"处理结果：已自动拒绝（{detail}）"
     elif status == "failed":
-        state_line = f"处理结果：自动处理失败（{(dec_res or {}).get('error') or req.get('error_msg') or '未知错误'}）"
+        detail = _sanitize_inline_text((dec_res or {}).get("error") or req.get("error_msg") or "未知错误", 120)
+        state_line = f"处理结果：自动处理失败（{detail}）"
     else:
-        reason = (eval_res or {}).get("reason") or "需人工审批"
+        reason = _sanitize_inline_text((eval_res or {}).get("reason") or "需人工审批", 120)
         state_line = f"处理结果：待人工审批（{reason}）"
 
     lines = [
@@ -1948,8 +2271,9 @@ def _format_admin_dm_notice(
         f"群聊：{grp}",
         f"用户：{usr}",
     ]
-    if req.get("comment"):
-        lines.append(f"验证信息：{req['comment'][:200]}")
+    clean_comment = _sanitize_inline_text(req.get("comment"), 200)
+    if clean_comment:
+        lines.append(f"验证信息：{clean_comment}")
     lines.append(state_line)
     return "\n".join(lines)
 
@@ -1988,7 +2312,7 @@ def handle_ws_request_event(
     if not str(enriched.get("group_name") or "").strip():
         if gid in gmap and gmap[gid]:
             enriched["group_name"] = gmap[gid]
-        elif gid.isdigit():
+        elif _is_ascii_digits(gid):
             ok_g, data_g, _ = _invoke_napcat(
                 napcat_call,
                 "get_group_info",
@@ -2003,7 +2327,7 @@ def handle_ws_request_event(
     # Enrich user_name and qq_level (NapCat get_stranger_info fail-open)
     need_uname = not str(enriched.get("user_name") or "").strip()
     need_level = enriched.get("qq_level") is None
-    if (need_uname or need_level) and uid.isdigit():
+    if (need_uname or need_level) and _is_ascii_digits(uid):
         ok_u, data_u, _ = _invoke_napcat(
             napcat_call,
             "get_stranger_info",
@@ -2068,14 +2392,17 @@ def handle_ws_request_event(
         seen_admins: set[str] = set()
         for raw_adm in admin_qq_ids:
             adm = str(raw_adm or "").strip()
-            if not adm.isdigit() or adm in seen_admins:
+            if not _is_ascii_digits(adm) or adm in seen_admins:
                 continue
             seen_admins.add(adm)
             try:
                 _invoke_napcat(
                     napcat_call,
                     "send_private_msg",
-                    {"user_id": int(adm), "message": dm_text},
+                    {
+                        "user_id": int(adm),
+                        "message": [{"type": "text", "data": {"text": dm_text}}],
+                    },
                     timeout=3.0,
                 )
             except Exception:

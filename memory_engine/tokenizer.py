@@ -183,11 +183,13 @@ _PUNCT_EMOJI_CLASS = (
     r"\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D"
 )
 
+_TRIVIAL_REGEX_MAX_LEN = 256
+
 TRIVIAL_MSG_RE = re.compile(
     rf"^(?:[{_PUNCT_EMOJI_CLASS}]+"
     r"|(?:\[(?:表情(?::[^\]]*)?|表情包|商城表情|图片|语音|视频|文件(?::[^\]]*)?|卡片消息|卡片:[^\]]*|合并转发|发送了图片/表情包)\]\s*)+"
     rf"|[{_PUNCT_EMOJI_CLASS}]*(?:"
-    r"嗯+|哦+|好+|好的|收到|行|行吧|可以|ok+|1|6+|？+|\?+|!+|哈+|草|笑死|"
+    r"嗯+|哦+|好+|好的|收到|行|行吧|可以|ok+|1|6+|哈+|草|笑死|"
     r"确实|nb|牛逼?|厉害|懂了|知道了|谢谢|谢了|多谢|感谢|"
     r"晚安|早安|早上好|下午好|晚上好|拜拜|再见|88|886|哦哦|嗯嗯|好好|"
     r"你好|您好|hi|hello|hey|yes|no|yep|nope|thx|thanks|www+"
@@ -306,18 +308,18 @@ def is_trivial_message(text: str) -> bool:
     s = _normalize_nfkc(text).strip()
     if not s:
         return True
-    if TRIVIAL_MSG_RE.match(s):
+    if len(s) <= _TRIVIAL_REGEX_MAX_LEN and TRIVIAL_MSG_RE.match(s):
         return True
     # Strip media placeholders, punctuation, symbols, emojis, whitespace
     stripped_media = _MEDIA_PLACEHOLDER_RE.sub(" ", s).strip()
     if not stripped_media:
         return True
-    if TRIVIAL_MSG_RE.match(stripped_media):
+    if len(stripped_media) <= _TRIVIAL_REGEX_MAX_LEN and TRIVIAL_MSG_RE.match(stripped_media):
         return True
     core = _strip_non_content_chars(stripped_media)
     if len(core) < 2:
         return True
-    if core.isdigit() and len(core) < 3:
+    if core.isascii() and core.isdigit() and len(core) < 3:
         return True
     return False
 
@@ -345,7 +347,7 @@ def _extract_ordered_terms(text: str) -> dict:
         if tok not in seen_ascii:
             seen_ascii.add(tok)
             ascii_list.append(tok)
-        if len(tok) >= 3 and (not tok.isdigit() or len(tok) >= 4):
+        if len(tok) >= 3 and (not (tok.isascii() and tok.isdigit()) or len(tok) >= 4):
             if tok not in seen_proper:
                 seen_proper.add(tok)
                 proper_list.append(tok)
@@ -356,7 +358,7 @@ def _extract_ordered_terms(text: str) -> dict:
             continue
         if tok in _EN_STOPWORDS:
             continue
-        if tok.isdigit() and len(tok) < 3:
+        if tok.isascii() and tok.isdigit() and len(tok) < 3:
             continue
         _push_ascii(tok)
 
@@ -467,7 +469,7 @@ def is_trivial_query(text: str) -> bool:
     if not text:
         return True
     s = _normalize_nfkc(text).strip()
-    if not s or TRIVIAL_MSG_RE.match(s):
+    if not s or (len(s) <= _TRIVIAL_REGEX_MAX_LEN and TRIVIAL_MSG_RE.match(s)):
         return True
     if extract_time_clues(s) is not None:
         return False
@@ -631,11 +633,11 @@ def auto_keywords(text: str, max_keywords: int = 8) -> list[str]:
 
 
 def _similarity_token_set(norm_text: str) -> set[str]:
-    """Build lexical token set (raw ASCII tokens + raw CJK bigrams) for Dice similarity."""
+    """Build lexical token set (raw ASCII tokens + single ASCII digits/letters + CJK bigrams)."""
     tokens: set[str] = set()
     for m in _ASCII_TOKEN_RE.finditer(norm_text):
         tok = m.group(0)
-        if len(tok) >= 2:
+        if len(tok) >= 2 or (len(tok) == 1 and tok.isascii() and tok.isalnum()):
             tokens.add(tok)
     for run in _CJK_RUN_RE.findall(norm_text):
         if len(run) >= 2:
@@ -707,7 +709,7 @@ def _parse_cn_or_arabic_int(raw: str) -> int | None:
     s = str(raw or "").strip()
     if not s:
         return None
-    if s.isdigit():
+    if s.isascii() and s.isdigit():
         try:
             val = int(s)
             return val if val > 0 else None
@@ -1021,7 +1023,7 @@ def detect_admin_recap_intent(
         # 4. Query phrase "<alias>群" -> match alias against known group names
         for m in _GROUP_PHRASE_RE.finditer(s):
             raw_prefix = m.group(1).strip()
-            if not raw_prefix or raw_prefix.isdigit():
+            if not raw_prefix or (raw_prefix.isascii() and raw_prefix.isdigit()):
                 continue
             # Trim common leading glue/time words from phrase prefix
             candidates = [raw_prefix]

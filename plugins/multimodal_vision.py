@@ -13,15 +13,15 @@ class MultimodalVisionPlugin(BotPlugin):
     category = "capabilities"
     order = 10
     description = (
-        "将当前消息附带的图片、引用图片、近期上下文图片、动图 3 帧拼图以及 QQ 商城表情包"
-        "编码为多模态视觉块传给模型。支持独立开关「上下文自动拉图」与「商城表情转图」以精细控耗。"
+        "将当前消息附带的图片、引用/回复消息中的图片、近期上下文图片、动图 3 帧拼图以及 QQ 商城表情包"
+        "编码为多模态视觉块传给模型。支持独立开关「引用图片」「上下文自动拉图」与「商城表情转图」以精细控耗。"
     )
     author = "内置"
     builtin = True
     default_enabled = True
     hot_reload = True
     affects_sandbox_prompt = True
-    related_views = ("config",)
+    related_views = ("config", "workbench")
 
     token_impact = {
         "level": "high",
@@ -41,11 +41,18 @@ class MultimodalVisionPlugin(BotPlugin):
             "description": "关闭后连用户直接发来的图片也不会编码上传",
         },
         {
-            "key": "context_images",
-            "label": "自动拉取引用消息与近期上下文图片",
+            "key": "quoted_images",
+            "label": "理解引用/回复消息中的图片",
             "type": "bool",
             "default": True,
-            "description": "关闭后仅看当前消息直发图，不再自动把群友刚发过的图或被引用图塞进视觉上下文",
+            "description": "开启后，群聊或私聊中回复/引用含图片或表情包的消息时自动拉取原图给模型看（独立于近期未引用上下文拉图）",
+        },
+        {
+            "key": "context_images",
+            "label": "自动拉取近期未引用的上下文图片",
+            "type": "bool",
+            "default": True,
+            "description": "关闭后不再自动拉取群友或对方刚发过的未引用图片，仍可单独保留「引用图片」识图",
         },
         {
             "key": "sticker_vision",
@@ -72,19 +79,22 @@ class MultimodalVisionPlugin(BotPlugin):
         if not enabled:
             return base
         direct = bool(settings.get("direct_images", True))
+        quoted = bool(settings.get("quoted_images", True))
         ctx_img = bool(settings.get("context_images", True))
         sticker = bool(settings.get("sticker_vision", True))
         max_n = max(1, min(4, int(settings.get("max_images_per_turn") or 4)))
-        if not direct and not ctx_img:
+        if not direct and not quoted and not ctx_img:
             base["per_turn_active"] = 0
             return base
         factor = 0.0
         if direct:
-            factor += 0.45
+            factor += 0.40
+        if quoted:
+            factor += 0.22
         if ctx_img:
-            factor += 0.35
-        if sticker:
             factor += 0.20
+        if sticker:
+            factor += 0.18
         factor *= (0.45 + 0.55 * (float(max_n) / 4.0))
         base["per_turn_active"] = int(round(base["per_turn_max"] * min(1.0, factor)))
         return base

@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -88,6 +89,32 @@ _analytics_cache_lock = threading.Lock()
 _analytics_cache = {"ts": 0.0, "key": None, "data": None}
 _ANALYTICS_CACHE_TTL = 15.0
 _WS_ANALYTICS_MAX_BYTES = 2 * 1024 * 1024
+
+# Mutexes preventing concurrent service lifecycle / container control races
+_control_lock = threading.Lock()
+_napcat_container_lock = threading.Lock()
+
+_MAX_HTTP_JSON_BYTES = 4 * 1024 * 1024  # 4 MB cap for local service HTTP responses
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects so Bearer tokens are never forwarded off-host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"重定向已被安全策略拦截 ({code})", headers, fp
+        )
+
+
+_LOCAL_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _is_ascii_digits(val):
+    s = str(val or "")
+    return bool(s) and s.isascii() and s.isdigit()
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _QR_BLOCK_RE = re.compile(r"[▄▀█░▓]{6,}")
@@ -193,13 +220,16 @@ def _http_json(url, method="GET", headers=None, payload=None, timeout=2.5):
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        with _LOCAL_HTTP_OPENER.open(req, timeout=timeout) as resp:
+            raw_bytes = resp.read(_MAX_HTTP_JSON_BYTES + 1)
+            if len(raw_bytes) > _MAX_HTTP_JSON_BYTES:
+                return False, "服务端响应体积超过 4MB 上限", resp.status
+            raw = raw_bytes.decode("utf-8", errors="replace")
             return True, (json.loads(raw) if raw.strip() else {}), resp.status
     except urllib.error.HTTPError as e:
         err_body = ""
         try:
-            err_body = e.read().decode("utf-8", errors="replace")[:300]
+            err_body = e.read(4096).decode("utf-8", errors="replace")[:300]
         except Exception:
             pass
         try:
@@ -258,6 +288,10 @@ def _read_pid_file(path):
 def _napcat_cfg():
     env = stores.parse_bot_env()
     base = (env.get("NAPCAT_HTTP_URL") or "http://127.0.0.1:3000").strip().rstrip("/")
+    try:
+        stores.validate_loopback_url(base, allowed_schemes=("http", "https"), label="NAPCAT_HTTP_URL")
+    except stores.StoreError as exc:
+        raise ServiceError(exc.message, status_code=400)
     token = (env.get("NAPCAT_TOKEN") or "").strip()
     bot_qq = (env.get("BOT_QQ_ID") or "").strip()
     return base, token, bot_qq
@@ -409,7 +443,7 @@ def napcat_get_friend_list(force=False):
 def napcat_get_bot_group_roles(group_ids, force=False):
     """Query NapCat for the bot's own QQ role ('owner'|'admin'|'member') per group."""
     now = time.time()
-    gids = [str(g).strip() for g in (group_ids or []) if str(g).strip().isdigit()]
+    gids = [str(g).strip() for g in (group_ids or []) if _is_ascii_digits(str(g).strip())]
     if not gids:
         return {}
     with _bot_role_cache_lock:
@@ -422,7 +456,7 @@ def napcat_get_bot_group_roles(group_ids, force=False):
 
     env = stores.parse_bot_env()
     bot_qq = str(env.get("BOT_QQ_ID") or "").strip()
-    if not bot_qq.isdigit():
+    if not _is_ascii_digits(bot_qq):
         return {g: "unknown" for g in gids}
 
     def _fetch_role(gid):
@@ -442,9 +476,24 @@ def napcat_get_bot_group_roles(group_ids, force=False):
         gid, role = _fetch_role(target_gids[0])
         roles[gid] = role
     else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(target_gids))) as pool:
-            for gid, role in pool.map(_fetch_role, target_gids):
-                roles[gid] = role
+        deadline = time.monotonic() + 3.5
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(target_gids)))
+        try:
+            futs = {pool.submit(_fetch_role, gid): gid for gid in target_gids}
+            remaining = max(0.0, deadline - time.monotonic())
+            done, not_done = concurrent.futures.wait(futs.keys(), timeout=remaining)
+            for fut in done:
+                gid = futs[fut]
+                try:
+                    g_out, role = fut.result(timeout=0)
+                    roles[g_out] = role
+                except Exception:
+                    roles[gid] = "unknown"
+            for fut in not_done:
+                fut.cancel()
+                roles[futs[fut]] = "unknown"
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     with _bot_role_cache_lock:
         _bot_role_cache["ts"] = now
@@ -521,7 +570,7 @@ def _format_onebot_segments(segments, raw_message=""):
 
 def get_napcat_group_history(group_id, count=30):
     gid_str = str(group_id or "").strip()
-    if not gid_str or not gid_str.isdigit():
+    if not _is_ascii_digits(gid_str):
         raise ServiceError("group_id 必须是有效的 QQ 群号")
     cnt = min(max(int(count or 30), 1), 100)
 
@@ -579,11 +628,18 @@ def get_napcat_group_history(group_id, count=30):
     }
 
 
+def _to_plain_text_segments(message):
+    """Wrap message as OneBot v11 plain-text segment array so raw CQ codes are never executed."""
+    text = str(message if message is not None else "").replace("\x00", "")
+    return [{"type": "text", "data": {"text": text}}]
+
+
 def napcat_send_group_msg(group_id, message):
     gid = str(group_id or "").strip()
-    if not gid.isdigit():
+    if not _is_ascii_digits(gid):
         raise ServiceError("无效的群号")
-    ok, data = _napcat_call("/send_group_msg", payload={"group_id": int(gid), "message": message}, timeout=3.0)
+    segs = _to_plain_text_segments(message)
+    ok, data = _napcat_call("/send_group_msg", payload={"group_id": int(gid), "message": segs}, timeout=3.0)
     if not ok:
         raise ServiceError(f"NapCat 群消息发送失败：{data}", status_code=502)
     return data
@@ -591,9 +647,10 @@ def napcat_send_group_msg(group_id, message):
 
 def napcat_send_private_msg(user_id, message):
     uid = str(user_id or "").strip()
-    if not uid.isdigit():
+    if not _is_ascii_digits(uid):
         raise ServiceError("无效的用户 QQ 号")
-    ok, data = _napcat_call("/send_private_msg", payload={"user_id": int(uid), "message": message}, timeout=3.0)
+    segs = _to_plain_text_segments(message)
+    ok, data = _napcat_call("/send_private_msg", payload={"user_id": int(uid), "message": segs}, timeout=3.0)
     if not ok:
         raise ServiceError(f"NapCat 私聊发送失败：{data}", status_code=502)
     return data
@@ -688,8 +745,9 @@ def update_group_whitelist_action(enabled, group_ids, restart_ws_guard=False):
 
 def _probe_http_reachable(url, timeout=1.2):
     try:
+        stores.validate_loopback_url(url, allowed_schemes=("http", "https"), label="探测地址")
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _LOCAL_HTTP_OPENER.open(req, timeout=timeout) as resp:
             return 200 <= resp.status < 500
     except urllib.error.HTTPError as e:
         return 200 <= e.code < 500
@@ -894,9 +952,62 @@ def get_napcat_debug_schemas():
 
 _SAFE_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 
+# Unconditionally blocked OneBot actions (credentials, local file I/O, lifecycle, raw packet)
+_DEBUG_BLOCKED_ACTIONS = frozenset({
+    "get_cookies",
+    "get_credentials",
+    "get_csrf_token",
+    "get_clientkey",
+    "get_rkey",
+    "nc_get_rkey",
+    "download_file",
+    "clean_cache",
+    "set_restart",
+    "set_restart_plugin",
+    "_set_model_show",
+    "set_model_show",
+    "send_packet",
+    "bot_exit",
+    "reload_event_filter",
+    "upload_group_file",
+    "upload_private_file",
+    "create_group_file_folder",
+    "delete_group_file",
+    "move_group_file",
+    "delete_friend",
+    "set_group_leave",
+})
+
+# Default read-only OneBot actions permitted by /api/napcat/debug/call
+_DEBUG_READONLY_ACTIONS = frozenset({
+    "get_login_info",
+    "get_status",
+    "get_version_info",
+    "get_online_clients",
+    "get_group_list",
+    "get_group_info",
+    "get_group_member_list",
+    "get_group_member_info",
+    "get_group_honor_info",
+    "get_group_msg_history",
+    "get_group_system_msg",
+    "get_group_at_all_remain",
+    "get_essence_msg_list",
+    "get_friend_list",
+    "get_stranger_info",
+    "get_msg",
+    "get_forward_msg",
+    "can_send_image",
+    "can_send_record",
+})
+
+
+def _debug_allow_mutating_enabled():
+    return os.environ.get("WEBUI_DEBUG_ALLOW_MUTATING", "").strip().lower() in ("1", "true", "yes", "on")
+
 
 def call_napcat_debug_api(action, params=None):
-    """Execute an OneBot v11 action via OneBot HTTP API (or NapCat WebUI Debug fallback)."""
+    """Execute a restricted OneBot v11 action via OneBot HTTP API (or NapCat WebUI Debug fallback)."""
     act = str(action or "").strip().lstrip("/")
     if not act or ".." in act or not _SAFE_ACTION_RE.match(act):
         raise ServiceError("无效的 OneBot 接口名（仅允许字母、数字、下划线、点、连字符）", status_code=400)
@@ -904,6 +1015,22 @@ def call_napcat_debug_api(action, params=None):
         params = {}
     if not isinstance(params, dict):
         raise ServiceError("接口参数 params 必须是 JSON 对象", status_code=400)
+
+    act_low = act.lower()
+    if act_low in _DEBUG_BLOCKED_ACTIONS or act_low.lstrip("_") in _DEBUG_BLOCKED_ACTIONS:
+        raise stores.ForbiddenError(f"安全策略永久禁止通过接口调试调用高危 OneBot 动作：{act}")
+
+    if act_low not in _DEBUG_READONLY_ACTIONS:
+        if not _debug_allow_mutating_enabled():
+            raise stores.ForbiddenError(
+                f"接口调试默认仅允许只读 OneBot 动作（已拒绝：{act}）；如需调试其他非高危动作请设置环境变量 WEBUI_DEBUG_ALLOW_MUTATING=1"
+            )
+        ts = time.strftime("%H:%M:%S")
+        param_keys = sorted(str(k) for k in params.keys())[:20]
+        sys.stderr.write(
+            f"[{ts}] [webui-audit] debug/call mutating action={act} param_keys={param_keys}\n"
+        )
+        sys.stderr.flush()
 
     t0 = time.monotonic()
     base, token, _ = _napcat_cfg()
@@ -1041,9 +1168,9 @@ def get_napcat_logs(lines=120):
             "error": f"执行 docker logs 失败：{e}",
         }
 
-    raw_text = proc.stdout or ""
+    raw_text = stores.redact_log_secrets(proc.stdout or "")
     raw_lines = raw_text.splitlines()
-    clean_lines = [_ANSI_ESCAPE_RE.sub("", line).rstrip("\r") for line in raw_lines]
+    clean_lines = [stores.redact_log_secrets(_ANSI_ESCAPE_RE.sub("", line).rstrip("\r")) for line in raw_lines]
 
     has_qr_hint = False
     login_hints = []
@@ -1074,6 +1201,15 @@ def control_napcat_container(action):
     if act not in ("start", "stop", "restart"):
         raise ServiceError(f"不支持的 NapCat 容器操作：{action}", status_code=400)
 
+    if not _napcat_container_lock.acquire(timeout=2.0):
+        raise ServiceError("另一项 NapCat 容器控制操作正在执行中，请稍后再试", status_code=409)
+    try:
+        return _control_napcat_container_locked(act)
+    finally:
+        _napcat_container_lock.release()
+
+
+def _control_napcat_container_locked(act):
     env = bot_env.build_subprocess_env()
     cflags = bot_env.subprocess_creationflags()
 
@@ -1935,7 +2071,7 @@ def _make_log_id(source, offset, raw_line):
 
 
 def parse_cc_log_line(raw_line, offset=0):
-    line = raw_line.rstrip("\r\n")
+    line = stores.redact_log_secrets(raw_line.rstrip("\r\n"))
     entry_id = _make_log_id("cc-connect", offset, line)
 
     if line.startswith("time=") and " level=" in line:
@@ -1985,7 +2121,7 @@ def parse_cc_log_line(raw_line, offset=0):
 
 
 def parse_ws_guard_log_line(raw_line, offset=0):
-    line = raw_line.rstrip("\r\n")
+    line = stores.redact_log_secrets(raw_line.rstrip("\r\n"))
     entry_id = _make_log_id("ws-guard", offset, line)
 
     m = _WS_GUARD_LINE_RE.match(line)
@@ -3108,6 +3244,25 @@ def get_overview(force=False):
     call_names = stores._split_csv(env.get("BOT_CALL_NAMES", "哈基米"))
     admin_ids = stores._split_csv(env.get("ADMIN_QQ_IDS", ""))
 
+    poke_plugin_on = True
+    join_plugin_on = True
+    vision_quoted_plugin_on = True
+    forward_read_plugin_on = True
+    for _p in plugins_state.get("plugins") or []:
+        if not isinstance(_p, dict):
+            continue
+        _pid = _p.get("id")
+        if _pid == "poke_wakeup":
+            poke_plugin_on = bool(_p.get("effective_enabled", _p.get("enabled", True)))
+        elif _pid == "group_join_welcome":
+            join_plugin_on = bool(_p.get("effective_enabled", _p.get("enabled", True)))
+        elif _pid == "multimodal_vision":
+            _v_on = bool(_p.get("effective_enabled", _p.get("enabled", True)))
+            _v_set = _p.get("settings") if isinstance(_p.get("settings"), dict) else {}
+            vision_quoted_plugin_on = _v_on and bool(_v_set.get("quoted_images", True))
+        elif _pid == "forward_msg_read":
+            forward_read_plugin_on = bool(_p.get("effective_enabled", _p.get("enabled", True)))
+
     runtime = {
         "thought_level": env.get("AGY_THOUGHT_LEVEL", "medium"),
         "lurk_thought_level": env.get("AGY_LURK_THOUGHT_LEVEL", "low"),
@@ -3122,6 +3277,32 @@ def get_overview(force=False):
         "ambient_max_per_window": int(float(env.get("AMBIENT_MAX_PER_WINDOW", "4") or 4)),
         "ambient_listen_enabled": stores._bool_flag(env.get("GUARD_AMBIENT_LISTEN", "1"), True),
         "guard_ambient_gap_secs": float(env.get("GUARD_AMBIENT_GAP_SECS", "20") or 20),
+        "ambient_trailing_enabled": (
+            stores._bool_flag(env.get("GUARD_AMBIENT_LISTEN", "1"), True)
+            and stores._bool_flag(env.get("GUARD_AMBIENT_TRAILING", "1"), True)
+        ),
+        "poke_listen_enabled": (
+            stores._bool_flag(env.get("GUARD_POKE_LISTEN", "1"), True) and poke_plugin_on
+        ),
+        "guard_poke_cooldown_secs": float(env.get("GUARD_POKE_COOLDOWN_SECS", "15") or 15),
+        "join_listen_enabled": (
+            stores._bool_flag(env.get("GUARD_JOIN_LISTEN", "1"), True) and join_plugin_on
+        ),
+        "guard_join_batch_secs": float(env.get("GUARD_JOIN_BATCH_SECS", "6") or 6),
+        "guard_join_cooldown_secs": float(env.get("GUARD_JOIN_COOLDOWN_SECS", "60") or 60),
+        "quoted_image_vision_enabled": (
+            stores._bool_flag(env.get("VISION_QUOTED_IMAGES", "1"), True)
+            and vision_quoted_plugin_on
+        ),
+        "forward_msg_read_enabled": (
+            stores._bool_flag(env.get("FORWARD_MSG_READ_ENABLED", "1"), True)
+            and forward_read_plugin_on
+        ),
+        "forward_msg_read_images_enabled": (
+            stores._bool_flag(env.get("FORWARD_MSG_READ_IMAGES", "1"), True)
+            and stores._bool_flag(env.get("FORWARD_MSG_READ_ENABLED", "1"), True)
+            and forward_read_plugin_on
+        ),
     }
 
     p_sum = plugins_state.get("summary") or {}
@@ -3276,6 +3457,23 @@ def _run_bot_runner(subcommand, timeout=30.0):
     if not os.path.isfile(BOT_RUNNER_SCRIPT):
         raise ServiceError("找不到 bot_runner.py，无法执行服务控制操作", status_code=500)
     py_bin = bot_env.resolve_python_bin(PROJECT_DIR)
+    runner_env = bot_env.build_subprocess_env()
+    # Sync architecture/transport switches from disk so commenting/removing them
+    # in bot.env never inherits stale values captured when WebUI first started.
+    disk_env = stores.parse_bot_env()
+    for _sync_key in (
+        "BOT_AGY_HOME",
+        "MEMORY_AGY_TRANSPORT",
+        "BOT_LEAN_AGENT",
+        "BOT_LEAN_AGENT_ONLY",
+        "BOT_PROMPT_MODE",
+        "BOT_SILENCE_JUDGE_MODE",
+        "BOT_SILENCE_JUDGE_MODEL",
+    ):
+        if _sync_key in disk_env:
+            runner_env[_sync_key] = str(disk_env.get(_sync_key) or "")
+        else:
+            runner_env.pop(_sync_key, None)
     try:
         proc = subprocess.run(
             [py_bin, BOT_RUNNER_SCRIPT, subcommand],
@@ -3285,7 +3483,7 @@ def _run_bot_runner(subcommand, timeout=30.0):
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            env=bot_env.build_subprocess_env(),
+            env=runner_env,
             creationflags=bot_env.subprocess_creationflags(),
         )
     except subprocess.TimeoutExpired:
@@ -3302,7 +3500,15 @@ def _run_bot_runner(subcommand, timeout=30.0):
 
 def run_control(action):
     act = str(action or "").strip().lower()
+    if not _control_lock.acquire(timeout=5.0):
+        raise ServiceError("另一项服务控制操作正在执行中，请稍候再试", status_code=409)
+    try:
+        return _run_control_locked(act, action)
+    finally:
+        _control_lock.release()
 
+
+def _run_control_locked(act, action):
     if act == "sync-sandbox":
         res = stores.sync_sandbox()
         invalidate_overview_cache()

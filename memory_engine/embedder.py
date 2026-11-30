@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import collections
 import http.client
+import ipaddress
 import json
 import math
 import operator
@@ -37,7 +38,162 @@ DEFAULT_BACKFILL_TIMEOUT = 5.0
 DEFAULT_BATCH_SIZE = 32
 DEFAULT_MIGRATION_BACKFILL_LIMIT = 500
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap per embedding response
+_READ_CHUNK_BYTES = 16384  # 16 KiB chunked read for real wall-clock timeout enforcement
 _FLOAT32_MAX = 3.4028234663852886e38
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+
+_BLOCKED_IP_NETS = (
+    ipaddress.ip_network("169.254.0.0/16"),     # IPv4 link-local & AWS/GCP/Azure IMDS
+    ipaddress.ip_network("fe80::/10"),          # IPv6 link-local
+    ipaddress.ip_network("fd00:ec2::254/128"),  # AWS IPv6 IMDS
+    ipaddress.ip_network("100.100.100.200/32"), # Alibaba Cloud IMDS
+    ipaddress.ip_network("0.0.0.0/8"),          # Unspecified / current network
+    ipaddress.ip_network("::/128"),             # IPv6 unspecified
+    ipaddress.ip_network("224.0.0.0/4"),        # IPv4 multicast
+    ipaddress.ip_network("ff00::/8"),           # IPv6 multicast
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects to prevent SSRF redirect bypasses."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _unwrap_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if IP is a cloud metadata, link-local, unspecified, or multicast address."""
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip]
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            candidates.append(ip.ipv4_mapped)
+        if ip.sixtofour is not None:
+            candidates.append(ip.sixtofour)
+        if ip.teredo is not None:
+            candidates.extend(ip.teredo)
+    for cand in candidates:
+        if cand.is_link_local or cand.is_unspecified or cand.is_multicast:
+            return True
+        for net in _BLOCKED_IP_NETS:
+            if cand.version == net.version and cand in net:
+                return True
+    return False
+
+
+def _is_loopback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(_unwrap_ip(ip).is_loopback)
+
+
+def _is_static_blocked_host(hostname: str) -> bool:
+    """Fast non-DNS check rejecting known metadata hostnames and blocked literal IPs."""
+    host = str(hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return True
+    if host in _BLOCKED_METADATA_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+        return _is_blocked_ip(ip)
+    except ValueError:
+        return False
+
+
+def _validate_embed_target(target_url: str) -> tuple[bool, bool]:
+    """Validate embedding URL host/IPs before connecting.
+
+    Returns ``(allowed, is_loopback)``. Blocks cloud metadata and link-local
+    destinations while allowing local loopback and LAN endpoints (e.g. Ollama/vLLM).
+    """
+    try:
+        parsed = urllib.parse.urlsplit(target_url)
+        port = parsed.port
+    except ValueError:
+        return False, False
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return False, False
+    hostname = (parsed.hostname or "").strip()
+    if not hostname:
+        return False, False
+    norm_host = hostname.lower().rstrip(".")
+    if norm_host in _BLOCKED_METADATA_HOSTS:
+        return False, False
+
+    ip_text = hostname.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(ip_text)
+        if _is_blocked_ip(ip):
+            return False, False
+        return True, _is_loopback_ip(ip)
+    except ValueError:
+        pass
+
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(hostname, eff_port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False, False
+    if not infos:
+        return False, False
+    resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        addr_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr_str)
+        except ValueError:
+            return False, False
+        if _is_blocked_ip(ip):
+            return False, False
+        resolved_ips.append(ip)
+    if not resolved_ips:
+        return False, False
+    return True, all(_is_loopback_ip(ip) for ip in resolved_ips)
+
+
+def _sanitize_url_for_fingerprint(url: str) -> str:
+    """Strip userinfo, query, and fragment from a URL before storing in meta_kv."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").strip().lower()
+    if scheme not in ("http", "https") or not hostname:
+        return ""
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    path = parsed.path.rstrip("/")
+    return urllib.parse.urlunsplit((scheme, netloc, path, "", ""))
 
 EMBED_CACHE_MAXSIZE = 256
 CIRCUIT_FAILURE_THRESHOLD = 3
@@ -249,11 +405,13 @@ def _normalize_embed_cfg(cfg: dict | None = None) -> dict[str, Any]:
 
 
 def get_embed_fingerprint(cfg: dict | None = None) -> str:
-    """Return canonical ``'{target_url}|{model}'`` fingerprint for active config, else ``''``."""
+    """Return canonical ``'{sanitized_target_url}|{model}'`` fingerprint for active config, else ``''``."""
     norm = _normalize_embed_cfg(cfg)
     if not norm["enabled"] or not norm["target_url"]:
         return ""
-    url = str(norm["target_url"]).strip().rstrip("/")
+    url = _sanitize_url_for_fingerprint(norm["target_url"])
+    if not url:
+        return ""
     model = str(norm.get("model") or "").strip()
     return f"{url}|{model}"
 
@@ -369,9 +527,12 @@ def _resolve_endpoint(raw_url: str) -> tuple[str, str] | None:
     """
     try:
         parsed = urllib.parse.urlsplit(raw_url)
+        _ = parsed.port
     except ValueError:
         return None
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    if _is_static_blocked_host(parsed.hostname or ""):
         return None
 
     norm_path = parsed.path.rstrip("/")
@@ -529,8 +690,21 @@ def _post_json(
     Returns ``(decoded_json, error_kind)`` where ``error_kind`` is:
     - ``""`` on HTTP 2xx with valid JSON
     - ``"http_client_error"`` on HTTP 4xx (e.g. unsupported batch format)
-    - ``"network_or_server"`` on HTTP 5xx, timeout, connection error, or parse failure
+    - ``"network_or_server"`` on HTTP 5xx, timeout, connection error, blocked target, or parse failure
     """
+    allowed, is_loopback = _validate_embed_target(target_url)
+    if not allowed:
+        return None, "network_or_server"
+
+    try:
+        scheme = urllib.parse.urlsplit(target_url).scheme.lower()
+    except ValueError:
+        return None, "network_or_server"
+
+    # Never send Bearer credentials in plaintext over non-loopback HTTP
+    if api_key and scheme == "http" and not is_loopback:
+        return None, "network_or_server"
+
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -547,18 +721,42 @@ def _post_json(
             method="POST",
         )
         deadline = time.monotonic() + timeout_val
-        with urllib.request.urlopen(req, timeout=timeout_val) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout_val) as resp:
             status = getattr(resp, "status", None)
             if status is not None and not (200 <= int(status) < 300):
                 return None, "network_or_server"
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                return None, "network_or_server"
-            raw_fp = getattr(getattr(resp, "fp", None), "raw", None)
-            raw_sock = getattr(raw_fp, "_sock", None)
-            if raw_sock is not None and hasattr(raw_sock, "settimeout"):
-                raw_sock.settimeout(remaining)
-            raw_body = resp.read(_MAX_RESPONSE_BYTES + 1)
+            resp_headers = getattr(resp, "headers", None)
+            if resp_headers is not None:
+                cl_raw = str(resp_headers.get("Content-Length") or "").strip()
+                if cl_raw and cl_raw.isascii() and cl_raw.isdigit():
+                    if int(cl_raw) > _MAX_RESPONSE_BYTES:
+                        return None, "network_or_server"
+            chunks = bytearray()
+            while True:
+                if callable(getattr(resp, "isclosed", None)) and resp.isclosed():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return None, "network_or_server"
+                cur_fp = getattr(resp, "fp", None)
+                cur_raw = getattr(cur_fp, "raw", None)
+                cur_sock = getattr(cur_raw, "_sock", None)
+                if cur_sock is not None and hasattr(cur_sock, "settimeout"):
+                    try:
+                        if not getattr(cur_sock, "_closed", False) and cur_sock.fileno() >= 0:
+                            cur_sock.settimeout(remaining)
+                    except (OSError, ValueError):
+                        pass
+                to_read = min(_READ_CHUNK_BYTES, (_MAX_RESPONSE_BYTES + 1) - len(chunks))
+                if to_read <= 0:
+                    return None, "network_or_server"
+                chunk = resp.read(to_read)
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                if len(chunks) > _MAX_RESPONSE_BYTES:
+                    return None, "network_or_server"
+        raw_body = bytes(chunks)
         if not raw_body or len(raw_body) > _MAX_RESPONSE_BYTES:
             return None, "network_or_server"
         return json.loads(raw_body.decode("utf-8")), ""

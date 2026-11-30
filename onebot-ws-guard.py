@@ -31,16 +31,19 @@ import base64
 import collections
 import copy
 import hashlib
+import hmac
+import ipaddress
 import json
+import math
 import os
 import queue
 import re
-import socket
+import ssl
 import struct
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
@@ -50,6 +53,7 @@ import bot_env  # noqa: E402,F401  (loads bot.env before any setting is read)
 import bot_permissions  # noqa: E402
 import chat_history  # noqa: E402
 import onebot_common  # noqa: E402
+import prompt_diet  # noqa: E402
 import qq_actions  # noqa: E402
 import user_memory  # noqa: E402
 import repeat_chain  # noqa: E402
@@ -90,10 +94,161 @@ def _ambient_listen_enabled() -> bool:
     return bool(AMBIENT_LISTEN_ENABLED) and _plugin_enabled("ambient_listen")
 
 
+def _poke_listen_enabled(is_group: bool = True) -> bool:
+    if not POKE_LISTEN_ENABLED or not _plugin_enabled("poke_wakeup"):
+        return False
+    setting_key = "allow_group" if is_group else "allow_dm"
+    return bool(_plugin_setting("poke_wakeup", setting_key, True))
+
+
+def _join_listen_enabled() -> bool:
+    return bool(JOIN_LISTEN_ENABLED) and _plugin_enabled("group_join_welcome")
+
+
+def _join_greet_enabled() -> bool:
+    return bool(_plugin_setting("group_join_welcome", "greet", True))
+
+
+def _is_group_enabled(gid: str) -> bool:
+    return bot_permissions.is_group_enabled(gid)
+
+
+def _is_effective_admin(uid: str, gid: str = "", is_group: bool = False) -> bool:
+    u = str(uid or "").strip()
+    if u and u in ADMIN_QQ_IDS:
+        return True
+    if is_group and gid and u:
+        return u in bot_permissions.get_group_admins(gid)
+    return False
+
+
+def _group_listen_ov(gid: str) -> dict:
+    return bot_permissions.get_group_listening_overrides(gid) if gid else {}
+
+
+def _is_ascii_digits(val) -> bool:
+    s = str(val or "").strip()
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+_SENDER_FIELD_BAD_RE = re.compile(
+    r'["\r\n\[\]\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+'
+)
+
+
+def _sanitize_sender_field(val) -> str:
+    """Strip quotes, brackets, newlines, and control chars from sender card/nickname."""
+    if val is None:
+        return ""
+    s = _SENDER_FIELD_BAD_RE.sub(" ", str(val))
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _sanitize_inbound_sender_fields(obj: dict, raw: str) -> tuple:
+    """Sanitize sender.card and sender.nickname before forwarding any event to cc-connect."""
+    if not isinstance(obj, dict):
+        return obj, raw
+    sender = obj.get("sender")
+    if not isinstance(sender, dict):
+        return obj, raw
+    changed = False
+    new_sender = dict(sender)
+    for k in ("card", "nickname"):
+        if k in new_sender and new_sender[k] is not None:
+            orig_v = str(new_sender[k])
+            clean_v = _sanitize_sender_field(orig_v)
+            if clean_v != orig_v:
+                new_sender[k] = clean_v
+                changed = True
+    if not changed:
+        return obj, raw
+    patched = dict(obj)
+    patched["sender"] = new_sender
+    return patched, json.dumps(patched, ensure_ascii=False)
+
+
+def _group_ambient_listen_enabled(gid: str) -> bool:
+    if not _plugin_enabled("ambient_listen"):
+        return False
+    ov = _group_listen_ov(gid)
+    if "ambient_listen" in ov:
+        return bool(ov["ambient_listen"])
+    return bool(AMBIENT_LISTEN_ENABLED)
+
+
+def _group_soft_call_enabled(gid: str) -> bool:
+    if not _plugin_enabled("soft_call_wakeup"):
+        return False
+    ov = _group_listen_ov(gid)
+    if "soft_call_wakeup" in ov:
+        return bool(ov["soft_call_wakeup"])
+    return True
+
+
+def _group_trailing_enabled(gid: str) -> bool:
+    ov = _group_listen_ov(gid)
+    if "guard_ambient_trailing" in ov:
+        return bool(ov["guard_ambient_trailing"])
+    return bool(AMBIENT_TRAILING_ENABLED)
+
+
+def _group_poke_listen_cfg(is_group: bool, gid: str) -> tuple:
+    if not _plugin_enabled("poke_wakeup"):
+        return False, float(POKE_COOLDOWN_SECS)
+    if is_group:
+        ov = _group_listen_ov(gid)
+        enabled = (
+            bool(ov["poke_listen"])
+            if "poke_listen" in ov
+            else _poke_listen_enabled(is_group=True)
+        )
+        cd = (
+            max(0.0, float(ov["poke_wakeup_cooldown_secs"]))
+            if "poke_wakeup_cooldown_secs" in ov
+            else float(POKE_COOLDOWN_SECS)
+        )
+        return enabled, cd
+    return _poke_listen_enabled(is_group=False), float(POKE_COOLDOWN_SECS)
+
+
+def _group_join_cfg(gid: str) -> tuple:
+    if not _plugin_enabled("group_join_welcome"):
+        return False, False, float(JOIN_COOLDOWN_SECS)
+    ov = _group_listen_ov(gid)
+    if "join_welcome" in ov:
+        w = bool(ov["join_welcome"])
+        listen_on = w
+        greet_on = w
+    else:
+        listen_on = _join_listen_enabled()
+        greet_on = _join_greet_enabled()
+    cd = (
+        max(0.0, float(ov["join_cooldown_secs"]))
+        if "join_cooldown_secs" in ov
+        else float(JOIN_COOLDOWN_SECS)
+    )
+    return listen_on, greet_on, cd
+
+
 def _sticker_vision_enabled() -> bool:
     return _plugin_enabled("multimodal_vision") and bool(
         _plugin_setting("multimodal_vision", "sticker_vision", True)
     )
+
+
+def _quoted_image_vision_enabled() -> bool:
+    return (
+        bool(VISION_QUOTED_IMAGES)
+        and _plugin_enabled("multimodal_vision")
+        and bool(_plugin_setting("multimodal_vision", "quoted_images", True))
+    )
+
+
+def _forward_read_enabled(is_group: bool = True) -> bool:
+    if not FORWARD_MSG_READ_ENABLED or not _plugin_enabled("forward_msg_read"):
+        return False
+    setting_key = "allow_group" if is_group else "allow_dm"
+    return bool(_plugin_setting("forward_msg_read", setting_key, True))
 
 
 def _history_archive_enabled() -> bool:
@@ -159,6 +314,63 @@ UDP_NOTIFY_PORT = int(os.environ.get("GUARD_UDP_PORT", "3003"))
 UPSTREAM_WS_URL = os.environ.get("NAPCAT_WS_URL", "ws://127.0.0.1:3001")
 NAPCAT_HTTP_URL = os.environ.get("NAPCAT_HTTP_URL", "http://127.0.0.1:3000").rstrip("/")
 NAPCAT_TOKEN = os.environ.get("NAPCAT_TOKEN", "")
+GUARD_WS_TOKEN = os.environ.get("GUARD_WS_TOKEN", "").strip()
+
+_UDP_HMAC_DOMAIN = b"hajimi-udp-v1:"
+_UDP_MAX_SKEW_SECS = 5.0
+_UDP_MAX_DATAGRAM_BYTES = 8192
+
+
+def _expected_ws_auth_token() -> str:
+    return str(GUARD_WS_TOKEN or NAPCAT_TOKEN or "").strip()
+
+
+def _udp_hmac_secret() -> str:
+    return str(GUARD_WS_TOKEN or NAPCAT_TOKEN or "").strip()
+
+
+def _sign_udp_payload(payload: dict, secret: str) -> str:
+    body = {k: v for k, v in payload.items() if k != "sig"}
+    canonical = json.dumps(
+        body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hmac.new(
+        secret.encode("utf-8"), _UDP_HMAC_DOMAIN + canonical, hashlib.sha256
+    ).hexdigest()
+
+
+def _verify_udp_payload(obj: dict, secret: str, now_ts: float = None) -> bool:
+    if not secret:
+        return True
+    if not isinstance(obj, dict):
+        return False
+    sig = obj.get("sig")
+    if not isinstance(sig, str) or not sig:
+        return False
+    raw_ts = obj.get("ts")
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+        return False
+    ts_val = float(raw_ts)
+    if not math.isfinite(ts_val):
+        return False
+    now = time.time() if now_ts is None else float(now_ts)
+    if abs(now - ts_val) > _UDP_MAX_SKEW_SECS:
+        return False
+    expected = _sign_udp_payload(obj, secret)
+    return hmac.compare_digest(sig.lower(), expected.lower())
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = str(host or "").strip().strip("[]").lower()
+    if h in ("localhost", "127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped.is_loopback
+        return ip.is_loopback
+    except ValueError:
+        return False
 
 
 def _napcat_http_post(endpoint: str, payload: dict, timeout: float = 4.0):
@@ -252,8 +464,17 @@ def _float_env(name, default):
 
 # Hard cap on ambient (unaddressed) model wake-ups per group per rolling hour (0 = no cap)
 AMBIENT_MAX_PER_HOUR = _int_env("GUARD_AMBIENT_MAX_PER_HOUR", 20)
-# Active conversation window & unlimited flag shared with wrapper (0 = no count cap during active convo)
-ACTIVE_CONV_WINDOW_SECS = _float_env("ACTIVE_CONV_WINDOW_SECS", 60.0)
+# Trailing dispatch for ambient messages blocked by dispatch gap:
+# holds the latest fresh unaddressed message and dispatches once when the gap opens.
+AMBIENT_TRAILING_ENABLED = _env_flag("GUARD_AMBIENT_TRAILING", "1")
+AMBIENT_TRAILING_MAX_WAIT_SECS = max(
+    0.0, _float_env("GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS", 90.0)
+)
+AMBIENT_MAX_AGE_SECS = max(0.0, _float_env("GUARD_AMBIENT_MAX_AGE_SECS", 60.0))
+_TRAILING_DELAY_BUFFER_SECS = 0.3
+# Active conversation window, min gap & unlimited flag shared with wrapper (0 = no count cap during active convo)
+ACTIVE_CONV_WINDOW_SECS = max(0.0, _float_env("ACTIVE_CONV_WINDOW_SECS", 60.0))
+ACTIVE_CONV_MIN_GAP_SECS = max(0.0, _float_env("ACTIVE_CONV_MIN_GAP_SECS", 10.0))
 ACTIVE_CONV_MAX_PER_WINDOW = _int_env("ACTIVE_CONV_MAX_PER_WINDOW", 1)
 ACTIVE_CONV_UNLIMITED = ACTIVE_CONV_MAX_PER_WINDOW <= 0
 # Unaddressed image-only / sticker-only messages (vision calls are expensive):
@@ -268,14 +489,31 @@ IMAGE_CONVO_SECS = float(
 IMAGE_DEDUP_SECS = float(os.environ.get("GUARD_IMAGE_DEDUP_SECS", "3600"))
 IMAGE_AMBIENT_WINDOW_SECS = float(os.environ.get("GUARD_IMAGE_AMBIENT_WINDOW_SECS", "600"))
 IMAGE_AMBIENT_MAX = int(os.environ.get("GUARD_IMAGE_AMBIENT_MAX", "1"))
+# Inbound QQ poke (戳一戳 / 拍一拍) awareness: forward pokes targeting the bot
+POKE_LISTEN_ENABLED = _env_flag("GUARD_POKE_LISTEN", "1")
+POKE_COOLDOWN_SECS = max(0.0, _float_env("GUARD_POKE_COOLDOWN_SECS", 15.0))
+# Inbound group_increase (新人进群) awareness: batch newcomers and notify the bot
+JOIN_LISTEN_ENABLED = _env_flag("GUARD_JOIN_LISTEN", "1")
+JOIN_BATCH_SECS = max(0.0, _float_env("GUARD_JOIN_BATCH_SECS", 6.0))
+JOIN_COOLDOWN_SECS = max(0.0, _float_env("GUARD_JOIN_COOLDOWN_SECS", 60.0))
+# Inbound quoted image vision & merged-forward chat record reading (hot-reloaded from bot.env)
+VISION_QUOTED_IMAGES = _env_flag("VISION_QUOTED_IMAGES", "1")
+FORWARD_MSG_READ_ENABLED = _env_flag("FORWARD_MSG_READ_ENABLED", "1")
+FORWARD_MSG_READ_IMAGES = _env_flag("FORWARD_MSG_READ_IMAGES", "1")
 
 _LIVE_ENV_LAST_CHECK = -10.0
 _LIVE_ENV_MTIME = None
 
 
-def _maybe_reload_live_guard_flags():
-    """Hot-reload live group whitelist, ambient listen & silent notice flags when bot.env changes."""
+def _maybe_reload_live_guard_flags(ambient_gate=None):
+    """Hot-reload live group whitelist, ambient listen/trailing, active convo, poke/join listen, media read & silent notice flags when bot.env changes."""
     global AMBIENT_LISTEN_ENABLED, GROUP_WHITELIST_ENABLED, GROUP_WHITELIST_IDS, SILENT_IDLE_RESET
+    global AMBIENT_DISPATCH_MIN_GAP_SECS, AMBIENT_BACKOFF_ENABLED, AMBIENT_MAX_GAP_SECS, AMBIENT_MAX_PER_HOUR
+    global AMBIENT_TRAILING_ENABLED, AMBIENT_TRAILING_MAX_WAIT_SECS, AMBIENT_MAX_AGE_SECS
+    global ACTIVE_CONV_WINDOW_SECS, ACTIVE_CONV_MIN_GAP_SECS, ACTIVE_CONV_MAX_PER_WINDOW, ACTIVE_CONV_UNLIMITED
+    global POKE_LISTEN_ENABLED, POKE_COOLDOWN_SECS
+    global JOIN_LISTEN_ENABLED, JOIN_BATCH_SECS, JOIN_COOLDOWN_SECS
+    global VISION_QUOTED_IMAGES, FORWARD_MSG_READ_ENABLED, FORWARD_MSG_READ_IMAGES
     global _LIVE_ENV_LAST_CHECK, _LIVE_ENV_MTIME
     now = time.monotonic()
     if now - _LIVE_ENV_LAST_CHECK < 1.0:
@@ -305,7 +543,36 @@ def _maybe_reload_live_guard_flags():
         raw = parsed.get(val, default)
         return str(raw).strip().lower() not in ("", "0", "false", "no", "off")
 
+    def _to_nonneg_float(val, default):
+        raw = parsed.get(val)
+        if raw is None or not str(raw).strip():
+            return float(default)
+        try:
+            return max(0.0, float(str(raw).strip()))
+        except ValueError:
+            return float(default)
+
+    def _to_int(val, default):
+        raw = parsed.get(val)
+        if raw is None or not str(raw).strip():
+            return int(default)
+        try:
+            return int(float(str(raw).strip()))
+        except ValueError:
+            return int(default)
+
     new_ambient = _to_flag("GUARD_AMBIENT_LISTEN", "1")
+    new_amb_gap = _to_nonneg_float("GUARD_AMBIENT_GAP_SECS", 20.0)
+    new_amb_backoff = _to_flag("GUARD_AMBIENT_BACKOFF", "1")
+    new_amb_max_gap = max(new_amb_gap, _to_nonneg_float("GUARD_AMBIENT_MAX_GAP_SECS", 300.0))
+    new_amb_max_per_hour = max(0, _to_int("GUARD_AMBIENT_MAX_PER_HOUR", 20))
+    new_trailing = _to_flag("GUARD_AMBIENT_TRAILING", "1")
+    new_trailing_max_wait = _to_nonneg_float("GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS", 90.0)
+    new_amb_max_age = _to_nonneg_float("GUARD_AMBIENT_MAX_AGE_SECS", 60.0)
+    new_ac_window = _to_nonneg_float("ACTIVE_CONV_WINDOW_SECS", 60.0)
+    new_ac_min_gap = _to_nonneg_float("ACTIVE_CONV_MIN_GAP_SECS", 10.0)
+    new_ac_max = _to_int("ACTIVE_CONV_MAX_PER_WINDOW", 1)
+    new_ac_unlimited = new_ac_max <= 0
     new_wl_enabled = _to_flag("GROUP_WHITELIST_ENABLED", "0")
     new_wl_ids = {
         x.strip()
@@ -313,19 +580,81 @@ def _maybe_reload_live_guard_flags():
         if x.strip()
     }
     new_silent_idle = _to_flag("CC_SILENT_IDLE_RESET", "1")
+    new_poke_listen = _to_flag("GUARD_POKE_LISTEN", "1")
+    new_poke_cd = _to_nonneg_float("GUARD_POKE_COOLDOWN_SECS", 15.0)
+    new_join_listen = _to_flag("GUARD_JOIN_LISTEN", "1")
+    new_join_batch = _to_nonneg_float("GUARD_JOIN_BATCH_SECS", 6.0)
+    new_join_cd = _to_nonneg_float("GUARD_JOIN_COOLDOWN_SECS", 60.0)
+    new_quoted_img = _to_flag("VISION_QUOTED_IMAGES", "1")
+    new_fwd_read = _to_flag("FORWARD_MSG_READ_ENABLED", "1")
+    new_fwd_imgs = _to_flag("FORWARD_MSG_READ_IMAGES", "1")
     if (
         new_ambient != AMBIENT_LISTEN_ENABLED
+        or new_amb_gap != AMBIENT_DISPATCH_MIN_GAP_SECS
+        or new_amb_backoff != AMBIENT_BACKOFF_ENABLED
+        or new_amb_max_gap != AMBIENT_MAX_GAP_SECS
+        or new_amb_max_per_hour != AMBIENT_MAX_PER_HOUR
+        or new_trailing != AMBIENT_TRAILING_ENABLED
+        or new_trailing_max_wait != AMBIENT_TRAILING_MAX_WAIT_SECS
+        or new_amb_max_age != AMBIENT_MAX_AGE_SECS
+        or new_ac_window != ACTIVE_CONV_WINDOW_SECS
+        or new_ac_min_gap != ACTIVE_CONV_MIN_GAP_SECS
+        or new_ac_max != ACTIVE_CONV_MAX_PER_WINDOW
+        or new_ac_unlimited != ACTIVE_CONV_UNLIMITED
         or new_wl_enabled != GROUP_WHITELIST_ENABLED
         or new_wl_ids != GROUP_WHITELIST_IDS
         or new_silent_idle != SILENT_IDLE_RESET
+        or new_poke_listen != POKE_LISTEN_ENABLED
+        or new_poke_cd != POKE_COOLDOWN_SECS
+        or new_join_listen != JOIN_LISTEN_ENABLED
+        or new_join_batch != JOIN_BATCH_SECS
+        or new_join_cd != JOIN_COOLDOWN_SECS
+        or new_quoted_img != VISION_QUOTED_IMAGES
+        or new_fwd_read != FORWARD_MSG_READ_ENABLED
+        or new_fwd_imgs != FORWARD_MSG_READ_IMAGES
     ):
         AMBIENT_LISTEN_ENABLED = new_ambient
+        AMBIENT_DISPATCH_MIN_GAP_SECS = new_amb_gap
+        AMBIENT_BACKOFF_ENABLED = new_amb_backoff
+        AMBIENT_MAX_GAP_SECS = new_amb_max_gap
+        AMBIENT_MAX_PER_HOUR = new_amb_max_per_hour
+        AMBIENT_TRAILING_ENABLED = new_trailing
+        AMBIENT_TRAILING_MAX_WAIT_SECS = new_trailing_max_wait
+        AMBIENT_MAX_AGE_SECS = new_amb_max_age
+        ACTIVE_CONV_WINDOW_SECS = new_ac_window
+        ACTIVE_CONV_MIN_GAP_SECS = new_ac_min_gap
+        ACTIVE_CONV_MAX_PER_WINDOW = new_ac_max
+        ACTIVE_CONV_UNLIMITED = new_ac_unlimited
+        if ambient_gate is not None:
+            ambient_gate.base_gap = AMBIENT_DISPATCH_MIN_GAP_SECS
+            ambient_gate.backoff = AMBIENT_BACKOFF_ENABLED
+            ambient_gate.max_gap = max(AMBIENT_DISPATCH_MIN_GAP_SECS, AMBIENT_MAX_GAP_SECS)
+            ambient_gate.max_per_hour = AMBIENT_MAX_PER_HOUR
+            ambient_gate.active_conv_secs = ACTIVE_CONV_WINDOW_SECS
+            ambient_gate.active_conv_min_gap = ACTIVE_CONV_MIN_GAP_SECS
+            ambient_gate.active_conv_unlimited = ACTIVE_CONV_UNLIMITED
         GROUP_WHITELIST_ENABLED = new_wl_enabled
         GROUP_WHITELIST_IDS = new_wl_ids
         SILENT_IDLE_RESET = new_silent_idle
+        POKE_LISTEN_ENABLED = new_poke_listen
+        POKE_COOLDOWN_SECS = new_poke_cd
+        JOIN_LISTEN_ENABLED = new_join_listen
+        JOIN_BATCH_SECS = new_join_batch
+        JOIN_COOLDOWN_SECS = new_join_cd
+        VISION_QUOTED_IMAGES = new_quoted_img
+        FORWARD_MSG_READ_ENABLED = new_fwd_read
+        FORWARD_MSG_READ_IMAGES = new_fwd_imgs
         log(
             f"Hot-reloaded live flags from bot.env: "
             f"ambient_listen={AMBIENT_LISTEN_ENABLED}, "
+            f"ambient_trailing={AMBIENT_TRAILING_ENABLED} "
+            f"(max_wait={AMBIENT_TRAILING_MAX_WAIT_SECS:g}s, max_age={AMBIENT_MAX_AGE_SECS:g}s), "
+            f"active_conv={ACTIVE_CONV_WINDOW_SECS:g}s "
+            f"(min_gap={ACTIVE_CONV_MIN_GAP_SECS:g}s, unlimited={ACTIVE_CONV_UNLIMITED}), "
+            f"poke_listen={POKE_LISTEN_ENABLED} (cd={POKE_COOLDOWN_SECS:g}s), "
+            f"join_listen={JOIN_LISTEN_ENABLED} (batch={JOIN_BATCH_SECS:g}s, cd={JOIN_COOLDOWN_SECS:g}s), "
+            f"quoted_images={VISION_QUOTED_IMAGES}, "
+            f"forward_read={FORWARD_MSG_READ_ENABLED} (images={FORWARD_MSG_READ_IMAGES}), "
             f"group_whitelist={GROUP_WHITELIST_ENABLED} ({len(GROUP_WHITELIST_IDS)} groups), "
             f"silent_idle_reset={SILENT_IDLE_RESET}"
         )
@@ -446,6 +775,43 @@ def _ensure_skipped_memory_worker():
 # Minimal RFC 6455 Async WebSocket framing (stdlib only, zero dependencies)
 # ---------------------------------------------------------------------------
 
+MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
+MAX_WS_MESSAGE_BYTES = 32 * 1024 * 1024
+MAX_WS_HEADER_LINES = 64
+MAX_WS_HEADER_LINE_BYTES = 8192
+
+
+def _xor_mask(payload: bytes, mask: bytes) -> bytes:
+    """Fast RFC 6455 4-byte XOR masking/unmasking using C-level big-int ops."""
+    n = len(payload)
+    if n == 0:
+        return b""
+    if n <= 65536:
+        full_mask = (mask * ((n + 3) // 4))[:n]
+        return (
+            int.from_bytes(payload, "big") ^ int.from_bytes(full_mask, "big")
+        ).to_bytes(n, "big")
+    chunk_size = 65536  # multiple of 4 preserves mask byte alignment
+    chunk_mask_int = int.from_bytes(mask * (chunk_size // 4), "big")
+    out = bytearray()
+    mv = memoryview(payload)
+    for offset in range(0, n, chunk_size):
+        chunk = mv[offset : offset + chunk_size]
+        clen = len(chunk)
+        if clen == chunk_size:
+            out.extend(
+                (int.from_bytes(chunk, "big") ^ chunk_mask_int).to_bytes(clen, "big")
+            )
+        else:
+            rem_mask = (mask * ((clen + 3) // 4))[:clen]
+            out.extend(
+                (
+                    int.from_bytes(chunk, "big") ^ int.from_bytes(rem_mask, "big")
+                ).to_bytes(clen, "big")
+            )
+    return bytes(out)
+
+
 class WSClosed(Exception):
     pass
 
@@ -466,6 +832,9 @@ class AsyncWS:
                 raise WSClosed()
             fin_op = 0x80 | (opcode & 0x0F)
             length = len(payload)
+            if (opcode & 0x0F) >= 0x8 and length > 125:
+                payload = payload[:125]
+                length = len(payload)
             mask_bit = 0x80 if self.is_client else 0x00
             header = bytearray([fin_op])
             if length < 126:
@@ -479,7 +848,7 @@ class AsyncWS:
             if self.is_client:
                 mask = os.urandom(4)
                 header.extend(mask)
-                masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                masked = _xor_mask(payload, mask)
                 self.writer.write(bytes(header) + masked)
             else:
                 self.writer.write(bytes(header) + payload)
@@ -503,6 +872,7 @@ class AsyncWS:
 
     async def recv_text(self) -> str:
         fragments = []
+        total_bytes = 0
         while True:
             try:
                 hdr = await self.reader.readexactly(2)
@@ -510,21 +880,56 @@ class AsyncWS:
                 raise WSClosed()
             b1, b2 = hdr[0], hdr[1]
             fin = bool(b1 & 0x80)
+            rsv = b1 & 0x70
             opcode = b1 & 0x0F
             masked = bool(b2 & 0x80)
             length = b2 & 0x7F
+
+            # RFC 6455 protocol & DoS validation BEFORE reading payload
+            if rsv != 0:
+                await self.close()
+                raise WSClosed()
+            if (not self.is_client) and (not masked):
+                await self.close()
+                raise WSClosed()
+            if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+                await self.close()
+                raise WSClosed()
+            if opcode >= 0x8:  # control frames MUST be unfragmented and <= 125 bytes
+                if (not fin) or length > 125:
+                    await self.close()
+                    raise WSClosed()
+
             try:
                 if length == 126:
                     length = struct.unpack("!H", await self.reader.readexactly(2))[0]
                 elif length == 127:
                     length = struct.unpack("!Q", await self.reader.readexactly(8))[0]
+            except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                raise WSClosed()
+
+            if length > MAX_WS_FRAME_BYTES:
+                await self.close()
+                raise WSClosed()
+            if opcode in (0x0, 0x1, 0x2):
+                if opcode == 0x0 and not fragments:
+                    await self.close()
+                    raise WSClosed()
+                if opcode in (0x1, 0x2) and fragments:
+                    await self.close()
+                    raise WSClosed()
+                if total_bytes + length > MAX_WS_MESSAGE_BYTES:
+                    await self.close()
+                    raise WSClosed()
+
+            try:
                 mask = await self.reader.readexactly(4) if masked else None
                 payload = await self.reader.readexactly(length) if length else b""
             except (asyncio.IncompleteReadError, ConnectionError, OSError):
                 raise WSClosed()
 
             if masked and mask:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                payload = _xor_mask(payload, mask)
 
             if opcode == 0x8:  # close
                 raise WSClosed()
@@ -538,24 +943,35 @@ class AsyncWS:
                 continue
             if opcode in (0x1, 0x2, 0x0):
                 fragments.append(payload)
+                total_bytes += len(payload)
                 if fin:
                     return b"".join(fragments).decode("utf-8", errors="replace")
 
 
 async def ws_client_connect(url: str, token: str = "") -> AsyncWS:
     parsed = urlparse(url)
+    scheme = (parsed.scheme or "ws").lower()
+    if scheme not in ("ws", "wss"):
+        raise ValueError(f"Unsupported WebSocket scheme: {scheme!r}")
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+    port = parsed.port or (443 if scheme == "wss" else 80)
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
 
-    reader, writer = await asyncio.open_connection(host, port)
+    if scheme == "wss":
+        ssl_ctx = ssl.create_default_context()
+        reader, writer = await asyncio.open_connection(
+            host, port, ssl=ssl_ctx, server_hostname=host
+        )
+    else:
+        reader, writer = await asyncio.open_connection(host, port)
     try:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
+        host_hdr = f"[{host}]" if ":" in host else host
         headers = [
             f"GET {path} HTTP/1.1",
-            f"Host: {host}:{port}",
+            f"Host: {host_hdr}:{port}",
             "Upgrade: websocket",
             "Connection: Upgrade",
             f"Sec-WebSocket-Key: {key}",
@@ -570,10 +986,14 @@ async def ws_client_connect(url: str, token: str = "") -> AsyncWS:
         status_line = await reader.readline()
         if b"101" not in status_line:
             raise ConnectionError(f"Upstream WS upgrade failed: {status_line!r}")
+        header_count = 0
         while True:
             line = await reader.readline()
             if not line or line in (b"\r\n", b"\n"):
                 break
+            header_count += 1
+            if header_count > MAX_WS_HEADER_LINES or len(line) > MAX_WS_HEADER_LINE_BYTES:
+                raise ConnectionError("Upstream WS response headers exceed limit")
         return AsyncWS(reader, writer, is_client=True)
     except BaseException:
         try:
@@ -584,23 +1004,91 @@ async def ws_client_connect(url: str, token: str = "") -> AsyncWS:
         raise
 
 
+async def _send_http_error(writer: asyncio.StreamWriter, status: str):
+    try:
+        writer.write(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii"))
+        await writer.drain()
+    except Exception:
+        pass
+
+
 async def ws_server_handshake(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> AsyncWS:
-    req_line = await reader.readline()
+    try:
+        req_line = await reader.readline()
+    except ValueError:
+        await _send_http_error(writer, "431 Request Header Fields Too Large")
+        raise WSClosed()
     if not req_line:
         raise WSClosed()
+    if len(req_line) > MAX_WS_HEADER_LINE_BYTES:
+        await _send_http_error(writer, "431 Request Header Fields Too Large")
+        raise WSClosed()
+
+    req_parts = req_line.decode("latin1").strip().split(" ")
+    if len(req_parts) < 2 or req_parts[0].upper() != "GET":
+        await _send_http_error(writer, "400 Bad Request")
+        raise WSClosed()
+    req_target = req_parts[1]
+
     headers = {}
+    header_lines = 0
     while True:
-        line = await reader.readline()
+        try:
+            line = await reader.readline()
+        except ValueError:
+            await _send_http_error(writer, "431 Request Header Fields Too Large")
+            raise WSClosed()
         if not line or line in (b"\r\n", b"\n"):
             break
-        if b":" in line:
-            k, v = line.decode("latin1").split(":", 1)
-            headers[k.strip().lower()] = v.strip()
+        if len(line) > MAX_WS_HEADER_LINE_BYTES:
+            await _send_http_error(writer, "431 Request Header Fields Too Large")
+            raise WSClosed()
+        header_lines += 1
+        if header_lines > MAX_WS_HEADER_LINES:
+            await _send_http_error(writer, "431 Request Header Fields Too Large")
+            raise WSClosed()
+        if b":" not in line:
+            await _send_http_error(writer, "400 Bad Request")
+            raise WSClosed()
+        k, v = line.decode("latin1").split(":", 1)
+        kl = k.strip().lower()
+        if kl in headers:
+            if kl in ("origin", "authorization", "sec-websocket-key"):
+                await _send_http_error(writer, "400 Bad Request")
+                raise WSClosed()
+        headers[kl] = v.strip()
+
+    # Block CSWSH: reject ANY handshake carrying a browser Origin header
+    if "origin" in headers:
+        log("Rejected WS client handshake carrying browser Origin header (403)")
+        await _send_http_error(writer, "403 Forbidden")
+        raise WSClosed()
+
+    # Authenticate incoming WS client when token is configured (Fail-Closed)
+    expected_tok = _expected_ws_auth_token()
+    if expected_tok:
+        cand_tok = ""
+        auth_hdr = headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            cand_tok = auth_hdr[7:].strip()
+        if not cand_tok:
+            try:
+                qs = parse_qs(urlparse(req_target).query)
+                vals = qs.get("access_token") or []
+                if vals:
+                    cand_tok = str(vals[0]).strip()
+            except Exception:
+                cand_tok = ""
+        if not cand_tok or not hmac.compare_digest(
+            cand_tok.encode("utf-8"), expected_tok.encode("utf-8")
+        ):
+            log("Rejected unauthenticated WS client handshake (401)")
+            await _send_http_error(writer, "401 Unauthorized")
+            raise WSClosed()
 
     ws_key = headers.get("sec-websocket-key", "")
-    if not ws_key:
-        writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-        await writer.drain()
+    if not ws_key or any(ch in ws_key for ch in ("\r", "\n", " ")):
+        await _send_http_error(writer, "400 Bad Request")
         raise WSClosed()
 
     accept = base64.b64encode(
@@ -808,7 +1296,7 @@ def api_response_ok(obj: dict) -> bool:
 
 
 def normalize_inbound_mface(obj: dict, raw: str) -> str:
-    """Convert OneBot `mface` (QQ market sticker) segments with URLs into `image`
+    """Convert OneBot `mface` (QQ market sticker) segments with safe public URLs into `image`
     segments so cc-connect downloads them just like regular images/stickers.
     Returns `raw` unchanged when no `mface` segment is present or sticker vision is disabled.
     """
@@ -825,16 +1313,20 @@ def normalize_inbound_mface(obj: dict, raw: str) -> str:
             url = str(dt.get("url") or "").strip()
             summary = str(dt.get("summary") or "").strip()
             if url:
-                new_segs.append(
-                    {
-                        "type": "image",
-                        "data": {
-                            "url": url,
-                            "summary": summary or "[商城表情]",
-                            "sub_type": 1,
-                        },
-                    }
-                )
+                if onebot_common.is_safe_public_url(url, resolve_dns=True):
+                    new_segs.append(
+                        {
+                            "type": "image",
+                            "data": {
+                                "url": url,
+                                "summary": summary or "[商城表情]",
+                                "sub_type": 1,
+                            },
+                        }
+                    )
+                else:
+                    log(f"Blocked unsafe mface URL: {url[:120]}")
+                    new_segs.append({"type": "text", "data": {"text": summary or "[商城表情]"}})
                 changed = True
                 continue
             elif summary:
@@ -846,6 +1338,117 @@ def normalize_inbound_mface(obj: dict, raw: str) -> str:
         return raw
     patched = dict(obj)
     patched["message"] = new_segs
+    return json.dumps(patched, ensure_ascii=False)
+
+
+def annotate_inbound_reply_forward(
+    obj: dict, raw: str, is_group: bool, chat_id: str, sender_id: str
+) -> str:
+    """Attach an HMAC-signed reply/forward wire marker so cc-connect never drops
+    forward-only or reply+@bot-only messages and agy-acp-wrapper knows the exact
+    message_id, reply_id, and forward_ids without guessing from history.
+    """
+    if not isinstance(obj, dict):
+        return raw
+    plain = extract_outbound_text(obj).strip()
+    if plain.startswith("/"):
+        return raw
+
+    reply_id, forward_ids = onebot_common.extract_reply_and_forward_ids(obj.get("message"))
+    fwd_enabled = _forward_read_enabled(is_group=is_group)
+    effective_fwds = forward_ids if fwd_enabled else []
+    if not reply_id and not effective_fwds:
+        return raw
+
+    try:
+        ev_ts = int(obj.get("time") or 0)
+    except (TypeError, ValueError):
+        ev_ts = 0
+    if ev_ts <= 0:
+        ev_ts = int(time.time())
+
+    marker = onebot_common.build_context_wire_marker(
+        mid=str(obj.get("message_id") or "").strip(),
+        reply_id=reply_id,
+        forward_ids=effective_fwds,
+        ts=ev_ts,
+        chat_type="group" if is_group else "private",
+        chat_id=chat_id if is_group else sender_id,
+        sender_id=sender_id,
+        secret=NAPCAT_TOKEN,
+    )
+    if not marker:
+        if plain:
+            return raw
+        # Fallback when NAPCAT_TOKEN is unset: inject minimal text so cc-connect
+        # still invokes wrapper (which falls back to NapCat history lookup).
+        marker = "[合并转发]" if effective_fwds else "[引用消息]"
+
+    try:
+        patched = json.loads(raw)
+        if not isinstance(patched, dict):
+            patched = dict(obj)
+    except Exception:
+        patched = dict(obj)
+
+    msg = patched.get("message")
+    suffix = ("\n" if plain else "") + marker
+    if isinstance(msg, list):
+        new_segs = list(msg)
+        new_segs.append({"type": "text", "data": {"text": suffix}})
+        patched["message"] = new_segs
+    elif isinstance(msg, str):
+        patched["message"] = msg + suffix
+    else:
+        patched["message"] = [{"type": "text", "data": {"text": marker}}]
+    return json.dumps(patched, ensure_ascii=False)
+
+
+def annotate_inbound_bare_mention(obj: dict, raw: str) -> str:
+    """Append an HMAC-signed bare-@bot marker so cc-connect delivers a bare @bot event."""
+    if not isinstance(obj, dict):
+        return raw
+    try:
+        patched = json.loads(raw)
+        if not isinstance(patched, dict):
+            patched = dict(obj)
+    except Exception:
+        patched = dict(obj)
+
+    is_group = str(obj.get("message_type") or "").strip().lower() == "group" or bool(
+        obj.get("group_id")
+    )
+    sender_id = str(obj.get("user_id") or "").strip()
+    chat_id = str(obj.get("group_id") or "").strip() if is_group else sender_id
+    try:
+        ev_ts = int(obj.get("time") or 0)
+    except (TypeError, ValueError):
+        ev_ts = 0
+    if ev_ts <= 0:
+        ev_ts = int(time.time())
+
+    if NAPCAT_TOKEN:
+        marker = onebot_common.make_bare_mention_marker(
+            secret=NAPCAT_TOKEN,
+            chat_type="group" if is_group else "private",
+            chat_id=chat_id,
+            sender_id=sender_id,
+            ts=ev_ts,
+        )
+    else:
+        marker = onebot_common.BARE_MENTION_MARKER
+    if not marker:
+        marker = onebot_common.BARE_MENTION_MARKER
+
+    msg = patched.get("message")
+    if isinstance(msg, list):
+        new_segs = list(msg)
+        new_segs.append({"type": "text", "data": {"text": marker}})
+        patched["message"] = new_segs
+    elif isinstance(msg, str):
+        patched["message"] = msg + marker
+    else:
+        patched["message"] = [{"type": "text", "data": {"text": marker}}]
     return json.dumps(patched, ensure_ascii=False)
 
 
@@ -890,12 +1493,14 @@ def image_fingerprints(segments) -> list:
 class AmbientGate:
     """Per-group pacing of unaddressed (lurking) model turns. Pure state, no I/O.
 
-    - gap: base gap doubled per consecutive ambient NO_REPLY turn, capped
+    - gap: base gap doubled per consecutive ambient NO_REPLY turn, capped;
+      during active conversation window, capped by active_conv_min_gap
     - hourly cap on ambient dispatches
     - image-only messages outside a live conversation: de-dup + small budget
     """
 
     MAX_STREAK = 10
+    ACTIVE_CONV_SAFETY_CAP = 60
 
     def __init__(
         self,
@@ -910,6 +1515,8 @@ class AmbientGate:
         image_max=IMAGE_AMBIENT_MAX,
         active_conv_secs=None,
         active_conv_unlimited=False,
+        active_conv_min_gap=ACTIVE_CONV_MIN_GAP_SECS,
+        group_cfg_fn=None,
     ):
         self.base_gap = max(0.0, float(base_gap))
         self.max_gap = max(self.base_gap, float(max_gap))
@@ -921,36 +1528,102 @@ class AmbientGate:
             self.image_convo_secs if active_conv_secs is None else float(active_conv_secs)
         )
         self.active_conv_unlimited = bool(active_conv_unlimited)
+        self.active_conv_min_gap = max(
+            0.0,
+            float(
+                ACTIVE_CONV_MIN_GAP_SECS
+                if active_conv_min_gap is None
+                else active_conv_min_gap
+            ),
+        )
+        self.group_cfg_fn = group_cfg_fn
         self.image_dedup_secs = float(image_dedup_secs)
         self.image_window_secs = float(image_window_secs)
         self.image_max = int(image_max)
         self.last_dispatch = {}
         self.silent_streak = {}
         self.dispatch_hist = collections.defaultdict(collections.deque)
+        self.active_conv_hist = collections.defaultdict(collections.deque)
         self.image_hist = collections.defaultdict(collections.deque)
         self.image_seen = collections.defaultdict(collections.OrderedDict)
         self.last_bot_spoke = {}
         self._cap_logged_at = {}
 
+    def _cfg_for(self, chat_key: str) -> dict:
+        if callable(self.group_cfg_fn) and isinstance(chat_key, str) and chat_key.startswith("g:"):
+            try:
+                return self.group_cfg_fn(chat_key[2:]) or {}
+            except Exception:
+                return {}
+        return {}
+
     def current_gap(self, chat_key: str) -> float:
-        streak = self.silent_streak.get(chat_key, 0) if self.backoff else 0
-        return min(self.base_gap * (2 ** streak), self.max_gap) if streak else self.base_gap
+        cfg = self._cfg_for(chat_key)
+        base_gap = (
+            max(0.0, float(cfg["guard_ambient_gap_secs"]))
+            if "guard_ambient_gap_secs" in cfg
+            else self.base_gap
+        )
+        use_backoff = (
+            bool(cfg["guard_ambient_backoff"])
+            if "guard_ambient_backoff" in cfg
+            else self.backoff
+        )
+        max_gap = max(base_gap, self.max_gap)
+        streak = self.silent_streak.get(chat_key, 0) if use_backoff else 0
+        return min(base_gap * (2 ** streak), max_gap) if streak else base_gap
 
     def in_convo(self, chat_key: str, now: float) -> bool:
         ts = self.last_bot_spoke.get(chat_key, 0.0)
         return ts > 0 and (now - ts) < self.image_convo_secs
 
     def in_active_convo(self, chat_key: str, now: float) -> bool:
+        cfg = self._cfg_for(chat_key)
+        if cfg.get("active_conv_followup") is False:
+            return False
+        ac_secs = (
+            max(0.0, float(cfg["active_conv_window_secs"]))
+            if "active_conv_window_secs" in cfg
+            else self.active_conv_secs
+        )
         ts = self.last_bot_spoke.get(chat_key, 0.0)
-        return self.active_conv_secs > 0 and ts > 0 and (now - ts) < self.active_conv_secs
+        return ac_secs > 0 and ts > 0 and (now - ts) < ac_secs
+
+    def effective_gap(self, chat_key: str, now: float) -> float:
+        gap = self.current_gap(chat_key)
+        if self.in_active_convo(chat_key, now):
+            cfg = self._cfg_for(chat_key)
+            ac_min_gap = (
+                max(0.0, float(cfg["active_conv_min_gap_secs"]))
+                if "active_conv_min_gap_secs" in cfg
+                else self.active_conv_min_gap
+            )
+            return min(gap, ac_min_gap)
+        return gap
+
+    def gap_wait(self, chat_key: str, now: float) -> float:
+        """Pure query (no state mutation): seconds until dispatch gap opens (0.0 if open)."""
+        last = self.last_dispatch.get(chat_key, 0.0)
+        if last <= 0:
+            return 0.0
+        wait = self.effective_gap(chat_key, now) - (now - last)
+        return wait if wait > 0.0 else 0.0
 
     @staticmethod
     def _trim(dq, now, window):
         while dq and now - dq[0] >= window:
             dq.popleft()
 
-    def _image_check(self, chat_key, now, fingerprints):
-        """(ok, reason). Records every sighting so a picture is judged once per dedup window."""
+    def _record_image_seen(self, chat_key, now, fingerprints):
+        seen = self.image_seen[chat_key]
+        for fp in fingerprints:
+            seen.pop(fp, None)
+            seen[fp] = now
+        while len(seen) > 300:
+            seen.popitem(last=False)
+
+    def _image_check(self, chat_key, now, fingerprints, record=True):
+        """(ok, reason). Records sightings on rejection or when record=True."""
         seen = self.image_seen[chat_key]
         for fp, ts in list(seen.items()):
             if now - ts < self.image_dedup_secs:
@@ -959,44 +1632,80 @@ class AmbientGate:
         dup = any(
             fp in seen and now - seen[fp] < self.image_dedup_secs for fp in fingerprints
         )
-        for fp in fingerprints:
-            seen.pop(fp, None)
-            seen[fp] = now
-        while len(seen) > 300:
-            seen.popitem(last=False)
         if dup:
+            self._record_image_seen(chat_key, now, fingerprints)
             return False, "image_dup"
         hist = self.image_hist[chat_key]
         self._trim(hist, now, self.image_window_secs)
         if self.image_max <= 0 or len(hist) >= self.image_max:
+            self._record_image_seen(chat_key, now, fingerprints)
             return False, "image_budget"
+        if record:
+            self._record_image_seen(chat_key, now, fingerprints)
         return True, ""
 
     def allow(self, chat_key: str, now: float, image_only=False, fingerprints=()) -> tuple:
         """Decide (and on success record) one ambient dispatch. Returns (ok, reason)."""
-        counts_image = bool(
-            image_only and self.image_budget and not self.in_convo(chat_key, now)
+        cfg = self._cfg_for(chat_key)
+        ac_unlim = (
+            (int(cfg["active_conv_max_per_window"]) <= 0)
+            if "active_conv_max_per_window" in cfg
+            else self.active_conv_unlimited
         )
+        in_live_convo = self.in_convo(chat_key, now)
+        counts_image = bool(image_only and self.image_budget and not in_live_convo)
+        # ACTIVE_CONV_UNLIMITED must NEVER disable image deduplication during live convo
+        dedup_live_image = bool(image_only and self.image_budget and in_live_convo and ac_unlim)
+        fps = list(fingerprints or ()) if (counts_image or dedup_live_image) else []
         if counts_image:
-            ok, reason = self._image_check(chat_key, now, list(fingerprints or ()))
+            ok, reason = self._image_check(chat_key, now, fps, record=False)
             if not ok:
                 return False, reason
-        last = self.last_dispatch.get(chat_key, 0.0)
-        if last > 0 and (now - last) < self.current_gap(chat_key):
+        elif dedup_live_image and fps:
+            seen = self.image_seen[chat_key]
+            for fp, ts in list(seen.items()):
+                if now - ts < self.image_dedup_secs:
+                    break
+                seen.pop(fp, None)
+            if any(fp in seen and now - seen[fp] < self.image_dedup_secs for fp in fps):
+                self._record_image_seen(chat_key, now, fps)
+                return False, "image_dup"
+        if self.gap_wait(chat_key, now) > 0.0:
             return False, "gap"
-        bypass_hour_cap = bool(self.active_conv_unlimited and self.in_active_convo(chat_key, now))
+        max_ph = (
+            int(cfg["guard_ambient_max_per_hour"])
+            if "guard_ambient_max_per_hour" in cfg
+            else self.max_per_hour
+        )
+        bypass_hour_cap = bool(ac_unlim and self.in_active_convo(chat_key, now))
         hist = self.dispatch_hist[chat_key]
         self._trim(hist, now, 3600.0)
-        if not bypass_hour_cap and self.max_per_hour > 0 and len(hist) >= self.max_per_hour:
+        if bypass_hour_cap:
+            ac_hist = self.active_conv_hist[chat_key]
+            self._trim(ac_hist, now, 3600.0)
+            if len(ac_hist) >= self.ACTIVE_CONV_SAFETY_CAP:
+                if now - self._cap_logged_at.get(chat_key, 0.0) > 600:
+                    self._cap_logged_at[chat_key] = now
+                    log(
+                        f"Active conversation safety cap reached in {chat_key} "
+                        f"({self.ACTIVE_CONV_SAFETY_CAP}/h); throttling"
+                    )
+                return False, "hour_cap"
+        elif max_ph > 0 and len(hist) >= max_ph:
             if now - self._cap_logged_at.get(chat_key, 0.0) > 600:
                 self._cap_logged_at[chat_key] = now
-                log(f"Ambient hourly cap reached in {chat_key} ({self.max_per_hour}/h); lurking quietly")
+                log(f"Ambient hourly cap reached in {chat_key} ({max_ph}/h); lurking quietly")
             return False, "hour_cap"
         self.last_dispatch[chat_key] = now
-        if not bypass_hour_cap:
+        if bypass_hour_cap:
+            self.active_conv_hist[chat_key].append(now)
+        else:
             hist.append(now)
         if counts_image:
+            self._record_image_seen(chat_key, now, fps)
             self.image_hist[chat_key].append(now)
+        elif dedup_live_image and fps:
+            self._record_image_seen(chat_key, now, fps)
         return True, ""
 
     def _set_streak(self, chat_key: str, value: int):
@@ -1035,6 +1744,7 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
       priority: bool (explicit @bot, reply to bot, direct name, or admin slash cmd)
       soft_call: bool (sounds like calling bot)
       mentioned_other_only: bool
+      bare_mention: bool (explicit @bot with no text/media/forward/reply)
       group_id: str
       user_id: str
       sender_name: str
@@ -1050,6 +1760,7 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
         "priority": False,
         "soft_call": False,
         "mentioned_other_only": False,
+        "bare_mention": False,
         "group_id": gid,
         "user_id": uid,
         "sender_name": sender_name,
@@ -1070,10 +1781,13 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
     text_parts = []
     has_image = False
     has_media = False
+    has_reply = False
+    has_forward = False
     mentioned_bot = False
     mentioned_other = False
     replied_to_bot = False
     sticker_vision_on = _sticker_vision_enabled()
+    forward_read_on = _forward_read_enabled(is_group=True)
 
     if isinstance(msg, list):
         for seg in msg:
@@ -1090,7 +1804,9 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
                 elif qq and qq != "all":
                     mentioned_other = True
             elif st == "reply":
-                rid = str(dt.get("id", ""))
+                rid = str(dt.get("id", "")).strip()
+                if rid:
+                    has_reply = True
                 if rid and rid in bot_msg_ids:
                     replied_to_bot = True
             elif st == "image":
@@ -1103,33 +1819,56 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
                         has_media = True
                     elif dt.get("summary"):
                         text_parts.append(str(dt.get("summary")))
+            elif st == "forward":
+                if forward_read_on:
+                    has_forward = True
             elif st in ("record", "file"):
                 has_media = True
     elif isinstance(msg, str):
         text_parts.append(msg)
-        if BOT_QQ_ID and f"[CQ:at,qq={BOT_QQ_ID}]" in msg:
+        if BOT_QQ_ID and (
+            f"[CQ:at,qq={BOT_QQ_ID}]" in msg or f"[CQ:at,qq={BOT_QQ_ID}," in msg
+        ):
             mentioned_bot = True
         elif "[CQ:at,qq=" in msg and "[CQ:at,qq=all]" not in msg:
             mentioned_other = True
+        cq_rid, cq_fwds = onebot_common.extract_reply_and_forward_ids(msg)
+        if cq_rid:
+            has_reply = True
+            if cq_rid in bot_msg_ids:
+                replied_to_bot = True
+        if cq_fwds and forward_read_on:
+            has_forward = True
 
     plain = re.sub(r"\[CQ:[^\]]+\]", "", "".join(text_parts)).strip()
     res["plain_text"] = plain
+    res["has_forward"] = has_forward
+    res["has_reply"] = has_reply
     low = plain.lower()
 
     # cc-connect's parseMessage ignores messages with empty text and no image/file/record
-    # (e.g. bare @bot with no text, or QQ face/forward/json-only messages). Never mark a
-    # group busy for something cc-connect drops silently without invoking agy-acp-wrapper.
-    if not plain and not has_media:
+    # (e.g. QQ face/json-only messages). Never mark a group busy for something cc-connect
+    # drops silently, EXCEPT forward-card messages (when forward reading is enabled),
+    # reply+@bot/reply-to-bot messages, or bare @bot mentions, which ws-guard annotates
+    # with text markers before forwarding to cc-connect.
+    bare_mention = bool(
+        mentioned_bot and not plain and not has_media and not has_forward and not has_reply
+    )
+    res["bare_mention"] = bare_mention
+    can_annotate_empty = bool(
+        has_forward or (has_reply and (mentioned_bot or replied_to_bot)) or bare_mention
+    )
+    if not plain and not has_media and not can_annotate_empty:
         res["ignore"] = True
         return res
 
     direct_name = any(n in low for n in DIRECT_CALL_NAMES)
     soft_cue = (
-        _plugin_enabled("soft_call_wakeup")
+        (_group_soft_call_enabled(gid) if gid else _plugin_enabled("soft_call_wakeup"))
         and (not direct_name)
         and any(c in low for c in SOFT_CALL_CUES)
     )
-    is_admin_cmd = uid in ADMIN_QQ_IDS and plain.startswith("/")
+    is_admin_cmd = bool(uid and uid in ADMIN_QQ_IDS) and plain.startswith("/")
 
     res["mentioned_other_only"] = bool(
         mentioned_other and not mentioned_bot and not replied_to_bot and not direct_name
@@ -1146,7 +1885,7 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
     if not res["priority"] and not res["soft_call"]:
         if res["mentioned_other_only"]:
             res["ignore"] = True
-        elif low_signal_text and not has_image:
+        elif low_signal_text and not has_image and not has_forward:
             res["ignore"] = True
 
     return res
@@ -1194,6 +1933,8 @@ class GuardBridge:
         self.busy_chats = {}
         # Active turn actor role per chat_key ("admin" | "member" | "autonomous")
         self.active_turn_role = {}
+        # Whether the active turn was triggered by a true global ADMIN_QQ_IDS user
+        self.active_turn_is_global_admin = {}
         # Priority queues: chat_key -> deque[(raw_json_str, actor_role)]
         self.priority_queues = collections.defaultdict(lambda: collections.deque(maxlen=10))
         # Latest coalesced ambient message per group: chat_key -> raw_json_str
@@ -1202,9 +1943,14 @@ class GuardBridge:
         self.ambient_gate = AmbientGate(
             active_conv_secs=ACTIVE_CONV_WINDOW_SECS,
             active_conv_unlimited=ACTIVE_CONV_UNLIMITED,
+            active_conv_min_gap=ACTIVE_CONV_MIN_GAP_SECS,
+            group_cfg_fn=_group_listen_ov,
         )
         # Delayed release tasks
         self.release_tasks = {}
+        # Ambient trailing dispatch tasks: chat_key -> asyncio.Task (and monotonic due ts)
+        self.trailing_tasks = {}
+        self._trailing_due = {}
         # DM chats whose current turn is blocked on a permission prompt:
         # chat_key -> prompt_ts. The next message from that chat skips the gate.
         self.awaiting_permission = {}
@@ -1215,10 +1961,27 @@ class GuardBridge:
         # may arrive after the chat has moved on)
         self.repeat_offers = {}
         self.last_repeat_offer = {}
-        # Fire-and-forget background tasks (kept referenced until completion)
+        # Inbound poke cooldown per chat_key, sender display-name cache & synthetic msg_id counter
+        self.last_inbound_poke_ts = {}
+        self._poke_sender_cache = {}
+        self._poke_sender_cache_lock = threading.Lock()
+        self._poke_msg_seq = -(int(time.time() * 10) % 1_000_000_000 + 1000)
+        # Inbound group-join batching & per-group wakeup cooldown
+        self.pending_group_joins = {}
+        self.group_join_tasks = {}
+        self.last_group_join_ts = {}
+        # Fire-and-forget background tasks (bounded to prevent poke/join task floods)
         self._bg_tasks = set()
+        self._max_bg_tasks = 32
 
     def _spawn_bg(self, coro):
+        if len(self._bg_tasks) >= self._max_bg_tasks:
+            log(f"Background task cap reached ({self._max_bg_tasks}); dropping burst notice task")
+            try:
+                coro.close()
+            except Exception:
+                pass
+            return None
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
@@ -1230,6 +1993,15 @@ class GuardBridge:
         gid = str(obj.get("group_id") or "").strip()
         uid = str(obj.get("user_id") or "").strip()
         sub_type = str(obj.get("sub_type") or "add").strip()
+        if not gid or not _is_ascii_digits(gid):
+            return
+        _maybe_reload_live_guard_flags(self.ambient_gate)
+        if GROUP_WHITELIST_ENABLED and gid not in GROUP_WHITELIST_IDS:
+            log(f"Ignored group join request g:{gid} u:{uid} (not in group whitelist)")
+            return
+        if not _is_group_enabled(gid):
+            log(f"Ignored group join request g:{gid} u:{uid} (group disabled)")
+            return
         try:
             res = await asyncio.to_thread(
                 group_requests.handle_ws_request_event,
@@ -1260,7 +2032,12 @@ class GuardBridge:
         gid = str(obj.get("group_id") or "").strip()
         uid = str(obj.get("user_id") or "").strip()
         op = str(obj.get("operator_id") or "").strip()
-        if not gid or not uid:
+        if not gid or not uid or not _is_ascii_digits(gid):
+            return
+        _maybe_reload_live_guard_flags(self.ambient_gate)
+        if GROUP_WHITELIST_ENABLED and gid not in GROUP_WHITELIST_IDS:
+            return
+        if not _is_group_enabled(gid):
             return
         try:
             updated = await asyncio.to_thread(
@@ -1276,6 +2053,472 @@ class GuardBridge:
                 )
         except Exception as exc:
             log(f"Group increase notice g:{gid} u:{uid} error: {exc}")
+
+    def _next_poke_msg_id(self) -> int:
+        self._poke_msg_seq -= 1
+        if self._poke_msg_seq < -2_000_000_000:
+            self._poke_msg_seq = -1000
+        return self._poke_msg_seq
+
+    def _resolve_poke_sender(self, is_group: bool, group_id: str, user_id: str):
+        """Best-effort cached lookup of (card, nickname) via NapCat HTTP API (thread-safe)."""
+        cache_key = (f"g:{group_id}" if is_group else "dm", str(user_id))
+        now_mono = time.monotonic()
+        with self._poke_sender_cache_lock:
+            cached = self._poke_sender_cache.get(cache_key)
+            if cached and (now_mono - cached[2]) < 600.0:
+                return cached[0], cached[1]
+        card = ""
+        nick = ""
+        try:
+            if not _is_ascii_digits(user_id):
+                return "", ""
+            uid_int = int(user_id)
+            if is_group and _is_ascii_digits(group_id):
+                ok, data, _ = _napcat_http_post(
+                    "get_group_member_info",
+                    {"group_id": int(group_id), "user_id": uid_int, "no_cache": False},
+                    timeout=1.5,
+                )
+                if ok and isinstance(data, dict):
+                    card = str(data.get("card") or "").strip()
+                    nick = str(data.get("nickname") or "").strip()
+            else:
+                ok, data, _ = _napcat_http_post(
+                    "get_stranger_info",
+                    {"user_id": uid_int, "no_cache": False},
+                    timeout=1.5,
+                )
+                if ok and isinstance(data, dict):
+                    nick = str(data.get("remark") or data.get("nickname") or "").strip()
+        except Exception:
+            pass
+        with self._poke_sender_cache_lock:
+            if len(self._poke_sender_cache) > 500:
+                cutoff = now_mono - 600.0
+                for k in [k for k, v in self._poke_sender_cache.items() if v[2] < cutoff]:
+                    self._poke_sender_cache.pop(k, None)
+                if len(self._poke_sender_cache) > 500:
+                    self._poke_sender_cache.clear()
+            self._poke_sender_cache[cache_key] = (card, nick, now_mono)
+        return card, nick
+
+    async def _on_inbound_poke(self, obj: dict) -> bool:
+        """Convert an inbound QQ poke notice targeting the bot into a synthetic message turn."""
+        try:
+            poke = onebot_common.parse_onebot_poke_notice(obj, bot_qq_id=BOT_QQ_ID)
+            if not poke or not poke["targets_bot"] or poke["from_self"]:
+                return False
+            actor_id = poke["actor_id"]
+            if not actor_id or not _is_ascii_digits(actor_id) or actor_id in IGNORED_BOT_QQ_IDS:
+                return False
+
+            is_group = bool(poke["is_group"])
+            gid = poke["group_id"]
+            _maybe_reload_live_guard_flags(self.ambient_gate)
+            if is_group and GROUP_WHITELIST_ENABLED and gid not in GROUP_WHITELIST_IDS:
+                return False
+            if is_group and not _is_group_enabled(gid):
+                return False
+            poke_on, poke_cd = _group_poke_listen_cfg(is_group, gid)
+            if not poke_on:
+                return False
+
+            chat_key = f"g:{gid}" if is_group else f"dm:{actor_id}"
+            now_mono = time.monotonic()
+            prev_ts = self.last_inbound_poke_ts.get(chat_key)
+            if poke_cd > 0 and prev_ts is not None and (now_mono - prev_ts) < poke_cd:
+                log(f"Skipped inbound poke in {chat_key} by {actor_id} (cooldown {poke_cd:g}s)")
+                return False
+            self.last_inbound_poke_ts[chat_key] = now_mono
+            if len(self.last_inbound_poke_ts) > 200:
+                cutoff = now_mono - 3600.0
+                for k in [k for k, ts in self.last_inbound_poke_ts.items() if ts < cutoff]:
+                    self.last_inbound_poke_ts.pop(k, None)
+
+            card, nick = await asyncio.to_thread(
+                self._resolve_poke_sender, is_group, gid, actor_id
+            )
+            safe_card = _sanitize_sender_field(card)
+            safe_nick = _sanitize_sender_field(nick)
+            sender_name = (safe_card or safe_nick or actor_id).strip()
+            if sender_name.lower() in IGNORED_BOT_NAMES:
+                if prev_ts is None:
+                    self.last_inbound_poke_ts.pop(chat_key, None)
+                else:
+                    self.last_inbound_poke_ts[chat_key] = prev_ts
+                return False
+
+            now_ts = int(time.time())
+            bot_id = poke["bot_id"] or BOT_QQ_ID
+            wire_text = onebot_common.build_poke_marker(
+                action=poke["action"],
+                suffix=poke["suffix"],
+                ts=now_ts,
+                chat_type="group" if is_group else "private",
+                chat_id=gid if is_group else actor_id,
+                sender_id=actor_id,
+                secret=NAPCAT_TOKEN,
+            )
+            if is_group and bot_id:
+                segments = [
+                    {"type": "at", "data": {"qq": bot_id}},
+                    {"type": "text", "data": {"text": wire_text}},
+                ]
+            else:
+                segments = [{"type": "text", "data": {"text": wire_text}}]
+
+            mid = self._next_poke_msg_id()
+            synth_obj = {
+                "time": now_ts,
+                "self_id": int(bot_id) if _is_ascii_digits(bot_id) else 0,
+                "post_type": "message",
+                "message_type": "group" if is_group else "private",
+                "sub_type": "normal" if is_group else "friend",
+                "message_id": mid,
+                "user_id": int(actor_id),
+                "message": segments,
+                "raw_message": wire_text,
+                "sender": {
+                    "user_id": int(actor_id),
+                    "nickname": safe_nick or sender_name,
+                    "card": safe_card if is_group else "",
+                },
+            }
+            if is_group:
+                synth_obj["group_id"] = int(gid)
+            synth_raw = json.dumps(synth_obj, ensure_ascii=False)
+
+            eff_admin = _is_effective_admin(actor_id, gid, is_group=is_group)
+            in_ctx = {
+                "is_group": is_group,
+                "is_dm": not is_group,
+                "is_poke": True,
+                "group_id": gid if is_group else "",
+                "user_id": actor_id,
+                "chat_key": chat_key,
+                "is_admin": eff_admin,
+                "bot_qq_id": bot_id,
+            }
+            synth_obj, synth_raw, should_drop = _apply_ws_inbound_hooks(synth_obj, synth_raw, in_ctx)
+            if should_drop:
+                return False
+            # Re-check whitelist/enabled/admin if an inbound hook modified group_id or user_id
+            hook_gid = str(synth_obj.get("group_id") or "").strip() if is_group else ""
+            hook_uid = str(synth_obj.get("user_id") or "").strip()
+            if (is_group and hook_gid != gid) or hook_uid != actor_id:
+                gid = hook_gid if is_group else ""
+                actor_id = hook_uid
+                if not actor_id or not _is_ascii_digits(actor_id) or is_bot_sender(synth_obj):
+                    return False
+                if is_group:
+                    if not gid or not _is_ascii_digits(gid):
+                        return False
+                    if GROUP_WHITELIST_ENABLED and gid not in GROUP_WHITELIST_IDS:
+                        return False
+                    if not _is_group_enabled(gid):
+                        return False
+                chat_key = f"g:{gid}" if is_group else f"dm:{actor_id}"
+                eff_admin = _is_effective_admin(actor_id, gid, is_group=is_group)
+            synth_obj, synth_raw = _sanitize_inbound_sender_fields(synth_obj, synth_raw)
+
+            if _history_archive_enabled():
+                arch_obj = dict(synth_obj)
+                arch_text = f"[戳一戳: {poke['description']}]"
+                arch_obj["message"] = [{"type": "text", "data": {"text": arch_text}}]
+                arch_obj["raw_message"] = arch_text
+                chat_history.record_onebot_event_async(
+                    arch_obj, bot_qq_id=BOT_QQ_ID, ignored_bot_ids=IGNORED_BOT_QQ_IDS
+                )
+
+            if not self.client_ws or self.client_ws.closed:
+                return False
+
+            sender_role = "admin" if eff_admin else "member"
+            is_global_admin = bool(actor_id and actor_id in ADMIN_QQ_IDS)
+            if is_group:
+                self.ambient_gate.on_addressed(chat_key)
+            log(f"Inbound poke -> {chat_key} by {sender_name}({actor_id}): {poke['description']}")
+            if self.is_chat_busy(chat_key):
+                self.priority_queues[chat_key].append((synth_raw, sender_role))
+                return True
+            return await self._dispatch_to_client(
+                chat_key, synth_raw, actor_role=sender_role, is_global_admin=is_global_admin
+            )
+        except Exception as exc:
+            log(f"Inbound poke handling error: {exc}")
+            return False
+
+    def _cancel_all_group_join_tasks(self):
+        """Cancel all pending group-join batch timers and clear buffered newcomers."""
+        for t in self.group_join_tasks.values():
+            if t and not t.done():
+                t.cancel()
+        self.group_join_tasks.clear()
+        self.pending_group_joins.clear()
+
+    def _resolve_join_member(self, group_id: str, user_id: str):
+        """Resolve a newcomer's `(card, nickname)` with get_stranger_info fallback."""
+        card, nick = self._resolve_poke_sender(True, group_id, user_id)
+        if not card and not nick:
+            _, stranger_nick = self._resolve_poke_sender(False, "", user_id)
+            if stranger_nick:
+                nick = stranger_nick
+                with self._poke_sender_cache_lock:
+                    self._poke_sender_cache[(f"g:{group_id}", str(user_id))] = (
+                        "",
+                        nick,
+                        time.monotonic(),
+                    )
+        return card, nick
+
+    async def _on_group_join(self, obj: dict) -> bool:
+        """Archive inbound group_increase notice and batch-schedule a synthetic welcome turn."""
+        try:
+            ev = onebot_common.parse_onebot_group_increase_notice(obj, bot_qq_id=BOT_QQ_ID)
+            if not ev or ev["is_self"]:
+                return False
+            gid = ev["group_id"]
+            uid = ev["user_id"]
+            op = ev["operator_id"]
+            sub_type = ev["sub_type"]
+            ev_ts = ev["ts"]
+            bot_id = ev["bot_id"] or BOT_QQ_ID
+            if uid in IGNORED_BOT_QQ_IDS:
+                return False
+
+            _maybe_reload_live_guard_flags(self.ambient_gate)
+            if GROUP_WHITELIST_ENABLED and gid not in GROUP_WHITELIST_IDS:
+                return False
+            if not _is_group_enabled(gid):
+                return False
+
+            card, nick = await asyncio.to_thread(self._resolve_join_member, gid, uid)
+            safe_card = _sanitize_sender_field(card)
+            safe_nick = _sanitize_sender_field(nick)
+            display_name = prompt_diet.sanitize_nickname(safe_card or safe_nick or uid, fallback=uid)
+            if display_name.lower() in IGNORED_BOT_NAMES:
+                return False
+
+            if _history_archive_enabled():
+                if sub_type == "invite":
+                    if op and op != uid:
+                        op_card, op_nick = await asyncio.to_thread(
+                            self._resolve_poke_sender, True, gid, op
+                        )
+                        op_name = prompt_diet.sanitize_nickname(
+                            op_card or op_nick or op, fallback=op
+                        )
+                        via = f"被{op_name}邀请"
+                    else:
+                        via = "受邀进群"
+                else:
+                    via = "管理员同意"
+                arch_text = f"[新人进群: {display_name}({uid}) · {via}]"
+                arch_obj = {
+                    "time": ev_ts,
+                    "self_id": int(bot_id) if _is_ascii_digits(bot_id) else 0,
+                    "post_type": "message",
+                    "message_type": "group",
+                    "sub_type": "normal",
+                    "message_id": self._next_poke_msg_id(),
+                    "group_id": int(gid),
+                    "user_id": int(uid),
+                    "message": [{"type": "text", "data": {"text": arch_text}}],
+                    "raw_message": arch_text,
+                    "sender": {
+                        "user_id": int(uid),
+                        "nickname": safe_nick or display_name,
+                        "card": safe_card,
+                    },
+                }
+                chat_history.record_onebot_event_async(
+                    arch_obj, bot_qq_id=BOT_QQ_ID, ignored_bot_ids=IGNORED_BOT_QQ_IDS
+                )
+
+            join_listen_on, _, _ = _group_join_cfg(gid)
+            if not join_listen_on:
+                return False
+
+            chat_key = f"g:{gid}"
+            entry = {
+                "group_id": gid,
+                "user_id": uid,
+                "name": display_name,
+                "card": safe_card,
+                "nickname": safe_nick or display_name,
+                "operator_id": op,
+                "sub_type": sub_type,
+                "ts": ev_ts,
+                "bot_id": bot_id,
+            }
+            batch = self.pending_group_joins.setdefault(chat_key, [])
+            if not any(m["user_id"] == uid for m in batch):
+                batch.append(entry)
+
+            existing_task = self.group_join_tasks.get(chat_key)
+            if existing_task is None or existing_task.done():
+                delay = max(0.0, float(JOIN_BATCH_SECS))
+                self.group_join_tasks[chat_key] = asyncio.create_task(
+                    self._flush_group_join_batch(chat_key, delay)
+                )
+            return True
+        except Exception as exc:
+            log(f"Group join handling error: {exc}")
+            return False
+
+    async def _flush_group_join_batch(self, chat_key: str, delay: float) -> bool:
+        """Flush a group's batched newcomers into one synthetic message turn."""
+        cur_task = asyncio.current_task()
+        try:
+            await asyncio.sleep(max(0.0, float(delay)))
+        except asyncio.CancelledError:
+            if self.group_join_tasks.get(chat_key) is cur_task:
+                self.group_join_tasks.pop(chat_key, None)
+            return False
+        if self.group_join_tasks.get(chat_key) is cur_task:
+            self.group_join_tasks.pop(chat_key, None)
+        batch = self.pending_group_joins.pop(chat_key, None)
+        if not batch:
+            return False
+
+        try:
+            gid = batch[0]["group_id"]
+            _maybe_reload_live_guard_flags(self.ambient_gate)
+            if GROUP_WHITELIST_ENABLED and gid not in GROUP_WHITELIST_IDS:
+                return False
+            if not _is_group_enabled(gid):
+                return False
+            join_listen_on, join_greet_on, join_cd = _group_join_cfg(gid)
+            if not join_listen_on:
+                return False
+
+            capped = batch[: onebot_common._JOIN_MARKER_MAX_MEMBERS]
+            summary_parts = [f"{m['name']}({m['user_id']})" for m in capped]
+            if len(batch) > len(capped):
+                summary_parts.append(f"等共{len(batch)}人")
+            summary_str = ", ".join(summary_parts)
+
+            if not join_greet_on:
+                log(f"Skipped group join wakeup in {chat_key} ({summary_str}): greet disabled")
+                return False
+
+            now_mono = time.monotonic()
+            prev_ts = self.last_group_join_ts.get(chat_key)
+            if join_cd > 0 and prev_ts is not None and (now_mono - prev_ts) < join_cd:
+                log(
+                    f"Skipped group join wakeup in {chat_key} ({summary_str}): "
+                    f"cooldown {join_cd:g}s"
+                )
+                return False
+
+            if not self.client_ws or self.client_ws.closed:
+                return False
+
+            last_m = capped[-1]
+            bot_id = last_m.get("bot_id") or BOT_QQ_ID
+            now_ts = int(time.time())
+            op_id = ""
+            sub_type = last_m.get("sub_type") or "approve"
+            for m in reversed(capped):
+                if m.get("operator_id"):
+                    op_id = m["operator_id"]
+                    sub_type = m.get("sub_type") or sub_type
+                    break
+
+            wire_text = onebot_common.build_join_marker(
+                user_ids=[m["user_id"] for m in capped],
+                names=[m["name"] for m in capped],
+                operator_id=op_id,
+                sub_type=sub_type,
+                ts=now_ts,
+                chat_id=gid,
+                secret=NAPCAT_TOKEN,
+            )
+            if not wire_text:
+                return False
+
+            if bot_id:
+                segments = [
+                    {"type": "at", "data": {"qq": bot_id}},
+                    {"type": "text", "data": {"text": wire_text}},
+                ]
+            else:
+                segments = [{"type": "text", "data": {"text": wire_text}}]
+
+            mid = self._next_poke_msg_id()
+            last_uid = last_m["user_id"]
+            synth_obj = {
+                "time": now_ts,
+                "self_id": int(bot_id) if _is_ascii_digits(bot_id) else 0,
+                "post_type": "message",
+                "message_type": "group",
+                "sub_type": "normal",
+                "message_id": mid,
+                "group_id": int(gid),
+                "user_id": int(last_uid),
+                "message": segments,
+                "raw_message": wire_text,
+                "sender": {
+                    "user_id": int(last_uid),
+                    "nickname": _sanitize_sender_field(last_m.get("nickname") or last_m["name"]),
+                    "card": _sanitize_sender_field(last_m.get("card") or ""),
+                },
+            }
+            synth_raw = json.dumps(synth_obj, ensure_ascii=False)
+
+            in_ctx = {
+                "is_group": True,
+                "is_dm": False,
+                "is_join": True,
+                "group_id": gid,
+                "user_id": last_uid,
+                "chat_key": chat_key,
+                "is_admin": False,
+                "bot_qq_id": bot_id,
+            }
+            synth_obj, synth_raw, should_drop = _apply_ws_inbound_hooks(
+                synth_obj, synth_raw, in_ctx
+            )
+            if should_drop:
+                return False
+            hook_gid = str(synth_obj.get("group_id") or "").strip()
+            hook_uid = str(synth_obj.get("user_id") or "").strip()
+            if hook_gid != gid or hook_uid != last_uid:
+                if not hook_gid or not _is_ascii_digits(hook_gid) or not _is_ascii_digits(hook_uid):
+                    return False
+                if GROUP_WHITELIST_ENABLED and hook_gid not in GROUP_WHITELIST_IDS:
+                    return False
+                if not _is_group_enabled(hook_gid) or is_bot_sender(synth_obj):
+                    return False
+                gid = hook_gid
+                chat_key = f"g:{gid}"
+            synth_obj, synth_raw = _sanitize_inbound_sender_fields(synth_obj, synth_raw)
+
+            self.last_group_join_ts[chat_key] = now_mono
+            if len(self.last_group_join_ts) > 200:
+                cutoff = now_mono - 3600.0
+                for k in [k for k, ts in self.last_group_join_ts.items() if ts < cutoff]:
+                    self.last_group_join_ts.pop(k, None)
+
+            self.ambient_gate.on_addressed(chat_key)
+            log(f"Group join -> {chat_key}: {summary_str}")
+            if self.is_chat_busy(chat_key):
+                self.priority_queues[chat_key].append((synth_raw, "autonomous"))
+                return True
+            sent_ok = await self._dispatch_to_client(
+                chat_key, synth_raw, actor_role="autonomous", is_global_admin=False
+            )
+            if not sent_ok:
+                if prev_ts is None:
+                    self.last_group_join_ts.pop(chat_key, None)
+                else:
+                    self.last_group_join_ts[chat_key] = prev_ts
+                return False
+            return True
+        except Exception as exc:
+            log(f"Group join batch flush error in {chat_key}: {exc}")
+            return False
 
     def remember_bot_msg_id(self, mid):
         mid_s = str(mid or "").strip()
@@ -1306,6 +2549,8 @@ class GuardBridge:
         ttl = DM_BUSY_TTL_SECS if chat_key.startswith("dm:") else BUSY_TTL_SECS
         if time.time() - ts > ttl:
             self.busy_chats.pop(chat_key, None)
+            self.active_turn_role.pop(chat_key, None)
+            self.active_turn_is_global_admin.pop(chat_key, None)
             return False
         return True
 
@@ -1321,14 +2566,48 @@ class GuardBridge:
         self.pending_outbound_archive.pop(ekey, None)
         return entry
 
-    def mark_chat_busy(self, chat_key: str, actor_role: str = "member"):
+    def mark_chat_busy(self, chat_key: str, actor_role: str = "member", is_global_admin: bool = False):
         prev_rel = self.release_tasks.pop(chat_key, None)
         if prev_rel and not prev_rel.done():
             prev_rel.cancel()
+        safe_role = str(actor_role or "member").strip().lower()
+        if safe_role not in bot_permissions.VALID_ROLES:
+            safe_role = "autonomous"
         self.busy_chats[chat_key] = time.time()
-        self.active_turn_role[chat_key] = actor_role
+        self.active_turn_role[chat_key] = safe_role
+        self.active_turn_is_global_admin[chat_key] = bool(is_global_admin and safe_role == "admin")
         # A new turn starts: any prompt left from an earlier turn is stale
         self.awaiting_permission.pop(chat_key, None)
+
+    async def _dispatch_to_client(
+        self,
+        chat_key: str,
+        raw: str,
+        actor_role: str = "member",
+        is_global_admin: bool = False,
+    ) -> bool:
+        """Mark chat busy and forward raw event to cc-connect; atomically roll back on failure."""
+        prev_busy = self.busy_chats.get(chat_key)
+        prev_role = self.active_turn_role.get(chat_key)
+        prev_gadmin = self.active_turn_is_global_admin.get(chat_key)
+        self.mark_chat_busy(chat_key, actor_role=actor_role, is_global_admin=is_global_admin)
+        try:
+            await self.client_ws.send_text(raw)
+            return True
+        except Exception:
+            if prev_busy is None:
+                self.busy_chats.pop(chat_key, None)
+            else:
+                self.busy_chats[chat_key] = prev_busy
+            if prev_role is None:
+                self.active_turn_role.pop(chat_key, None)
+            else:
+                self.active_turn_role[chat_key] = prev_role
+            if prev_gadmin is None:
+                self.active_turn_is_global_admin.pop(chat_key, None)
+            else:
+                self.active_turn_is_global_admin[chat_key] = prev_gadmin
+            return False
 
     def track_repeat(self, chat_key: str, obj: dict, info: dict) -> str:
         """Update the group's repeat chain with this human message.
@@ -1407,8 +2686,8 @@ class GuardBridge:
                 ack["echo"] = echo
             await self.client_ws.send_text(json.dumps(ack, ensure_ascii=False))
 
-    def ambient_allow(self, chat_key: str, info) -> bool:
-        """Single gate for every unaddressed (lurking) dispatch path."""
+    def ambient_check(self, chat_key: str, info) -> tuple:
+        """Single gate for every unaddressed (lurking) dispatch path. Returns (ok, reason)."""
         info = info or {}
         ok, reason = self.ambient_gate.allow(
             chat_key,
@@ -1418,7 +2697,54 @@ class GuardBridge:
         )
         if not ok and reason.startswith("image"):
             log(f"Skipped unaddressed picture in {chat_key} ({reason})")
+        return ok, reason
+
+    def ambient_allow(self, chat_key: str, info) -> bool:
+        """Compatibility wrapper returning bool."""
+        ok, _reason = self.ambient_check(chat_key, info)
         return ok
+
+    def _cancel_trailing_task(self, chat_key: str):
+        prev = self.trailing_tasks.pop(chat_key, None)
+        self._trailing_due.pop(chat_key, None)
+        if prev and not prev.done():
+            prev.cancel()
+
+    def _schedule_trailing_dispatch(self, chat_key: str, wait_secs: float):
+        delay = max(0.0, float(wait_secs)) + _TRAILING_DELAY_BUFFER_SECS
+        due = time.monotonic() + delay
+        existing = self.trailing_tasks.get(chat_key)
+        existing_due = self._trailing_due.get(chat_key)
+        if (
+            existing
+            and not existing.done()
+            and existing_due is not None
+            and abs(existing_due - due) <= 0.5
+        ):
+            return
+        self._cancel_trailing_task(chat_key)
+        task = asyncio.create_task(self._trailing_dispatch_after(chat_key, delay))
+        self.trailing_tasks[chat_key] = task
+        self._trailing_due[chat_key] = due
+        log(f"Ambient trailing dispatch scheduled in {chat_key} in {wait_secs:.0f}s")
+
+    async def _trailing_dispatch_after(self, chat_key: str, delay: float):
+        cur_task = asyncio.current_task()
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            if self.trailing_tasks.get(chat_key) is cur_task:
+                self.trailing_tasks.pop(chat_key, None)
+                self._trailing_due.pop(chat_key, None)
+            return
+        if self.trailing_tasks.get(chat_key) is cur_task:
+            self.trailing_tasks.pop(chat_key, None)
+            self._trailing_due.pop(chat_key, None)
+        if not self.client_ws or self.client_ws.closed:
+            return
+        if self.is_chat_busy(chat_key):
+            return
+        await self.drain_next(chat_key)
 
     @staticmethod
     def record_skipped(info: dict):
@@ -1488,6 +2814,7 @@ class GuardBridge:
                         break
             self.busy_chats.pop(chat_key, None)
             self.active_turn_role.pop(chat_key, None)
+            self.active_turn_is_global_admin.pop(chat_key, None)
             self.awaiting_permission.pop(chat_key, None)
             await self.drain_next(chat_key)
         except asyncio.CancelledError:
@@ -1498,6 +2825,17 @@ class GuardBridge:
             return
         if self.is_chat_busy(chat_key):
             return
+
+        gid = chat_key[2:] if chat_key.startswith("g:") else ""
+        if gid and not _is_group_enabled(gid):
+            self.priority_queues.pop(chat_key, None)
+            self.latest_ambient.pop(chat_key, None)
+            self._cancel_trailing_task(chat_key)
+            return
+
+        soft_on = _group_soft_call_enabled(gid) if gid else _plugin_enabled("soft_call_wakeup")
+        amb_on = _group_ambient_listen_enabled(gid) if gid else _ambient_listen_enabled()
+        trailing_on = _group_trailing_enabled(gid) if gid else bool(AMBIENT_TRAILING_ENABLED)
 
         # 1. Priority queue first (explicit @bot / reply / name call / DM)
         pq = self.priority_queues.get(chat_key)
@@ -1517,46 +2855,67 @@ class GuardBridge:
                     raw, role = item[0], item[1]
             else:
                 raw, role = item, "member"
-            if is_soft_queued and not _plugin_enabled("soft_call_wakeup"):
-                _maybe_reload_live_guard_flags()
-                if not _ambient_listen_enabled() or not self.ambient_allow(chat_key, soft_info):
-                    self.record_skipped(soft_info)
-                    continue
+            if is_soft_queued:
+                # Soft-call wakeups NEVER grant "admin" role (capped at autonomous)
                 role = "autonomous"
-            self.mark_chat_busy(chat_key, actor_role=role)
-            try:
-                await self.client_ws.send_text(raw)
-            except Exception:
-                self.busy_chats.pop(chat_key, None)
+                if not soft_on:
+                    _maybe_reload_live_guard_flags(self.ambient_gate)
+                    if not amb_on or not self.ambient_allow(chat_key, soft_info):
+                        self.record_skipped(soft_info)
+                        continue
+            queued_is_gadmin = False
+            if role == "admin":
+                if chat_key.startswith("dm:"):
+                    queued_is_gadmin = chat_key[3:] in ADMIN_QQ_IDS
+                else:
+                    try:
+                        q_uid = str((json.loads(raw) or {}).get("user_id") or "").strip()
+                        queued_is_gadmin = bool(q_uid and q_uid in ADMIN_QQ_IDS)
+                    except Exception:
+                        queued_is_gadmin = False
+            await self._dispatch_to_client(
+                chat_key, raw, actor_role=role, is_global_admin=queued_is_gadmin
+            )
             return
 
         # 2. Otherwise latest coalesced ambient message (respecting gentle gap)
         amb = self.latest_ambient.pop(chat_key, None)
         if amb:
-            _maybe_reload_live_guard_flags()
+            _maybe_reload_live_guard_flags(self.ambient_gate)
             raw, is_soft, enqueued_ts, info = amb
-            if is_soft and not _plugin_enabled("soft_call_wakeup"):
+            if is_soft and not soft_on:
                 is_soft = False
-            if not _ambient_listen_enabled() and not is_soft:
+            if not amb_on and not is_soft:
+                self._cancel_trailing_task(chat_key)
                 self.record_skipped(info)
                 return
-            # Drop stale ambient messages older than 25s
-            if time.time() - enqueued_ts > 25.0 and not is_soft:
+            # Drop stale ambient messages older than AMBIENT_MAX_AGE_SECS
+            now = time.time()
+            age = max(0.0, now - enqueued_ts)
+            if age > AMBIENT_MAX_AGE_SECS and not is_soft:
+                self._cancel_trailing_task(chat_key)
                 self.record_skipped(info)
                 return
-            if not is_soft and not self.ambient_allow(chat_key, info):
-                self.record_skipped(info)
-                return
-            amb_role = (
-                ("admin" if info.get("user_id") in ADMIN_QQ_IDS else "member")
-                if is_soft
-                else "autonomous"
+            if not is_soft:
+                ok, reason = self.ambient_check(chat_key, info)
+                if not ok:
+                    if reason == "gap" and trailing_on:
+                        wait = self.ambient_gate.gap_wait(chat_key, time.time())
+                        if (
+                            wait <= AMBIENT_TRAILING_MAX_WAIT_SECS
+                            and (age + wait) <= AMBIENT_MAX_AGE_SECS
+                        ):
+                            self.latest_ambient[chat_key] = (raw, is_soft, enqueued_ts, info)
+                            self._schedule_trailing_dispatch(chat_key, wait)
+                            return
+                    self._cancel_trailing_task(chat_key)
+                    self.record_skipped(info)
+                    return
+            self._cancel_trailing_task(chat_key)
+            # Soft-calling and ambient chatter NEVER grant "admin" (capped at "autonomous")
+            await self._dispatch_to_client(
+                chat_key, raw, actor_role="autonomous", is_global_admin=False
             )
-            self.mark_chat_busy(chat_key, actor_role=amb_role)
-            try:
-                await self.client_ws.send_text(raw)
-            except Exception:
-                self.busy_chats.pop(chat_key, None)
 
     async def handle_upstream_message(self, raw: str):
         if not self.client_ws or self.client_ws.closed:
@@ -1613,8 +2972,15 @@ class GuardBridge:
         post_type = obj.get("post_type")
         if post_type == "request" and obj.get("request_type") == "group" and group_requests is not None:
             self._spawn_bg(self._on_group_request(obj))
-        elif post_type == "notice" and obj.get("notice_type") == "group_increase" and group_requests is not None:
-            self._spawn_bg(self._on_group_increase_notice(obj))
+        elif post_type == "notice" and obj.get("notice_type") == "group_increase":
+            if group_requests is not None:
+                self._spawn_bg(self._on_group_increase_notice(obj))
+            self._spawn_bg(self._on_group_join(obj))
+        elif post_type == "notice" and (
+            (obj.get("notice_type") == "notify" and obj.get("sub_type") == "poke")
+            or obj.get("notice_type") == "poke"
+        ):
+            self._spawn_bg(self._on_inbound_poke(obj))
         if post_type != "message":
             await self.client_ws.send_text(raw)
             return
@@ -1623,7 +2989,8 @@ class GuardBridge:
 
         # Private DM: gate per user_id so DM never hits busy queue either
         if msg_type == "private":
-            uid = str(obj.get("user_id", ""))
+            _maybe_reload_live_guard_flags(self.ambient_gate)
+            uid = str(obj.get("user_id", "")).strip()
             if BOT_QQ_ID and uid == BOT_QQ_ID:
                 return
             in_ctx = {
@@ -1638,6 +3005,13 @@ class GuardBridge:
             obj, raw, should_drop = _apply_ws_inbound_hooks(obj, raw, in_ctx)
             if should_drop:
                 return
+            # Re-verify user_id / bot-sender if hook modified user_id
+            hook_uid = str(obj.get("user_id", "")).strip()
+            if hook_uid != uid:
+                uid = hook_uid
+                if not uid or (BOT_QQ_ID and uid == BOT_QQ_ID) or uid in IGNORED_BOT_QQ_IDS:
+                    return
+            obj, raw = _sanitize_inbound_sender_fields(obj, raw)
             if _history_archive_enabled():
                 chat_history.record_onebot_event_async(
                     obj, bot_qq_id=BOT_QQ_ID, ignored_bot_ids=IGNORED_BOT_QQ_IDS
@@ -1646,6 +3020,9 @@ class GuardBridge:
             plain = extract_outbound_text(obj).strip()
             msg_segs = obj.get("message")
             sticker_vision_on = _sticker_vision_enabled()
+            dm_reply_id, dm_fwd_ids = onebot_common.extract_reply_and_forward_ids(msg_segs)
+            has_dm_forward = bool(dm_fwd_ids and _forward_read_enabled(is_group=False))
+            has_dm_reply = bool(dm_reply_id)
             has_media = isinstance(msg_segs, list) and any(
                 isinstance(s, dict)
                 and (
@@ -1658,17 +3035,24 @@ class GuardBridge:
                 )
                 for s in msg_segs
             )
-            if not plain and not has_media:
-                return
-            if plain.startswith("/"):
-                cmd_word = plain.lower().split(None, 1)[0]
-                if cmd_word in ("/compact", "/compress"):
-                    dm_role = "admin" if uid in ADMIN_QQ_IDS else "member"
-                    self.mark_chat_busy(f"dm:{uid}", actor_role=dm_role)
-                await self.client_ws.send_text(raw)
+            if not plain and not has_media and not has_dm_forward and not has_dm_reply:
                 return
             chat_key = f"dm:{uid}"
-            dm_role = "admin" if uid in ADMIN_QQ_IDS else "member"
+            is_global_admin = bool(uid and uid in ADMIN_QQ_IDS)
+            dm_role = "admin" if is_global_admin else "member"
+            if is_global_admin and plain.startswith("/"):
+                cmd_word = plain.lower().split(None, 1)[0]
+                if cmd_word in ("/compact", "/compress"):
+                    if self.is_chat_busy(chat_key):
+                        self.priority_queues[chat_key].append((raw, "admin"))
+                        return
+                    await self._dispatch_to_client(
+                        chat_key, raw, actor_role="admin", is_global_admin=True
+                    )
+                    return
+            raw = annotate_inbound_reply_forward(
+                obj, raw, is_group=False, chat_id=uid, sender_id=uid
+            )
             if self.is_chat_busy(chat_key):
                 if self.awaiting_permission.pop(chat_key, None) is not None:
                     # The turn is waiting for exactly this reply (allow / deny /
@@ -1680,31 +3064,49 @@ class GuardBridge:
                     return
                 self.priority_queues[chat_key].append((raw, dm_role))
                 return
-            self.mark_chat_busy(chat_key, actor_role=dm_role)
-            await self.client_ws.send_text(raw)
+            await self._dispatch_to_client(
+                chat_key, raw, actor_role=dm_role, is_global_admin=is_global_admin
+            )
             return
 
         # Group message: smart pre-filter + per-group in-flight gate
         if msg_type == "group":
-            _maybe_reload_live_guard_flags()
+            _maybe_reload_live_guard_flags(self.ambient_gate)
             raw_gid = str(obj.get("group_id", "")).strip()
             if GROUP_WHITELIST_ENABLED and raw_gid not in GROUP_WHITELIST_IDS:
+                return
+            if not _is_group_enabled(raw_gid):
                 return
             if is_bot_sender(obj):
                 return
             raw_uid = str(obj.get("user_id", "")).strip()
+            eff_admin = _is_effective_admin(raw_uid, raw_gid, is_group=True)
             in_ctx = {
                 "is_group": True,
                 "is_dm": False,
                 "group_id": raw_gid,
                 "user_id": raw_uid,
                 "chat_key": f"g:{raw_gid}",
-                "is_admin": raw_uid in ADMIN_QQ_IDS,
+                "is_admin": eff_admin,
                 "bot_qq_id": BOT_QQ_ID,
             }
             obj, raw, should_drop = _apply_ws_inbound_hooks(obj, raw, in_ctx)
             if should_drop:
                 return
+            # Re-run group whitelist, group-enabled, bot-sender, and admin checks if hook mutated IDs
+            hook_gid = str(obj.get("group_id", "")).strip()
+            hook_uid = str(obj.get("user_id", "")).strip()
+            if hook_gid != raw_gid or hook_uid != raw_uid:
+                raw_gid = hook_gid
+                raw_uid = hook_uid
+                if not raw_gid or (GROUP_WHITELIST_ENABLED and raw_gid not in GROUP_WHITELIST_IDS):
+                    return
+                if not _is_group_enabled(raw_gid):
+                    return
+                if is_bot_sender(obj):
+                    return
+                eff_admin = _is_effective_admin(raw_uid, raw_gid, is_group=True)
+            obj, raw = _sanitize_inbound_sender_fields(obj, raw)
             if _history_archive_enabled():
                 chat_history.record_onebot_event_async(
                     obj, bot_qq_id=BOT_QQ_ID, ignored_bot_ids=IGNORED_BOT_QQ_IDS
@@ -1718,15 +3120,23 @@ class GuardBridge:
             )
             raw = normalize_inbound_mface(obj, raw)
 
-            if info["plain_text"].startswith("/"):
-                # Slash commands are handled directly by cc-connect without agy-acp-wrapper,
-                # except /compact & /compress which trigger an agent compaction turn.
+            is_global_admin = bool(raw_uid and raw_uid in ADMIN_QQ_IDS)
+            if is_global_admin and info["plain_text"].startswith("/"):
                 cmd_word = info["plain_text"].lower().split(None, 1)[0]
                 if cmd_word in ("/compact", "/compress"):
-                    cmd_role = "admin" if info["user_id"] in ADMIN_QQ_IDS else "member"
-                    self.mark_chat_busy(chat_key, actor_role=cmd_role)
-                await self.client_ws.send_text(raw)
-                return
+                    if self.is_chat_busy(chat_key):
+                        self.priority_queues[chat_key].append((raw, "admin"))
+                        return
+                    await self._dispatch_to_client(
+                        chat_key, raw, actor_role="admin", is_global_admin=True
+                    )
+                    return
+
+            raw = annotate_inbound_reply_forward(
+                obj, raw, is_group=True, chat_id=raw_gid, sender_id=raw_uid
+            )
+            if info.get("bare_mention"):
+                raw = annotate_inbound_bare_mention(obj, raw)
 
             if repeat == "skip":
                 # Just another copy of a chain: nothing new for the model to answer
@@ -1759,13 +3169,15 @@ class GuardBridge:
                 prev = self.latest_ambient.get(chat_key)
                 if prev and prev[3].get("repeat_key") == chain["key"]:
                     self.latest_ambient.pop(chat_key, None)
+                    self._cancel_trailing_task(chat_key)
                     self.record_skipped(prev[3])
                 # Not paced like ambient chatter: a chain is over in seconds
                 if self.is_chat_busy(chat_key):
                     self.priority_queues[chat_key].append((raw, "autonomous"))
                     return
-                self.mark_chat_busy(chat_key, actor_role="autonomous")
-                await self.client_ws.send_text(raw)
+                await self._dispatch_to_client(
+                    chat_key, raw, actor_role="autonomous", is_global_admin=False
+                )
                 return
 
             if info["ignore"]:
@@ -1775,7 +3187,7 @@ class GuardBridge:
                     self.record_skipped(info)
                 return
 
-            sender_role = "admin" if info["user_id"] in ADMIN_QQ_IDS else "member"
+            sender_role = "admin" if eff_admin else "member"
 
             if info["priority"] or info["soft_call"]:
                 # Someone is talking to the bot: lurking back-off no longer applies
@@ -1785,18 +3197,20 @@ class GuardBridge:
                 if self.is_chat_busy(chat_key):
                     self.priority_queues[chat_key].append((raw, sender_role))
                     return
-                self.mark_chat_busy(chat_key, actor_role=sender_role)
-                await self.client_ws.send_text(raw)
+                await self._dispatch_to_client(
+                    chat_key, raw, actor_role=sender_role, is_global_admin=is_global_admin
+                )
                 return
 
             # Ambient or soft-call group message
-            if not _ambient_listen_enabled() and not info["soft_call"]:
+            if not _group_ambient_listen_enabled(raw_gid) and not info["soft_call"]:
                 self.record_skipped(info)
                 return
 
             if self.is_chat_busy(chat_key):
                 if info["soft_call"]:
-                    self.priority_queues[chat_key].append((raw, sender_role, True, info))
+                    # Soft-calling NEVER grants "admin" role (capped at "autonomous")
+                    self.priority_queues[chat_key].append((raw, "autonomous", True, info))
                 else:
                     # Keep only the latest ambient message per busy group; the one
                     # it replaces will never be dispatched, so record that one now
@@ -1806,16 +3220,37 @@ class GuardBridge:
                     self.latest_ambient[chat_key] = (raw, False, time.time(), info)
                 return
 
-            if not info["soft_call"] and not self.ambient_allow(chat_key, info):
-                self.record_skipped(info)
-                return
+            if not info["soft_call"]:
+                ok, reason = self.ambient_check(chat_key, info)
+                if not ok:
+                    if reason == "gap" and _group_trailing_enabled(raw_gid):
+                        now = time.time()
+                        wait = self.ambient_gate.gap_wait(chat_key, now)
+                        if (
+                            wait <= AMBIENT_TRAILING_MAX_WAIT_SECS
+                            and wait <= AMBIENT_MAX_AGE_SECS
+                        ):
+                            prev = self.latest_ambient.pop(chat_key, None)
+                            if prev:
+                                self.record_skipped(prev[3])
+                            self.latest_ambient[chat_key] = (raw, False, now, info)
+                            self._schedule_trailing_dispatch(chat_key, wait)
+                            return
+                    self.record_skipped(info)
+                    return
+                # Newer ambient message is dispatching now: supersede any pending trailing message
+                prev = self.latest_ambient.pop(chat_key, None)
+                if prev:
+                    self.record_skipped(prev[3])
+                self._cancel_trailing_task(chat_key)
 
-            self.mark_chat_busy(
-                chat_key, actor_role=sender_role if info["soft_call"] else "autonomous"
+            # Soft-calling and ambient chatter NEVER grant "admin" (capped at "autonomous")
+            await self._dispatch_to_client(
+                chat_key, raw, actor_role="autonomous", is_global_admin=False
             )
-            await self.client_ws.send_text(raw)
             return
 
+        obj, raw = _sanitize_inbound_sender_fields(obj, raw)
         await self.client_ws.send_text(raw)
 
     async def handle_client_message(self, raw: str):
@@ -1825,24 +3260,81 @@ class GuardBridge:
             if self.upstream_ws and not self.upstream_ws.closed:
                 await self.upstream_ws.send_text(raw)
             return
+        if not isinstance(obj, dict):
+            if self.upstream_ws and not self.upstream_ws.closed:
+                await self.upstream_ws.send_text(raw)
+            return
+
+        def _extract_send_target(cur_obj):
+            act = cur_obj.get("action")
+            prm = cur_obj.get("params") or {}
+            ck = ""
+            gid_out = ""
+            is_dm_out = False
+            if act in SEND_ACTIONS:
+                if act == "send_group_msg" or prm.get("group_id"):
+                    g = str(prm.get("group_id") or "").strip()
+                    if g:
+                        ck = f"g:{g}"
+                        gid_out = g
+                elif prm.get("user_id"):
+                    u = str(prm.get("user_id") or "").strip()
+                    if u:
+                        ck = f"dm:{u}"
+                        is_dm_out = True
+            role_out = self.active_turn_role.get(
+                ck,
+                "admin" if (is_dm_out and ck[3:] in ADMIN_QQ_IDS) else "member",
+            )
+            if is_dm_out:
+                gadmin_out = bool(ck[3:] in ADMIN_QQ_IDS and role_out == "admin")
+            else:
+                gadmin_out = bool(self.active_turn_is_global_admin.get(ck, False) and role_out == "admin")
+            return act, prm, ck, gid_out, is_dm_out, role_out, gadmin_out
+
+        action, params, send_chat_key, outbound_gid, outbound_is_dm, outbound_role, outbound_is_global_admin = (
+            _extract_send_target(obj)
+        )
+        echo = obj.get("echo")
+
+        # Run plugin outbound hooks BEFORE core security filters so core filters
+        # (is_blocked_outbound, repeat_chain, filter_outbound_onebot_send) ALWAYS have final say!
+        if action in SEND_ACTIONS:
+            out_ctx = {
+                "action": action,
+                "is_group": (not outbound_is_dm) and bool(outbound_gid),
+                "is_dm": outbound_is_dm,
+                "group_id": outbound_gid,
+                "user_id": send_chat_key[3:] if outbound_is_dm else "",
+                "chat_key": send_chat_key,
+                "actor_role": outbound_role,
+                "is_repeat_follow": bool(
+                    extract_outbound_text(params).strip() == repeat_chain.FOLLOW_TOKEN
+                ),
+                "bot_qq_id": BOT_QQ_ID,
+            }
+            orig_gid = outbound_gid
+            obj, raw, drop_by_plugin = _apply_ws_outbound_hooks(obj, raw, out_ctx)
+            if drop_by_plugin:
+                log(f"Dropped outbound message by plugin hook ({send_chat_key or action})")
+                await self.ack_dropped_send(echo)
+                return
+            action, params, send_chat_key, outbound_gid, outbound_is_dm, outbound_role, outbound_is_global_admin = (
+                _extract_send_target(obj)
+            )
+            if outbound_gid and outbound_gid != orig_gid:
+                if (GROUP_WHITELIST_ENABLED and outbound_gid not in GROUP_WHITELIST_IDS) or not _is_group_enabled(outbound_gid):
+                    log(f"Dropped outbound message redirected by plugin hook to disallowed group {outbound_gid}")
+                    await self.ack_dropped_send(echo)
+                    return
 
         # Belt-and-suspenders: NEVER let hardcoded busy-queue or idle-reset notices hit QQ!
         if is_blocked_outbound(obj):
             echo = obj.get("echo")
             log(f"Blocked hardcoded cc-connect system notice (echo={echo})")
-            if self.client_ws and not self.client_ws.closed:
-                ack = {
-                    "status": "ok",
-                    "retcode": 0,
-                    "data": {"message_id": 0},
-                }
-                if echo is not None:
-                    ack["echo"] = echo
-                await self.client_ws.send_text(json.dumps(ack, ensure_ascii=False))
+            await self.ack_dropped_send(echo)
             return
 
-        action = obj.get("action")
-        echo = obj.get("echo")
         was_repeat_follow = False
         if action in SEND_ACTIONS and _plugin_enabled("repeat_chain"):
             p = obj.get("params") or {}
@@ -1871,37 +3363,21 @@ class GuardBridge:
                 log(f"Dropped model reply that repeats a chain already joined in {group_key}")
                 await self.ack_dropped_send(echo)
                 return
-        send_chat_key = ""
-        outbound_gid = ""
-        outbound_is_dm = False
-        outbound_role = "member"
+
         if action in SEND_ACTIONS:
             params = obj.get("params") or {}
-            if action == "send_group_msg" or params.get("group_id"):
-                gid = str(params.get("group_id") or "").strip()
-                if gid:
-                    send_chat_key = f"g:{gid}"
-                    outbound_gid = gid
-            elif params.get("user_id"):
-                uid = str(params.get("user_id") or "").strip()
-                if uid:
-                    send_chat_key = f"dm:{uid}"
-                    outbound_is_dm = True
-            outbound_role = self.active_turn_role.get(
-                send_chat_key,
-                "admin" if (outbound_is_dm and send_chat_key[3:] in ADMIN_QQ_IDS) else "member",
-            )
             if send_chat_key.startswith("dm:") and is_permission_prompt(params):
                 self.awaiting_permission[send_chat_key] = time.time()
                 log(f"Permission prompt sent to {send_chat_key}; next reply skips busy gate")
 
-            # Hard gateway enforcement on outbound @ / @all / reply / image / CQ codes
+            # Hard gateway enforcement on outbound @ / @all / reply / image / CQ codes (FINAL SAY)
             filtered_obj, drop_send, guard_notes = qq_actions.filter_outbound_onebot_send(
                 obj,
                 actor_role=outbound_role,
                 group_id=outbound_gid,
                 is_dm=outbound_is_dm,
                 is_repeat_follow=was_repeat_follow,
+                is_global_admin=outbound_is_global_admin,
             )
             if guard_notes:
                 log(
@@ -1917,23 +3393,6 @@ class GuardBridge:
             if filtered_obj is not obj:
                 obj = filtered_obj
                 raw = json.dumps(obj, ensure_ascii=False)
-
-            out_ctx = {
-                "action": action,
-                "is_group": (not outbound_is_dm) and bool(outbound_gid),
-                "is_dm": outbound_is_dm,
-                "group_id": outbound_gid,
-                "user_id": send_chat_key[3:] if outbound_is_dm else "",
-                "chat_key": send_chat_key,
-                "actor_role": outbound_role,
-                "is_repeat_follow": was_repeat_follow,
-                "bot_qq_id": BOT_QQ_ID,
-            }
-            obj, raw, drop_by_plugin = _apply_ws_outbound_hooks(obj, raw, out_ctx)
-            if drop_by_plugin:
-                log(f"Dropped outbound message by plugin hook ({send_chat_key or action})")
-                await self.ack_dropped_send(echo)
-                return
         if action in SEND_ACTIONS and send_chat_key and _history_archive_enabled():
             post_params = obj.get("params") or {}
             if not is_permission_prompt(post_params):
@@ -2031,10 +3490,19 @@ class GuardBridge:
             if t and not t.done():
                 t.cancel()
         self.release_tasks.clear()
+        for t in self.trailing_tasks.values():
+            if t and not t.done():
+                t.cancel()
+        self.trailing_tasks.clear()
+        self._trailing_due.clear()
+        self._cancel_all_group_join_tasks()
         self.busy_chats.clear()
         self.active_turn_role.clear()
+        self.active_turn_is_global_admin.clear()
         self.awaiting_permission.clear()
         self.priority_queues.clear()
+        for _amb in self.latest_ambient.values():
+            self.record_skipped(_amb[3])
         self.latest_ambient.clear()
         self.pending_send_echoes.clear()
         self.pending_outbound_archive.clear()
@@ -2072,6 +3540,7 @@ class GuardBridge:
         await cws.close()
         await uws.close()
         if self.client_ws is cws:
+            self._cancel_all_group_join_tasks()
             self.client_ws = None
         if self.upstream_ws is uws:
             self.upstream_ws = None
@@ -2084,22 +3553,59 @@ class UDPDoneProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr):
         try:
+            if not data or len(data) > _UDP_MAX_DATAGRAM_BYTES:
+                return
+            if _is_loopback_host(LISTEN_HOST):
+                src_ip = str(addr[0]) if isinstance(addr, (tuple, list)) and addr else ""
+                if not _is_loopback_host(src_ip):
+                    log(f"Rejected UDP notification from non-loopback source {src_ip!r}")
+                    return
             obj = json.loads(data.decode("utf-8", errors="ignore"))
+            if not isinstance(obj, dict):
+                return
+            secret = _udp_hmac_secret()
+            if secret and not _verify_udp_payload(obj, secret):
+                log("Rejected UDP notification with missing/invalid HMAC signature or stale timestamp")
+                return
             busy_key = obj.get("busy_chat_key")
             if busy_key:
-                self.bridge.mark_chat_busy(str(busy_key), actor_role="system")
+                bkey = str(busy_key).strip()
+                if bkey:
+                    existing_role = None
+                    if (
+                        hasattr(self.bridge, "active_turn_role")
+                        and hasattr(self.bridge, "is_chat_busy")
+                        and self.bridge.is_chat_busy(bkey)
+                    ):
+                        existing_role = self.bridge.active_turn_role.get(bkey)
+                    # NEVER overwrite an existing higher/different active role; constrain UDP-set role to "autonomous"
+                    if existing_role in bot_permissions.VALID_ROLES:
+                        safe_role = existing_role
+                    else:
+                        safe_role = "autonomous"
+                    if hasattr(self.bridge, "active_turn_is_global_admin"):
+                        existing_gadmin = bool(self.bridge.active_turn_is_global_admin.get(bkey, False))
+                        self.bridge.mark_chat_busy(
+                            bkey,
+                            actor_role=safe_role,
+                            is_global_admin=(existing_gadmin if safe_role == existing_role else False),
+                        )
+                    else:
+                        self.bridge.mark_chat_busy(bkey, actor_role=safe_role)
             chat_key = obj.get("done_chat_key")
             if chat_key:
-                silent = bool(obj.get("silent", False))
-                # woke_model / ambient are newer fields; an older wrapper omits them,
-                # which counts as "no model call" and never grows the back-off.
-                self.bridge.ambient_gate.on_turn_done(
-                    str(chat_key),
-                    silent=silent,
-                    woke_model=bool(obj.get("woke_model", False)),
-                    ambient=bool(obj.get("ambient", False)),
-                )
-                self.bridge.schedule_chat_release(str(chat_key), silent=silent)
+                ckey = str(chat_key).strip()
+                if ckey:
+                    silent = bool(obj.get("silent", False))
+                    # woke_model / ambient are newer fields; an older wrapper omits them,
+                    # which counts as "no model call" and never grows the back-off.
+                    self.bridge.ambient_gate.on_turn_done(
+                        ckey,
+                        silent=silent,
+                        woke_model=bool(obj.get("woke_model", False)),
+                        ambient=bool(obj.get("ambient", False)),
+                    )
+                    self.bridge.schedule_chat_release(ckey, silent=silent)
         except Exception:
             pass
 

@@ -9,17 +9,23 @@ Usage:
 import argparse
 import base64
 import hashlib
+import hmac
+import html
+import ipaddress
 import json
 import mimetypes
 import os
 import re
+import secrets
 import signal
 import socket
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if __package__ in (None, ""):
@@ -32,6 +38,19 @@ else:
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB safety limit
+MAX_STICKER_UPLOAD_BYTES = 18 * 1024 * 1024  # 18 MB limit for base64 sticker uploads
+MAX_SSE_CONNECTIONS = 16
+MAX_SSE_LINE_BYTES = 65536
+REQUEST_SOCKET_TIMEOUT = 30.0
+AUTH_COOKIE_NAME = "hajimi_webui_token"
+
+_ALLOWED_STICKER_MIMES = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+})
 
 _MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -43,7 +62,9 @@ _MIME_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
     ".webp": "image/webp",
+    ".bmp": "image/bmp",
     ".ico": "image/x-icon",
     ".woff2": "font/woff2",
     ".txt": "text/plain; charset=utf-8",
@@ -55,9 +76,10 @@ _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _READONLY_POST_PATHS = frozenset({
     "/api/tools/test-repeat",
     "/api/permissions/evaluate",
-    "/api/napcat/debug/call",
     "/api/group-requests/policy/test",
 })
+_ASCII_PORT_RE = re.compile(r"^[0-9]+$")
+_LOG_QUERY_TOKEN_RE = re.compile(r"([?&]token=)[^&\s]+", re.IGNORECASE)
 
 
 def _build_csp_header():
@@ -103,6 +125,78 @@ def _build_csp_header():
 _CSP_HEADER = _build_csp_header()
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"Disallowed JSON constant: {token}")
+
+
+def _is_truthy_env(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_loopback_bind_host(host):
+    h = str(host or "").strip().lower().strip("[]")
+    if not h:
+        return True
+    if h in ("127.0.0.1", "localhost", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h.split("%", 1)[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
+def _is_loopback_peer(peer_ip):
+    s = str(peer_ip or "").strip().strip("[]").split("%", 1)[0]
+    if not s:
+        return False
+    try:
+        ip = ipaddress.ip_address(s)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
+def _get_webui_token_path():
+    return os.path.join(services.RUN_DIR, "webui.token")
+
+
+def _load_or_create_webui_token(token_path=None):
+    """Return (token, token_file_path_or_empty) using WEBUI_AUTH_TOKEN env or persistent 0o600 token file."""
+    env_tok = os.environ.get("WEBUI_AUTH_TOKEN", "").strip()
+    if env_tok and not any(ch.isspace() or ord(ch) < 32 for ch in env_tok):
+        return env_tok, ""
+
+    tpath = token_path or _get_webui_token_path()
+    try:
+        if os.path.isfile(tpath):
+            with open(tpath, "r", encoding="utf-8-sig") as f:
+                existing = f.read().strip()
+            if existing and len(existing) >= 16 and not any(ch.isspace() or ord(ch) < 32 for ch in existing):
+                if os.name != "nt":
+                    try:
+                        os.chmod(tpath, 0o600)
+                    except OSError:
+                        pass
+                return existing, tpath
+    except OSError:
+        pass
+
+    tok = secrets.token_hex(32)
+    try:
+        parent = os.path.dirname(os.path.abspath(tpath))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        stores._atomic_write_text(tpath, tok + "\n", mode=0o600)
+        return tok, tpath
+    except OSError:
+        return tok, ""
+
+
 def _parse_host_header(raw_host):
     """Parse HTTP Host header into (normalized_host, port_or_None); return (None, None) if invalid."""
     h = str(raw_host or "").strip().lower()
@@ -119,13 +213,13 @@ def _parse_host_header(raw_host):
         if not rest.startswith(":"):
             return None, None
         port_s = rest[1:]
-        if not port_s.isdigit():
+        if not _ASCII_PORT_RE.match(port_s):
             return None, None
         port = int(port_s)
         return (host, port) if 1 <= port <= 65535 else (None, None)
     if ":" in h:
         host, port_s = h.rsplit(":", 1)
-        if not host or ":" in host or not port_s.isdigit():
+        if not host or ":" in host or not _ASCII_PORT_RE.match(port_s):
             return None, None
         port = int(port_s)
         return (host, port) if 1 <= port <= 65535 else (None, None)
@@ -133,22 +227,24 @@ def _parse_host_header(raw_host):
 
 
 def _parse_origin_url(raw_url):
-    """Parse Origin or Referer URL into (scheme, normalized_host, port_or_None) or None."""
+    """Parse Origin or Referer URL into (scheme, normalized_host, normalized_port) or None."""
     s = str(raw_url or "").strip()
     if not s or s.lower() == "null":
+        return None
+    if any(ch in s for ch in ("\r", "\n", "\x00")):
         return None
     try:
         parsed = urllib.parse.urlsplit(s)
         scheme = (parsed.scheme or "").lower()
         if scheme not in ("http", "https"):
             return None
-        hostname = (parsed.hostname or "").strip().lower()
-        if not hostname:
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
             return None
-        if ":" in hostname and not hostname.startswith("["):
-            hostname = f"[{hostname}]"
-        port = parsed.port
-        return scheme, hostname, port
+        host, port = _parse_host_header(parsed.netloc)
+        if not host:
+            return None
+        eff_port = port if port is not None else (80 if scheme == "http" else 443)
+        return scheme, host, eff_port
     except ValueError:
         return None
 
@@ -175,20 +271,97 @@ class HajimiHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = (os.name != "nt")
 
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        bind_and_activate=True,
+        *,
+        allow_remote=None,
+        auth_token=None,
+        require_auth=None,
+    ):
+        raw_host = str(server_address[0] if server_address else "127.0.0.1").strip() or "127.0.0.1"
+        clean_host = raw_host[1:-1] if (raw_host.startswith("[") and raw_host.endswith("]")) else raw_host
+        bind_port = int(server_address[1]) if len(server_address) >= 2 else 8765
+
+        is_loopback = _is_loopback_bind_host(clean_host)
+        remote_allowed = _is_truthy_env("WEBUI_ALLOW_REMOTE") if allow_remote is None else bool(allow_remote)
+        if not is_loopback and not remote_allowed:
+            raise ValueError(
+                f"拒绝监听非回环地址 {clean_host}：必须显式传递 --allow-remote 或设置 WEBUI_ALLOW_REMOTE=1"
+            )
+
+        self.bind_host = clean_host
+        self.is_loopback_bind = is_loopback
+        self.allow_remote = remote_allowed
+
+        # Non-loopback bindings ALWAYS enforce token authentication (WEBUI_NO_AUTH is ignored).
+        if not is_loopback:
+            self.require_auth = True
+        elif require_auth is not None:
+            self.require_auth = bool(require_auth)
+        elif _is_truthy_env("WEBUI_NO_AUTH"):
+            self.require_auth = False
+        else:
+            self.require_auth = True
+
+        if auth_token is not None:
+            self.auth_token = str(auth_token).strip()
+            self.auth_token_path = ""
+        elif self.require_auth:
+            self.auth_token, self.auth_token_path = _load_or_create_webui_token()
+        else:
+            self.auth_token = ""
+            self.auth_token_path = ""
+
+        self._sse_lock = threading.Lock()
+        self._active_sse_count = 0
+        self.max_sse_connections = MAX_SSE_CONNECTIONS
+
+        self.address_family = socket.AF_INET6 if ":" in clean_host else socket.AF_INET
+        super().__init__((clean_host, bind_port), RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def verify_request(self, request, client_address):
+        if not getattr(self, "allow_remote", False):
+            peer_ip = client_address[0] if client_address else ""
+            if not _is_loopback_peer(peer_ip):
+                return False
+        return super().verify_request(request, client_address)
+
+    def acquire_sse_slot(self):
+        with self._sse_lock:
+            if self._active_sse_count >= self.max_sse_connections:
+                return False
+            self._active_sse_count += 1
+            return True
+
+    def release_sse_slot(self):
+        with self._sse_lock:
+            self._active_sse_count = max(0, self._active_sse_count - 1)
+
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
-        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, socket.timeout)):
             return
         super().handle_error(request, client_address)
 
 
 class HajimiRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = REQUEST_SOCKET_TIMEOUT
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.settimeout(REQUEST_SOCKET_TIMEOUT)
+        except OSError:
+            pass
 
     def handle_one_request(self):
         try:
             return super().handle_one_request()
-        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, socket.timeout):
             self.close_connection = True
 
     def finish(self):
@@ -198,10 +371,10 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def log_message(self, format, *args):
-        # Keep console output concise; log non-2xx or mutating API calls
+        # Keep console output concise; log non-2xx or mutating API calls (redacting query tokens)
         try:
             status = str(args[1]) if len(args) > 1 else ""
-            req_line = str(args[0]) if args else ""
+            req_line = _LOG_QUERY_TOKEN_RE.sub(r"\1[REDACTED]", str(args[0]) if args else "")
         except Exception:
             status = ""
             req_line = ""
@@ -211,7 +384,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             sys.stderr.flush()
 
     # ------------------------------------------------------------------
-    # Localhost security guards (DNS-rebinding + CSRF)
+    # Localhost security guards (DNS-rebinding + CSRF + Token Auth)
     # ------------------------------------------------------------------
 
     def _allowed_hosts_and_port(self):
@@ -227,21 +400,191 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         return allowed, srv_port
 
     def _validate_host(self):
-        """Reject DNS-rebinding or mismatched Host headers with 403 Forbidden."""
-        raw_host = self.headers.get("Host")
+        """Reject missing, duplicate, DNS-rebinding, or port-mismatched Host headers."""
+        host_headers = self.headers.get_all("Host") or []
+        if len(host_headers) > 1:
+            self._send_error_json("拒绝访问：存在重复的 Host 请求头", status_code=HTTPStatus.BAD_REQUEST)
+            return None
+        raw_host = host_headers[0] if host_headers else None
         host, port = _parse_host_header(raw_host)
         allowed, srv_port = self._allowed_hosts_and_port()
-        if not host or host not in allowed:
+        if not host:
             self._send_error_json("拒绝访问：非法的 Host 请求头", status_code=HTTPStatus.FORBIDDEN)
             return None
-        if port is not None and srv_port is not None and port != srv_port:
+        # When bound remotely (--allow-remote), accept configured host or loopback; otherwise loopback/bound host only
+        if not getattr(self.server, "allow_remote", False) and host not in allowed:
+            self._send_error_json("拒绝访问：非法的 Host 请求头", status_code=HTTPStatus.FORBIDDEN)
+            return None
+        eff_host_port = port if port is not None else 80
+        if srv_port is not None and eff_host_port != srv_port:
             self._send_error_json("拒绝访问：Host 端口不匹配", status_code=HTTPStatus.FORBIDDEN)
             return None
-        return host, port, allowed, srv_port
+        return host, eff_host_port, allowed, srv_port
+
+    def _validate_framing(self):
+        """Reject Transfer-Encoding (HTTP/1.1 smuggling) and duplicate Content-Length headers."""
+        te_headers = [v.strip() for v in (self.headers.get_all("Transfer-Encoding") or []) if v and v.strip()]
+        if te_headers:
+            self.close_connection = True
+            self._send_error_json(
+                "拒绝请求：不支持 Transfer-Encoding 传输编码，请使用明确 Content-Length",
+                status_code=HTTPStatus.NOT_IMPLEMENTED,
+            )
+            return False
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if len(cl_headers) > 1:
+            self.close_connection = True
+            self._send_error_json("拒绝请求：存在重复的 Content-Length 请求头", status_code=HTTPStatus.BAD_REQUEST)
+            return False
+        if len(cl_headers) == 1:
+            raw_cl = cl_headers[0].strip()
+            if raw_cl and not _ASCII_PORT_RE.match(raw_cl):
+                self.close_connection = True
+                self._send_error_json("无效的 Content-Length", status_code=HTTPStatus.BAD_REQUEST)
+                return False
+        return True
+
+    def _validate_sec_fetch_site(self):
+        raw_sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if raw_sfs and raw_sfs not in ("same-origin", "none"):
+            self._send_error_json("拒绝跨站请求（非法 Sec-Fetch-Site）", status_code=HTTPStatus.FORBIDDEN)
+            return False
+        return True
+
+    def _is_authenticated(self):
+        if not getattr(self.server, "require_auth", True):
+            return True
+        expected = getattr(self.server, "auth_token", "") or ""
+        if not expected:
+            return False
+
+        # 1. X-WebUI-Token header
+        x_tok = (self.headers.get("X-WebUI-Token") or "").strip()
+        if x_tok and hmac.compare_digest(x_tok, expected):
+            return True
+
+        # 2. Authorization: Bearer <token>
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            b_tok = auth_hdr[7:].strip()
+            if b_tok and hmac.compare_digest(b_tok, expected):
+                return True
+
+        # 3. HttpOnly session cookie
+        raw_cookie = self.headers.get("Cookie") or ""
+        if raw_cookie:
+            try:
+                jar = SimpleCookie()
+                jar.load(raw_cookie)
+                morsel = jar.get(AUTH_COOKIE_NAME)
+                if morsel is not None and morsel.value and hmac.compare_digest(morsel.value.strip(), expected):
+                    return True
+            except Exception:
+                for part in raw_cookie.split(";"):
+                    k, sep, v = part.partition("=")
+                    if sep and k.strip() == AUTH_COOKIE_NAME:
+                        if hmac.compare_digest(v.strip(), expected):
+                            return True
+        return False
+
+    def _try_handle_query_token_login(self, path, qs):
+        """Validate `GET /?token=<tok>` -> set HttpOnly SameSite=Strict cookie & 302 redirect to clean URL."""
+        if "token" not in qs:
+            return False
+        if not getattr(self.server, "require_auth", True):
+            return False
+        expected = getattr(self.server, "auth_token", "") or ""
+        provided = (qs.get("token", [""])[0] or "").strip()
+        if not expected or not provided or not hmac.compare_digest(provided, expected):
+            self._send_auth_required(is_api=False)
+            return True
+
+        remaining_pairs = [
+            (k, v)
+            for k, vals in qs.items()
+            if k != "token"
+            for v in vals
+        ]
+        clean_loc = path if path.startswith("/") else "/"
+        if remaining_pairs:
+            clean_loc = f"{clean_loc}?{urllib.parse.urlencode(remaining_pairs)}"
+        try:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header(
+                "Set-Cookie",
+                f"{AUTH_COOKIE_NAME}={expected}; Path=/; HttpOnly; SameSite=Strict",
+            )
+            self.send_header("Location", clean_loc)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self._send_security_headers()
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        return True
+
+    def _send_auth_required(self, is_api=True):
+        accept = (self.headers.get("Accept") or "").lower()
+        if not is_api and "text/html" in accept and "application/json" not in accept:
+            token_hint = html.escape(getattr(self.server, "auth_token_path", "") or "data/run/webui.token")
+            page = (
+                "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>哈基米 Console · 访问鉴权</title>"
+                "<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#111318;color:#eef1f6;"
+                "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}"
+                ".card{max-width:420px;width:100%;background:#1a1e27;border:1px solid #2b3242;border-radius:14px;padding:24px}"
+                "h1{margin:0 0 8px;font-size:18px}p{margin:0 0 16px;color:#9aa4b8;font-size:13px;line-height:1.6}"
+                "code{background:#111318;padding:2px 6px;border-radius:6px;font-size:12px}"
+                "input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #343d52;"
+                "background:#111318;color:#fff;font-family:monospace;margin-bottom:12px}"
+                "button{width:100%;padding:10px;border:0;border-radius:8px;background:#6366f1;color:#fff;font-weight:600;cursor:pointer}"
+                "</style></head><body><div class='card'><h1>需要本地访问令牌</h1>"
+                f"<p>请输入 <code>{token_hint}</code> 中的访问令牌（或通过启动器自动打开控制台）。</p>"
+                "<form method='GET' action='/'><input name='token' type='password' placeholder='粘贴本地 WebUI Token' autocomplete='off' required>"
+                "<button type='submit'>验证并进入控制台</button></form></div></body></html>"
+            ).encode("utf-8")
+            self.close_connection = True
+            try:
+                self.send_response(HTTPStatus.UNAUTHORIZED)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("WWW-Authenticate", 'Bearer realm="hajimi-webui"')
+                self.send_header("Connection", "close")
+                self._send_security_headers()
+                self.end_headers()
+                self.wfile.write(page)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+
+        self.close_connection = True
+        body = json.dumps(
+            {"ok": False, "error": "未授权访问：请先通过本地令牌登录（?token= / Authorization: Bearer / X-WebUI-Token）"},
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        try:
+            self.send_response(HTTPStatus.UNAUTHORIZED)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("WWW-Authenticate", 'Bearer realm="hajimi-webui"')
+            self.send_header("Connection", "close")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def _validate_csrf(self, method, path, host_info):
         """Protect mutating /api/* endpoints from cross-origin & simple-request CSRF."""
-        if method not in _MUTATING_METHODS or not path.startswith("/api/"):
+        if not path.startswith("/api/"):
+            return True
+        if not self._validate_sec_fetch_site():
+            return False
+        if method not in _MUTATING_METHODS:
             return True
 
         req_host, _req_port, allowed_hosts, srv_port = host_info
@@ -253,11 +596,14 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             if not parsed:
                 self._send_error_json("拒绝跨站请求（非法 Origin）", status_code=HTTPStatus.FORBIDDEN)
                 return False
-            _, orig_host, orig_port = parsed
-            if orig_host not in allowed_hosts and orig_host != req_host:
+            orig_scheme, orig_host, orig_port = parsed
+            if orig_scheme != "http":
+                self._send_error_json("拒绝跨站请求（Origin 协议不匹配）", status_code=HTTPStatus.FORBIDDEN)
+                return False
+            if orig_host != req_host and orig_host not in allowed_hosts:
                 self._send_error_json("拒绝跨站请求（Origin 不在允许列表）", status_code=HTTPStatus.FORBIDDEN)
                 return False
-            if orig_port is not None and srv_port is not None and orig_port != srv_port:
+            if srv_port is not None and orig_port != srv_port:
                 self._send_error_json("拒绝跨站请求（Origin 端口不匹配）", status_code=HTTPStatus.FORBIDDEN)
                 return False
         elif referer is not None and referer.strip():
@@ -265,27 +611,37 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             if not parsed:
                 self._send_error_json("拒绝跨站请求（非法 Referer）", status_code=HTTPStatus.FORBIDDEN)
                 return False
-            _, ref_host, ref_port = parsed
-            if ref_host not in allowed_hosts and ref_host != req_host:
+            ref_scheme, ref_host, ref_port = parsed
+            if ref_scheme != "http":
+                self._send_error_json("拒绝跨站请求（Referer 协议不匹配）", status_code=HTTPStatus.FORBIDDEN)
+                return False
+            if ref_host != req_host and ref_host not in allowed_hosts:
                 self._send_error_json("拒绝跨站请求（Referer 不在允许列表）", status_code=HTTPStatus.FORBIDDEN)
                 return False
-            if ref_port is not None and srv_port is not None and ref_port != srv_port:
+            if srv_port is not None and ref_port != srv_port:
                 self._send_error_json("拒绝跨站请求（Referer 端口不匹配）", status_code=HTTPStatus.FORBIDDEN)
                 return False
 
+        # Require non-simple custom CSRF header on ALL mutating requests (including bodyless POST/DELETE/PUT)
+        xrw = (self.headers.get("X-Requested-With") or "").strip()
+        csrf_hdr = (self.headers.get("X-Hajimi-CSRF") or "").strip()
+        if xrw != "XMLHttpRequest" and csrf_hdr != "1":
+            self._send_error_json(
+                "拒绝跨站请求：写入接口必须携带 X-Requested-With: XMLHttpRequest 请求头",
+                status_code=HTTPStatus.FORBIDDEN,
+            )
+            return False
+
         # Require application/json Content-Type whenever a mutating /api/* request carries a body
         has_body = False
-        if (self.headers.get("Transfer-Encoding") or "").strip():
-            has_body = True
-        else:
-            raw_len = self.headers.get("Content-Length")
-            if raw_len is not None and raw_len.strip() != "":
-                try:
-                    if int(raw_len.strip()) > 0:
-                        has_body = True
-                except ValueError:
-                    self._send_error_json("无效的 Content-Length", status_code=HTTPStatus.BAD_REQUEST)
-                    return False
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is not None and raw_len.strip() != "":
+            s_len = raw_len.strip()
+            if not _ASCII_PORT_RE.match(s_len):
+                self._send_error_json("无效的 Content-Length", status_code=HTTPStatus.BAD_REQUEST)
+                return False
+            if int(s_len) > 0:
+                has_body = True
         if has_body:
             ctype = (self.headers.get("Content-Type") or "").strip().lower()
             if not ctype.startswith("application/json"):
@@ -308,7 +664,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", _CSP_HEADER)
 
     def _send_json(self, status_code, payload, close=None):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         should_close = bool(close) if close is not None else int(status_code) >= 400
         if should_close:
             self.close_connection = True
@@ -337,27 +693,52 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             payload.update(extra)
         self._send_json(status_code, payload)
 
-    def _read_json_body(self, allow_empty=False):
+    def _send_binary(self, data, ctype, cache="private, max-age=300"):
+        safe_ctype = str(ctype or "").strip().lower()
+        if safe_ctype not in _ALLOWED_STICKER_MIMES:
+            safe_ctype = "application/octet-stream"
+        body = bytes(data) if not isinstance(data, bytes) else data
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", safe_ctype)
+            self.send_header("Content-Length", str(len(body)))
+            if cache:
+                self.send_header("Cache-Control", cache)
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _read_json_body(self, allow_empty=False, max_bytes=None, require_object=True):
+        if any(v and v.strip() for v in (self.headers.get_all("Transfer-Encoding") or [])):
+            self.close_connection = True
+            raise stores.StoreError("不支持 Transfer-Encoding 传输编码", status_code=501)
+        limit = MAX_BODY_BYTES if max_bytes is None else int(max_bytes)
         raw_len = self.headers.get("Content-Length")
         if raw_len is None or raw_len.strip() == "":
             if allow_empty:
                 return {}
             return {}
-        try:
-            length = int(raw_len)
-        except ValueError:
+        s_len = raw_len.strip()
+        if not _ASCII_PORT_RE.match(s_len):
             raise stores.StoreError("无效的 Content-Length", status_code=400)
-        if length < 0 or length > MAX_BODY_BYTES:
-            raise stores.StoreError(f"请求体过大（上限 {MAX_BODY_BYTES // (1024 * 1024)} MB）", status_code=413)
+        length = int(s_len)
+        if length < 0 or length > limit:
+            limit_mb = max(1, (limit + (1024 * 1024) - 1) // (1024 * 1024))
+            raise stores.StoreError(f"请求体过大（上限 {limit_mb} MB）", status_code=413)
         if length == 0:
             return {}
         raw = self.rfile.read(length)
         if not raw.strip():
             return {}
         try:
-            return json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         except Exception:
-            raise stores.StoreError("无效的 JSON 请求体", status_code=400)
+            raise stores.StoreError("无效的 JSON 请求体（禁止非法格式或 NaN/Infinity）", status_code=400)
+        if require_object and not isinstance(parsed, dict):
+            raise stores.StoreError("请求体必须是 JSON 对象", status_code=400)
+        return parsed
 
     def _serve_static(self, rel_path):
         clean = urllib.parse.unquote(rel_path).lstrip("/")
@@ -396,7 +777,31 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
     # SSE Live Log Stream (`GET /api/logs/stream`)
     # ------------------------------------------------------------------
 
+    def _acquire_sse_or_reject(self):
+        self.close_connection = True
+        acquire = getattr(self.server, "acquire_sse_slot", None)
+        if callable(acquire) and not acquire():
+            self._send_error_json(
+                f"实时流连接数已达上限（最多 {getattr(self.server, 'max_sse_connections', MAX_SSE_CONNECTIONS)} 路），请关闭多余标签页后重试",
+                status_code=HTTPStatus.TOO_MANY_REQUESTS,
+            )
+            return False
+        return True
+
+    def _release_sse(self):
+        release = getattr(self.server, "release_sse_slot", None)
+        if callable(release):
+            release()
+
     def _handle_log_stream(self, qs):
+        if not self._acquire_sse_or_reject():
+            return
+        try:
+            self._handle_log_stream_inner(qs)
+        finally:
+            self._release_sse()
+
+    def _handle_log_stream_inner(self, qs):
         source = (qs.get("source", ["all"])[0] or "all").strip().lower()
         if source not in ("all", "cc-connect", "ws-guard"):
             source = "all"
@@ -408,15 +813,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         if source in ("all", "ws-guard"):
             files.append(("ws-guard", services.WS_GUARD_LOG_PATH, services.parse_ws_guard_log_line))
 
-        try:
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
-            self.send_header("X-Accel-Buffering", "no")
-            self._send_security_headers()
-            self.end_headers()
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        if not self._begin_sse():
             return
 
         def _write_sse(raw_str):
@@ -424,7 +821,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         def _send_entry(entry):
-            payload = json.dumps(entry, ensure_ascii=False)
+            payload = json.dumps(entry, ensure_ascii=False, allow_nan=False)
             _write_sse(f"data: {payload}\n\n")
 
         # Initialize per-file byte offsets & buffered partial bytes
@@ -519,8 +916,8 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                     _write_sse(": ping\n\n")
                     last_ping = now
 
-                time.sleep(0.4)
-        except (BrokenPipeError, ConnectionResetError, OSError):
+                _SHUTDOWN_EVENT.wait(0.4)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
 
     # ------------------------------------------------------------------
@@ -528,11 +925,12 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def _begin_sse(self):
+        self.close_connection = True
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
+            self.send_header("Connection", "close")
             self.send_header("X-Accel-Buffering", "no")
             self._send_security_headers()
             self.end_headers()
@@ -545,9 +943,11 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _handle_napcat_sys_stream(self):
-        if not self._begin_sse():
+        if not self._acquire_sse_or_reject():
             return
         try:
+            if not self._begin_sse():
+                return
             self._write_sse_raw(": connected\n\n")
             while not _SHUTDOWN_EVENT.is_set():
                 upstream = None
@@ -555,7 +955,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                     upstream = napcat_api.open_sse("/api/base/GetSysStatusRealTime", timeout=15.0)
                     while not _SHUTDOWN_EVENT.is_set():
                         try:
-                            raw_line = upstream.readline()
+                            raw_line = upstream.readline(MAX_SSE_LINE_BYTES)
                         except socket.timeout:
                             self._write_sse_raw(": ping\n\n")
                             continue
@@ -572,34 +972,38 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                             if isinstance(parsed, dict):
                                 norm = napcat_api._normalize_sys_status(parsed)
                                 napcat_api.update_sys_status_cache(parsed)
-                                self._write_sse_raw(f"data: {json.dumps(norm, ensure_ascii=False)}\n\n")
+                                self._write_sse_raw(f"data: {json.dumps(norm, ensure_ascii=False, allow_nan=False)}\n\n")
                         except Exception:
                             continue
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     return
                 except Exception as e:
-                    err_payload = json.dumps({"error": str(e)}, ensure_ascii=False)
+                    err_msg = stores.redact_log_secrets(str(e))[:200]
+                    err_payload = json.dumps({"error": err_msg}, ensure_ascii=False, allow_nan=False)
                     self._write_sse_raw(f"event: status_error\ndata: {err_payload}\n\n")
-                    # Wait briefly before retry, checking shutdown
                     for _ in range(10):
                         if _SHUTDOWN_EVENT.is_set():
                             return
-                        time.sleep(0.3)
+                        _SHUTDOWN_EVENT.wait(0.3)
                 finally:
                     if upstream is not None:
                         try:
                             upstream.close()
                         except Exception:
                             pass
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
+        finally:
+            self._release_sse()
 
     def _handle_napcat_log_stream(self):
-        if not self._begin_sse():
+        if not self._acquire_sse_or_reject():
             return
-        ansi_re = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
-        lvl_re = re.compile(r"\[(info|warn|warning|error|debug|fatal)\]", re.IGNORECASE)
         try:
+            if not self._begin_sse():
+                return
+            ansi_re = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+            lvl_re = re.compile(r"\[(info|warn|warning|error|debug|fatal)\]", re.IGNORECASE)
             self._write_sse_raw(": connected\n\n")
             while not _SHUTDOWN_EVENT.is_set():
                 upstream = None
@@ -607,7 +1011,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                     upstream = napcat_api.open_sse("/api/Log/GetLogRealTime", timeout=15.0)
                     while not _SHUTDOWN_EVENT.is_set():
                         try:
-                            raw_line = upstream.readline()
+                            raw_line = upstream.readline(MAX_SSE_LINE_BYTES)
                         except socket.timeout:
                             self._write_sse_raw(": ping\n\n")
                             continue
@@ -619,7 +1023,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                         raw_msg = line[5:]
                         if raw_msg.startswith(" "):
                             raw_msg = raw_msg[1:]
-                        clean_msg = ansi_re.sub("", raw_msg).strip()
+                        clean_msg = stores.redact_log_secrets(ansi_re.sub("", raw_msg).strip())
                         if not clean_msg:
                             continue
                         m_lvl = lvl_re.search(clean_msg)
@@ -631,30 +1035,41 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                             "level": level,
                             "text": clean_msg,
                         }
-                        self._write_sse_raw(f"data: {json.dumps(entry, ensure_ascii=False)}\n\n")
-                except (BrokenPipeError, ConnectionResetError):
+                        self._write_sse_raw(f"data: {json.dumps(entry, ensure_ascii=False, allow_nan=False)}\n\n")
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     return
                 except Exception as e:
-                    err_payload = json.dumps({"error": str(e)}, ensure_ascii=False)
+                    err_msg = stores.redact_log_secrets(str(e))[:200]
+                    err_payload = json.dumps({"error": err_msg}, ensure_ascii=False, allow_nan=False)
                     self._write_sse_raw(f"event: log_error\ndata: {err_payload}\n\n")
                     for _ in range(10):
                         if _SHUTDOWN_EVENT.is_set():
                             return
-                        time.sleep(0.3)
+                        _SHUTDOWN_EVENT.wait(0.3)
                 finally:
                     if upstream is not None:
                         try:
                             upstream.close()
                         except Exception:
                             pass
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
+        finally:
+            self._release_sse()
 
     # ------------------------------------------------------------------
     # Group Join Requests Live SSE Stream (`GET /api/group-requests/stream`)
     # ------------------------------------------------------------------
 
     def _handle_group_requests_stream(self, qs):
+        if not self._acquire_sse_or_reject():
+            return
+        try:
+            self._handle_group_requests_stream_inner(qs)
+        finally:
+            self._release_sse()
+
+    def _handle_group_requests_stream_inner(self, qs):
         gr = services._get_group_requests_mod()
         self.close_connection = True
 
@@ -723,7 +1138,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 "policy_enabled": bool(summary.get("policy_enabled", True)),
             }
             self._write_sse_raw(
-                f"event: snapshot\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+                f"event: snapshot\ndata: {json.dumps(snapshot, ensure_ascii=False, allow_nan=False)}\n\n"
             )
 
             last_seq = since_seq if since_seq is not None else latest_seq
@@ -784,7 +1199,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                             "counts": counts,
                         }
                         self._write_sse_raw(
-                            f"id: {ev_seq}\nevent: request_event\ndata: {json.dumps(ev_out, ensure_ascii=False)}\n\n"
+                            f"id: {ev_seq}\nevent: request_event\ndata: {json.dumps(ev_out, ensure_ascii=False, allow_nan=False)}\n\n"
                         )
                         if ev_seq > last_seq:
                             last_seq = ev_seq
@@ -816,17 +1231,15 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         host_info = self._validate_host()
         if host_info is None:
             return
+        if not self._validate_framing():
+            return
 
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path or "/"
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
-        # Static routes (GET / HEAD)
+        # Static routes (GET)
         if method == "GET":
-            if path == "/" or path == "/index.html":
-                return self._serve_static("index.html")
-            if path == "/join-monitor" or path == "/join-monitor/":
-                return self._serve_static("join-monitor.html")
             if path.startswith("/static/"):
                 return self._serve_static(path[len("/static/"):])
             if path == "/favicon.ico":
@@ -838,9 +1251,20 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 self._send_security_headers()
                 self.end_headers()
                 return
+            if path in ("/", "/index.html", "/join-monitor", "/join-monitor/"):
+                if self._try_handle_query_token_login(path, qs):
+                    return
+                if not self._is_authenticated():
+                    return self._send_auth_required(is_api=False)
+                if path in ("/", "/index.html"):
+                    return self._serve_static("index.html")
+                return self._serve_static("join-monitor.html")
 
         if not path.startswith("/api/"):
             return self._send_error_json("接口路径不存在", status_code=404)
+
+        if not self._is_authenticated():
+            return self._send_auth_required(is_api=True)
 
         if not self._validate_csrf(method, path, host_info):
             return
@@ -1197,6 +1621,41 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                     body = self._read_json_body()
                     return self._send_ok(stores.update_single_plugin(plugin_id, body))
 
+            # --- Sticker Library ---
+            if method == "GET" and path == "/api/stickers":
+                return self._send_ok(stores.get_stickers_state())
+
+            if method == "POST" and path == "/api/stickers/upload":
+                body = self._read_json_body(max_bytes=MAX_STICKER_UPLOAD_BYTES)
+                return self._send_ok(stores.upload_sticker(body))
+
+            if method == "POST" and path == "/api/stickers/annotate":
+                body = self._read_json_body(allow_empty=True)
+                return self._send_ok(stores.annotate_stickers(body))
+
+            if method == "POST" and path == "/api/stickers/batch":
+                body = self._read_json_body()
+                return self._send_ok(stores.batch_stickers(body))
+
+            if path.startswith("/api/stickers/"):
+                rest = path[len("/api/stickers/"):].strip("/")
+                parts = [urllib.parse.unquote(p) for p in rest.split("/") if p]
+                if len(parts) == 1 and parts[0] not in ("upload", "annotate", "batch"):
+                    sid = parts[0]
+                    if method == "PUT":
+                        body = self._read_json_body()
+                        return self._send_ok(stores.update_sticker_entry(sid, body))
+                    if method == "DELETE":
+                        return self._send_ok(stores.delete_sticker_entry(sid))
+                elif len(parts) == 2 and parts[0] not in ("upload", "annotate", "batch"):
+                    sid, sub = parts[0], parts[1]
+                    if sub == "image" and method == "GET":
+                        raw, mime = stores.read_sticker_image_bytes(sid)
+                        return self._send_binary(raw, mime)
+                    if sub == "annotate" and method == "POST":
+                        self._read_json_body(allow_empty=True)
+                        return self._send_ok(stores.annotate_sticker_entry(sid))
+
             # --- Persona ---
             if method == "GET" and path == "/api/persona":
                 return self._send_ok(stores.get_persona())
@@ -1375,8 +1834,12 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             return self._send_error_json(msg, status_code=e.status_code, extra={"matches": e.matches})
         except stores.StoreError as e:
             return self._send_error_json(e.message, status_code=e.status_code, extra=e.extra)
-        except Exception as e:
-            return self._send_error_json(f"服务器内部错误：{e}", status_code=500)
+        except Exception:
+            ts = time.strftime("%H:%M:%S")
+            sys.stderr.write(f"[{ts}] [webui] Unhandled exception on {method} {path}:\n")
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
+            return self._send_error_json("服务器内部错误", status_code=500)
 
     def do_GET(self):
         self._dispatch("GET")
@@ -1396,6 +1859,8 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         if self._validate_host() is None:
             return
+        if not self._validate_framing():
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Allow", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
         self.send_header("Content-Length", "0")
@@ -1403,11 +1868,27 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def run_server(host=None, port=None):
+def create_server(host=None, port=None, allow_remote=None, auth_token=None, require_auth=None):
+    bind_host = (host or os.environ.get("WEBUI_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    bind_port = int(port if port is not None else (os.environ.get("WEBUI_PORT") or 8765))
+    return HajimiHTTPServer(
+        (bind_host, bind_port),
+        HajimiRequestHandler,
+        allow_remote=allow_remote,
+        auth_token=auth_token,
+        require_auth=require_auth,
+    )
+
+
+def run_server(host=None, port=None, allow_remote=None):
     bind_host = (host or os.environ.get("WEBUI_HOST") or "127.0.0.1").strip() or "127.0.0.1"
     bind_port = int(port if port is not None else (os.environ.get("WEBUI_PORT") or 8765))
 
-    server = HajimiHTTPServer((bind_host, bind_port), HajimiRequestHandler)
+    try:
+        server = create_server(host=bind_host, port=bind_port, allow_remote=allow_remote)
+    except ValueError as exc:
+        print(f"启动失败：{exc}", file=sys.stderr, flush=True)
+        sys.exit(2)
 
     def _handle_signal(signum, _frame):
         _SHUTDOWN_EVENT.set()
@@ -1420,11 +1901,25 @@ def run_server(host=None, port=None):
         if hasattr(signal, "SIGBREAK"):
             signal.signal(signal.SIGBREAK, _handle_signal)
 
+    actual_port = server.server_address[1]
+    url_host = f"[{server.bind_host}]" if ":" in server.bind_host else server.bind_host
+    bind_desc = (
+        "仅监听本机回环地址，按 Ctrl+C 停止"
+        if server.is_loopback_bind
+        else "已开启远程监听（--allow-remote，强制令牌鉴权），按 Ctrl+C 停止"
+    )
+    auth_desc = (
+        f"已开启令牌鉴权（令牌文件: {server.auth_token_path}）"
+        if server.require_auth and server.auth_token_path
+        else ("已开启令牌鉴权（WEBUI_AUTH_TOKEN）" if server.require_auth else "已通过 WEBUI_NO_AUTH=1 关闭本地鉴权")
+    )
+
     print("==========================================", flush=True)
     print("  QQ 机器人「哈基米」本地 Web 控制台", flush=True)
-    print(f"  访问地址: http://{bind_host}:{bind_port}", flush=True)
+    print(f"  访问地址: http://{url_host}:{actual_port}", flush=True)
     print(f"  项目目录: {stores.PROJECT_DIR}", flush=True)
-    print("  仅监听本机回环地址，按 Ctrl+C 停止", flush=True)
+    print(f"  鉴权状态: {auth_desc}", flush=True)
+    print(f"  {bind_desc}", flush=True)
     print("==========================================", flush=True)
 
     try:
@@ -1457,8 +1952,14 @@ def main():
         default=int(os.environ.get("WEBUI_PORT", "8765")),
         help="监听端口（默认 8765）",
     )
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        default=None,
+        help="允许监听非回环地址（强制启用令牌鉴权）",
+    )
     args = parser.parse_args()
-    run_server(host=args.host, port=args.port)
+    run_server(host=args.host, port=args.port, allow_remote=True if args.allow_remote else None)
 
 
 if __name__ == "__main__":

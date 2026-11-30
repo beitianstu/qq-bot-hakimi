@@ -5,7 +5,7 @@ import datetime
 import json
 import os
 import sys
-import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -16,24 +16,40 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+import bot_env  # noqa: E402
+import bot_permissions  # noqa: E402
+import bot_plugins  # noqa: E402
+import chat_history  # noqa: E402
+import group_requests  # noqa: E402
+import sticker_library  # noqa: E402
 import token_usage  # noqa: E402
+import user_memory  # noqa: E402
 from memory_engine import consolidate  # noqa: E402
+from tests._isolation import IsolatedProjectMixin  # noqa: E402
 from webui import server as webui_server  # noqa: E402
 from webui import services as webui_services  # noqa: E402
+from webui import stores as webui_stores  # noqa: E402
 
 
-class TestTokenUsageEngine(unittest.TestCase):
+class TestTokenUsageEngine(IsolatedProjectMixin, unittest.TestCase):
+    ISOLATION_STUB_SERVICES = True
+
     def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.db_path = os.path.join(self.tmpdir.name, "token_usage.db")
-        self.cc_log = os.path.join(self.tmpdir.name, "cc-connect.log")
-        self.sessions_dir = os.path.join(self.tmpdir.name, "sessions")
+        paths = self.start_project_isolation(stub_services=True)
+        self._env_file_patch = mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"])
+        self._env_file_patch.start()
+        self.db_path = paths["token_usage_db"]
+        self.cc_log = paths["cc_log"]
+        self.sessions_dir = paths["sessions_dir"]
         os.makedirs(self.sessions_dir, exist_ok=True)
         token_usage._INITIALIZED_DBS.discard(os.path.abspath(self.db_path))
         token_usage._LAST_AUTO_SYNC_BY_DB.pop(os.path.abspath(self.db_path), None)
 
     def tearDown(self):
-        self.tmpdir.cleanup()
+        token_usage._INITIALIZED_DBS.discard(os.path.abspath(self.db_path))
+        token_usage._LAST_AUTO_SYNC_BY_DB.pop(os.path.abspath(self.db_path), None)
+        self._env_file_patch.stop()
+        self.stop_project_isolation()
 
     def test_normalize_identity_and_extract_usage(self):
         self.assertEqual(
@@ -360,14 +376,17 @@ class TestTokenUsageEngine(unittest.TestCase):
         self.assertEqual(dur_ms, 3250)
 
 
-class TestWebUITokensAPI(unittest.TestCase):
+class TestWebUITokensAPI(IsolatedProjectMixin, unittest.TestCase):
+    ISOLATION_STUB_SERVICES = True
+
     def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.db_path = os.path.join(self.tmpdir.name, "token_usage.db")
-        self.cc_log = os.path.join(self.tmpdir.name, "cc-connect.log")
-        self.sessions_dir = os.path.join(self.tmpdir.name, "sessions")
+        paths = self.start_project_isolation(stub_services=True)
+        self.db_path = paths["token_usage_db"]
+        self.cc_log = paths["cc_log"]
+        self.sessions_dir = paths["sessions_dir"]
         os.makedirs(self.sessions_dir, exist_ok=True)
         token_usage._INITIALIZED_DBS.discard(os.path.abspath(self.db_path))
+        token_usage._LAST_AUTO_SYNC_BY_DB.pop(os.path.abspath(self.db_path), None)
 
         token_usage.record_usage(
             usage={"inputTokens": 1200, "cachedReadTokens": 8800, "outputTokens": 80, "totalTokens": 10080},
@@ -383,9 +402,7 @@ class TestWebUITokensAPI(unittest.TestCase):
         )
 
         self._patches = [
-            mock.patch.object(token_usage, "TOKEN_USAGE_DB_PATH", self.db_path),
-            mock.patch.object(webui_services, "CC_LOG_PATH", self.cc_log),
-            mock.patch.object(webui_services, "SESSIONS_DIR", self.sessions_dir),
+            mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"]),
             mock.patch.object(
                 webui_services,
                 "napcat_get_group_list",
@@ -397,33 +414,50 @@ class TestWebUITokensAPI(unittest.TestCase):
 
         self.srv = webui_server.HajimiHTTPServer(("127.0.0.1", 0), webui_server.HajimiRequestHandler)
         self.port = self.srv.server_address[1]
-        import threading
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
         self.thread.start()
 
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
+        self.thread.join(timeout=2)
         for p in reversed(self._patches):
             p.stop()
-        self.tmpdir.cleanup()
+        token_usage._INITIALIZED_DBS.discard(os.path.abspath(self.db_path))
+        token_usage._LAST_AUTO_SYNC_BY_DB.pop(os.path.abspath(self.db_path), None)
+        self.stop_project_isolation()
 
-    def _get(self, path):
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=5) as r:
+    def _get(self, path, *, auth=True):
+        headers = {"X-WebUI-Token": self.srv.auth_token} if auth else {}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
 
-    def _post(self, path, payload=None):
+    def _post(self, path, payload=None, *, auth=True, csrf=True):
         body = json.dumps(payload or {}).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if auth:
+            headers["X-WebUI-Token"] = self.srv.auth_token
+        if csrf:
+            headers["X-Requested-With"] = "XMLHttpRequest"
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}{path}",
             data=body,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
 
     def test_tokens_endpoints(self):
+        # Unauthenticated GET -> 401, mutating POST without CSRF header -> 403
+        with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+            self._get("/api/tokens?range=24h", auth=False)
+        self.assertEqual(ctx_unauth.exception.code, 401)
+        with self.assertRaises(urllib.error.HTTPError) as ctx_nocsrf:
+            self._post("/api/tokens/sync", {"force": False}, csrf=False)
+        self.assertEqual(ctx_nocsrf.exception.code, 403)
+
         code, body = self._get("/api/tokens?range=24h")
         self.assertEqual(code, 200)
         self.assertTrue(body["ok"])

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Regression tests for P0 security fixes (DM ownership, SSRF, WebUI CSRF/Host/secrets),
-P1 infra/runtime fixes (file_lock POSIX timeout, bot_env round-trip, chat_history O(N+M),
-setup_wizard v2 sync, bot_runner log rotation), and P2 packaging hygiene.
+"""Regression tests for P0 security fixes (DM ownership, SSRF, WebUI Host/Auth/CSRF/secrets),
+P1 infra/runtime fixes (file_lock POSIX timeout, bot_env round-trip, WebUI guard port validation,
+chat_history O(N+M) dedup, setup_wizard v2 sync), and P2 packaging hygiene.
 """
 from __future__ import annotations
 
@@ -15,25 +15,43 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 import bot_env  # noqa: E402
+import bot_permissions  # noqa: E402
+import bot_plugins  # noqa: E402
 import bot_runner  # noqa: E402
 import build_packages  # noqa: E402
 import chat_history  # noqa: E402
 import file_lock  # noqa: E402
+import group_requests  # noqa: E402
 import onebot_common  # noqa: E402
 import qq_actions  # noqa: E402
 import setup_wizard  # noqa: E402
+import sticker_library  # noqa: E402
+import token_usage  # noqa: E402
+import user_memory  # noqa: E402
+from tests._isolation import IsolatedProjectMixin  # noqa: E402
 from webui import server as webui_server  # noqa: E402
 from webui import services as webui_services  # noqa: E402
 from webui import stores as webui_stores  # noqa: E402
 
 
-class TestSecurityFixes(unittest.TestCase):
+class TestSecurityFixes(IsolatedProjectMixin, unittest.TestCase):
+    ISOLATION_STUB_SERVICES = True
+
+    def setUp(self) -> None:
+        paths = self.start_project_isolation(stub_services=True)
+        self._env_file_patch = mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"])
+        self._env_file_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_file_patch.stop()
+        self.stop_project_isolation()
     def test_dm_ownership_blocks_cross_user_and_admin_dm_leak(self) -> None:
         bot_uid = "1000000001"
         admin_uid = "10000001"
@@ -98,59 +116,111 @@ class TestSecurityFixes(unittest.TestCase):
         ))
 
     def test_webui_host_csrf_and_secret_masking(self) -> None:
+        # Populate isolated temp bot.env and config.toml so we never read live files
+        with open(self.iso_paths["bot_env_file"], "w", encoding="utf-8") as fh:
+            fh.write(
+                "BOT_QQ_ID=1000000001\n"
+                "NAPCAT_TOKEN=fake_test_secret_token_987654\n"
+                "ADMIN_QQ_IDS=10000001\n"
+            )
+        with open(self.iso_paths["config_toml"], "w", encoding="utf-8") as fh:
+            fh.write(
+                "[management]\n"
+                "enabled = true\n"
+                "port = 9820\n"
+                'token = "fake_mgmt_secret_123456"\n'
+            )
+
         # 1. Secret masking in stores.get_config / get_workbench_state
         cfg = webui_stores.get_config()
         env_map = cfg.get("env") or {}
-        if "NAPCAT_TOKEN" in env_map and env_map["NAPCAT_TOKEN"]:
-            self.assertIn("•", str(env_map["NAPCAT_TOKEN"]))
+        self.assertIn("NAPCAT_TOKEN", env_map)
+        self.assertTrue(env_map["NAPCAT_TOKEN"])
+        self.assertIn("•", str(env_map["NAPCAT_TOKEN"]))
+        self.assertNotIn("fake_test_secret_token_987654", str(env_map["NAPCAT_TOKEN"]))
         wb = webui_stores.get_workbench_state()
         self.assertNotIn("NAPCAT_TOKEN", wb.get("env") or {})
 
-        # 2. Live ephemeral HajimiHTTPServer Host + Origin + Content-Type checks
+        # 2. Live ephemeral HajimiHTTPServer Host + Auth + Origin/CSRF + Content-Type checks
         srv = webui_server.HajimiHTTPServer(("127.0.0.1", 0), webui_server.HajimiRequestHandler)
+        self.assertTrue(srv.require_auth)
+        self.assertTrue(srv.auth_token)
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
-            # DNS rebinding Host rejected (403)
+            auth_hdr = {"Authorization": f"Bearer {srv.auth_token}"}
+
+            # DNS rebinding Host rejected (403) even with valid auth token
             c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
             c1.putrequest("GET", "/api/config", skip_host=True)
             c1.putheader("Host", f"evil.rebind.example:{port}")
+            c1.putheader("Authorization", f"Bearer {srv.auth_token}")
             c1.endheaders()
             r1 = c1.getresponse()
             r1.read()
             c1.close()
             self.assertEqual(r1.status, 403)
 
-            # Cross-origin POST CSRF rejected (403)
+            # Unauthenticated GET /api/config rejected (401)
+            c_unauth = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            c_unauth.request("GET", "/api/config")
+            r_unauth = c_unauth.getresponse()
+            r_unauth.read()
+            c_unauth.close()
+            self.assertEqual(r_unauth.status, 401)
+
+            # Mutating POST without X-Requested-With: XMLHttpRequest rejected (403)
+            c_noxrw = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            c_noxrw.request(
+                "POST",
+                "/api/memories/maintenance/flush",
+                body=b"{}",
+                headers={**auth_hdr, "Content-Type": "application/json"},
+            )
+            r_noxrw = c_noxrw.getresponse()
+            r_noxrw.read()
+            c_noxrw.close()
+            self.assertEqual(r_noxrw.status, 403)
+
+            # Cross-origin POST CSRF rejected (403) even with valid auth + X-Requested-With
             c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
             c2.request(
                 "POST",
                 "/api/memories/maintenance/flush",
                 body=b"{}",
-                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                headers={
+                    **auth_hdr,
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "application/json",
+                    "Origin": "https://evil.example",
+                },
             )
             r2 = c2.getresponse()
             r2.read()
             c2.close()
             self.assertEqual(r2.status, 403)
 
-            # Non-JSON text/plain POST body rejected (415)
+            # Non-JSON text/plain POST body rejected (415) with valid auth + X-Requested-With
             c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
             c3.request(
                 "POST",
                 "/api/memories/maintenance/flush",
                 body=b'{"idle_mins":0}',
-                headers={"Content-Type": "text/plain"},
+                headers={
+                    **auth_hdr,
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "text/plain",
+                },
             )
             r3 = c3.getresponse()
             r3.read()
             c3.close()
             self.assertEqual(r3.status, 415)
 
-            # Valid loopback GET returns 200 with CSP header
+            # Valid authenticated loopback GET returns 200 with CSP header
             c4 = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            c4.request("GET", "/api/config")
+            c4.request("GET", "/api/config", headers={"X-WebUI-Token": srv.auth_token})
             r4 = c4.getresponse()
             body4 = r4.read()
             c4.close()
@@ -165,7 +235,18 @@ class TestSecurityFixes(unittest.TestCase):
             t.join(timeout=2)
 
 
-class TestInfraAndPerformanceFixes(unittest.TestCase):
+class TestInfraAndPerformanceFixes(IsolatedProjectMixin, unittest.TestCase):
+    ISOLATION_STUB_SERVICES = True
+
+    def setUp(self) -> None:
+        paths = self.start_project_isolation(stub_services=True)
+        self._env_file_patch = mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"])
+        self._env_file_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_file_patch.stop()
+        self.stop_project_isolation()
+
     def test_file_lock_posix_timeout_raises(self) -> None:
         if os.name == "nt":
             self.skipTest("POSIX-only flock timeout check")
@@ -255,12 +336,19 @@ class TestInfraAndPerformanceFixes(unittest.TestCase):
 
         # build_packages.py must dynamically load FORBIDDEN_STRINGS with zero hardcoded live tokens
         self.assertIn("onebot_common.py", build_packages.CORE_PY_FILES)
-        self.assertTrue(len(build_packages.FORBIDDEN_STRINGS) >= 1)
-        with open(os.path.join(PROJECT_DIR, "build_packages.py"), encoding="utf-8") as fh:
-            bp_src = fh.read()
-        for bad in build_packages.FORBIDDEN_STRINGS:
-            if len(bad) >= 8:
-                self.assertNotIn(bad, bp_src, f"Hardcoded secret found in build_packages.py: {bad!r}")
+        with open(self.iso_paths["bot_env_file"], "w", encoding="utf-8") as fh:
+            fh.write("NAPCAT_TOKEN=fake_pkg_secret_token_9999\nADMIN_QQ_IDS=987654321\n")
+        with mock.patch.object(build_packages, "PROJECT_DIR", self.iso_paths["tmp_dir"]), \
+             mock.patch.object(build_packages, "_FORBIDDEN_STRINGS_CACHE", None), \
+             mock.patch.object(build_packages, "_BINARY_FORBIDDEN_BYTES_CACHE", None):
+            forbidden = build_packages.FORBIDDEN_STRINGS
+            self.assertTrue(len(forbidden) >= 1)
+            self.assertIn("fake_pkg_secret_token_9999", forbidden)
+            with open(os.path.join(PROJECT_DIR, "build_packages.py"), encoding="utf-8") as fh:
+                bp_src = fh.read()
+            for bad in forbidden:
+                if len(bad) >= 8:
+                    self.assertNotIn(bad, bp_src, f"Hardcoded secret found in build_packages.py: {bad!r}")
 
 
 if __name__ == "__main__":

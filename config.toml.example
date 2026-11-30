@@ -45,8 +45,9 @@ name = "qq-gemini-acp"
 # 多群资源与会话生命周期管理：
 # 1. 某群空闲 30 分钟自动回收对应的 live agent 子进程释放内存（保留会话 ID，下次发消息无感恢复）
 agent_session_idle_timeout_mins = 30
-# 2. 某群冷场超过 6 小时后自动开启清爽新会话（配合每用户长期记忆 + 近期群聊上下文，既防漂移又不失忆）
-reset_on_idle_mins = 360
+# 2. 冷场多久后自动开新会话（分钟）；0 = 关闭：同一个群/私聊永远沿用原来的会话窗口，重启也不换新
+#    （上下文由下方 auto_compress 自动压缩控制长度，不会无限膨胀）
+reset_on_idle_mins = 0
 
 # 关闭回复底部的工作目录尾巴（reply_footer / show_context_indicator 统一在上方 [display] 配置）
 show_workdir_indicator = false

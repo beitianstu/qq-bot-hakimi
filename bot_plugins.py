@@ -19,11 +19,13 @@ Storage: ``data/bot_plugins.json`` (cross-process locked via ``file_lock.py`` an
 Plugins directory: ``plugins/*.py`` (auto-discovered; files starting with ``_`` are ignored).
 """
 
+import ast
 import copy
 import datetime
 import importlib.util
 import inspect
 import json
+import math
 import os
 import re
 import sys
@@ -103,14 +105,18 @@ PLUGIN_PRESETS = [
         "plugins": {
             "ambient_listen": {"enabled": False},
             "soft_call_wakeup": {"enabled": False},
+            "poke_wakeup": {"enabled": False},
+            "group_join_welcome": {"enabled": False},
             "repeat_chain": {"enabled": False},
             "qq_actions": {"enabled": False},
+            "sticker_library": {"enabled": False},
             "memory_recall": {"enabled": False},
             "memory_continuity": {"enabled": False},
             "memory_extraction": {"enabled": False},
             "memory_sleep": {"enabled": False, "settings": {"keep_rule_cleanup": True}},
             "chat_history_lookup": {"enabled": False, "settings": {"passive_archive": True}},
             "multimodal_vision": {"enabled": False},
+            "forward_msg_read": {"enabled": False},
             "web_search": {"enabled": False},
             "style_hygiene": {"enabled": False},
             "extended_group_context": {"enabled": False, "settings": {"lean_count": 8}},
@@ -122,12 +128,15 @@ PLUGIN_PRESETS = [
         "id": "token_saver",
         "name": "日常省流均衡",
         "badge": "推荐省流",
-        "desc": "仅在被 @/回复/点名时回复，保留直发看图、联网搜索、已有记忆召回与长回复合并转发；关闭主动冒泡、后台自动蒸馏、历史翻查与冗余风格提醒。",
+        "desc": "仅在被 @/回复/点名时回复，保留直发与引用看图、转发聊天记录文本解析、联网搜索、已有记忆召回与长回复合并转发；关闭主动冒泡、后台自动蒸馏、历史翻查与冗余风格提醒。",
         "plugins": {
             "ambient_listen": {"enabled": False},
             "soft_call_wakeup": {"enabled": False},
+            "poke_wakeup": {"enabled": False},
+            "group_join_welcome": {"enabled": False},
             "repeat_chain": {"enabled": False},
             "qq_actions": {"enabled": False},
+            "sticker_library": {"enabled": False},
             "memory_recall": {"enabled": True},
             "memory_continuity": {"enabled": False},
             "memory_extraction": {"enabled": False},
@@ -137,9 +146,21 @@ PLUGIN_PRESETS = [
                 "enabled": True,
                 "settings": {
                     "direct_images": True,
+                    "quoted_images": True,
                     "context_images": False,
                     "sticker_vision": False,
                     "max_images_per_turn": 2,
+                },
+            },
+            "forward_msg_read": {
+                "enabled": True,
+                "settings": {
+                    "read_images": False,
+                    "allow_group": True,
+                    "allow_dm": True,
+                    "max_nodes": 15,
+                    "max_chars": 1800,
+                    "max_depth": 2,
                 },
             },
             "web_search": {"enabled": True},
@@ -153,12 +174,15 @@ PLUGIN_PRESETS = [
         "id": "balanced_group",
         "name": "活跃群聊均衡",
         "badge": "互动 + 控耗",
-        "desc": "保留主动冒泡、复读、QQ 互动、完整记忆提炼与直发看图；关闭夜间睡眠调用、历史多轮翻查、表情包视觉与每轮风格重复提醒以控制账单。",
+        "desc": "保留主动冒泡、复读、QQ 互动、完整记忆提炼、直发/引用看图与转发记录解析；关闭夜间睡眠调用、历史多轮翻查、表情包视觉与每轮风格重复提醒以控制账单。",
         "plugins": {
             "ambient_listen": {"enabled": True},
             "soft_call_wakeup": {"enabled": True},
+            "poke_wakeup": {"enabled": True},
+            "group_join_welcome": {"enabled": True},
             "repeat_chain": {"enabled": True},
             "qq_actions": {"enabled": True, "settings": {"include_denied_list": False}},
+            "sticker_library": {"enabled": True},
             "memory_recall": {"enabled": True},
             "memory_continuity": {"enabled": True},
             "memory_extraction": {"enabled": True},
@@ -168,9 +192,21 @@ PLUGIN_PRESETS = [
                 "enabled": True,
                 "settings": {
                     "direct_images": True,
+                    "quoted_images": True,
                     "context_images": True,
                     "sticker_vision": False,
                     "max_images_per_turn": 2,
+                },
+            },
+            "forward_msg_read": {
+                "enabled": True,
+                "settings": {
+                    "read_images": True,
+                    "allow_group": True,
+                    "allow_dm": True,
+                    "max_nodes": 20,
+                    "max_chars": 2500,
+                    "max_depth": 2,
                 },
             },
             "web_search": {"enabled": True},
@@ -184,12 +220,15 @@ PLUGIN_PRESETS = [
         "id": "full_featured",
         "name": "全功能完整模式",
         "badge": "全部开启",
-        "desc": "开启所有 15 项内置插件与默认参数，获得最完整的记忆、历史翻查、群聊互动、视觉与人设体验。",
+        "desc": "开启所有 19 项内置插件与默认参数，获得最完整的记忆、历史翻查、群聊互动、视觉、转发解析与人设体验。",
         "plugins": {
             "ambient_listen": {"enabled": True},
             "soft_call_wakeup": {"enabled": True},
+            "poke_wakeup": {"enabled": True},
+            "group_join_welcome": {"enabled": True},
             "repeat_chain": {"enabled": True},
             "qq_actions": {"enabled": True, "settings": {"include_denied_list": True}},
+            "sticker_library": {"enabled": True},
             "memory_recall": {"enabled": True},
             "memory_continuity": {"enabled": True},
             "memory_extraction": {"enabled": True},
@@ -199,9 +238,21 @@ PLUGIN_PRESETS = [
                 "enabled": True,
                 "settings": {
                     "direct_images": True,
+                    "quoted_images": True,
                     "context_images": True,
                     "sticker_vision": True,
                     "max_images_per_turn": 4,
+                },
+            },
+            "forward_msg_read": {
+                "enabled": True,
+                "settings": {
+                    "read_images": True,
+                    "allow_group": True,
+                    "allow_dm": True,
+                    "max_nodes": 20,
+                    "max_chars": 2500,
+                    "max_depth": 2,
                 },
             },
             "web_search": {"enabled": True},
@@ -400,10 +451,15 @@ def _coerce_bool(val: Any, default: bool = False) -> bool:
 def _coerce_int(
     val: Any, default: int, min_v: Optional[int], max_v: Optional[int]
 ) -> int:
-    try:
-        n = int(val)
-    except (TypeError, ValueError):
+    if isinstance(val, bool):
         n = default
+    elif isinstance(val, float) and not math.isfinite(val):
+        n = default
+    else:
+        try:
+            n = int(val)
+        except (TypeError, ValueError, OverflowError):
+            n = default
     if min_v is not None:
         n = max(int(min_v), n)
     if max_v is not None:
@@ -414,10 +470,16 @@ def _coerce_int(
 def _coerce_float(
     val: Any, default: float, min_v: Optional[float], max_v: Optional[float]
 ) -> float:
-    try:
-        n = float(val)
-    except (TypeError, ValueError):
-        n = default
+    safe_default = float(default) if math.isfinite(float(default)) else 0.0
+    if isinstance(val, bool):
+        n = safe_default
+    else:
+        try:
+            n = float(val)
+        except (TypeError, ValueError):
+            n = safe_default
+    if not math.isfinite(n):
+        n = safe_default
     if min_v is not None:
         n = max(float(min_v), n)
     if max_v is not None:
@@ -455,14 +517,247 @@ def get_plugins_dir() -> str:
 # Dynamic plugin auto-discovery
 # ---------------------------------------------------------------------------
 
+_discover_lock = threading.RLock()
 _registry_lock = threading.Lock()
 _registry_dir: Optional[str] = None
+_registry_dir_fp: Optional[Tuple[Tuple[str, int, int], ...]] = None
 _registry_plugins: Dict[str, BotPlugin] = {}
 _registry_cap_map: Dict[str, BotPlugin] = {}
 _registry_load_errors: List[Dict[str, str]] = []
 _registry_loaded = False
 
 _PLUGIN_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
+
+_BUILTIN_PLUGIN_FILES = frozenset({
+    "ambient_listen.py",
+    "chat_history_lookup.py",
+    "extended_group_context.py",
+    "forward_msg_read.py",
+    "group_join_welcome.py",
+    "long_msg_forward.py",
+    "memory_continuity.py",
+    "memory_extraction.py",
+    "memory_recall.py",
+    "memory_sleep.py",
+    "multimodal_vision.py",
+    "persona_fewshot_examples.py",
+    "poke_wakeup.py",
+    "qq_actions.py",
+    "repeat_chain.py",
+    "soft_call_wakeup.py",
+    "sticker_library.py",
+    "style_hygiene.py",
+    "web_search.py",
+})
+
+_STATIC_META_FIELDS = frozenset({
+    "id",
+    "name",
+    "version",
+    "category",
+    "order",
+    "description",
+    "author",
+    "builtin",
+    "default_enabled",
+    "hot_reload",
+    "affects_sandbox_prompt",
+    "capabilities",
+    "requires",
+    "env_flags",
+    "related_views",
+    "token_impact",
+    "settings_schema",
+})
+
+
+class _StaticPluginStub(BotPlugin):
+    """Unloaded metadata stub for a disabled custom plugin (never exec_module'd)."""
+
+    _lazy_unloaded: bool = True
+
+    def __init__(self, meta: Dict[str, Any], source_file: str):
+        self.id = str(meta.get("id") or "").strip()
+        self.name = str(meta.get("name") or self.id).strip() or self.id
+        self.version = str(meta.get("version") or "1.0.0").strip()
+        cat = str(meta.get("category") or "custom").strip()
+        self.category = cat if cat in _CATEGORY_ORDER else "custom"
+        self.order = _coerce_int(meta.get("order"), 100, -1000, 100000)
+        self.description = str(meta.get("description") or "").strip()
+        self.author = str(meta.get("author") or "自定义").strip()
+        self.builtin = False
+        self.default_enabled = _coerce_bool(meta.get("default_enabled"), False)
+        self.hot_reload = _coerce_bool(meta.get("hot_reload"), True)
+        self.affects_sandbox_prompt = _coerce_bool(meta.get("affects_sandbox_prompt"), False)
+        self.capabilities = tuple(
+            str(x).strip() for x in (meta.get("capabilities") or ()) if str(x).strip()
+        )
+        self.requires = tuple(
+            str(x).strip() for x in (meta.get("requires") or ()) if str(x).strip()
+        )
+        self.env_flags = tuple(
+            str(x).strip() for x in (meta.get("env_flags") or ()) if str(x).strip()
+        )
+        self.related_views = tuple(
+            str(x).strip() for x in (meta.get("related_views") or ()) if str(x).strip()
+        )
+        if isinstance(meta.get("token_impact"), dict):
+            self.token_impact = copy.deepcopy(meta["token_impact"])
+        else:
+            self.token_impact = copy.deepcopy(BotPlugin.token_impact)
+        raw_schema = meta.get("settings_schema")
+        if isinstance(raw_schema, (list, tuple)):
+            self.settings_schema = tuple(
+                copy.deepcopy(s) for s in raw_schema if isinstance(s, dict)
+            )
+        else:
+            self.settings_schema = ()
+        self.source_file = source_file
+        self._lazy_unloaded = True
+
+
+def _safe_ast_literal(node: ast.AST) -> Tuple[bool, Any]:
+    try:
+        return True, ast.literal_eval(node)
+    except Exception:
+        return False, None
+
+
+def _base_is_bot_plugin(base: ast.expr) -> bool:
+    if isinstance(base, ast.Name) and base.id == "BotPlugin":
+        return True
+    if isinstance(base, ast.Attribute) and base.attr == "BotPlugin":
+        return True
+    return False
+
+
+def _inspect_plugin_file_ast(fpath: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Statically parse a plugin file using ast.parse without executing any code.
+
+    Extracts metadata from:
+    - Top-level ``PLUGIN_META = {...}`` or ``MANIFEST = {...}``
+    - Top-level ``def get_manifest(): return {...}``
+    - Top-level ``class <Name>(BotPlugin): ...`` literal class attributes
+    """
+    try:
+        with open(fpath, "r", encoding="utf-8-sig") as f:
+            src = f.read()
+    except OSError as exc:
+        return [], f"读取插件文件失败: {exc}"
+    try:
+        tree = ast.parse(src, filename=fpath)
+    except SyntaxError as exc:
+        return [], f"插件语法错误: {exc}"
+
+    metas: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+
+    def _add_meta(d: Dict[str, Any]) -> None:
+        pid = str(d.get("id") or "").strip()
+        if pid and pid in seen_ids:
+            return
+        if pid:
+            seen_ids.add(pid)
+        metas.append(d)
+
+    for node in tree.body:
+        # 1. PLUGIN_META = {...} / MANIFEST = {...}
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id in ("PLUGIN_META", "MANIFEST"):
+                    ok, val = _safe_ast_literal(node.value)
+                    if ok and isinstance(val, dict):
+                        _add_meta(dict(val))
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                isinstance(node.target, ast.Name)
+                and node.target.id in ("PLUGIN_META", "MANIFEST")
+                and node.value is not None
+            ):
+                ok, val = _safe_ast_literal(node.value)
+                if ok and isinstance(val, dict):
+                    _add_meta(dict(val))
+        # 2. def get_manifest(): return {...}
+        elif isinstance(node, ast.FunctionDef) and node.name == "get_manifest":
+            for stmt in node.body:
+                if isinstance(stmt, ast.Return) and stmt.value is not None:
+                    ok, val = _safe_ast_literal(stmt.value)
+                    if ok and isinstance(val, dict):
+                        _add_meta(dict(val))
+                        break
+        # 3. class Foo(BotPlugin): ...
+        elif isinstance(node, ast.ClassDef) and any(_base_is_bot_plugin(b) for b in node.bases):
+            cls_meta: Dict[str, Any] = {}
+            for stmt in node.body:
+                if isinstance(stmt, ast.Assign):
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id in _STATIC_META_FIELDS:
+                            ok, val = _safe_ast_literal(stmt.value)
+                            if ok:
+                                cls_meta[tgt.id] = val
+                elif isinstance(stmt, ast.AnnAssign):
+                    if (
+                        isinstance(stmt.target, ast.Name)
+                        and stmt.target.id in _STATIC_META_FIELDS
+                        and stmt.value is not None
+                    ):
+                        ok, val = _safe_ast_literal(stmt.value)
+                        if ok:
+                            cls_meta[stmt.target.id] = val
+            if cls_meta:
+                _add_meta(cls_meta)
+
+    return metas, None
+
+
+def _read_raw_enabled_map(path: Optional[str] = None) -> Tuple[Dict[str, bool], bool]:
+    """Read raw plugin enabled flags from bot_plugins.json without invoking discover_plugins()."""
+    target = os.path.abspath(path or get_plugins_file())
+    lock_path = target + ".lock"
+    try:
+        with file_lock(lock_path, exclusive=False):
+            try:
+                with open(target, "r", encoding="utf-8-sig") as f:
+                    raw = json.load(f)
+            except FileNotFoundError:
+                return {}, True
+    except Exception:
+        return {}, False
+
+    if not isinstance(raw, dict):
+        return {}, False
+    raw_plugins = raw.get("plugins")
+    if not isinstance(raw_plugins, dict):
+        return {}, True
+    out: Dict[str, bool] = {}
+    for pid, entry in raw_plugins.items():
+        if not isinstance(pid, str):
+            continue
+        if isinstance(entry, bool):
+            out[pid] = entry
+        elif isinstance(entry, dict) and "enabled" in entry and entry["enabled"] is not None:
+            out[pid] = _coerce_bool(entry.get("enabled"), False)
+    return out, True
+
+
+def _compute_plugins_dir_fingerprint(pdir: str) -> Tuple[Tuple[str, int, int], ...]:
+    """Lightweight directory fingerprint via lstat (does not follow symlinks)."""
+    items: List[Tuple[str, int, int]] = []
+    try:
+        with os.scandir(pdir) as it:
+            for ent in it:
+                name = ent.name
+                if not name.endswith(".py") or name.startswith("_"):
+                    continue
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                    items.append((name, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    items.append((name, -1, -1))
+    except OSError:
+        return ()
+    items.sort()
+    return tuple(items)
 
 
 def _extract_plugin_instances(mod: Any, file_path: str) -> List[BotPlugin]:
@@ -490,34 +785,144 @@ def _extract_plugin_instances(mod: Any, file_path: str) -> List[BotPlugin]:
 
 
 def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
-    """Auto-discover and instantiate all plugins under ``plugins/*.py``."""
-    global _registry_dir, _registry_plugins, _registry_cap_map
+    """Auto-discover plugins under ``plugins/*.py`` safely.
+
+    Security guarantees:
+    - Rejects symlinks inside ``plugins/`` and paths resolving outside ``plugins/``.
+    - Statically inspects custom plugin files via ``ast.parse`` BEFORE executing any code;
+      disabled custom plugins NEVER execute ``exec_module``.
+    - Prevents third-party/custom plugins from overriding built-in plugin capabilities
+      or spoofing ``builtin = True``.
+    - Never holds ``_cache_lock`` or ``_registry_lock`` across ``exec_module`` or ``file_lock``.
+    """
+    global _registry_dir, _registry_dir_fp, _registry_plugins, _registry_cap_map
     global _registry_load_errors, _registry_loaded
 
     pdir = os.path.abspath(get_plugins_dir())
-    with _registry_lock:
-        if _registry_loaded and not force and _registry_dir == pdir:
-            return dict(_registry_plugins)
+    cur_fp = _compute_plugins_dir_fingerprint(pdir)
+
+    if not force:
+        with _registry_lock:
+            if _registry_loaded and _registry_dir == pdir and _registry_dir_fp == cur_fp:
+                return dict(_registry_plugins)
+
+    with _discover_lock:
+        # Double-check after acquiring _discover_lock
+        cur_fp = _compute_plugins_dir_fingerprint(pdir)
+        if not force:
+            with _registry_lock:
+                if _registry_loaded and _registry_dir == pdir and _registry_dir_fp == cur_fp:
+                    return dict(_registry_plugins)
+
+        pdir_real = os.path.realpath(pdir)
+        pdir_real_nc = os.path.normcase(pdir_real)
+        default_pdir_real_nc = os.path.normcase(os.path.realpath(DEFAULT_PLUGINS_DIR))
+        is_default_plugins_dir = pdir_real_nc == default_pdir_real_nc
+
+        raw_enabled_map, cfg_read_ok = _read_raw_enabled_map()
 
         loaded: Dict[str, BotPlugin] = {}
         cap_map: Dict[str, BotPlugin] = {}
         errors: List[Dict[str, str]] = []
 
         if os.path.isdir(pdir):
-            entries = sorted(os.listdir(pdir))
+            raw_entries = [
+                fn for fn in sorted(os.listdir(pdir))
+                if fn.endswith(".py") and not fn.startswith("_")
+            ]
+            # Process verified built-in plugins FIRST so custom plugins can never hijack their IDs or capabilities
+            entries = sorted(
+                raw_entries,
+                key=lambda fn: (0 if (is_default_plugins_dir and fn in _BUILTIN_PLUGIN_FILES) else 1, fn),
+            )
+
             for fname in entries:
-                if not fname.endswith(".py") or fname.startswith("_"):
-                    continue
                 fpath = os.path.join(pdir, fname)
+                # Reject symlinks inside plugins/
+                if os.path.islink(fpath):
+                    errors.append({"file": fname, "error": "安全策略拒绝加载符号链接插件"})
+                    continue
                 if not os.path.isfile(fpath):
                     continue
+                fpath_real = os.path.realpath(fpath)
+                fpath_real_nc = os.path.normcase(fpath_real)
+                try:
+                    if os.path.commonpath([pdir_real_nc, fpath_real_nc]) != pdir_real_nc:
+                        errors.append({"file": fname, "error": "安全策略拒绝目录外插件路径"})
+                        continue
+                except ValueError:
+                    errors.append({"file": fname, "error": "安全策略拒绝非法插件路径"})
+                    continue
+                if os.path.dirname(fpath_real_nc) != pdir_real_nc:
+                    errors.append({"file": fname, "error": "安全策略拒绝越界插件路径"})
+                    continue
+
+                is_verified_builtin = is_default_plugins_dir and (fname in _BUILTIN_PLUGIN_FILES)
+
+                # For non-builtin/custom plugins, statically inspect AST BEFORE executing any code
+                if not is_verified_builtin:
+                    static_metas, ast_err = _inspect_plugin_file_ast(fpath_real)
+                    if ast_err:
+                        errors.append({"file": fname, "error": ast_err})
+                        continue
+                    if not static_metas:
+                        errors.append(
+                            {
+                                "file": fname,
+                                "error": "未找到可静态识别的 BotPlugin 子类或 PLUGIN_META/MANIFEST 声明",
+                            }
+                        )
+                        continue
+
+                    valid_metas: List[Dict[str, Any]] = []
+                    any_enabled = False
+                    for meta in static_metas:
+                        pid = str(meta.get("id") or "").strip()
+                        if not _PLUGIN_ID_RE.match(pid):
+                            errors.append(
+                                {
+                                    "file": fname,
+                                    "error": "非法插件 ID {!r}（需为小写字母开头的字母/数字/下划线）".format(pid),
+                                }
+                            )
+                            continue
+                        if pid in loaded:
+                            errors.append(
+                                {
+                                    "file": fname,
+                                    "error": "重复插件 ID {!r}，已被 {} 注册".format(
+                                        pid, os.path.basename(loaded[pid].source_file)
+                                    ),
+                                }
+                            )
+                            continue
+                        valid_metas.append(meta)
+                        if cfg_read_ok:
+                            if pid in raw_enabled_map:
+                                is_on = bool(raw_enabled_map[pid])
+                            else:
+                                is_on = _coerce_bool(meta.get("default_enabled"), False)
+                            if is_on:
+                                any_enabled = True
+
+                    if not valid_metas:
+                        continue
+
+                    # Disabled custom plugin: NEVER execute exec_module! Register static stub only.
+                    if not any_enabled:
+                        for meta in valid_metas:
+                            stub = _StaticPluginStub(meta, fpath_real)
+                            loaded[stub.id] = stub
+                        continue
+
+                # Execute module (verified built-in OR enabled custom plugin)
                 stem = fname[:-3]
                 mod_name = "_hajimi_plugin_{}_{}".format(
                     re.sub(r"[^0-9a-zA-Z_]", "_", stem),
-                    abs(hash(fpath)) % 1000000,
+                    abs(hash(fpath_real)) % 1000000,
                 )
                 try:
-                    spec = importlib.util.spec_from_file_location(mod_name, fpath)
+                    spec = importlib.util.spec_from_file_location(mod_name, fpath_real)
                     if spec is None or spec.loader is None:
                         errors.append(
                             {"file": fname, "error": "无法创建模块加载规范 (spec_from_file_location)"}
@@ -525,7 +930,7 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
                         continue
                     mod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(mod)
-                    instances = _extract_plugin_instances(mod, fpath)
+                    instances = _extract_plugin_instances(mod, fpath_real)
                     if not instances:
                         errors.append(
                             {
@@ -554,22 +959,34 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
                                 }
                             )
                             continue
+                        if not is_verified_builtin:
+                            inst.builtin = False
                         if not inst.name:
                             inst.name = pid
                         if inst.category not in _CATEGORY_ORDER:
                             inst.category = "custom"
                         loaded[pid] = inst
                         for cap_id in inst.capabilities or ():
-                            cap_map[str(cap_id)] = inst
+                            cid = str(cap_id).strip()
+                            if not cid:
+                                continue
+                            # Prevent custom plugins from overriding built-in capabilities
+                            existing_owner = cap_map.get(cid)
+                            if existing_owner is not None:
+                                if existing_owner.builtin or not inst.builtin:
+                                    continue
+                            cap_map[cid] = inst
                 except Exception as exc:
                     errors.append({"file": fname, "error": str(exc)})
 
-        _registry_dir = pdir
-        _registry_plugins = loaded
-        _registry_cap_map = cap_map
-        _registry_load_errors = errors
-        _registry_loaded = True
-        return dict(_registry_plugins)
+        with _registry_lock:
+            _registry_dir = pdir
+            _registry_dir_fp = cur_fp
+            _registry_plugins = loaded
+            _registry_cap_map = cap_map
+            _registry_load_errors = errors
+            _registry_loaded = True
+            return dict(_registry_plugins)
 
 
 def list_plugins(force_discover: bool = False) -> List[BotPlugin]:
@@ -604,6 +1021,7 @@ _cache_lock = threading.Lock()
 _cached_path: Optional[str] = None
 _cached_config: Optional[Dict[str, Any]] = None
 _cached_sig: Optional[Tuple[int, int]] = None
+_cached_epoch: int = 0
 _last_stat_check: float = 0.0
 _STAT_CHECK_INTERVAL = 0.8
 
@@ -619,6 +1037,24 @@ def default_config() -> Dict[str, Any]:
     return {
         "version": 1,
         "updated_at": "",
+        "registry_epoch": 0,
+        "plugins": entries,
+    }
+
+
+def _fail_closed_config() -> Dict[str, Any]:
+    """Fail-closed config returned on read failure when no prior valid cache exists."""
+    plugins = discover_plugins()
+    entries: Dict[str, Dict[str, Any]] = {}
+    for pid, inst in plugins.items():
+        entries[pid] = {
+            "enabled": False,
+            "settings": inst.default_settings(),
+        }
+    return {
+        "version": 1,
+        "updated_at": "",
+        "registry_epoch": 0,
         "plugins": entries,
     }
 
@@ -648,33 +1084,95 @@ def normalize_config(raw: Any) -> Dict[str, Any]:
             continue
         if isinstance(pid, str) and _PLUGIN_ID_RE.match(pid) and isinstance(entry, dict):
             normalized_plugins[pid] = {
-                "enabled": _coerce_bool(entry.get("enabled"), True),
+                "enabled": _coerce_bool(entry.get("enabled"), False),
                 "settings": copy.deepcopy(entry.get("settings"))
                 if isinstance(entry.get("settings"), dict)
                 else {},
             }
 
+    epoch = _coerce_int(src.get("registry_epoch"), 0, 0, 2**31 - 1)
     return {
         "version": 1,
         "updated_at": str(src.get("updated_at") or ""),
+        "registry_epoch": epoch,
         "plugins": normalized_plugins,
     }
 
 
+def _needs_custom_plugin_reload(raw_plugins: Any) -> bool:
+    if not isinstance(raw_plugins, dict):
+        return False
+    with _registry_lock:
+        unloaded_ids = [
+            pid for pid, inst in _registry_plugins.items()
+            if getattr(inst, "_lazy_unloaded", False)
+        ]
+    for pid in unloaded_ids:
+        entry = raw_plugins.get(pid)
+        if isinstance(entry, bool) and entry:
+            return True
+        if isinstance(entry, dict) and _coerce_bool(entry.get("enabled"), False):
+            return True
+    return False
+
+
 def invalidate_cache() -> None:
-    global _cached_config, _cached_sig, _last_stat_check
+    global _cached_config, _cached_sig, _cached_epoch, _last_stat_check
     with _cache_lock:
         _cached_config = None
         _cached_sig = None
+        _cached_epoch = 0
         _last_stat_check = 0.0
 
 
+def _write_config_locked(cfg: Dict[str, Any], path: str) -> Optional[Tuple[int, int]]:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".bot_plugins.", suffix=".tmp", dir=parent or "."
+    )
+    fd_owned = True
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        fd_owned = False
+        with f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        atomic_replace(tmp_path, path)
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def load_config(force: bool = False) -> Dict[str, Any]:
-    """Hot-reloadable plugin config loader (caches mtime_ns + size, checks every 0.8s)."""
-    global _cached_path, _cached_config, _cached_sig, _last_stat_check
+    """Hot-reloadable plugin config loader with fail-closed fallback & zero lock inversion.
+
+    - Never holds ``_cache_lock`` across ``file_lock``, disk I/O, or ``exec_module``.
+    - Acquires shared ``file_lock`` BEFORE ``fstat`` and reading.
+    - Preserves last valid cache (or fails closed without caching mtime) on read/parse error.
+    - Auto-syncs registry when ``registry_epoch`` or plugins directory fingerprint changes.
+    """
+    global _cached_path, _cached_config, _cached_sig, _cached_epoch, _last_stat_check
 
     path = os.path.abspath(get_plugins_file())
     now = time.monotonic()
+
     with _cache_lock:
         if (
             not force
@@ -682,77 +1180,189 @@ def load_config(force: bool = False) -> Dict[str, Any]:
             and _cached_path == path
             and (now - _last_stat_check) < _STAT_CHECK_INTERVAL
         ):
-            return _cached_config
+            return copy.deepcopy(_cached_config)
 
-        _last_stat_check = now
+    # Check plugins dir fingerprint on TTL expiry to pick up newly dropped/removed plugins
+    pdir = os.path.abspath(get_plugins_dir())
+    cur_fp = _compute_plugins_dir_fingerprint(pdir)
+    dir_changed = False
+    with _registry_lock:
+        if _registry_loaded and (_registry_dir != pdir or _registry_dir_fp != cur_fp):
+            dir_changed = True
+
+    if not force and not dir_changed:
         try:
-            st = os.stat(path)
-            sig: Optional[Tuple[int, int]] = (st.st_mtime_ns, st.st_size)
+            st_quick = os.stat(path)
+            quick_sig: Any = (st_quick.st_mtime_ns, st_quick.st_size)
+        except FileNotFoundError:
+            quick_sig = None
         except OSError:
-            sig = None
+            quick_sig = "ERR"
 
-        if not force and _cached_config is not None and _cached_path == path and sig == _cached_sig:
-            return _cached_config
+        if quick_sig != "ERR":
+            with _cache_lock:
+                if (
+                    _cached_config is not None
+                    and _cached_path == path
+                    and _cached_sig == quick_sig
+                ):
+                    _last_stat_check = now
+                    return copy.deepcopy(_cached_config)
 
-        raw: Any = None
-        if sig is not None:
-            lock_path = path + ".lock"
+    # Acquire file_lock BEFORE fstat & reading (never holding _cache_lock!)
+    raw: Any = None
+    file_sig: Optional[Tuple[int, int]] = None
+    missing_file = False
+    read_failed = False
+    lock_path = path + ".lock"
+    try:
+        with file_lock(lock_path, exclusive=False):
             try:
-                with file_lock(lock_path, exclusive=False):
-                    with open(path, "r", encoding="utf-8-sig") as f:
-                        raw = json.load(f)
-            except Exception:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    st = os.fstat(f.fileno())
+                    file_sig = (st.st_mtime_ns, st.st_size)
+                    raw = json.load(f)
+            except FileNotFoundError:
+                missing_file = True
                 raw = None
+            if not missing_file and not isinstance(raw, dict):
+                read_failed = True
+    except Exception:
+        read_failed = True
 
-        cfg = normalize_config(raw)
+    if missing_file:
+        if dir_changed:
+            discover_plugins(force=True)
+        cfg = normalize_config(None)
+        with _cache_lock:
+            _cached_path = path
+            _cached_config = cfg
+            _cached_sig = None
+            _cached_epoch = int(cfg.get("registry_epoch") or 0)
+            _last_stat_check = now
+        return copy.deepcopy(cfg)
+
+    if read_failed:
+        with _cache_lock:
+            if _cached_config is not None and _cached_path == path:
+                return copy.deepcopy(_cached_config)
+        return copy.deepcopy(_fail_closed_config())
+
+    new_epoch = _coerce_int(raw.get("registry_epoch"), 0, 0, 2**31 - 1)
+    with _cache_lock:
+        epoch_changed = _cached_config is not None and new_epoch != _cached_epoch
+    if dir_changed or epoch_changed or _needs_custom_plugin_reload(raw.get("plugins")):
+        discover_plugins(force=True)
+
+    cfg = normalize_config(raw)
+    with _cache_lock:
         _cached_path = path
         _cached_config = cfg
-        _cached_sig = sig
-        return cfg
+        _cached_sig = file_sig
+        _cached_epoch = int(cfg.get("registry_epoch") or 0)
+        _last_stat_check = now
+    return copy.deepcopy(cfg)
 
 
-def save_config(raw: Any) -> Dict[str, Any]:
+def save_config(raw: Any, path: Optional[str] = None) -> Dict[str, Any]:
     """Normalize and atomically persist ``data/bot_plugins.json``."""
-    global _cached_path, _cached_config, _cached_sig, _last_stat_check
+    global _cached_path, _cached_config, _cached_sig, _cached_epoch, _last_stat_check
 
+    target = os.path.abspath(path or get_plugins_file())
+    lock_path = target + ".lock"
+
+    # Normalize outside file_lock? Preserve existing registry_epoch if caller didn't specify one
     cfg = normalize_config(raw)
     cfg["updated_at"] = _now_iso()
 
-    path = os.path.abspath(get_plugins_file())
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    lock_path = path + ".lock"
-    payload = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    with file_lock(lock_path, exclusive=True):
+        sig = _write_config_locked(cfg, target)
 
-    with _cache_lock:
-        with file_lock(lock_path, exclusive=True):
-            fd, tmp_path = tempfile.mkstemp(
-                prefix=".bot_plugins.", suffix=".tmp", dir=parent or "."
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(payload)
-                    f.flush()
-                    os.fsync(f.fileno())
-                atomic_replace(tmp_path, path)
-            except Exception:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
-            try:
-                st = os.stat(path)
-                sig: Optional[Tuple[int, int]] = (st.st_mtime_ns, st.st_size)
-            except OSError:
-                sig = None
-        _cached_path = path
-        _cached_config = cfg
-        _cached_sig = sig
-        _last_stat_check = time.monotonic()
+    if _needs_custom_plugin_reload(cfg.get("plugins")):
+        discover_plugins(force=True)
+        cfg = normalize_config(cfg)
+
+    if target == os.path.abspath(get_plugins_file()):
+        with _cache_lock:
+            _cached_path = target
+            _cached_config = copy.deepcopy(cfg)
+            _cached_sig = sig
+            _cached_epoch = int(cfg.get("registry_epoch") or 0)
+            _last_stat_check = time.monotonic()
 
     return copy.deepcopy(cfg)
+
+
+def mutate_config(
+    mutator_fn: Callable[[Dict[str, Any]], Any],
+    path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Atomically read-modify-write ``bot_plugins.json`` under an exclusive ``file_lock``."""
+    global _cached_path, _cached_config, _cached_sig, _cached_epoch, _last_stat_check
+
+    target = os.path.abspath(path or get_plugins_file())
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    lock_path = target + ".lock"
+
+    # Ensure plugin registry is initialized before entering file_lock
+    discover_plugins()
+
+    with file_lock(lock_path, exclusive=True):
+        try:
+            with open(target, "r", encoding="utf-8-sig") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                raise ValueError("插件配置文件格式无效，拒绝覆盖")
+            cur = normalize_config(raw)
+        except FileNotFoundError:
+            cur = default_config()
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("读取插件配置文件失败，拒绝覆盖: {}".format(exc)) from exc
+
+        draft = copy.deepcopy(cur)
+        res = mutator_fn(draft)
+        nxt = draft if res is None else res
+        cfg = normalize_config(nxt)
+        cfg["updated_at"] = _now_iso()
+        sig = _write_config_locked(cfg, target)
+
+    # If mutator enabled a previously unloaded custom plugin, execute & load it now (outside locks)
+    if _needs_custom_plugin_reload(cfg.get("plugins")):
+        discover_plugins(force=True)
+
+    if target == os.path.abspath(get_plugins_file()):
+        with _cache_lock:
+            _cached_path = target
+            _cached_config = copy.deepcopy(cfg)
+            _cached_sig = sig
+            _cached_epoch = int(cfg.get("registry_epoch") or 0)
+            _last_stat_check = time.monotonic()
+
+    return copy.deepcopy(cfg)
+
+
+def bump_registry_epoch(path: Optional[str] = None) -> int:
+    """Atomically increment persisted ``registry_epoch`` so other processes rescan plugins."""
+    def _inc(cfg: Dict[str, Any]) -> Dict[str, Any]:
+        cfg["registry_epoch"] = _coerce_int(cfg.get("registry_epoch"), 0, 0, 2**31 - 2) + 1
+        return cfg
+
+    saved = mutate_config(_inc, path=path)
+    return int(saved.get("registry_epoch") or 0)
+
+
+def rescan_plugins(path: Optional[str] = None) -> Dict[str, BotPlugin]:
+    """Force rediscovery and bump persisted ``registry_epoch`` for cross-process sync."""
+    plugins = discover_plugins(force=True)
+    try:
+        bump_registry_epoch(path=path)
+    except Exception:
+        pass
+    return plugins
 
 
 def update_plugin(
@@ -763,72 +1373,80 @@ def update_plugin(
     pid = str(plugin_id or "").strip()
     if not get_plugin(pid):
         raise ValueError("未知插件：{}".format(pid))
-    cfg = copy.deepcopy(load_config(force=True))
-    entry = cfg["plugins"].setdefault(pid, {"enabled": True, "settings": {}})
-    if enabled is not None:
-        entry["enabled"] = _coerce_bool(enabled, bool(entry.get("enabled", True)))
-    if isinstance(settings, dict):
-        merged = dict(entry.get("settings") or {})
-        merged.update(settings)
-        entry["settings"] = merged
-    return save_config(cfg)
+
+    def _mutate(cfg: Dict[str, Any]) -> Dict[str, Any]:
+        entry = cfg["plugins"].setdefault(pid, {"enabled": True, "settings": {}})
+        if enabled is not None:
+            entry["enabled"] = _coerce_bool(enabled, bool(entry.get("enabled", True)))
+        if isinstance(settings, dict):
+            merged = dict(entry.get("settings") or {})
+            merged.update(settings)
+            entry["settings"] = merged
+        return cfg
+
+    return mutate_config(_mutate)
 
 
 def bulk_update(plugins_patch: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(plugins_patch, dict):
         raise ValueError("plugins 字段必须是对象")
-    cfg = copy.deepcopy(load_config(force=True))
     discovered = discover_plugins()
-    for pid, patch in plugins_patch.items():
-        if pid not in discovered:
-            continue
-        if isinstance(patch, bool):
-            patch = {"enabled": patch}
-        if not isinstance(patch, dict):
-            continue
-        entry = cfg["plugins"].setdefault(
-            pid,
-            {
-                "enabled": bool(discovered[pid].default_enabled),
-                "settings": discovered[pid].default_settings(),
-            },
-        )
-        if "enabled" in patch:
-            entry["enabled"] = _coerce_bool(patch["enabled"], bool(entry["enabled"]))
-        if isinstance(patch.get("settings"), dict):
-            merged = dict(entry.get("settings") or {})
-            merged.update(patch["settings"])
-            entry["settings"] = merged
-    return save_config(cfg)
+
+    def _mutate(cfg: Dict[str, Any]) -> Dict[str, Any]:
+        for pid, patch in plugins_patch.items():
+            if pid not in discovered:
+                continue
+            if isinstance(patch, bool):
+                patch = {"enabled": patch}
+            if not isinstance(patch, dict):
+                continue
+            entry = cfg["plugins"].setdefault(
+                pid,
+                {
+                    "enabled": bool(discovered[pid].default_enabled),
+                    "settings": discovered[pid].default_settings(),
+                },
+            )
+            if "enabled" in patch:
+                entry["enabled"] = _coerce_bool(patch["enabled"], bool(entry["enabled"]))
+            if isinstance(patch.get("settings"), dict):
+                merged = dict(entry.get("settings") or {})
+                merged.update(patch["settings"])
+                entry["settings"] = merged
+        return cfg
+
+    return mutate_config(_mutate)
 
 
 def apply_preset(preset_id: str) -> Dict[str, Any]:
     preset = _PRESET_MAP.get(str(preset_id or "").strip())
     if not preset:
         raise ValueError("未知插件预设：{}".format(preset_id))
-    cfg = copy.deepcopy(load_config(force=True))
     discovered = discover_plugins()
-    for pid, spec in (preset.get("plugins") or {}).items():
-        if pid not in discovered:
-            continue
-        entry = cfg["plugins"].setdefault(
-            pid,
-            {
-                "enabled": bool(discovered[pid].default_enabled),
-                "settings": discovered[pid].default_settings(),
-            },
-        )
-        if "enabled" in spec:
-            entry["enabled"] = bool(spec["enabled"])
-        if isinstance(spec.get("settings"), dict):
-            merged = discovered[pid].default_settings()
-            merged.update(spec["settings"])
-            entry["settings"] = merged
-        else:
-            # Reset to defaults when preset doesn't override settings? Keep clean defaults on full_featured
-            if preset_id == "full_featured":
-                entry["settings"] = discovered[pid].default_settings()
-    return save_config(cfg)
+
+    def _mutate(cfg: Dict[str, Any]) -> Dict[str, Any]:
+        for pid, spec in (preset.get("plugins") or {}).items():
+            if pid not in discovered:
+                continue
+            entry = cfg["plugins"].setdefault(
+                pid,
+                {
+                    "enabled": bool(discovered[pid].default_enabled),
+                    "settings": discovered[pid].default_settings(),
+                },
+            )
+            if "enabled" in spec:
+                entry["enabled"] = bool(spec["enabled"])
+            if isinstance(spec.get("settings"), dict):
+                merged = discovered[pid].default_settings()
+                merged.update(spec["settings"])
+                entry["settings"] = merged
+            else:
+                if preset_id == "full_featured":
+                    entry["settings"] = discovered[pid].default_settings()
+        return cfg
+
+    return mutate_config(_mutate)
 
 
 def reset_config() -> Dict[str, Any]:
@@ -925,13 +1543,17 @@ _PLUGIN_PROMPT_END = "<!-- HAJIMI_PLUGIN_PROMPTS_END -->"
 
 
 def render_sandbox_gemini_md(
-    workspace_text: str, config: Optional[Dict[str, Any]] = None
+    workspace_text: str,
+    config: Optional[Dict[str, Any]] = None,
+    prompt_mode: Optional[str] = None,
 ) -> str:
     """Compile effective ``chat-sandbox/GEMINI.md`` from ``workspace/GEMINI.md``.
 
     - Never modifies ``workspace/GEMINI.md`` (the user's editable source of truth).
+    - When ``prompt_mode == "v2"`` (or ``BOT_PROMPT_MODE=v2``), compiles the S-layer
+      V2 rule constitution via ``prompt_spec.render_v2_constitution`` first.
     - When all built-in plugins are enabled and no custom plugins contribute system
-      prompt fragments, returns ``workspace_text`` byte-for-byte unchanged.
+      prompt fragments (in lean/full mode), returns ``workspace_text`` byte-for-byte unchanged.
     - When built-in plugins are disabled, invokes each plugin's
       ``filter_sandbox_gemini_lines()`` to strip unused feature instructions/examples.
     - When enabled plugins (especially future custom plugins) define
@@ -939,6 +1561,18 @@ def render_sandbox_gemini_md(
     """
     if not workspace_text:
         return ""
+
+    effective_mode = (
+        str(prompt_mode).strip().lower()
+        if prompt_mode is not None
+        else os.environ.get("BOT_PROMPT_MODE", "lean").strip().lower()
+    )
+    if effective_mode == "v2":
+        try:
+            import prompt_spec as _prompt_spec
+            workspace_text = _prompt_spec.render_v2_constitution(workspace_text)
+        except Exception as exc:
+            _log_hook_error("prompt_spec", "render_v2_constitution", exc)
 
     cfg = config if isinstance(config, dict) else load_config()
     plugins = list_plugins()
@@ -1005,6 +1639,31 @@ def render_sandbox_gemini_md(
     if has_trailing_nl or fragments:
         text += "\n"
     return text
+
+
+_LEAN_CHAT_AGENT_NAME = "hajimi-chat"
+_LEAN_CHAT_AGENT_FRONTMATTER = (
+    "---\n"
+    "name: hajimi-chat\n"
+    "description: Lean QQ chat agent (persona + web search only)\n"
+    "mainAgent: true\n"
+    "subagent: false\n"
+    "hidden: true\n"
+    "excludeDefaultComponents: true\n"
+    "inheritMcp: false\n"
+    "tools: [search_web]\n"
+    "skills: []\n"
+    "agents: []\n"
+    "---\n"
+)
+
+
+def render_lean_chat_agent_md(compiled_gemini_text: str) -> str:
+    """Render ``chat-sandbox/.agents/agents/hajimi-chat.md`` from compiled GEMINI.md text."""
+    body = str(compiled_gemini_text or "").lstrip("\ufeff")
+    if body and not body.endswith("\n"):
+        body += "\n"
+    return _LEAN_CHAT_AGENT_FRONTMATTER + "\n" + body
 
 
 # ---------------------------------------------------------------------------

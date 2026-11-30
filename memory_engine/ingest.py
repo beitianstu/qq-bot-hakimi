@@ -18,6 +18,7 @@ from . import db, quality_gate, tokenizer
 # ---------------------------------------------------------------------------
 
 MAX_STORED_MESSAGE_CHARS = 1000
+MAX_RAW_INGEST_INPUT_CHARS = 16000
 MAX_SENDER_NAME_CHARS = 80
 HIGH_SIGNAL_COOLDOWN_SECS = 45.0
 HIGH_SIGNAL_DELAY_SECS = 3.0
@@ -108,11 +109,14 @@ _FALLBACK_QQ_DIRECTIVE_RE = re.compile(r"\[\[QQ:[^\]]+\]\]")
 
 
 def clean_message_for_storage(text: str, role: str = "user") -> str:
-    """Strip synthetic prompt wrappers once, neutralize forged tags/fences, reject unworthy text, and cap at 1000 chars."""
+    """Truncate huge inbound payloads before stripping synthetic blocks, neutralize forged tags/fences, reject unworthy text, and cap at 1000 chars."""
     if not text:
         return ""
     norm_role = str(role or "user").strip().lower() or "user"
-    cleaned = quality_gate.strip_synthetic_blocks(str(text)).strip()
+    raw_text = str(text)
+    if len(raw_text) > MAX_RAW_INGEST_INPUT_CHARS:
+        raw_text = raw_text[:MAX_RAW_INGEST_INPUT_CHARS]
+    cleaned = quality_gate.strip_synthetic_blocks(raw_text).strip()
     if not cleaned:
         return ""
     ctrl_re = getattr(quality_gate, "_CONTROL_REPLY_RE", _FALLBACK_CONTROL_REPLY_RE)

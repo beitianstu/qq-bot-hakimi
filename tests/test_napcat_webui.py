@@ -3,14 +3,38 @@
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from webui import napcat_api, qrcode_svg, services, stores
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_DIR not in sys.path:
+    sys.path.insert(0, PROJECT_DIR)
+
+import bot_env  # noqa: E402
+import bot_permissions  # noqa: E402
+import bot_plugins  # noqa: E402
+import chat_history  # noqa: E402
+import group_requests  # noqa: E402
+import sticker_library  # noqa: E402
+import token_usage  # noqa: E402
+import user_memory  # noqa: E402
+from tests._isolation import IsolatedProjectMixin  # noqa: E402
+from webui import napcat_api, qrcode_svg, services, stores  # noqa: E402
 
 
-class TestQRCodeSVG(unittest.TestCase):
+class TestQRCodeSVG(IsolatedProjectMixin, unittest.TestCase):
+    ISOLATION_STUB_SERVICES = True
+
+    def setUp(self):
+        paths = self.start_project_isolation(stub_services=True)
+        self._env_file_patch = mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"])
+        self._env_file_patch.start()
+
+    def tearDown(self):
+        self._env_file_patch.stop()
+        self.stop_project_isolation()
     def test_generate_svg_typical_qq_url(self):
         url = "https://txz.qq.com/p?k=EXAMPLE_QR_TOKEN_0123456789abcdef&f=1000000000"
         svg = qrcode_svg.generate_qr_svg(url, border=3, size_px=220)
@@ -42,12 +66,33 @@ class TestQRCodeSVG(unittest.TestCase):
             qrcode_svg.encode_qr_matrix("X" * 300)
 
 
-class TestNapCatApi(unittest.TestCase):
+class TestNapCatApi(IsolatedProjectMixin, unittest.TestCase):
+    ISOLATION_STUB_SERVICES = True
+
     def setUp(self):
+        paths = self.start_project_isolation(stub_services=True)
+        self._patches = [
+            mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"]),
+            mock.patch.object(
+                napcat_api,
+                "_raw_http_json",
+                side_effect=AssertionError("Unexpected live NapCat WebUI HTTP call in unit test"),
+            ),
+            mock.patch.object(
+                services,
+                "_http_json",
+                side_effect=AssertionError("Unexpected live NapCat OneBot HTTP call in unit test"),
+            ),
+        ]
+        for p in self._patches:
+            p.start()
         napcat_api.invalidate_caches()
 
     def tearDown(self):
         napcat_api.invalidate_caches()
+        for p in reversed(self._patches):
+            p.stop()
+        self.stop_project_isolation()
 
     def test_token_hash_matches_napcat_spec(self):
         expected = hashlib.sha256(b"mysecret.napcat").hexdigest()
