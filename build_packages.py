@@ -57,6 +57,7 @@ CORE_PY_FILES = [
     "signal_filter.py",
     "prompt_diet.py",
     "prompt_spec.py",
+    "skill_cards.py",
     "silence_judge.py",
     "bot_env.py",
     "agy_home.py",
@@ -141,6 +142,8 @@ def _load_forbidden_strings():
     _add(env_data.get("NAPCAT_TOKEN"))
     _add(env_data.get("MEMORY_EMBED_API_KEY"))
     _add(env_data.get("MEMORY_EMBED_URL"))
+    _add(env_data.get("BOT_ROUTER_API_KEY"))
+    _add(env_data.get("BOT_ROUTER_URL"))
     _add_csv(env_data.get("GROUP_WHITELIST_IDS"))
     _add(env_data.get("FORWARD_NICKNAME"))
     _add_url_if_non_loopback(env_data.get("NAPCAT_HTTP_URL"))

@@ -99,9 +99,9 @@ HISTORY_NAPCAT_MAX_PAGES = max(
 HISTORY_NAPCAT_PAGE_SIZE = max(
     20, min(100, int(os.environ.get("CHAT_HISTORY_NAPCAT_PAGE_SIZE", "60") or "60"))
 )
-HISTORY_RETENTION_DAYS = max(0, int(os.environ.get("CHAT_HISTORY_RETENTION_DAYS", "30") or "30"))
+HISTORY_RETENTION_DAYS = max(0, int(os.environ.get("CHAT_HISTORY_RETENTION_DAYS", "0") or "0"))
 HISTORY_MAX_MSGS_PER_CHAT = max(
-    0, int(os.environ.get("CHAT_HISTORY_MAX_MSGS_PER_CHAT", "50000") or "50000")
+    0, int(os.environ.get("CHAT_HISTORY_MAX_MSGS_PER_CHAT", "0") or "0")
 )
 HISTORY_RESULT_MAX_CHARS = max(
     1500, min(12000, int(os.environ.get("CHAT_HISTORY_RESULT_MAX_CHARS", "5200") or "5200"))
@@ -836,6 +836,58 @@ def lookup_message_local(chat_key, message_id, db_path=None):
         return dict(row) if row else None
     except Exception:
         return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+_LEDGER_CONTROL_TOKENS = frozenset({"no_reply", "follow_repeat", "/compact", "/compress"})
+
+
+def fetch_clean_ledger_messages(is_group, group_id="", dm_user_id="", since_ts=0, limit=60, db_path=None):
+    """Fetch chronological clean messages from the SQLite archive ledger without creating an empty DB."""
+    chat_key = make_chat_key(is_group, group_id=group_id, dm_user_id=dm_user_id)
+    if not chat_key:
+        return []
+    resolved_db = db_path or HISTORY_DB_PATH
+    if not os.path.isfile(resolved_db):
+        return []
+    conn = None
+    try:
+        conn = _connect(db_path=db_path)
+        rows = conn.execute(
+            """
+            SELECT id, ts, message_id, user_id, sender_name, is_bot, text
+            FROM messages
+            WHERE chat_key = ? AND ts > ?
+            ORDER BY ts DESC, id DESC
+            LIMIT ?
+            """,
+            (chat_key, max(0, int(since_ts or 0)), max(1, min(200, int(limit or 60)))),
+        ).fetchall()
+        rows.reverse()
+        out = []
+        for r in rows:
+            txt = str(r["text"] or "").strip()
+            if not txt or txt.lower() in _LEDGER_CONTROL_TOKENS:
+                continue
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "ts": int(r["ts"] or 0),
+                    "message_id": str(r["message_id"] or ""),
+                    "sender_id": str(r["user_id"] or ""),
+                    "sender_name": str(r["sender_name"] or ""),
+                    "role": "assistant" if r["is_bot"] else "user",
+                    "text": txt,
+                }
+            )
+        return out
+    except Exception:
+        return []
     finally:
         if conn is not None:
             try:
@@ -1581,21 +1633,33 @@ def normalize_history_query(raw_args):
     }
 
 
+_FENCE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
+
+
 def extract_history_directives(text):
-    """Extract all `[[QQ:history ...]]` directives from model output (normalized list)."""
+    """Extract all `[[QQ:history ...]]` directives from model output outside fenced code blocks."""
     if not text or "history" not in text.lower():
         return []
     out = []
-    for m in HISTORY_DIRECTIVE_RE.finditer(text):
-        out.append(normalize_history_query(m.group(1)))
+    parts = _FENCE_SPLIT_RE.split(str(text))
+    for idx in range(0, len(parts), 2):
+        for m in HISTORY_DIRECTIVE_RE.finditer(parts[idx]):
+            out.append(normalize_history_query(m.group(1)))
     return out
 
 
 def strip_history_directives(text):
-    """Remove any `[[QQ:history ...]]` directives from text so they never leak to QQ."""
+    """Remove any `[[QQ:history ...]]` directives outside fenced code blocks so they never leak to QQ."""
     if not text:
         return ""
-    cleaned = HISTORY_DIRECTIVE_RE.sub("", text)
+    s = str(text)
+    if "[[" not in s:
+        cleaned = s
+    else:
+        parts = _FENCE_SPLIT_RE.split(s)
+        for idx in range(0, len(parts), 2):
+            parts[idx] = HISTORY_DIRECTIVE_RE.sub("", parts[idx])
+        cleaned = "".join(parts)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()

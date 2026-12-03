@@ -168,7 +168,7 @@ class PromptSpecUnitTests(IsolatedProjectMixin, unittest.TestCase):
         self.assertIn("prompt_spec.py", build_packages.CORE_PY_FILES)
         self.assertIn("BOT_PROMPT_MODE", stores._PRESET_EXCLUDED_ENV_KEYS)
         item = config_schema._SCHEMA_BY_KEY["BOT_PROMPT_MODE"]
-        self.assertEqual(item["options"], ["lean", "full", "v2"])
+        self.assertEqual(item["options"], ["lean", "full", "v2", "v4"])
         self.assertEqual(item["default"], "lean")
         norm, _ = stores._validate_env_updates({"BOT_PROMPT_MODE": "v2"}, current_env={})
         self.assertEqual(norm["BOT_PROMPT_MODE"], "v2")

@@ -577,13 +577,19 @@ class TestVisionCallUsesBotAgyHome(_StickerTestBase):
         self.addCleanup(warned.stop)
 
     def _spawned(self):
-        """Return (command, env, settings.json present at spawn time) of the one Popen call."""
+        """Return (command, env, settings.json present at spawn time, agent_md text) of the one Popen call."""
         seen = []
 
         def fake_popen(cmd, **kwargs):
             home = cmd[cmd.index("--gemini-dir") + 1] if "--gemini-dir" in cmd else ""
             seeded = bool(home) and os.path.isfile(os.path.join(home, "antigravity-cli", "settings.json"))
-            seen.append((cmd, kwargs["env"], seeded))
+            cwd = kwargs.get("cwd") or ""
+            agent_path = os.path.join(cwd, ".agents", "agents", "hajimi-sticker-annotator.md")
+            agent_md = ""
+            if os.path.isfile(agent_path):
+                with open(agent_path, encoding="utf-8") as af:
+                    agent_md = af.read()
+            seen.append((cmd, kwargs["env"], seeded, agent_md))
             raise OSError("not started in tests")
 
         with mock.patch.object(sticker_library.subprocess, "Popen", fake_popen), \
@@ -599,17 +605,33 @@ class TestVisionCallUsesBotAgyHome(_StickerTestBase):
             if value is not None:
                 os.environ["BOT_AGY_HOME"] = value
             with mock.patch("sys.stderr"):
-                cmd, _, _ = self._spawned()
-            self.assertEqual(cmd, ["/bin/agy", "acp"])
+                cmd, _, _, agent_md = self._spawned()
+            self.assertEqual(cmd, ["/bin/agy", "acp", "--agent", "hajimi-sticker-annotator"])
+            self.assertIn("excludeDefaultComponents: true", agent_md)
+            self.assertIn("inheritMcp: false", agent_md)
+            self.assertIn("tools: []", agent_md)
+            self.assertIn("subagent: false", agent_md)
+            self.assertIn("hidden: true", agent_md)
         self.assertEqual(sorted(os.listdir(self.tmp)), ["user"])
         self.assertEqual(os.listdir(self.user), [".gemini"])
 
     def test_command_and_seeded_settings_when_enabled(self):
         os.environ["BOT_AGY_HOME"] = "~/.gemini-hajimi"
-        cmd, env, seeded = self._spawned()
-        self.assertEqual(cmd, ["/bin/agy", "acp", "--gemini-dir", os.path.join(self.user, ".gemini-hajimi")])
+        cmd, env, seeded, agent_md = self._spawned()
+        self.assertEqual(
+            cmd,
+            [
+                "/bin/agy",
+                "acp",
+                "--gemini-dir",
+                os.path.join(self.user, ".gemini-hajimi"),
+                "--agent",
+                "hajimi-sticker-annotator",
+            ],
+        )
         self.assertNotIn("BOT_AGY_HOME", env)
         self.assertTrue(seeded, "settings.json must exist before agy first starts in the new root")
+        self.assertIn("name: hajimi-sticker-annotator", agent_md)
 
     def test_ensure_home_failure_logs_without_leaking_path(self):
         import io

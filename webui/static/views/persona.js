@@ -468,7 +468,7 @@ export async function mount(container, ctx) {
         <div class="kpi-strip">
           <div class="kpi">
             <span class="kpi-label">编译模式（BOT_PROMPT_MODE）</span>
-            <span class="kpi-value" style="font-size:20px;">${escapeHtml(pMode === 'v2' ? 'v2 · 宪法省流' : pMode === 'full' ? 'full · 全量' : 'lean · 增量')}</span>
+            <span class="kpi-value" style="font-size:20px;">${escapeHtml(pMode === 'v4' ? 'v4 · 技能卡与洗白' : pMode === 'v2' ? 'v2 · 宪法省流' : pMode === 'full' ? 'full · 全量' : 'lean · 增量')}</span>
             <span class="kpi-sub">决定 S 层静态编译方式</span>
           </div>
           <div class="kpi">

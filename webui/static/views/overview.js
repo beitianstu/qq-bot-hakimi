@@ -599,7 +599,7 @@ export async function mount(container, ctx) {
             <div class="stat-card clickable" data-ov-nav="runtime" data-ov-tab="lean_agent">
               <div class="stat-label"><span>省流引擎与隔离架构</span>${createIcon('arrowUpRight', 14)}</div>
               <div class="row-sm wrap" style="margin:4px 0 2px;">
-                <span class="badge ${rt.prompt_mode === 'v2' ? 'badge-success' : 'badge-accent'}">Prompt ${escapeHtml(String(rt.prompt_mode || 'lean').toUpperCase())}</span>
+                <span class="badge ${rt.prompt_mode === 'v4' || rt.prompt_mode === 'v2' ? 'badge-success' : 'badge-accent'}">Prompt ${escapeHtml(String(rt.prompt_mode || 'lean').toUpperCase())}</span>
                 <span class="badge ${rt.bot_agy_home_enabled ? 'badge-success' : ''}">${rt.bot_agy_home_enabled ? '独立 agy 目录' : '共用 ~/.gemini'}</span>
                 ${rt.agy_pinned ? '<span class="badge badge-success">agy 已锁版</span>' : ''}
                 <span class="badge ${rt.lean_agent_enabled ? 'badge-success' : ''}">精简 Agent ${rt.lean_agent_enabled ? (rt.lean_agent_only_count > 0 ? `灰度 ${rt.lean_agent_only_count}` : '全量') : '关'}</span>

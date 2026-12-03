@@ -563,8 +563,9 @@ function applyGlobalStatusUI(overview) {
   const rt = overview.runtime || {};
   if (rt.bot_agy_home_configured && rt.bot_agy_home_valid === false) {
     setNavBadge('runtime', '异常', 'warn', `BOT_AGY_HOME 配置异常：${rt.bot_agy_home_error || ''}`);
-  } else if (rt.prompt_mode === 'v2') {
-    setNavBadge('runtime', 'V2', '', `Prompt V2${rt.lean_agent_enabled ? ' · 精简 Agent' : ''}${rt.silence_judge_mode && rt.silence_judge_mode !== 'off' ? ` · 判官 ${rt.silence_judge_mode}` : ''}`);
+  } else if (rt.prompt_mode === 'v4' || rt.prompt_mode === 'v2') {
+    const modeTag = rt.prompt_mode.toUpperCase();
+    setNavBadge('runtime', modeTag, '', `Prompt ${modeTag}${rt.lean_agent_enabled ? ' · 精简 Agent' : ''}${rt.silence_judge_mode && rt.silence_judge_mode !== 'off' ? ` · 判官 ${rt.silence_judge_mode}` : ''}`);
   } else if (rt.silence_judge_mode && rt.silence_judge_mode !== 'off') {
     setNavBadge('runtime', rt.silence_judge_mode === 'active' ? '判官' : '影子', '', `沉默判官：${rt.silence_judge_mode}`);
   } else {

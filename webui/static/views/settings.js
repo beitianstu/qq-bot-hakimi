@@ -156,6 +156,7 @@ const SEGMENT_SELECT_LABELS = {
   BOT_PROMPT_MODE: {
     lean: 'lean · 增量规则',
     v2: 'v2 · 宪法省流',
+    v4: 'v4 · 技能卡与洗白',
     full: 'full · 每轮全量',
   },
   BOT_SILENCE_JUDGE_MODE: {
@@ -234,6 +235,12 @@ const ENV_TAB_MAP = {
   AGY_THOUGHT_LEVEL: 'reasoning',
   AGY_TASK_THOUGHT_LEVEL: 'reasoning',
   BOT_PROMPT_MODE: 'reasoning',
+  BOT_ROLLOVER_TURNS: 'reasoning',
+  BOT_ROLLOVER_KEEP_RECENT: 'reasoning',
+  BOT_ROLLOVER_MAX_TOKENS: 'reasoning',
+  BOT_ROUTER_URL: 'reasoning',
+  BOT_ROUTER_MODEL: 'reasoning',
+  BOT_ROUTER_API_KEY: 'reasoning',
   BOT_PROMPT_REFRESH_TURNS: 'reasoning',
   GROUP_HISTORY_COUNT: 'reasoning',
   BOT_HISTORY_DELTA: 'reasoning',
@@ -1172,9 +1179,17 @@ export async function mount(container, ctx) {
       ]);
       const promptFields = pickByKeys([
         'BOT_PROMPT_MODE',
+        'BOT_ROLLOVER_TURNS',
+        'BOT_ROLLOVER_KEEP_RECENT',
+        'BOT_ROLLOVER_MAX_TOKENS',
         'BOT_PROMPT_REFRESH_TURNS',
         'GROUP_HISTORY_COUNT',
         'BOT_HISTORY_DELTA',
+      ]);
+      const routerFields = pickByKeys([
+        'BOT_ROUTER_URL',
+        'BOT_ROUTER_MODEL',
+        'BOT_ROUTER_API_KEY',
       ]);
       const judgeFields = pickByKeys([
         'BOT_SILENCE_JUDGE_MODE',
@@ -1185,11 +1200,12 @@ export async function mount(container, ctx) {
         'MEMORY_EFFORT',
         'MEMORY_AGY_TRANSPORT',
       ]);
-      const extraReasoning = remainingForTab('reasoning', [...thoughtFields, ...promptFields, ...judgeFields, ...memModelFields]);
+      const extraReasoning = remainingForTab('reasoning', [...thoughtFields, ...promptFields, ...routerFields, ...judgeFields, ...memModelFields]);
       html = `
         <div class="stack-lg">
           ${renderFieldsCard('分层思考强度', '按场景分层调节思考深度（潜水 / 常规对话 / 管理员复杂任务），平衡智商与响应速度', [...thoughtFields, ...extraReasoning])}
-          ${renderFieldsCard('Prompt Diet 提示词与历史注入', '切换增量规则（lean）/ 宪法省流（v2）/ 每轮全量（full），并控制群聊历史条数与增量注入', promptFields)}
+          ${renderFieldsCard('Prompt Diet 提示词与历史注入', '切换增量规则（lean）/ 宪法省流（v2）/ 技能卡与洗白（v4）/ 每轮全量（full），并控制洗白轮数与群聊历史注入', promptFields)}
+          ${routerFields.length ? renderFieldsCard('V4 前置并发路由小模型（可选）', '留空默认纯本地规则 <5ms 零费用；配置后在 V4 模式下并发调用轻量 OpenAI 兼容端点路由技能卡', routerFields) : ''}
           <div class="alert-banner">
             <div class="row-sm text-sm text-secondary">
               <span class="text-accent">${createIcon('compass', 15)}</span>

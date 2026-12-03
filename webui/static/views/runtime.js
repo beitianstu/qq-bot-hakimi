@@ -26,6 +26,7 @@ const JUDGE_WINDOWS = [
 ];
 
 const PROMPT_MODE_LABELS = {
+  v4: 'v4 · 技能卡与洗白',
   v2: 'v2 · 宪法省流',
   lean: 'lean · 增量规则',
   full: 'full · 每轮全量',

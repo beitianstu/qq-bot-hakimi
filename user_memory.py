@@ -279,6 +279,8 @@ def build_prompt_memory_blocks(
     is_admin: bool = False,
     group_names: dict | None = None,
     current_user_text: str = "",
+    is_lurking: bool = False,
+    prompt_mode: str = "",
 ) -> dict:
     """Assemble continuity (first turn only) + L0 hot profiles + L2 hybrid recall.
 
@@ -375,6 +377,10 @@ def build_prompt_memory_blocks(
                 rec_kwargs["is_admin"] = bool(is_admin)
             if _fn_accepts_kw(_retrieve.build_recall_blocks, "group_names"):
                 rec_kwargs["group_names"] = group_names
+            if _fn_accepts_kw(_retrieve.build_recall_blocks, "is_lurking"):
+                rec_kwargs["is_lurking"] = bool(is_lurking)
+            if _fn_accepts_kw(_retrieve.build_recall_blocks, "prompt_mode"):
+                rec_kwargs["prompt_mode"] = str(prompt_mode or "")
             recall = _retrieve.build_recall_blocks(**rec_kwargs)
         except Exception as exc:
             _log_err("build_recall_blocks", exc)
@@ -398,6 +404,7 @@ def build_prompt_memory_blocks(
         "omitted": recall.get("omitted") or [],
         "relations": recall.get("relations") or [],
         "gate_info": recall.get("gate_info") or {},
+        "query_embedding": recall.get("query_embedding"),
     }
 
 
@@ -480,6 +487,72 @@ def checkpoint_wal(db_path: str | None = None, mode: str = "PASSIVE") -> dict:
     except Exception as exc:
         _log_err("checkpoint_wal", exc)
         return {"ok": False, "mode": mode, "error": str(exc)}
+
+
+def build_wiki_index_block(
+    *,
+    is_group: bool,
+    group_id: str = "",
+    user_id: str = "",
+    peer_uids: list | tuple | set | None = None,
+    db_path: str | None = None,
+) -> str:
+    """Build compact V4 Layer-3 wiki directory index strictly scoped to this chat."""
+    if not _is_enabled() or not _plugin_enabled("memory_recall"):
+        return ""
+    rec_group_mem = bool(_plugin_setting("memory_recall", "group_memory_enabled", True))
+    try:
+        return _retrieve.build_wiki_index_block(
+            is_group=is_group,
+            group_id=_sanitize_uid(group_id) if is_group else "",
+            user_id=_sanitize_uid(user_id),
+            peer_uids=peer_uids,
+            group_memory_enabled=False if not rec_group_mem else None,
+            db_path=get_db_path(db_path),
+        )
+    except Exception as exc:
+        _log_err("build_wiki_index_block", exc)
+        return ""
+
+
+def query_wiki_page(
+    query: str,
+    *,
+    is_group: bool,
+    group_id: str = "",
+    user_id: str = "",
+    peer_uids: list | tuple | set | None = None,
+    who: str = "",
+    limit: int = 5,
+    db_path: str | None = None,
+) -> dict:
+    """Query active Layer-2 wiki memories strictly within ``db.allowed_scopes_for_chat``."""
+    if not _is_enabled() or not _plugin_enabled("memory_recall"):
+        return {
+            "ok": False,
+            "items": [],
+            "block": "<data src=wiki>\n[知识页]\n（长期记忆功能未开启）\n</data>",
+        }
+    rec_group_mem = bool(_plugin_setting("memory_recall", "group_memory_enabled", True))
+    try:
+        return _retrieve.query_wiki_page(
+            query,
+            is_group=is_group,
+            group_id=_sanitize_uid(group_id) if is_group else "",
+            user_id=_sanitize_uid(user_id),
+            peer_uids=peer_uids,
+            who=who,
+            limit=limit,
+            group_memory_enabled=False if not rec_group_mem else None,
+            db_path=get_db_path(db_path),
+        )
+    except Exception as exc:
+        _log_err("query_wiki_page", exc)
+        return {
+            "ok": False,
+            "items": [],
+            "block": "<data src=wiki>\n[知识页]\n（知识页查询异常）\n</data>",
+        }
 
 
 def clear_session_state(session_id: str | None = None) -> None:

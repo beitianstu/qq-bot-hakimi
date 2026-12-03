@@ -263,6 +263,8 @@ def record_message(
     db_path: str | None = None,
     dedup_window_secs: int = 15,
     group_name: str = "",
+    event_uid: str = "",
+    corrects_event_uid: str = "",
 ) -> dict:
     """Persist one raw chat message with dedup, profile touch, and post-commit trigger evaluation."""
     norm_role = str(role or "user").strip().lower() or "user"
@@ -305,11 +307,14 @@ def record_message(
         str(group_name or ""), max_len=MAX_SENDER_NAME_CHARS
     )
     dedup_hash = compute_dedup_hash(norm_role, uid, clean_text)
+    ev_uid = str(event_uid or "").strip() or db.new_event_uid()
+    corr_uid = str(corrects_event_uid or "").strip()[:64]
+    content_sha256 = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
     dedup_secs = max(0, int(dedup_window_secs or 0))
     msg_is_trivial = tokenizer.is_trivial_message(clean_text)
 
     with db.write_tx(db_path) as conn:
-        if dedup_secs > 0:
+        if dedup_secs > 0 and not corr_uid:
             dup_row = conn.execute(
                 "SELECT id FROM raw_messages "
                 "WHERE chat_key = ? AND scope = ? AND sender_uid = ? "
@@ -331,8 +336,8 @@ def record_message(
         cur = conn.execute(
             "INSERT INTO raw_messages("
             "chat_key, scope, group_id, sender_uid, sender_name, role, text, "
-            "dedup_hash, ts, distilled, window_id"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')",
+            "dedup_hash, ts, distilled, window_id, event_uid, content_sha256, corrects_event_uid"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?)",
             (
                 eff_chat_key,
                 scope,
@@ -343,6 +348,9 @@ def record_message(
                 clean_text,
                 dedup_hash,
                 now,
+                ev_uid,
+                content_sha256,
+                corr_uid,
             ),
         )
         msg_id = int(cur.lastrowid or 0)
@@ -421,6 +429,9 @@ def record_message(
     return {
         "recorded": True,
         "msg_id": msg_id,
+        "event_uid": ev_uid,
+        "content_sha256": content_sha256,
+        "corrects_event_uid": corr_uid,
         "chat_key": eff_chat_key,
         "scope": scope,
         "should_consolidate": should_consolidate,

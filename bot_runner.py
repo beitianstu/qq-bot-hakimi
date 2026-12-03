@@ -1303,7 +1303,19 @@ def _compile_sandbox_gemini_bytes(project_dir, src_path):
                 cfg_override = bot_plugins.default_config()
         else:
             cfg_override = bot_plugins.load_config(force=True)
-        compiled = bot_plugins.render_sandbox_gemini_md(src_text, config=cfg_override)
+        env_mode = (os.environ.get("BOT_PROMPT_MODE") or "").strip().lower()
+        if not env_mode:
+            bot_env_path = os.path.join(proj_root, "bot.env")
+            if os.path.isfile(bot_env_path):
+                try:
+                    env_mode = (bot_env.parse_file(bot_env_path).get("BOT_PROMPT_MODE") or "").strip().lower()
+                except Exception:
+                    env_mode = ""
+        compiled = bot_plugins.render_sandbox_gemini_md(
+            src_text,
+            config=cfg_override,
+            prompt_mode=(env_mode or None),
+        )
     except Exception:
         compiled = src_text
     return compiled.encode("utf-8")
