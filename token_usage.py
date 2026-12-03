@@ -56,6 +56,18 @@ _GO_DUR_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ns|µs|us|ms|s|m|h)")
 _GROUP_KEY_RE = re.compile(r"^(?:qq:)?(?:g|group):(\d+)$", re.IGNORECASE)
 _DM_KEY_RE = re.compile(r"^(?:qq|dm|u|user|private):(\d+)$", re.IGNORECASE)
 
+MEMORY_SOURCES: tuple[str, ...] = ("memory_extract", "memory_sleep")
+BACKGROUND_SOURCES: tuple[str, ...] = (
+    "memory_extract",
+    "memory_sleep",
+    "sticker_annotate",
+    "silence_judge",
+    "router",
+    "rollover_summary",
+)
+_MEM_SQL_IN = "(" + ", ".join(f"'{s}'" for s in MEMORY_SOURCES) + ")"
+_BG_SQL_IN = "(" + ", ".join(f"'{s}'" for s in BACKGROUND_SOURCES) + ")"
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS token_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -168,8 +180,8 @@ def normalize_chat_identity(
     fallback_raw = str(session_key or chat_key or "").strip()
     if fallback_raw:
         return fallback_raw, "system", ""
-    if source == "memory_sleep":
-        return "system:memory_sleep", "system", ""
+    if source in ("memory_sleep", "sticker_annotate", "silence_judge", "router", "rollover_summary"):
+        return f"system:{source}", "system", ""
     return "system:global", "system", ""
 
 
@@ -999,8 +1011,15 @@ def _resolve_chat_display(
         )
         return str(uname), uid
 
-    if session_key == "system:memory_sleep":
-        return "夜间记忆整理 (Sleep)", ""
+    _sys_labels = {
+        "system:memory_sleep": "夜间记忆整理 (Sleep)",
+        "system:sticker_annotate": "表情包视觉标注",
+        "system:silence_judge": "潜水判官",
+        "system:router": "前置路由决策",
+        "system:rollover_summary": "会话洗白摘要",
+    }
+    if session_key in _sys_labels:
+        return _sys_labels[session_key], ""
     return "系统后台任务", ""
 
 
@@ -1021,9 +1040,10 @@ def _build_trend_buckets(
             {bucket_col} AS bkey,
             COUNT(*) AS calls,
             COALESCE(SUM(total_tokens), 0) AS total_tokens,
-            COALESCE(SUM(CASE WHEN source IN ('memory_extract', 'memory_sleep') THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
-            COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract', 'memory_sleep') AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
-            COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract', 'memory_sleep') AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens
+            COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
+            COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS background_tokens,
+            COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
+            COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens
         FROM token_events
         WHERE {where_sql}
         GROUP BY {bucket_col}
@@ -1039,6 +1059,7 @@ def _build_trend_buckets(
             "reply_tokens": int(r["reply_tokens"] or 0),
             "silent_tokens": int(r["silent_tokens"] or 0),
             "memory_tokens": int(r["memory_tokens"] or 0),
+            "background_tokens": int(r["background_tokens"] or 0),
         }
         for r in rows
     }
@@ -1092,6 +1113,7 @@ def _build_trend_buckets(
                 "reply_tokens": int(d.get("reply_tokens", 0)),
                 "silent_tokens": int(d.get("silent_tokens", 0)),
                 "memory_tokens": int(d.get("memory_tokens", 0)),
+                "background_tokens": int(d.get("background_tokens", 0)),
             }
         )
     return result
@@ -1124,7 +1146,7 @@ def get_overview_summary(
     conn = _open_conn(db_path)
     try:
         agg = conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS all_calls,
                 COALESCE(SUM(total_tokens), 0) AS all_tokens,
@@ -1134,7 +1156,7 @@ def get_overview_summary(
                 COUNT(DISTINCT CASE WHEN ts >= ? AND chat_type = 'group' THEN session_key END) AS today_groups,
                 COALESCE(SUM(CASE WHEN ts >= ? THEN total_tokens ELSE 0 END), 0) AS h24_tokens,
                 COALESCE(SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END), 0) AS h24_calls,
-                COALESCE(SUM(CASE WHEN ts >= ? AND source NOT IN ('memory_extract','memory_sleep') AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS h24_silent_tokens,
+                COALESCE(SUM(CASE WHEN ts >= ? AND source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS h24_silent_tokens,
                 COALESCE(SUM(CASE WHEN precision = 'exact' THEN 1 ELSE 0 END), 0) AS exact_calls,
                 COALESCE(SUM(CASE WHEN precision != 'exact' THEN 1 ELSE 0 END), 0) AS log_calls,
                 COALESCE(SUM(CASE WHEN precision = 'exact' THEN input_tokens ELSE 0 END), 0) AS exact_input,
@@ -1154,14 +1176,14 @@ def get_overview_summary(
         use_window = since_24h if h24_tokens > 0 else 0.0
         denom_tokens = h24_tokens if h24_tokens > 0 else all_tokens
         top_rows = conn.execute(
-            """
+            f"""
             SELECT
                 session_key,
                 chat_type,
                 group_id,
                 COUNT(*) AS calls,
                 COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens
             FROM token_events
             WHERE ts >= ? AND chat_type = 'group'
             GROUP BY session_key, chat_type, group_id
@@ -1263,7 +1285,7 @@ def get_usage_dashboard(
 
         # Overall summary across the selected time window (before chat_filter so ratios stay accurate)
         ov = conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS total_calls,
                 COALESCE(SUM(total_tokens), 0) AS total_tokens,
@@ -1273,12 +1295,14 @@ def get_usage_dashboard(
                 COALESCE(SUM(CASE WHEN chat_type = 'dm' THEN 1 ELSE 0 END), 0) AS dm_calls,
                 COALESCE(SUM(CASE WHEN chat_type = 'system' THEN total_tokens ELSE 0 END), 0) AS system_tokens,
                 COALESCE(SUM(CASE WHEN chat_type = 'system' THEN 1 ELSE 0 END), 0) AS system_calls,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 0 THEN 1 ELSE 0 END), 0) AS reply_calls,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 1 THEN 1 ELSE 0 END), 0) AS silent_calls,
-                COALESCE(SUM(CASE WHEN source IN ('memory_extract','memory_sleep') THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
-                COALESCE(SUM(CASE WHEN source IN ('memory_extract','memory_sleep') THEN 1 ELSE 0 END), 0) AS memory_calls,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN 1 ELSE 0 END), 0) AS reply_calls,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN 1 ELSE 0 END), 0) AS silent_calls,
+                COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
+                COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN 1 ELSE 0 END), 0) AS memory_calls,
+                COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS background_tokens,
+                COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN 1 ELSE 0 END), 0) AS background_calls,
                 COALESCE(SUM(CASE WHEN source = 'history_followup' THEN total_tokens ELSE 0 END), 0) AS history_tokens,
                 COALESCE(SUM(CASE WHEN source = 'history_followup' THEN 1 ELSE 0 END), 0) AS history_calls,
                 COALESCE(MAX(context_used), 0) AS max_context_used,
@@ -1308,19 +1332,21 @@ def get_usage_dashboard(
 
         # Per-chat aggregation
         chat_rows = conn.execute(
-            """
+            f"""
             SELECT
                 session_key,
                 chat_type,
                 group_id,
                 COUNT(*) AS calls,
                 COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 0 THEN 1 ELSE 0 END), 0) AS reply_calls,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 1 THEN 1 ELSE 0 END), 0) AS silent_calls,
-                COALESCE(SUM(CASE WHEN source IN ('memory_extract','memory_sleep') THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
-                COALESCE(SUM(CASE WHEN source IN ('memory_extract','memory_sleep') THEN 1 ELSE 0 END), 0) AS memory_calls,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN 1 ELSE 0 END), 0) AS reply_calls,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN 1 ELSE 0 END), 0) AS silent_calls,
+                COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
+                COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN 1 ELSE 0 END), 0) AS memory_calls,
+                COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS background_tokens,
+                COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN 1 ELSE 0 END), 0) AS background_calls,
                 COALESCE(SUM(CASE WHEN source = 'history_followup' THEN total_tokens ELSE 0 END), 0) AS history_tokens,
                 COALESCE(SUM(CASE WHEN source = 'history_followup' THEN 1 ELSE 0 END), 0) AS history_calls,
                 COALESCE(SUM(CASE WHEN precision = 'exact' THEN 1 ELSE 0 END), 0) AS exact_calls,
@@ -1388,6 +1414,8 @@ def get_usage_dashboard(
                     "silent_share_pct": round((sil / tot) * 100.0, 1) if tot > 0 else 0.0,
                     "memory_tokens": int(r["memory_tokens"] or 0),
                     "memory_calls": int(r["memory_calls"] or 0),
+                    "background_tokens": int(r["background_tokens"] or 0),
+                    "background_calls": int(r["background_calls"] or 0),
                     "history_tokens": int(r["history_tokens"] or 0),
                     "history_calls": int(r["history_calls"] or 0),
                     "exact_calls": int(r["exact_calls"] or 0),
@@ -1536,6 +1564,8 @@ def get_usage_dashboard(
                 "silent_share_pct": round((silent_tokens / total_tokens) * 100.0, 1) if total_tokens > 0 else 0.0,
                 "memory_tokens": int(ov["memory_tokens"] or 0),
                 "memory_calls": int(ov["memory_calls"] or 0),
+                "background_tokens": int(ov["background_tokens"] or 0),
+                "background_calls": int(ov["background_calls"] or 0),
                 "history_tokens": int(ov["history_tokens"] or 0),
                 "history_calls": int(ov["history_calls"] or 0),
                 "max_context_used": int(ov["max_context_used"] or 0),
@@ -1596,16 +1626,18 @@ def get_chat_detail(
     conn = _open_conn(db_path)
     try:
         agg = conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS calls,
                 COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 0 THEN 1 ELSE 0 END), 0) AS reply_calls,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN ('memory_extract','memory_sleep') AND is_silent = 1 THEN 1 ELSE 0 END), 0) AS silent_calls,
-                COALESCE(SUM(CASE WHEN source IN ('memory_extract','memory_sleep') THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
-                COALESCE(SUM(CASE WHEN source IN ('memory_extract','memory_sleep') THEN 1 ELSE 0 END), 0) AS memory_calls,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN 1 ELSE 0 END), 0) AS reply_calls,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
+                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN 1 ELSE 0 END), 0) AS silent_calls,
+                COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
+                COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN 1 ELSE 0 END), 0) AS memory_calls,
+                COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS background_tokens,
+                COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN 1 ELSE 0 END), 0) AS background_calls,
                 COALESCE(SUM(CASE WHEN source = 'history_followup' THEN total_tokens ELSE 0 END), 0) AS history_tokens,
                 COALESCE(SUM(CASE WHEN source = 'history_followup' THEN 1 ELSE 0 END), 0) AS history_calls,
                 COALESCE(SUM(CASE WHEN precision = 'exact' THEN 1 ELSE 0 END), 0) AS exact_calls,
@@ -1672,6 +1704,8 @@ def get_chat_detail(
             "silent_share_pct": round((sil / tot) * 100.0, 1) if tot > 0 else 0.0,
             "memory_tokens": int(agg["memory_tokens"] or 0),
             "memory_calls": int(agg["memory_calls"] or 0),
+            "background_tokens": int(agg["background_tokens"] or 0),
+            "background_calls": int(agg["background_calls"] or 0),
             "history_tokens": int(agg["history_tokens"] or 0),
             "history_calls": int(agg["history_calls"] or 0),
             "exact_calls": int(agg["exact_calls"] or 0),
@@ -1694,7 +1728,7 @@ def get_chat_detail(
 
         # Top triggering members in this chat
         member_rows = conn.execute(
-            """
+            f"""
             SELECT
                 CASE
                     WHEN sender_id != '' THEN sender_id
@@ -1704,8 +1738,8 @@ def get_chat_detail(
                 MAX(sender_id) AS sender_id,
                 MAX(sender_name) AS sender_name,
                 COUNT(*) AS calls,
-                COALESCE(SUM(CASE WHEN is_silent = 0 AND source NOT IN ('memory_extract','memory_sleep') THEN 1 ELSE 0 END), 0) AS reply_calls,
-                COALESCE(SUM(CASE WHEN is_silent = 1 AND source NOT IN ('memory_extract','memory_sleep') THEN 1 ELSE 0 END), 0) AS silent_calls,
+                COALESCE(SUM(CASE WHEN is_silent = 0 AND source NOT IN {_BG_SQL_IN} THEN 1 ELSE 0 END), 0) AS reply_calls,
+                COALESCE(SUM(CASE WHEN is_silent = 1 AND source NOT IN {_BG_SQL_IN} THEN 1 ELSE 0 END), 0) AS silent_calls,
                 COALESCE(SUM(total_tokens), 0) AS total_tokens
             FROM token_events
             WHERE session_key = ? AND ts >= ?

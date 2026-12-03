@@ -3467,8 +3467,14 @@ def _run_bot_runner(subcommand, timeout=30.0):
         "BOT_LEAN_AGENT",
         "BOT_LEAN_AGENT_ONLY",
         "BOT_PROMPT_MODE",
+        "BOT_ROLLOVER_TURNS",
+        "BOT_ROLLOVER_KEEP_RECENT",
+        "BOT_ROLLOVER_MAX_TOKENS",
         "BOT_SILENCE_JUDGE_MODE",
         "BOT_SILENCE_JUDGE_MODEL",
+        "BOT_ROUTER_URL",
+        "BOT_ROUTER_MODEL",
+        "BOT_ROUTER_API_KEY",
     ):
         if _sync_key in disk_env:
             runner_env[_sync_key] = str(disk_env.get(_sync_key) or "")

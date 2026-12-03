@@ -245,8 +245,14 @@ def _sync_live_memory_runtime_config(env):
         "BOT_LEAN_AGENT",
         "BOT_LEAN_AGENT_ONLY",
         "BOT_PROMPT_MODE",
+        "BOT_ROLLOVER_TURNS",
+        "BOT_ROLLOVER_KEEP_RECENT",
+        "BOT_ROLLOVER_MAX_TOKENS",
         "BOT_SILENCE_JUDGE_MODE",
         "BOT_SILENCE_JUDGE_MODEL",
+        "BOT_ROUTER_URL",
+        "BOT_ROUTER_MODEL",
+        "BOT_ROUTER_API_KEY",
     ):
         if _arch_key in env:
             os.environ[_arch_key] = str(env.get(_arch_key) or "")
@@ -286,7 +292,8 @@ def _user_exists_in_db(conn, uid):
     if row is not None:
         return True
     row = conn.execute(
-        "SELECT 1 FROM memories WHERE owner_uid = ? OR scope = ? LIMIT 1",
+        "SELECT 1 FROM memories WHERE (owner_uid = ? OR scope = ?) "
+        "AND status NOT IN ('wiki_candidate', 'wiki_archived') LIMIT 1",
         (uid, f"dm:{uid}"),
     ).fetchone()
     if row is not None:
@@ -757,13 +764,15 @@ def _diff_and_sync_scope_memories(
             new_kws_json = db.json_dumps_compact(new_kws)
             hist_json = db.json_dumps_compact([{"action": "webui_create", "ts": now}])
 
+            active_wiki_ver = db.get_active_wiki_version(conn)
             conn.execute(
                 "INSERT INTO memories("
                 "id, scope, owner_uid, group_id, kind, category, fact_key, text, "
                 "keywords_json, importance, proof_count, occurred_at, "
                 "last_mentioned_ts, last_recalled_ts, status, superseded_by, "
-                "history_json, source_window_id, embedding, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, 'active', '', ?, '', NULL, ?, ?)",
+                "history_json, source_window_id, embedding, created_at, updated_at, "
+                "root_lineage_id, wiki_version"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, 'active', '', ?, '', NULL, ?, ?, ?, ?)",
                 (
                     new_id,
                     scope,
@@ -780,6 +789,8 @@ def _diff_and_sync_scope_memories(
                     hist_json,
                     now,
                     now,
+                    new_id,
+                    active_wiki_ver,
                 ),
             )
             db.sync_memory_fts(
@@ -1320,7 +1331,8 @@ def get_memory(user_id, group_map=None):
         active_mems = public_mems + dm_mems
         archived_mems = conn.execute(
             "SELECT * FROM memories WHERE owner_uid = ? AND scope IN ('user_public', ?) "
-            "AND status != 'active' ORDER BY updated_at DESC LIMIT 100",
+            "AND status NOT IN ('active', 'wiki_candidate', 'wiki_archived') "
+            "ORDER BY updated_at DESC LIMIT 100",
             (uid, dm_scope),
         ).fetchall()
         pending_pub = conn.execute(
@@ -1984,7 +1996,8 @@ def list_group_memories(group_map=None):
 
         mem_rows = conn.execute(
             "SELECT scope, group_id, status, updated_at "
-            "FROM memories WHERE scope LIKE 'group:%'"
+            "FROM memories WHERE scope LIKE 'group:%' "
+            "AND status NOT IN ('wiki_candidate', 'wiki_archived')"
         ).fetchall()
         for row in mem_rows:
             scope = str(row["scope"] or "")
@@ -2058,7 +2071,8 @@ def get_group_memory(group_id, group_map=None):
         ).fetchone()
         active_rows = _scope_active_memories(conn, scope)
         archived_rows = conn.execute(
-            "SELECT * FROM memories WHERE scope = ? AND status != 'active' "
+            "SELECT * FROM memories WHERE scope = ? "
+            "AND status NOT IN ('active', 'wiki_candidate', 'wiki_archived') "
             "ORDER BY updated_at DESC LIMIT 100",
             (scope,),
         ).fetchall()
@@ -2748,6 +2762,8 @@ def restore_memory_item(mem_id):
             raise NotFoundError(f"找不到记忆条目：{mid}")
 
         old_status = str(row["status"] or "")
+        if old_status in ("wiki_candidate", "wiki_archived"):
+            raise StoreError("候选版或已归档 Wiki 版本不能通过单条恢复直接激活", status_code=400)
         new_hist = _append_mem_history(
             row["history_json"],
             {"action": "webui_restore", "prev_status": old_status, "ts": now},

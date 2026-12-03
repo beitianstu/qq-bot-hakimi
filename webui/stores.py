@@ -362,36 +362,36 @@ def _is_blocked_embed_ip(ip_obj):
     return False
 
 
-def _validate_embed_url(raw_url):
-    """Validate optional MEMORY_EMBED_URL: http(s), valid host, no userinfo, no link-local/cloud metadata."""
+def _validate_embed_url(raw_url, label="MEMORY_EMBED_URL"):
+    """Validate optional external HTTP(S) model URL: http(s), valid host, no userinfo, no link-local/cloud metadata."""
     s = str(raw_url or "").strip()
     if not s:
         return ""
     if any(ch in s for ch in ("\r", "\n", "\x00", " ", "\t")):
-        raise StoreError("MEMORY_EMBED_URL 包含非法空白或控制字符", status_code=400)
+        raise StoreError(f"{label} 包含非法空白或控制字符", status_code=400)
     try:
         parsed = urllib.parse.urlsplit(s)
     except ValueError:
-        raise StoreError("MEMORY_EMBED_URL 格式无效", status_code=400)
+        raise StoreError(f"{label} 格式无效", status_code=400)
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
-        raise StoreError("MEMORY_EMBED_URL 仅允许 http 或 https 协议", status_code=400)
+        raise StoreError(f"{label} 仅允许 http 或 https 协议", status_code=400)
     if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
-        raise StoreError("MEMORY_EMBED_URL 不允许包含认证信息（userinfo）", status_code=400)
+        raise StoreError(f"{label} 不允许包含认证信息（userinfo）", status_code=400)
     host, _port = _parse_url_host_and_port(parsed.netloc)
     if not host:
-        raise StoreError("MEMORY_EMBED_URL 缺少合法主机名或端口无效", status_code=400)
+        raise StoreError(f"{label} 缺少合法主机名或端口无效", status_code=400)
     if "%" in host:
-        raise StoreError("MEMORY_EMBED_URL 不允许包含 IPv6 区域标识", status_code=400)
+        raise StoreError(f"{label} 不允许包含 IPv6 区域标识", status_code=400)
     host_clean = host.rstrip(".")
     if not host_clean or host_clean in _METADATA_HOST_SET or host_clean.endswith(".internal"):
-        raise StoreError("MEMORY_EMBED_URL 禁止指向云元数据或内部保留地址", status_code=400)
+        raise StoreError(f"{label} 禁止指向云元数据或内部保留地址", status_code=400)
     try:
         ip_obj = ipaddress.ip_address(host_clean)
     except ValueError:
         ip_obj = None
     if ip_obj is not None and _is_blocked_embed_ip(ip_obj):
-        raise StoreError("MEMORY_EMBED_URL 禁止指向链路本地、云元数据或未指定地址", status_code=400)
+        raise StoreError(f"{label} 禁止指向链路本地、云元数据或未指定地址", status_code=400)
     return s
 
 
@@ -1439,7 +1439,9 @@ def _validate_env_updates(updates, current_env=None):
         elif key == "NAPCAT_WS_URL":
             val = validate_loopback_url(val, allowed_schemes=("ws", "wss"), label="NAPCAT_WS_URL")
         elif key == "MEMORY_EMBED_URL":
-            val = _validate_embed_url(val)
+            val = _validate_embed_url(val, label="MEMORY_EMBED_URL")
+        elif key == "BOT_ROUTER_URL":
+            val = _validate_embed_url(val, label="BOT_ROUTER_URL")
         elif key == "BOT_AGY_HOME" and val != "":
             _, home_err = bot_env.validate_bot_agy_home(val)
             if home_err:
@@ -1455,21 +1457,25 @@ def _validate_env_updates(updates, current_env=None):
 
         normalized_updates[key] = val
 
-    # Prevent exfiltrating existing MEMORY_EMBED_API_KEY when changing MEMORY_EMBED_URL origin
-    if "MEMORY_EMBED_URL" in normalized_updates:
-        new_embed_url = normalized_updates["MEMORY_EMBED_URL"]
-        old_embed_url = (current_env.get("MEMORY_EMBED_URL") or "").strip()
-        old_embed_key = (current_env.get("MEMORY_EMBED_API_KEY") or "").strip()
-        if (
-            new_embed_url
-            and old_embed_key
-            and _embed_url_origin(new_embed_url) != _embed_url_origin(old_embed_url)
-            and "MEMORY_EMBED_API_KEY" not in normalized_updates
-        ):
-            raise StoreError(
-                "修改 MEMORY_EMBED_URL 主机或端口时必须重新提交或显式清空 MEMORY_EMBED_API_KEY，以防止旧密钥泄露到新地址",
-                status_code=400,
-            )
+    # Prevent exfiltrating existing API keys when changing external endpoint URL origin
+    for _url_key, _secret_key in (
+        ("MEMORY_EMBED_URL", "MEMORY_EMBED_API_KEY"),
+        ("BOT_ROUTER_URL", "BOT_ROUTER_API_KEY"),
+    ):
+        if _url_key in normalized_updates:
+            new_u = normalized_updates[_url_key]
+            old_u = (current_env.get(_url_key) or "").strip()
+            old_k = (current_env.get(_secret_key) or "").strip()
+            if (
+                new_u
+                and old_k
+                and _embed_url_origin(new_u) != _embed_url_origin(old_u)
+                and _secret_key not in normalized_updates
+            ):
+                raise StoreError(
+                    f"修改 {_url_key} 主机或端口时必须重新提交或显式清空 {_secret_key}，以防止旧密钥泄露到新地址",
+                    status_code=400,
+                )
 
     changed_keys = [
         k for k, v in normalized_updates.items()
@@ -1609,8 +1615,14 @@ _PRESET_EXCLUDED_ENV_KEYS = frozenset({
     "BOT_LEAN_AGENT",
     "BOT_LEAN_AGENT_ONLY",
     "BOT_PROMPT_MODE",
+    "BOT_ROLLOVER_TURNS",
+    "BOT_ROLLOVER_KEEP_RECENT",
+    "BOT_ROLLOVER_MAX_TOKENS",
     "BOT_SILENCE_JUDGE_MODE",
     "BOT_SILENCE_JUDGE_MODEL",
+    "BOT_ROUTER_URL",
+    "BOT_ROUTER_MODEL",
+    "BOT_ROUTER_API_KEY",
 })
 
 

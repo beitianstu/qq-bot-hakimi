@@ -1567,15 +1567,55 @@ def render_sandbox_gemini_md(
         if prompt_mode is not None
         else os.environ.get("BOT_PROMPT_MODE", "lean").strip().lower()
     )
+    cfg = config if isinstance(config, dict) else load_config()
+    plugins = list_plugins()
+
+    if effective_mode == "v4":
+        try:
+            import prompt_spec as _prompt_spec
+            enabled_map = {inst.id: is_enabled(inst.id, config=cfg) for inst in plugins}
+            settings_map = {inst.id: get_settings(inst.id, config=cfg) for inst in plugins}
+            compiled_v4 = _prompt_spec.render_v4_constitution(
+                workspace_text,
+                enabled_plugins=enabled_map,
+                plugin_settings=settings_map,
+            )
+        except Exception as exc:
+            _log_hook_error("prompt_spec", "render_v4_constitution", exc)
+            compiled_v4 = workspace_text
+
+        fragments_v4: List[Tuple[str, str]] = []
+        for inst in plugins:
+            if not is_enabled(inst.id, config=cfg):
+                continue
+            settings = get_settings(inst.id, config=cfg)
+            try:
+                frag = str(inst.get_system_prompt_fragment(settings) or "").strip()
+                if frag:
+                    fragments_v4.append((inst.name, frag))
+            except Exception:
+                pass
+        if not fragments_v4:
+            return compiled_v4
+        parts_v4 = [
+            "",
+            _PLUGIN_PROMPT_BEGIN,
+            "## 扩展插件指令",
+            "",
+        ]
+        for pname, frag in fragments_v4:
+            parts_v4.append("### {}".format(pname))
+            parts_v4.append(frag)
+            parts_v4.append("")
+        parts_v4.append(_PLUGIN_PROMPT_END)
+        return compiled_v4.rstrip("\n") + "\n" + "\n".join(parts_v4) + "\n"
+
     if effective_mode == "v2":
         try:
             import prompt_spec as _prompt_spec
             workspace_text = _prompt_spec.render_v2_constitution(workspace_text)
         except Exception as exc:
             _log_hook_error("prompt_spec", "render_v2_constitution", exc)
-
-    cfg = config if isinstance(config, dict) else load_config()
-    plugins = list_plugins()
 
     has_trailing_nl = workspace_text.endswith("\n")
     lines = workspace_text.splitlines()

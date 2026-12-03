@@ -2850,6 +2850,7 @@ class TestSleepMaintenance(_MemoryTestBase):
         self.assertEqual(reason, "disabled")
 
     def test_phase1_archives_stale_episodic_preserves_stable_and_purges_old_raw(self) -> None:
+        os.environ["MEMORY_RAW_RETENTION_DAYS"] = "60"
         now = int(datetime.datetime(2026, 6, 10, 4, 0, tzinfo=db.TZ_CN).timestamp())
         ts_65d = now - 65 * 86400
         ts_10d = now - 10 * 86400

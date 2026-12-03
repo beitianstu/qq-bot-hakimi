@@ -40,7 +40,7 @@ def _env_flag(name, default):
 
 
 PROMPT_MODE = (os.environ.get("BOT_PROMPT_MODE", "lean").strip().lower() or "lean")
-if PROMPT_MODE not in ("lean", "full", "v2"):
+if PROMPT_MODE not in ("lean", "full", "v2", "v4"):
     PROMPT_MODE = "lean"
 HISTORY_DELTA = _env_flag("BOT_HISTORY_DELTA", "1")
 try:
@@ -192,7 +192,7 @@ def _assign_labels(entries, roster):
     return labels
 
 
-def render_group_history(entries, cursor, title, current_key="", full_limit=30, delta=True, v2=False):
+def render_group_history(entries, cursor, title, current_key="", full_limit=30, delta=True, v2=False, last_main_reply=""):
     """Render the group-history section for one turn.
 
     Returns (text, pending). text may be "" (nothing new); pending must be
@@ -221,9 +221,22 @@ def render_group_history(entries, cursor, title, current_key="", full_limit=30, 
         if full_mode or cursor.roster.get(e["uid"]) != label:
             roster_add[e["uid"]] = label
 
+    skip_idx = -1
+    if (not full_mode) and last_main_reply:
+        norm_last = str(last_main_reply).strip()
+        if norm_last:
+            for idx in range(len(show) - 1, -1, -1):
+                ent = show[idx]
+                if ent.get("tag") == "self":
+                    if str(ent.get("text") or "").strip() == norm_last:
+                        skip_idx = idx
+                    break
+
     prev_time = "" if full_mode else cursor.last_time
     lines = []
-    for e in show:
+    for idx, e in enumerate(show):
+        if idx == skip_idx:
+            continue
         who = "你" if e["tag"] == "self" else labels.get(e["uid"], _entry_safe_name(e))
         prefix = ""
         if e["time"] and e["time"] != prev_time:
@@ -500,6 +513,35 @@ class StaticBlockDedup:
             self.lean_turns += 1
 
 
+class SkillCardCursor:
+    """Per-window deduplication cursor for V4 on-demand skill cards."""
+
+    def __init__(self):
+        self.loaded = {}  # card_id -> content digest
+
+    def reset(self):
+        self.loaded.clear()
+
+    def filter_unseen(self, card_pairs):
+        """Given ``[(card_id, card_text), ...]``, return ``(unseen_pairs, pending_dict)``."""
+        unseen = []
+        pending = {}
+        for cid, body in card_pairs or ():
+            if not cid or not body:
+                continue
+            d = digest(body)
+            if self.loaded.get(cid) == d:
+                continue
+            unseen.append((cid, body))
+            pending[cid] = d
+        return unseen, pending
+
+    def commit(self, pending):
+        if not pending or not isinstance(pending, dict):
+            return
+        self.loaded.update(pending)
+
+
 class SessionDiet:
     """Everything the model of one ACP session has already been told."""
 
@@ -507,11 +549,13 @@ class SessionDiet:
         self.history = GroupHistoryCursor()
         self.static = StaticBlockDedup()
         self.memory = MemoryCursor()
+        self.skills = SkillCardCursor()
 
     def reset(self):
         self.history.reset()
         self.static.reset()
         self.memory.reset()
+        self.skills.reset()
 
     def commit(self, pending):
         if not pending:
@@ -519,3 +563,4 @@ class SessionDiet:
         self.history.commit(pending.get("history"))
         self.static.commit(pending.get("static"))
         self.memory.commit(pending.get("memory"))
+        self.skills.commit(pending.get("skills"))

@@ -15,11 +15,12 @@ import datetime
 import functools
 import inspect
 import math
+import os
 import re
 import sqlite3
 import sys
 import threading
-from typing import Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from . import db, embedder, quality_gate, tokenizer
 
@@ -84,6 +85,7 @@ _FALLBACK_FAKE_TAG_RE = re.compile(
     r"|相关用户长期记忆|近期对话续接|跨群动态与记忆速览"
     r"|当前引用较早消息"
     r"|历史记录查阅|历史聊天记录"
+    r"|技能卡|知识页|会话前情|表情候选|常用表情|记忆目录|记忆\+"
     r"|上下文提醒"
     r"|插件提示"
     r"|本轮状态|状态说明|群成员"
@@ -305,6 +307,7 @@ def _parse_ymd(raw: str) -> datetime.date | None:
 
 
 def _row_to_memory_dict(row: sqlite3.Row) -> dict:
+    keys = row.keys() if hasattr(row, "keys") else ()
     return {
         "id": str(row["id"] or ""),
         "scope": str(row["scope"] or ""),
@@ -324,6 +327,8 @@ def _row_to_memory_dict(row: sqlite3.Row) -> dict:
         "status": str(row["status"] or "active"),
         "created_at": int(row["created_at"] or 0),
         "updated_at": int(row["updated_at"] or 0),
+        "provenance": str(row["provenance"] or "user_stated") if "provenance" in keys else "user_stated",
+        "confidence": float(row["confidence"] if ("confidence" in keys and row["confidence"] is not None) else 0.8),
     }
 
 
@@ -2167,6 +2172,8 @@ def build_recall_blocks(
     group_memory_enabled: Optional[bool] = None,
     is_admin: bool = False,
     group_names: dict[str, str] | None = None,
+    is_lurking: bool = False,
+    prompt_mode: str = "",
 ) -> dict:
     """Run L0 hot profile rendering + L2 4-channel evidence-driven hybrid recall
     (+ optional Admin DM cross-group daily recap/highlights briefing).
@@ -2286,6 +2293,10 @@ def build_recall_blocks(
         "allowed_scopes": list(base_allowed_scopes),
     }
 
+    is_v4_lurk = bool(is_group and is_lurking and str(prompt_mode or "").strip().lower() == "v4")
+    eff_evidence_gate = 0.50 if is_v4_lurk else EVIDENCE_GATE_MIN
+    qvec: list[float] | None = None
+
     with db.read_conn(db_path) as conn:
         # ------------------------------------------------------------------
         # 0. Admin DM Cross-Group Intent Detection (before trivial gate)
@@ -2316,12 +2327,23 @@ def build_recall_blocks(
         # ------------------------------------------------------------------
         # 1. L0 Hot Profile Rendering (always allowed even on trivial queries)
         # ------------------------------------------------------------------
+        # In V4 group lurk/followup turns, limit L0 profiles strictly to current speaker
+        # plus explicitly mentioned/quoted peers (avoid broad ambient peer dumps).
+        l0_peers = peers
+        if is_v4_lurk and peers:
+            l0_peers = [
+                (p_uid, p_name)
+                for p_uid, p_name in peers
+                if (p_uid and p_uid in query_str)
+                or (p_name and len(p_name) >= 2 and p_name.lower() in query_low)
+            ]
+
         l0_lines, l0_injected, resolved_names, l0_injected_summaries = _fetch_and_render_l0(
             conn,
             sender_uid=sender_uid,
             sender_name=sender_name_clean,
             is_group=is_group,
-            peers=peers,
+            peers=l0_peers,
             admin_id_set=admin_id_set,
             use_session_dedup=use_session_dedup,
             cur_turn=cur_turn,
@@ -2493,7 +2515,8 @@ def build_recall_blocks(
             _pool_select = (
                 "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
                 "       keywords_json, importance, proof_count, occurred_at, ended_at, "
-                "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at "
+                "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
+                "       provenance, confidence "
                 "FROM memories "
             )
             if effective_allowed_scopes:
@@ -2553,7 +2576,8 @@ def build_recall_blocks(
                         "SELECT m.id, m.scope, m.owner_uid, m.group_id, m.kind, m.category, "
                         "       m.fact_key, m.text, m.keywords_json, m.importance, m.proof_count, "
                         "       m.occurred_at, m.ended_at, m.last_mentioned_ts, m.last_recalled_ts, m.status, "
-                        "       m.created_at, m.updated_at, bm25(memories_fts) AS bm25_score "
+                        "       m.created_at, m.updated_at, m.provenance, m.confidence, "
+                        "       bm25(memories_fts) AS bm25_score "
                         "FROM memories_fts "
                         "JOIN memories m ON m.id = memories_fts.mem_id "
                         "WHERE memories_fts MATCH ? "
@@ -2596,7 +2620,6 @@ def build_recall_blocks(
                         candidates[mid] = mem_dict
 
             # Channel C: Optional semantic vector search via embedder.py (strictly M1 isolated)
-            qvec: list[float] | None = None
             if embed_fn is not None:
                 try:
                     raw_vec = embed_fn(query_str)
@@ -2626,7 +2649,7 @@ def build_recall_blocks(
                         "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
                         "       keywords_json, importance, proof_count, occurred_at, ended_at, "
                         "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
-                        "       embedding "
+                        "       provenance, confidence, embedding "
                         "FROM memories "
                         f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
                         "  AND status = 'active' "
@@ -2673,7 +2696,8 @@ def build_recall_blocks(
                         time_sql = (
                             "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
                             "       keywords_json, importance, proof_count, occurred_at, ended_at, "
-                            "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at "
+                            "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
+                            "       provenance, confidence "
                             "FROM memories "
                             f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
                             "  AND status = 'active' "
@@ -2842,7 +2866,7 @@ def build_recall_blocks(
                     h_days = halflife_days * (1.0 + 0.5 * i_norm)
                     freshness_a = 0.5 ** (age_days / max(1.0, h_days))
 
-                if c_score < EVIDENCE_GATE_MIN:
+                if c_score < eff_evidence_gate:
                     if cand_channels or ld["raw_s_lit"] > 0.0:
                         below_gate.append(
                             {
@@ -2861,6 +2885,10 @@ def build_recall_blocks(
                     continue
 
                 proof = max(1, int(mem["proof_count"] or 1))
+                prov = str(mem.get("provenance") or "user_stated")
+                raw_conf = float(mem.get("confidence") if mem.get("confidence") is not None else 0.8)
+                trust_dim = max(0.2, min(1.0, raw_conf)) * (0.75 if prov == "model_inferred" else 1.0)
+                confirm_dim = min(1.0, math.log1p(proof) / math.log1p(5.0))
                 owner_uid = mem["owner_uid"]
                 if sender_uid and owner_uid == sender_uid:
                     owner_mult = 1.15
@@ -2870,9 +2898,16 @@ def build_recall_blocks(
                     owner_mult = 1.0
                 archived_mult = 0.75 if mem["status"] in ("archived", "ended") else 1.0
 
+                # 4-dimension decoupled priority: relevance * (recency + importance + reliability + confirmation)
                 priority = (
                     c_score
-                    * (0.4 + 0.3 * freshness_a + 0.2 * i_norm + 0.15 * math.log1p(proof))
+                    * (
+                        0.32
+                        + 0.28 * freshness_a
+                        + 0.16 * i_norm
+                        + 0.14 * trust_dim
+                        + 0.15 * math.log1p(proof)
+                    )
                     * (1.0 + 10.0 * rrf)
                     * owner_mult
                     * archived_mult
@@ -2886,6 +2921,8 @@ def build_recall_blocks(
                         "C_sem": c_sem,
                         "C_time": c_time,
                         "A": freshness_a,
+                        "trust": trust_dim,
+                        "confirm": confirm_dim,
                         "rrf": rrf,
                         "P": priority,
                         "channels": cand_channels,
@@ -3138,6 +3175,12 @@ def build_recall_blocks(
                         "A": round(item["A"], 4),
                         "rrf": round(item["rrf"], 6),
                         "P": round(item["P"], 4),
+                        "dimensions": {
+                            "relevance": round(item["C"], 4),
+                            "recency": round(item["A"], 4),
+                            "reliability": round(item.get("trust", 0.8), 4),
+                            "confirmation": round(item.get("confirm", 0.3), 4),
+                        },
                         "channels": item["channels"],
                         "matched_terms": item["matched_terms"],
                     }
@@ -3238,6 +3281,7 @@ def build_recall_blocks(
         "omitted": omitted,
         "relations": relations,
         "gate_info": gate_info,
+        "query_embedding": qvec,
     }
 
 
@@ -3405,9 +3449,351 @@ def build_profile_preview_block(
     return f"{_PREVIEW_HEADER}\n" + "\n".join(lines)
 
 
+def _fetch_m1_scoped_wiki_rows(
+    conn: sqlite3.Connection,
+    *,
+    columns_sql: str,
+    is_group: bool,
+    group_id: str,
+    user_id: str,
+    allowed_scopes: list[str],
+    peer_uids: Iterable[str] | None = None,
+    order_limit_sql: str = "",
+) -> tuple[list[sqlite3.Row], dict[str, str]]:
+    """Fetch active ``memories`` rows enforcing both ``allowed_scopes`` AND M1 membership isolation.
+
+    Matches ``build_recall_blocks`` privacy boundaries:
+    - Group chats: ``group:<gid>`` rows for this group + ``user_public`` rows belonging ONLY to
+      known members of ``gid`` (from ``profiles.seen_groups_json``), current speaker ``user_id``,
+      explicit ``peer_uids``, or rows tagged with ``group_id == gid``.
+    - DM chats: ``dm:<uid>`` rows for this user + ``user_public`` rows belonging ONLY to ``uid``
+      (never leaks other users' ``user_public`` memories into a DM).
+    """
+    gid = db.sanitize_uid(group_id) if is_group else ""
+    uid = db.sanitize_uid(user_id)
+    allowed_set = set(allowed_scopes)
+    public_nicks: dict[str, str] = {}
+
+    if is_group:
+        members_by_group, _groups_by_uid, public_nicks = _load_public_user_group_index(conn)
+        allowed_pub_uids: set[str] = set(members_by_group.get(gid, set())) if gid else set()
+        if uid:
+            allowed_pub_uids.add(uid)
+        for p in peer_uids or ():
+            cp = db.sanitize_uid(p)
+            if cp:
+                allowed_pub_uids.add(cp)
+        allow_dm_scope = ""
+    else:
+        allowed_pub_uids = {uid} if uid else set()
+        allow_dm_scope = f"dm:{uid}" if uid else ""
+
+    def _row_eligible(row: sqlite3.Row) -> bool:
+        sc = str(row["scope"] or "")
+        if sc not in allowed_set:
+            return False
+        o_uid = db.sanitize_uid(row["owner_uid"])
+        m_gid = db.sanitize_uid(row["group_id"])
+        if sc.startswith("dm:"):
+            return bool((not is_group) and allow_dm_scope and sc == allow_dm_scope)
+        if sc.startswith("group:"):
+            if not is_group or not gid:
+                return False
+            sc_gid = db.sanitize_uid(sc[6:])
+            if (sc_gid and sc_gid != gid) or (m_gid and m_gid != gid):
+                return False
+            return True
+        if sc == "user_public":
+            if o_uid and o_uid in allowed_pub_uids:
+                return True
+            if is_group and gid and m_gid == gid:
+                return True
+            return False
+        return False
+
+    collected: list[sqlite3.Row] = []
+    seen_ids: set[str] = set()
+
+    def _extend(rows: list[sqlite3.Row]) -> None:
+        for r in rows:
+            mid = str(r["id"] or "")
+            if mid and mid in seen_ids:
+                continue
+            if not _row_eligible(r):
+                continue
+            if mid:
+                seen_ids.add(mid)
+            collected.append(r)
+
+    suffix = f" {order_limit_sql.strip()}" if order_limit_sql.strip() else ""
+
+    if is_group:
+        group_scope = f"group:{gid}" if gid else ""
+        if group_scope and group_scope in allowed_set:
+            _extend(
+                conn.execute(
+                    f"SELECT {columns_sql} FROM memories "
+                    f"WHERE scope = ? AND status = 'active'{suffix}",
+                    (group_scope,),
+                ).fetchall()
+            )
+        if "user_public" in allowed_set:
+            if gid:
+                _extend(
+                    conn.execute(
+                        f"SELECT {columns_sql} FROM memories "
+                        f"WHERE scope = 'user_public' AND status = 'active' AND group_id = ?{suffix}",
+                        (gid,),
+                    ).fetchall()
+                )
+            if allowed_pub_uids:
+                for uid_chunk in _iter_chunks(sorted(allowed_pub_uids)):
+                    ph = _sql_in_placeholders(uid_chunk)
+                    _extend(
+                        conn.execute(
+                            f"SELECT {columns_sql} FROM memories "
+                            f"WHERE scope = 'user_public' AND status = 'active' "
+                            f"AND owner_uid IN ({ph}){suffix}",
+                            tuple(uid_chunk),
+                        ).fetchall()
+                    )
+    else:
+        if allow_dm_scope and allow_dm_scope in allowed_set:
+            _extend(
+                conn.execute(
+                    f"SELECT {columns_sql} FROM memories "
+                    f"WHERE scope = ? AND status = 'active'{suffix}",
+                    (allow_dm_scope,),
+                ).fetchall()
+            )
+        if "user_public" in allowed_set and uid:
+            _extend(
+                conn.execute(
+                    f"SELECT {columns_sql} FROM memories "
+                    f"WHERE scope = 'user_public' AND status = 'active' AND owner_uid = ?{suffix}",
+                    (uid,),
+                ).fetchall()
+            )
+
+    return collected, public_nicks
+
+
+def build_wiki_index_block(
+    *,
+    is_group: bool,
+    group_id: str = "",
+    user_id: str = "",
+    peer_uids: Iterable[str] | None = None,
+    group_memory_enabled: bool | None = None,
+    db_path: str | None = None,
+    max_entities: int = 8,
+    max_topics: int = 6,
+) -> str:
+    """Build a compact Layer-3 entity/topic directory for fresh V4 sessions.
+
+    Strictly scoped via ``db.allowed_scopes_for_chat`` + M1 membership isolation
+    and reads ONLY ``status='active'``.
+    """
+    allowed_scopes = db.allowed_scopes_for_chat(
+        is_group=is_group,
+        group_id=group_id,
+        user_id=user_id,
+        include_group_memory=group_memory_enabled,
+    )
+    if not allowed_scopes:
+        return ""
+    resolved_db = db_path or db.default_db_path()
+    if not os.path.isfile(resolved_db):
+        return ""
+    try:
+        db.init_db(resolved_db)
+        with db.read_conn(resolved_db) as conn:
+            rows, public_nicks = _fetch_m1_scoped_wiki_rows(
+                conn,
+                columns_sql="id, scope, owner_uid, group_id, category, updated_at",
+                is_group=is_group,
+                group_id=group_id,
+                user_id=user_id,
+                allowed_scopes=allowed_scopes,
+                peer_uids=peer_uids,
+            )
+            ent_counts: dict[str, int] = {}
+            ent_latest: dict[str, int] = {}
+            cat_counts: dict[str, int] = {}
+            for r in rows:
+                ouid = str(r["owner_uid"] or "").strip()
+                if ouid:
+                    ent_counts[ouid] = ent_counts.get(ouid, 0) + 1
+                    upd = int(r["updated_at"] or 0)
+                    if upd > ent_latest.get(ouid, 0):
+                        ent_latest[ouid] = upd
+                cat = str(r["category"] or "").strip()
+                if cat:
+                    cat_counts[cat] = cat_counts.get(cat, 0) + 1
+            top_ents = sorted(
+                ent_counts.items(),
+                key=lambda kv: (-kv[1], -ent_latest.get(kv[0], 0), kv[0]),
+            )[: max(1, int(max_entities))]
+            top_cats = sorted(
+                cat_counts.items(),
+                key=lambda kv: (-kv[1], kv[0]),
+            )[: max(1, int(max_topics))]
+            uid_set = {ouid for ouid, _cnt in top_ents}
+            name_map = _resolve_user_names(conn, uid_set, allowed_scopes, {}) if uid_set else {}
+            for p_uid, p_nick in public_nicks.items():
+                if p_uid in uid_set and p_uid not in name_map and p_nick:
+                    name_map[p_uid] = p_nick
+    except Exception:
+        return ""
+
+    entities: list[str] = []
+    for ouid, cnt in top_ents:
+        nm = _sanitize_prompt_singleline(name_map.get(ouid) or ouid)
+        if nm:
+            entities.append(f"{nm[:14]}({int(cnt)})")
+    topics: list[str] = []
+    for raw_cat, cnt in top_cats:
+        cat = _sanitize_prompt_singleline(raw_cat)
+        if cat:
+            topics.append(f"{cat[:12]}({int(cnt)})")
+    if not entities and not topics:
+        return ""
+
+    parts: list[str] = ["[记忆目录] 可用 [[QQ:wiki q=\"关键词\"]] 查阅详情"]
+    if entities:
+        parts.append("人物：" + "、".join(entities))
+    if topics:
+        parts.append("主题：" + "、".join(topics))
+    return "<data src=memory>\n" + "\n".join(parts) + "\n</data>"
+
+
+def query_wiki_page(
+    query: str,
+    *,
+    is_group: bool,
+    group_id: str = "",
+    user_id: str = "",
+    peer_uids: Iterable[str] | None = None,
+    who: str = "",
+    limit: int = 5,
+    group_memory_enabled: bool | None = None,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    """Query active Layer-2 wiki memories strictly constrained by ``db.allowed_scopes_for_chat`` + M1 isolation.
+
+    Hard privacy invariant:
+    - Group chats can ONLY ever read ``group:<group_id>`` and ``user_public`` rows for members of ``<group_id>``.
+    - DMs can ONLY ever read ``dm:<user_id>`` and ``user_public`` rows owned by ``<user_id>``.
+    - Only ``status = 'active'`` rows are ever returned (never ``wiki_candidate`` or ``wiki_archived``).
+    """
+    allowed_scopes = db.allowed_scopes_for_chat(
+        is_group=is_group,
+        group_id=group_id,
+        user_id=user_id,
+        include_group_memory=group_memory_enabled,
+    )
+    lim = max(1, min(10, int(limit or 5)))
+    q_text = str(query or "").strip()
+    who_text = str(who or "").strip()
+    if not allowed_scopes or (not q_text and not who_text):
+        return {"ok": True, "items": [], "block": "<data src=wiki>\n[知识页]\n（未找到相关已激活记忆）\n</data>"}
+
+    resolved_db = db_path or db.default_db_path()
+    if not os.path.isfile(resolved_db):
+        return {"ok": True, "items": [], "block": "<data src=wiki>\n[知识页]\n（未找到相关已激活记忆）\n</data>"}
+
+    combined_q = f"{who_text} {q_text}".strip()
+    terms_info = tokenizer.extract_content_terms(combined_q)
+    tokens = [t.lower() for t in (terms_info.get("all_terms") or ()) if t and len(t.strip()) >= 1]
+    if not tokens and combined_q:
+        tokens = [combined_q.lower()]
+
+    matched_rows: list[dict[str, Any]] = []
+    try:
+        db.init_db(resolved_db)
+        with db.read_conn(resolved_db) as conn:
+            rows, public_nicks = _fetch_m1_scoped_wiki_rows(
+                conn,
+                columns_sql=(
+                    "id, scope, owner_uid, group_id, kind, category, text, "
+                    "occurred_at, importance, confidence, proof_count, updated_at"
+                ),
+                is_group=is_group,
+                group_id=group_id,
+                user_id=user_id,
+                allowed_scopes=allowed_scopes,
+                peer_uids=peer_uids,
+                order_limit_sql="ORDER BY importance DESC, proof_count DESC, updated_at DESC LIMIT 1000",
+            )
+            uid_set = {str(r["owner_uid"] or "") for r in rows if str(r["owner_uid"] or "")}
+            name_map = _resolve_user_names(conn, uid_set, allowed_scopes, {}) if uid_set else {}
+            for p_uid, p_nick in public_nicks.items():
+                if p_uid in uid_set and p_uid not in name_map and p_nick:
+                    name_map[p_uid] = p_nick
+            scored: list[tuple[float, dict[str, Any]]] = []
+            who_low = who_text.lower()
+            q_low = q_text.lower()
+            for r in rows:
+                ouid = str(r["owner_uid"] or "")
+                oname = str(name_map.get(ouid) or "")
+                mtxt = str(r["text"] or "")
+                cat = str(r["category"] or "")
+                hay = f"{oname} {ouid} {cat} {mtxt}".lower()
+                if who_low and (who_low not in oname.lower() and who_low != ouid):
+                    continue
+                hit = 0.0
+                if q_low and q_low in hay:
+                    hit += 2.0
+                for tk in tokens[:12]:
+                    if tk in hay:
+                        hit += 1.0
+                if hit <= 0.0 and not who_low:
+                    continue
+                # Separate dimensions: relevance + reliability + confirmation (no recall-hit feedback loop)
+                rel = min(1.0, hit / max(1.0, min(4.0, float(len(tokens) or 1))))
+                conf = max(0.0, min(1.0, float(r["confidence"] if r["confidence"] is not None else 0.7)))
+                proof = min(1.0, max(0, int(r["proof_count"] or 1)) / 4.0)
+                score = 0.65 * rel + 0.20 * conf + 0.15 * proof
+                row_dict = dict(r)
+                row_dict["owner_name"] = oname
+                scored.append((score, row_dict))
+            scored.sort(key=lambda x: (-x[0], -int(x[1].get("updated_at") or 0)))
+            matched_rows = [item for _s, item in scored[:lim]]
+    except Exception:
+        matched_rows = []
+
+    now_dt = datetime.datetime.now()
+    out_lines: list[str] = []
+    for row in matched_rows:
+        clean_txt = _sanitize_prompt_singleline(row.get("text") or "")
+        if not clean_txt:
+            continue
+        clean_txt = clean_txt.replace("⟦", "〔").replace("⟧", "〕")
+        clean_txt = re.sub(r"<\s*/?\s*data\b[^>]*>", "", clean_txt, flags=re.IGNORECASE)
+        owner = _sanitize_prompt_singleline(row.get("owner_name") or row.get("owner_uid") or "")
+        owner = owner.replace("⟦", "〔").replace("⟧", "〕")
+        anchor = format_time_anchor(str(row.get("kind") or "stable"), str(row.get("occurred_at") or ""), now_dt=now_dt)
+        sc = str(row.get("scope") or "")
+        sc_tag = "[私]" if (not is_group and sc.startswith("dm:")) else ""
+        t_tag = f"[{anchor}]" if anchor else ""
+        prefix = f"{sc_tag}{t_tag}"
+        if owner:
+            out_lines.append(f"- {prefix} {owner}: {clean_txt}" if prefix else f"- {owner}: {clean_txt}")
+        else:
+            out_lines.append(f"- {prefix} {clean_txt}" if prefix else f"- {clean_txt}")
+
+    if not out_lines:
+        block = "<data src=wiki>\n[知识页]\n（当前作用域未查到相关记忆）\n</data>"
+    else:
+        block = "<data src=wiki>\n[知识页]\n" + "\n".join(out_lines) + "\n</data>"
+    return {"ok": True, "items": matched_rows, "block": block}
+
+
 __all__ = [
     "build_profile_preview_block",
     "build_recall_blocks",
+    "build_wiki_index_block",
     "clear_session_state",
     "format_time_anchor",
+    "query_wiki_page",
 ]

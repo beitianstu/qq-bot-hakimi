@@ -45,6 +45,7 @@ _TOP_TAG_RE = re.compile(r"^<([a-z_]+)>", re.M)
 _CUSTOM_TAG_RE = re.compile(r"<([^<>/\n]{1,80})>\n")
 _CUSTOM_BLOCK_RE = re.compile(r"(?s)<([^<>/\n]{1,80})>\n.*?\n</\1>")
 _SECTION_TAG_RE = re.compile(r"^\[([^\]:：—\s|]{1,16})")
+_DATA_OPEN_RE = re.compile(r'^<data\s+src=["\']?([A-Za-z0-9_\-]+)["\']?\s*>$')
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]{1,63}$")
 _RULE_PATH_RE = re.compile(r"<RULE\[([^\]]+)\]>")
 _CC_HEADER_RE = re.compile(r'\[cc-connect sender_id=(\S*) sender_name="[^"]*" platform=(\S+) chat_id=(\S+)\]')
@@ -60,7 +61,24 @@ def estimate_tokens(text):
 
 
 def conversations_dir():
-    return os.environ.get("AGY_CONVERSATIONS_DIR", "").strip() or DEFAULT_DIR
+    override = os.environ.get("AGY_CONVERSATIONS_DIR", "").strip()
+    if override:
+        return override
+    raw_home = os.environ.get("BOT_AGY_HOME", "").strip()
+    try:
+        proj_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if proj_dir not in sys.path:
+            sys.path.insert(0, proj_dir)
+        import bot_env
+        if not raw_home:
+            raw_home = (bot_env.parse_file() or {}).get("BOT_AGY_HOME", "").strip()
+        if raw_home:
+            validated_home, reason = bot_env.validate_bot_agy_home(raw_home)
+            if validated_home and not reason:
+                return os.path.join(validated_home, "antigravity-cli", "conversations")
+    except Exception:
+        pass
+    return DEFAULT_DIR
 
 
 def _query(path, sql, params=()):
@@ -183,10 +201,18 @@ def user_turns(db_path):
     )
     out = []
     for (payload,) in rows:
-        runs = [r for r in printable_runs(payload, 20) if "[cc-connect" in r]
+        runs = [
+            r for r in printable_runs(payload, 20)
+            if "[cc-connect" in r or "⟦群·" in r or "⟦私·" in r
+        ]
         if runs:
             t = max(runs, key=len)
-            out.append(t[t.find("[cc-connect"):])
+            if "[cc-connect" in t:
+                out.append(t[t.find("[cc-connect"):])
+            else:
+                idxs = [i for i in (t.find("⟦群·"), t.find("⟦私·")) if i >= 0]
+                if idxs:
+                    out.append(t[min(idxs):])
     return out
 
 
@@ -227,13 +253,31 @@ def section_shares(turn_texts):
     total = sum(len(t) for t in turn_texts)
     for t in turn_texts:
         cur = "(正文)"
+        in_data = False
         lines = t.split("\n")
         for n, line in enumerate(lines):
-            m = _SECTION_TAG_RE.match(line)
-            if m:
-                cur = m.group(1)
+            line_len = len(line) + (1 if n < len(lines) - 1 else 0)
+            if in_data:
+                chars[cur] += line_len
+                if line.strip() == "</data>":
+                    cur = "(正文)"
+                    in_data = False
+                continue
+            if line.startswith("⟦群·") or line.startswith("⟦私·"):
+                cur = "本轮状态"
                 hits[cur] += 1
-            chars[cur] += len(line) + (1 if n < len(lines) - 1 else 0)
+            else:
+                dm = _DATA_OPEN_RE.match(line)
+                if dm:
+                    cur = f"data:{dm.group(1)}"
+                    hits[cur] += 1
+                    in_data = True
+                else:
+                    m = _SECTION_TAG_RE.match(line)
+                    if m:
+                        cur = m.group(1)
+                        hits[cur] += 1
+            chars[cur] += line_len
     return {
         "turns": len(turn_texts),
         "total_chars": total,

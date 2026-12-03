@@ -23,6 +23,7 @@ import re
 import sqlite3
 import sys
 import time
+import uuid
 from typing import Any, Callable
 
 if __package__:
@@ -42,7 +43,7 @@ DEFAULT_SLEEP_START_HOUR = 3
 DEFAULT_SLEEP_END_HOUR = 6
 DEFAULT_MIN_QUIET_MINS = 30
 DEFAULT_EPISODIC_ARCHIVE_DAYS = 60
-DEFAULT_RAW_RETENTION_DAYS = 60
+DEFAULT_RAW_RETENTION_DAYS = 0
 
 RECALL_TRACE_KEEP_ROWS = 5000
 RECALL_TRACE_RETENTION_DAYS = 30
@@ -706,10 +707,11 @@ def _phase1_expiry_and_cleanup(
     Returns (archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs).
     """
     archive_days = max(1, db.get_env_int("MEMORY_EPISODIC_ARCHIVE_DAYS", DEFAULT_EPISODIC_ARCHIVE_DAYS))
-    raw_retention_days = max(1, db.get_env_int("MEMORY_RAW_RETENTION_DAYS", DEFAULT_RAW_RETENTION_DAYS))
+    raw_retention_days = max(0, db.get_env_int("MEMORY_RAW_RETENTION_DAYS", DEFAULT_RAW_RETENTION_DAYS))
 
     archive_cutoff = now - archive_days * 86400
     raw_cutoff = now - raw_retention_days * 86400
+    handoff_cutoff = now - (raw_retention_days if raw_retention_days > 0 else 60) * 86400
     trace_cutoff = now - RECALL_TRACE_RETENTION_DAYS * 86400
     audit_cutoff = now - AUDIT_LOG_RETENTION_DAYS * 86400
 
@@ -721,12 +723,13 @@ def _phase1_expiry_and_cleanup(
 
     with db.write_tx(db_path) as conn:
         # 1a. Archive stale episodic & group_event memories (NEVER stable/joke or importance >= 5)
+        # Anti-feedback invariant: passive retrieval (last_recalled_ts) NEVER extends archive lifespan.
         stale_rows = conn.execute(
             "SELECT id, history_json FROM memories "
             "WHERE status = 'active' "
             "AND kind IN ('episodic', 'group_event') "
             "AND COALESCE(importance, 3) < 5 "
-            "AND MAX(COALESCE(last_mentioned_ts, 0), COALESCE(last_recalled_ts, 0), COALESCE(created_at, 0)) < ?",
+            "AND MAX(COALESCE(last_mentioned_ts, 0), COALESCE(created_at, 0)) < ?",
             (archive_cutoff,),
         ).fetchall()
 
@@ -744,12 +747,13 @@ def _phase1_expiry_and_cleanup(
             # Keep archived rows in memories_fts so explicit >=2-term queries can still dig them up.
             archived_count += 1
 
-        # 1b. Delete expired raw_messages ONLY (never touches memories)
-        cur_raw = conn.execute(
-            "DELETE FROM raw_messages WHERE ts < ?",
-            (raw_cutoff,),
-        )
-        purged_raw_count = max(0, int(cur_raw.rowcount or 0))
+        # 1b. Delete expired raw_messages ONLY when raw_retention_days > 0 (0 = immutable ledger!)
+        if raw_retention_days > 0:
+            cur_raw = conn.execute(
+                "DELETE FROM raw_messages WHERE ts < ?",
+                (raw_cutoff,),
+            )
+            purged_raw_count = max(0, int(cur_raw.rowcount or 0))
 
         # 1c. Prune recall_traces: keep latest 5000 rows AND within last 30 days
         trace_pivot = conn.execute(
@@ -805,10 +809,10 @@ def _phase1_expiry_and_cleanup(
             )
         pruned_audits = max(0, int(cur_au.rowcount or 0))
 
-        # 1e. Prune old session_handoffs (> raw_retention_days), keeping at least latest 10 per chat_key
+        # 1e. Prune old session_handoffs (> raw_retention_days, or 60d when 0), keeping at least latest 10 per chat_key
         handoff_chats = conn.execute(
             "SELECT DISTINCT chat_key FROM session_handoffs WHERE created_at < ?",
-            (raw_cutoff,),
+            (handoff_cutoff,),
         ).fetchall()
         for hrow in handoff_chats:
             h_ck = str(hrow[0] or "")
@@ -824,12 +828,12 @@ def _phase1_expiry_and_cleanup(
                 cur_ho = conn.execute(
                     f"DELETE FROM session_handoffs "
                     f"WHERE chat_key = ? AND created_at < ? AND window_id NOT IN ({placeholders})",
-                    [h_ck, raw_cutoff] + keep_ids,
+                    [h_ck, handoff_cutoff] + keep_ids,
                 )
             else:
                 cur_ho = conn.execute(
                     "DELETE FROM session_handoffs WHERE chat_key = ? AND created_at < ?",
-                    (h_ck, raw_cutoff),
+                    (h_ck, handoff_cutoff),
                 )
             pruned_handoffs += max(0, int(cur_ho.rowcount or 0))
 
@@ -839,7 +843,8 @@ def _phase1_expiry_and_cleanup(
 _PHASE2_LIVE_SELECT_SQL = (
     "SELECT id, scope, owner_uid, group_id, text, fact_key, keywords_json, "
     "importance, proof_count, occurred_at, last_mentioned_ts, last_recalled_ts, "
-    "status, history_json, created_at, updated_at "
+    "status, history_json, created_at, updated_at, "
+    "source_event_ids_json, root_lineage_id "
     "FROM memories WHERE id IN (?, ?)"
 )
 
@@ -1042,9 +1047,33 @@ def _phase2_dedup_and_conflicts(
                                 l_upd = int(live_l["updated_at"] or 0)
                                 live_w_text = str(live_w["text"] or "")
 
-                                merged_proof = int(live_w["proof_count"] or 1) + int(
-                                    live_l["proof_count"] or 1
-                                )
+                                w_events = [
+                                    str(x).strip()
+                                    for x in db.json_loads_safe(live_w["source_event_ids_json"], [])
+                                    if str(x).strip()
+                                ]
+                                l_events = [
+                                    str(x).strip()
+                                    for x in db.json_loads_safe(live_l["source_event_ids_json"], [])
+                                    if str(x).strip()
+                                ]
+                                w_lin = str(live_w["root_lineage_id"] or "").strip()
+                                l_lin = str(live_l["root_lineage_id"] or "").strip()
+                                w_set, l_set = set(w_events), set(l_events)
+                                same_lineage = bool(w_lin and l_lin and w_lin == l_lin)
+                                overlapping_evts = bool(w_set and l_set and (w_set & l_set))
+                                if same_lineage or overlapping_evts:
+                                    # Anti-feedback: same lineage or overlapping source events NEVER inflate proof_count
+                                    merged_proof = max(
+                                        int(live_w["proof_count"] or 1),
+                                        int(live_l["proof_count"] or 1),
+                                    )
+                                else:
+                                    merged_proof = int(live_w["proof_count"] or 1) + int(
+                                        live_l["proof_count"] or 1
+                                    )
+                                merged_events_json = db.json_dumps_compact(sorted(w_set | l_set))
+                                merged_lineage = w_lin or l_lin or str(live_w["id"])
                                 merged_imp = max(
                                     int(live_w["importance"] or 3),
                                     int(live_l["importance"] or 3),
@@ -1087,6 +1116,7 @@ def _phase2_dedup_and_conflicts(
                                 cur_w = conn.execute(
                                     "UPDATE memories SET proof_count = ?, importance = ?, fact_key = ?, "
                                     "keywords_json = ?, last_mentioned_ts = ?, last_recalled_ts = ?, "
+                                    "source_event_ids_json = ?, root_lineage_id = ?, "
                                     "history_json = ?, updated_at = ? "
                                     "WHERE id = ? AND status = 'active' AND updated_at = ?",
                                     (
@@ -1096,6 +1126,8 @@ def _phase2_dedup_and_conflicts(
                                         merged_kws_json,
                                         merged_last_mentioned,
                                         merged_last_recalled,
+                                        merged_events_json,
+                                        merged_lineage,
                                         winner_hist,
                                         now,
                                         winner["id"],
@@ -1396,19 +1428,20 @@ def _phase2_dedup_and_conflicts(
                                 "ts": now,
                             },
                         )
+                        conflict_gid = f"cg_{uuid.uuid4().hex[:12]}"
                         cur_o = conn.execute(
-                            "UPDATE memories SET status = 'conflict_pending', "
+                            "UPDATE memories SET status = 'conflict_pending', conflict_group_id = ?, "
                             "history_json = ?, updated_at = ? "
                             "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                            (older_hist, now, older["id"], o_upd),
+                            (conflict_gid, older_hist, now, older["id"], o_upd),
                         )
                         if cur_o.rowcount != 1:
                             raise _OCCConflict()
                         cur_n = conn.execute(
-                            "UPDATE memories SET status = 'conflict_pending', "
+                            "UPDATE memories SET status = 'conflict_pending', conflict_group_id = ?, "
                             "history_json = ?, updated_at = ? "
                             "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                            (newer_hist, now, newer["id"], n_upd),
+                            (conflict_gid, newer_hist, now, newer["id"], n_upd),
                         )
                         if cur_n.rowcount != 1:
                             raise _OCCConflict()

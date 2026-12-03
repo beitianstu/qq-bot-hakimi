@@ -187,6 +187,91 @@ def _safe_ts_int(val: Any) -> int:
     return 0
 
 
+def _extract_rollover_state(entry: Any) -> Dict[str, Any]:
+    if not isinstance(entry, dict):
+        return {
+            "turns_since_rollover": 0,
+            "last_rollover_ts": 0,
+            "last_ledger_ts": 0,
+            "last_rollover_msg_id": "",
+            "rollover_due": False,
+        }
+    last_r_ts = max(0, _safe_ts_int(entry.get("last_rollover_ts")))
+    if "last_ledger_ts" in entry:
+        last_l_ts = max(0, _safe_ts_int(entry.get("last_ledger_ts")))
+    else:
+        last_l_ts = last_r_ts
+    return {
+        "turns_since_rollover": max(0, _safe_ts_int(entry.get("turns_since_rollover"))),
+        "last_rollover_ts": last_r_ts,
+        "last_ledger_ts": last_l_ts,
+        "last_rollover_msg_id": str(entry.get("last_rollover_msg_id") or ""),
+        "rollover_due": bool(entry.get("rollover_due")),
+    }
+
+
+def get_rollover_state(cc_sid: str, *, alias_file: Optional[str] = None) -> Dict[str, Any]:
+    """Return persisted rollover turn counter & watermarks for ``cc_sid``. Never raises."""
+    sid_str = str(cc_sid or "")
+    if not is_session_id(sid_str):
+        return _extract_rollover_state(None)
+    try:
+        path = get_alias_file(alias_file)
+        data = _read_data_with_quarantine(path)
+        return _extract_rollover_state(data.get(sid_str))
+    except Exception:
+        return _extract_rollover_state(None)
+
+
+def update_rollover_state(
+    cc_sid: str,
+    *,
+    turns_since_rollover: Optional[int] = None,
+    increment_turns: int = 0,
+    last_rollover_ts: Optional[int] = None,
+    last_ledger_ts: Optional[int] = None,
+    last_rollover_msg_id: Optional[str] = None,
+    rollover_due: Optional[bool] = None,
+    alias_file: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Update persisted rollover turn counter & watermarks for ``cc_sid``. Never raises."""
+    if not is_session_id(cc_sid):
+        return None
+    try:
+        path = get_alias_file(alias_file)
+        with _THREAD_LOCK:
+            with file_lock.file_lock(_lock_path_for(path), exclusive=True, timeout=_LOCK_TIMEOUT_SECS):
+                data, _ = _load_raw_locked(path, quarantine_on_corrupt=True)
+                existing = dict(data.get(cc_sid)) if isinstance(data.get(cc_sid), dict) else {}
+                if not is_session_id(existing.get("current")):
+                    existing["current"] = cc_sid
+                st = _extract_rollover_state(existing)
+                if turns_since_rollover is not None:
+                    st["turns_since_rollover"] = max(0, int(turns_since_rollover))
+                elif increment_turns:
+                    st["turns_since_rollover"] = max(0, st["turns_since_rollover"] + int(increment_turns))
+                if last_rollover_ts is not None:
+                    st["last_rollover_ts"] = max(0, int(last_rollover_ts))
+                if last_ledger_ts is not None:
+                    st["last_ledger_ts"] = max(0, int(last_ledger_ts))
+                if last_rollover_msg_id is not None:
+                    st["last_rollover_msg_id"] = str(last_rollover_msg_id or "")[:64]
+                if rollover_due is not None:
+                    st["rollover_due"] = bool(rollover_due)
+
+                existing["turns_since_rollover"] = st["turns_since_rollover"]
+                existing["last_rollover_ts"] = st["last_rollover_ts"]
+                existing["last_ledger_ts"] = st["last_ledger_ts"]
+                existing["last_rollover_msg_id"] = st["last_rollover_msg_id"]
+                existing["rollover_due"] = st["rollover_due"]
+                existing["updated_at"] = int(time.time())
+                data[cc_sid] = existing
+                _write_json_atomic_locked(path, data)
+        return st
+    except Exception:
+        return None
+
+
 def resolve(cc_sid: str, *, alias_file: Optional[str] = None) -> Tuple[str, Optional[str]]:
     """Resolve ``cc_sid`` to ``(active_agy_sid, agent_or_None)``.
 
@@ -258,12 +343,22 @@ def record_rollover(
                 if is_session_id(prev_cur) and prev_cur != new_sid and prev_cur not in history:
                     history.append(prev_cur)
 
-                data[cc_sid] = {
+                new_entry: Dict[str, Any] = {
                     "current": new_sid,
                     "agent": norm_agent,
                     "history": history,
                     "updated_at": int(time.time()),
                 }
+                for meta_key in (
+                    "turns_since_rollover",
+                    "last_rollover_ts",
+                    "last_ledger_ts",
+                    "last_rollover_msg_id",
+                    "rollover_due",
+                ):
+                    if meta_key in existing:
+                        new_entry[meta_key] = existing[meta_key]
+                data[cc_sid] = new_entry
                 _write_json_atomic_locked(path, data)
         return True
     except Exception:

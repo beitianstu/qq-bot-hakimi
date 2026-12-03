@@ -722,7 +722,7 @@ class PromptV2CIBudgetsTests(IsolatedProjectMixin, unittest.TestCase):
             return False
 
         checked = 0
-        for rel in ("prompt_spec.py", "silence_judge.py"):
+        for rel in ("prompt_spec.py", "silence_judge.py", "skill_cards.py"):
             with open(os.path.join(PROJECT_DIR, rel), encoding="utf-8") as f:
                 tree = ast.parse(f.read(), filename=rel)
             for node in ast.walk(tree):

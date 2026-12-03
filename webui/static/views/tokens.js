@@ -39,8 +39,21 @@ const SOURCE_META = {
   history_followup: { label: '翻查历史', cls: 'badge-info' },
   memory_extract: { label: '记忆提炼', cls: 'badge-success' },
   memory_sleep: { label: '夜间整理', cls: 'badge-info' },
+  sticker_annotate: { label: '表情标注', cls: 'badge-info' },
+  silence_judge: { label: '潜水判官', cls: 'badge-info' },
+  router: { label: '路由决策', cls: 'badge-info' },
+  rollover_summary: { label: '洗白摘要', cls: 'badge-info' },
   log_backfill: { label: '日志回溯', cls: '' },
 };
+
+const BACKGROUND_SOURCES = new Set([
+  'memory_extract',
+  'memory_sleep',
+  'sticker_annotate',
+  'silence_judge',
+  'router',
+  'rollover_summary',
+]);
 
 const COLOR_REPLY = 'var(--accent)';
 const COLOR_SILENT = 'var(--chart-muted)';
@@ -89,7 +102,7 @@ function legendHtml() {
     <span class="legend">
       <span class="legend-item"><span class="legend-swatch" style="background:${COLOR_REPLY};"></span>回复</span>
       <span class="legend-item"><span class="legend-swatch" style="background:${COLOR_SILENT};"></span>沉默监听</span>
-      <span class="legend-item"><span class="legend-swatch" style="background:${COLOR_MEMORY};opacity:0.85;"></span>后台记忆</span>
+      <span class="legend-item"><span class="legend-swatch" style="background:${COLOR_MEMORY};opacity:0.85;"></span>后台辅助</span>
     </span>
   `;
 }
@@ -421,11 +434,11 @@ export async function mount(container, ctx) {
           <div class="kpi">
             <span class="kpi-label">沉默监听</span>
             <span class="kpi-value" style="font-size:24px;">${Number(c.silent_share_pct || 0).toFixed(1)}<span class="kpi-unit">%</span></span>
-            ${renderStackedBar(c.reply_tokens, c.silent_tokens, c.memory_tokens, c.total_tokens)}
+            ${renderStackedBar(c.reply_tokens, c.silent_tokens, c.background_tokens != null ? c.background_tokens : c.memory_tokens, c.total_tokens)}
           </div>
           <div class="kpi">
-            <span class="kpi-label">${exactCalls > 0 ? '新输入' : '后台记忆'}</span>
-            <span class="kpi-value" style="font-size:24px;">${escapeHtml(formatTokens(exactCalls > 0 ? c.input_tokens : c.memory_tokens))}</span>
+            <span class="kpi-label">${exactCalls > 0 ? '新输入' : '后台辅助'}</span>
+            <span class="kpi-value" style="font-size:24px;">${escapeHtml(formatTokens(exactCalls > 0 ? c.input_tokens : (c.background_tokens != null ? c.background_tokens : c.memory_tokens)))}</span>
             <span class="kpi-sub">${exactCalls > 0
               ? `缓存 ${escapeHtml(formatTokens(c.cached_read_tokens))} · 输出 ${escapeHtml(formatTokens(c.output_tokens))}${cacheRate !== null ? ` · 命中 ${cacheRate.toFixed(1)}%` : ''}`
               : `日志回溯 ${Number(c.log_backfill_calls || 0)} 次`}</span>
@@ -487,9 +500,10 @@ export async function mount(container, ctx) {
                 <tbody>
                   ${recent.map((ev) => {
                     const sm = SOURCE_META[ev.source] || { label: ev.source, cls: '' };
+                    const isBg = BACKGROUND_SOURCES.has(ev.source);
                     const isMem = ev.source === 'memory_extract' || ev.source === 'memory_sleep';
-                    const status = isMem
-                      ? '<span class="text-muted text-sm">后台提炼</span>'
+                    const status = isBg
+                      ? `<span class="text-muted text-sm">${isMem ? '后台提炼' : '后台辅助'}</span>`
                       : ev.is_silent
                         ? '<span class="text-muted text-sm">潜水</span>'
                         : `<span class="row-sm text-sm"><span class="status-dot online" style="width:6px;height:6px;"></span>回复${ev.response_len ? ` ${ev.response_len} 字` : ''}</span>`;
@@ -581,10 +595,10 @@ export async function mount(container, ctx) {
                     <strong title="${escapeHtml(formatTokensExact(c.total_tokens))} tokens">${escapeHtml(formatTokens(c.total_tokens))}</strong>
                     <span class="text-xs text-muted">${Number(c.share_pct || 0).toFixed(1)}%</span>
                   </div>
-                  ${renderStackedBar(c.reply_tokens, c.silent_tokens, c.memory_tokens, c.total_tokens)}
+                  ${renderStackedBar(c.reply_tokens, c.silent_tokens, c.background_tokens != null ? c.background_tokens : c.memory_tokens, c.total_tokens)}
                 </td>
                 <td class="tabular text-secondary" style="text-align:right;">${escapeHtml(formatTokens(c.avg_tokens))}</td>
-                <td class="tabular text-sm text-secondary" style="white-space:nowrap;">${Number(c.calls || 0)} <span class="text-muted text-xs">回 ${Number(c.reply_calls || 0)} · 潜 ${Number(c.silent_calls || 0)}${Number(c.memory_calls || 0) > 0 ? ` · 记 ${Number(c.memory_calls)}` : ''}</span></td>
+                <td class="tabular text-sm text-secondary" style="white-space:nowrap;">${Number(c.calls || 0)} <span class="text-muted text-xs">回 ${Number(c.reply_calls || 0)} · 潜 ${Number(c.silent_calls || 0)}${Number((c.background_calls != null ? c.background_calls : c.memory_calls) || 0) > 0 ? ` · 后 ${Number(c.background_calls != null ? c.background_calls : c.memory_calls)}` : ''}</span></td>
                 <td class="tabular ${silPct >= 75 ? 'text-amber' : 'text-secondary'}" style="text-align:right;">${silPct.toFixed(1)}%</td>
                 <td class="tabular text-muted" style="text-align:right;">${Number(c.max_context_used || 0) > 0 ? escapeHtml(formatTokens(c.max_context_used)) : '--'}</td>
                 <td class="text-sm text-muted" style="text-align:right;white-space:nowrap;">${c.last_active_iso ? escapeHtml(formatRelativeTime(c.last_active_iso)) : '--'}</td>
@@ -667,8 +681,8 @@ export async function mount(container, ctx) {
           <span class="kpi-sub">${escapeHtml(formatTokens(silentTok))} · ${Number(sum.silent_calls || 0)} 次潜水${silentPct >= 50 ? ` · <button type="button" class="link-btn" style="color:var(--accent);font-size:12.5px;" data-tok-nav="plugins">去省流</button>` : ''}</span>
         </div>
         <div class="kpi">
-          <span class="kpi-label">${exactCalls > 0 ? '新输入 / 缓存 / 输出' : '后台记忆'}</span>
-          <span class="kpi-value">${escapeHtml(formatTokens(exactCalls > 0 ? sum.input_tokens : sum.memory_tokens))}</span>
+          <span class="kpi-label">${exactCalls > 0 ? '新输入 / 缓存 / 输出' : '后台辅助'}</span>
+          <span class="kpi-value">${escapeHtml(formatTokens(exactCalls > 0 ? sum.input_tokens : (sum.background_tokens != null ? sum.background_tokens : sum.memory_tokens)))}</span>
           <span class="kpi-sub">${exactCalls > 0
             ? `缓存 ${escapeHtml(formatTokens(sum.cached_read_tokens))} · 输出 ${escapeHtml(formatTokens(sum.output_tokens))}${cacheRate !== null ? ` · 命中 ${cacheRate.toFixed(1)}%` : ''}`
             : '新会话将自动记录输入 / 缓存 / 思考分项'}</span>
@@ -737,10 +751,11 @@ export async function mount(container, ctx) {
       col.addEventListener('mouseenter', () => {
         const b = buckets[Number(col.dataset.idx)];
         if (!b) return;
+        const bgTok = Number(b.background_tokens != null ? b.background_tokens : (b.memory_tokens || 0));
         readout.textContent =
           `${b.label}　共 ${formatTokens(b.total_tokens)}（${formatTokensExact(b.total_tokens)}）· ` +
           `回复 ${formatTokens(b.reply_tokens)} · 沉默 ${formatTokens(b.silent_tokens)}` +
-          (Number(b.memory_tokens || 0) > 0 ? ` · 记忆 ${formatTokens(b.memory_tokens)}` : '') +
+          (bgTok > 0 ? ` · 后台 ${formatTokens(bgTok)}` : '') +
           ` · ${Number(b.calls || 0)} 次调用`;
       });
     });
