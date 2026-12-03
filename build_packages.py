@@ -361,7 +361,10 @@ def _load_binary_forbidden_bytes(forbidden_strings):
                 _add_str(pat)
 
     for item in forbidden_strings:
-        if len(item) >= 8:
+        # A run of one repeated character (e.g. "88888888" scraped from chat logs as
+        # an ID-like number) also occurs in Go runtime tables, so it is no signal in a
+        # compiled binary; staged text files are still scanned for it.
+        if len(item) >= 8 and len(set(item)) > 1:
             _add_str(item)
     return needles
 

@@ -705,6 +705,40 @@ print(json.dumps({
                     build_packages.audit_staged_package(st_cmd_nox, "macos")
                 self.assertIn("+x", str(ctx.exception))
 
+    def test_binary_scan_skips_single_repeated_char_runs_but_text_scan_does_not(self) -> None:
+        # Go runtime tables contain runs like "8888888888", so a chat-log number such as
+        # "88888888" is no signal inside a compiled binary; it still fails text files.
+        forbidden = ["88888888", "fake_napcat_tok_887766", "123456789"]
+        labels = {label for label, _ in build_packages._load_binary_forbidden_bytes(forbidden)}
+        self.assertNotIn("88888888", labels)
+        self.assertIn("fake_napcat_tok_887766", labels)
+        self.assertIn("123456789", labels)
+
+        with mock.patch.object(build_packages, "_FORBIDDEN_STRINGS_CACHE", forbidden), \
+             mock.patch.object(build_packages, "_BINARY_FORBIDDEN_BYTES_CACHE", None):
+            st_bin = self._make_clean_stage("bin_repeated_run", "macos")
+            go_bin = os.path.join(st_bin, ".tools", "cc-connect")
+            os.makedirs(os.path.dirname(go_bin), exist_ok=True)
+            with open(go_bin, "wb") as fh:
+                fh.write(b"\x7fELF\x00777778888888888899999\x00")
+            build_packages.audit_staged_package(st_bin, "macos")
+
+            st_bin_leak = self._make_clean_stage("bin_real_leak", "macos")
+            go_bin_leak = os.path.join(st_bin_leak, ".tools", "cc-connect")
+            os.makedirs(os.path.dirname(go_bin_leak), exist_ok=True)
+            with open(go_bin_leak, "wb") as fh:
+                fh.write(b"\x7fELF\x00id=123456789\x00")
+            with self.assertRaises(RuntimeError) as ctx:
+                build_packages.audit_staged_package(st_bin_leak, "macos")
+            self.assertIn("123456789", str(ctx.exception))
+
+            st_txt = self._make_clean_stage("txt_repeated_run", "macos")
+            with open(os.path.join(st_txt, "notes.txt"), "w", encoding="utf-8") as fh:
+                fh.write("id=88888888\n")
+            with self.assertRaises(RuntimeError) as ctx:
+                build_packages.audit_staged_package(st_txt, "macos")
+            self.assertIn("88888888", str(ctx.exception))
+
     def test_optional_license_and_third_party_licenses_staging(self) -> None:
         # Build a minimal synthetic project layout inside tmp_dir for _stage_common()
         fake_proj = os.path.join(self.proj_dir, "stage_src")
