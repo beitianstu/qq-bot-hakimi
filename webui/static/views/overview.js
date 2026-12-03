@@ -259,6 +259,12 @@ export async function mount(container, ctx) {
       ? overview.group_requests_summary
       : null;
     const pendingJoinRequests = Number(reqSummary?.pending_count || 0);
+    const stk = overview.stickers_summary && typeof overview.stickers_summary === 'object'
+      ? overview.stickers_summary
+      : null;
+    const sj = overview.silence_judge_summary && typeof overview.silence_judge_summary === 'object'
+      ? overview.silence_judge_summary
+      : null;
 
     const napState = getSvcState(napcat);
     const wsState = getSvcState(ws);
@@ -402,7 +408,10 @@ export async function mount(container, ctx) {
               <h2 class="section-title">服务链路</h2>
               <p class="section-desc">QQ 消息经 NapCat → ws-guard → cc-connect 交给 ACP 智能体处理。</p>
             </div>
-            ${checks.length ? `<button type="button" class="link-btn" id="ov-toggle-health">${showHealthDetails ? '收起体检明细' : `体检明细 · ${passedChecks}/${checks.length} 通过`} ${createIcon(showHealthDetails ? 'chevronUp' : 'chevronDown', 14)}</button>` : ''}
+            <div class="row-sm wrap">
+              <button type="button" class="link-btn" data-ov-nav="runtime" data-ov-tab="doctor">完整环境体检 ${createIcon('arrowRight', 13)}</button>
+              ${checks.length ? `<span class="metric-sep"></span><button type="button" class="link-btn" id="ov-toggle-health">${showHealthDetails ? '收起快检' : `配置快检 · ${passedChecks}/${checks.length} 通过`} ${createIcon(showHealthDetails ? 'chevronUp' : 'chevronDown', 14)}</button>` : ''}
+            </div>
           </div>
           ${showHealthDetails && checks.length ? `
             <div class="card card-body" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px 24px;">
@@ -573,7 +582,7 @@ export async function mount(container, ctx) {
           <div class="grid-2">
             ${ps && Number(ps.total_count) > 0 ? `
               <div class="stat-card clickable" data-ov-nav="plugins">
-                <div class="stat-label"><span>插件</span>${createIcon('arrowUpRight', 14)}</div>
+                <div class="stat-label"><span>插件管理</span>${createIcon('arrowUpRight', 14)}</div>
                 <div class="row" style="align-items:baseline;gap:10px;">
                   <span class="stat-value">${escapeHtml(String(ps.enabled_count ?? 0))}<span class="kpi-unit">/ ${escapeHtml(String(ps.total_count ?? 0))} 已启用</span></span>
                 </div>
@@ -586,20 +595,58 @@ export async function mount(container, ctx) {
                 </div>
               </div>
             ` : ''}
+
+            <div class="stat-card clickable" data-ov-nav="runtime" data-ov-tab="lean_agent">
+              <div class="stat-label"><span>省流引擎与隔离架构</span>${createIcon('arrowUpRight', 14)}</div>
+              <div class="row-sm wrap" style="margin:4px 0 2px;">
+                <span class="badge ${rt.prompt_mode === 'v2' ? 'badge-success' : 'badge-accent'}">Prompt ${escapeHtml(String(rt.prompt_mode || 'lean').toUpperCase())}</span>
+                <span class="badge ${rt.bot_agy_home_enabled ? 'badge-success' : ''}">${rt.bot_agy_home_enabled ? '独立 agy 目录' : '共用 ~/.gemini'}</span>
+                ${rt.agy_pinned ? '<span class="badge badge-success">agy 已锁版</span>' : ''}
+                <span class="badge ${rt.lean_agent_enabled ? 'badge-success' : ''}">精简 Agent ${rt.lean_agent_enabled ? (rt.lean_agent_only_count > 0 ? `灰度 ${rt.lean_agent_only_count}` : '全量') : '关'}</span>
+                <span class="badge ${rt.memory_agy_transport === 'acp' ? 'badge-accent' : ''}">记忆 ${escapeHtml(rt.memory_agy_transport || 'print')}</span>
+                <span class="badge ${rt.silence_judge_mode === 'active' ? 'badge-success' : rt.silence_judge_mode === 'shadow' ? 'badge-info' : ''}">判官 ${escapeHtml(rt.silence_judge_mode || 'off')}</span>
+              </div>
+              <div class="stat-sub">
+                <span>换会话映射 ${escapeHtml(String(rt.session_alias_count ?? 0))} 条</span>
+                ${sj && Number(sj.ok_count || 0) > 0
+                  ? `<span>· 判官 7日一致率 <strong>${(Number(sj.agreement_rate || 0) * 100).toFixed(1)}%</strong>（${Number(sj.ok_count)} 条）</span>`
+                  : ''}
+                ${sj && Number(sj.active_bypassed || 0) > 0
+                  ? `<span>· 已旁路 ${Number(sj.active_bypassed)} 轮</span>`
+                  : ''}
+              </div>
+            </div>
+
             <div class="stat-card clickable" data-ov-nav="settings">
-              <div class="stat-label"><span>行为模式</span>${createIcon('arrowUpRight', 14)}</div>
+              <div class="stat-label"><span>互动与行为模式</span>${createIcon('arrowUpRight', 14)}</div>
               <div class="row-sm wrap" style="margin:4px 0 2px;">
                 <span class="badge ${rt.ambient_listen_enabled ? 'badge-accent' : ''}">${rt.ambient_listen_enabled ? '全群监听' : '仅点名回复'}</span>
-                <span class="badge ${(rt.ambient_trailing_enabled ?? rt.ambient_listen_enabled) ? 'badge-accent' : ''}">尾沿补看${(rt.ambient_trailing_enabled ?? rt.ambient_listen_enabled) ? '开启' : '关闭'}</span>
-                <span class="badge ${rt.poke_listen_enabled !== false ? 'badge-accent' : ''}">戳一戳${rt.poke_listen_enabled !== false ? '开启' : '关闭'}</span>
-                <span class="badge ${rt.join_listen_enabled !== false ? 'badge-accent' : ''}">进群感知${rt.join_listen_enabled !== false ? '开启' : '关闭'}</span>
-                <span class="badge ${rt.quoted_image_vision_enabled !== false ? 'badge-accent' : ''}">引用识图${rt.quoted_image_vision_enabled !== false ? '开启' : '关闭'}</span>
-                <span class="badge ${rt.forward_msg_read_enabled !== false ? 'badge-accent' : ''}">转发解析${rt.forward_msg_read_enabled !== false ? '开启' : '关闭'}</span>
-                <span class="badge ${rt.repeat_enabled ?? bot.repeat_enabled ? 'badge-accent' : ''}">复读${(rt.repeat_enabled ?? bot.repeat_enabled) ? '开启' : '关闭'}</span>
-                <span class="badge ${rt.admin_dm_turbo ?? bot.admin_dm_turbo ? 'badge-accent' : ''}">Turbo ${(rt.admin_dm_turbo ?? bot.admin_dm_turbo) ? '开启' : '关闭'}</span>
+                <span class="badge ${(rt.ambient_trailing_enabled ?? rt.ambient_listen_enabled) ? 'badge-accent' : ''}">尾沿补看${(rt.ambient_trailing_enabled ?? rt.ambient_listen_enabled) ? '开' : '关'}</span>
+                <span class="badge ${rt.poke_listen_enabled !== false ? 'badge-accent' : ''}">戳一戳${rt.poke_listen_enabled !== false ? '开' : '关'}</span>
+                <span class="badge ${rt.join_listen_enabled !== false ? 'badge-accent' : ''}">进群${rt.join_listen_enabled !== false ? '开' : '关'}</span>
+                <span class="badge ${rt.quoted_image_vision_enabled !== false ? 'badge-accent' : ''}">引用识图${rt.quoted_image_vision_enabled !== false ? '开' : '关'}</span>
+                <span class="badge ${rt.forward_msg_read_enabled !== false ? 'badge-accent' : ''}">转发解析${rt.forward_msg_read_enabled !== false ? '开' : '关'}</span>
+                <span class="badge ${rt.repeat_enabled ?? bot.repeat_enabled ? 'badge-accent' : ''}">复读${(rt.repeat_enabled ?? bot.repeat_enabled) ? '开' : '关'}</span>
+                <span class="badge ${rt.admin_dm_turbo ?? bot.admin_dm_turbo ? 'badge-accent' : ''}">Turbo ${(rt.admin_dm_turbo ?? bot.admin_dm_turbo) ? '开' : '关'}</span>
               </div>
               <div class="stat-sub">思考强度：潜水 ${escapeHtml(rt.lurk_thought_level || bot.thought_levels?.lurk || 'low')} · 对话 ${escapeHtml(rt.thought_level || bot.thought_levels?.chat || 'medium')} · 任务 ${escapeHtml(rt.task_thought_level || bot.thought_levels?.task || 'xhigh')}</div>
             </div>
+
+            ${stk ? `
+              <div class="stat-card clickable" data-ov-nav="stickers">
+                <div class="stat-label"><span>本地表情包库</span>${createIcon('arrowUpRight', 14)}</div>
+                <div class="row" style="align-items:baseline;gap:10px;">
+                  <span class="stat-value">${escapeHtml(String(stk.ready ?? 0))}<span class="kpi-unit">/ ${escapeHtml(String(stk.total ?? 0))} 张已标注</span></span>
+                </div>
+                <div class="stat-sub">
+                  ${(Number(stk.pending || 0) + Number(stk.annotating || 0)) > 0
+                    ? `<span class="badge badge-sm badge-info">待标注 ${Number(stk.pending || 0) + Number(stk.annotating || 0)}</span>`
+                    : '<span class="badge badge-sm badge-success">标注完成</span>'}
+                  ${Number(stk.failed || 0) > 0 ? `<span class="badge badge-sm badge-amber">失败 ${Number(stk.failed)}</span>` : ''}
+                  ${Number(stk.disabled || 0) > 0 ? `<span>停用 ${Number(stk.disabled)} 张</span>` : '<span>供聊天按语义自动挑选发送</span>'}
+                </div>
+              </div>
+            ` : ''}
           </div>
         </section>
 

@@ -11,110 +11,147 @@ import {
 import { maybeShowWelcome } from './welcome.js';
 
 const DEFAULT_ROUTE = 'overview';
+const NAV_COLLAPSED_KEY = 'hajimi_nav_collapsed_v2';
 
-const ROUTES = [
+// 一级目录 → 二级目录（按日常运维 → 群聊互动 → 人格资产 → 系统配置顺序排列）
+const NAV_GROUPS = [
   {
-    id: 'overview',
-    label: '总览',
-    title: '总览',
-    subtitle: '机器人运行状态、服务链路与关键指标一览。',
-    icon: 'dashboard',
-    group: '运行',
+    id: 'monitor',
+    label: '监控与运维',
+    icon: 'activity',
+    items: [
+      {
+        id: 'overview',
+        label: '运行总览',
+        title: '运行总览',
+        subtitle: '服务链路状态、省流架构概览、24 小时活跃度与关键指标一览。',
+        icon: 'dashboard',
+      },
+      {
+        id: 'tokens',
+        label: 'Token 与审计',
+        title: 'Token 与审计',
+        subtitle: '分群消耗趋势明细，以及 Prompt Diet 真实请求构成审计。',
+        icon: 'barChart',
+      },
+      {
+        id: 'logs',
+        label: '实时日志',
+        title: '实时日志',
+        subtitle: '聚合 cc-connect、ws-guard 与 NapCat 的实时运行日志与事件筛选。',
+        icon: 'terminal',
+      },
+    ],
   },
   {
-    id: 'tokens',
-    label: 'Token 用量',
-    title: 'Token 用量',
-    subtitle: '按群聊与私聊统计的模型消耗、趋势与明细。',
-    icon: 'barChart',
-    group: '运行',
+    id: 'community',
+    label: '群聊与互动',
+    icon: 'users',
+    items: [
+      {
+        id: 'sessions',
+        label: '会话记录',
+        title: '会话记录',
+        subtitle: '查看 AI 会话上下文（含精简 Agent 标记）、NapCat 群聊原文与本地归档。',
+        icon: 'chat',
+      },
+      {
+        id: 'requests',
+        label: '入群监控',
+        title: '入群监控',
+        subtitle: '实时盯盘加群申请、一键审批、独立盯盘窗与自动通过规则。',
+        icon: 'userPlus',
+      },
+      {
+        id: 'permissions',
+        label: '权限与分群',
+        title: '权限与分群',
+        subtitle: 'QQ 能力分级授权、分群独立监听与权限、限额试算与沙盒文件浏览。',
+        icon: 'shield',
+      },
+    ],
   },
   {
-    id: 'sessions',
-    label: '会话',
-    title: '会话',
-    subtitle: '查看 cc-connect 会话与 NapCat 原始聊天记录。',
-    icon: 'chat',
-    group: '运行',
-  },
-  {
-    id: 'requests',
-    label: '入群监控',
-    title: '入群监控',
-    subtitle: '实时盯盘加群申请、一键审批与自动通过规则。',
-    icon: 'userPlus',
-    group: '运行',
-  },
-  {
-    id: 'logs',
-    label: '日志',
-    title: '实时日志',
-    subtitle: '聚合 cc-connect、ws-guard 与 NapCat 的运行日志。',
-    icon: 'terminal',
-    group: '运行',
-  },
-  {
-    id: 'settings',
-    label: '行为配置',
-    title: '行为配置',
-    subtitle: '场景预设、行为参数与 bot.env / config.toml。',
-    icon: 'sliders',
-    group: '配置',
-  },
-  {
-    id: 'plugins',
-    label: '插件',
-    title: '插件',
-    subtitle: '按需启用功能插件，热生效，可直接降低 Token 消耗。',
-    icon: 'puzzle',
-    group: '配置',
-  },
-  {
-    id: 'permissions',
-    label: '权限与沙盒',
-    title: '权限与沙盒',
-    subtitle: 'QQ 能力分级授权、每群独立权限与冒泡监听、工作区文件浏览。',
-    icon: 'shield',
-    group: '配置',
-  },
-  {
-    id: 'napcat',
-    label: 'QQ 连接',
-    title: 'QQ 连接',
-    subtitle: 'NapCat 登录、网络配置、运行监控与通讯录。',
-    icon: 'server',
-    group: '配置',
-  },
-  {
-    id: 'persona',
-    label: '人设',
-    title: '人设与指令',
-    subtitle: '在线编辑 workspace/GEMINI.md，并同步到聊天沙盒。',
+    id: 'persona_assets',
+    label: '人格与资产',
     icon: 'sparkles',
-    group: '人格与记忆',
+    items: [
+      {
+        id: 'persona',
+        label: '人设与指令',
+        title: '人设与指令',
+        subtitle: '编辑 workspace/GEMINI.md、预览沙盒 / V2 宪法编译结果、角色卡与历史版本。',
+        icon: 'sparkles',
+      },
+      {
+        id: 'memory',
+        label: '长期记忆',
+        title: '长期记忆',
+        subtitle: '群友画像、私聊隔离、群共享记忆、Sleep 维护与冲突裁决。',
+        icon: 'brain',
+      },
+      {
+        id: 'stickers',
+        label: '表情包库',
+        title: '表情包库',
+        subtitle: '导入并管理本地表情包，AI 视觉自动标注后供聊天挑选发送。',
+        icon: 'image',
+      },
+    ],
   },
   {
-    id: 'stickers',
-    label: '表情包库',
-    title: '表情包库',
-    subtitle: '导入并管理机器人的本地表情包，AI 自动标注后供聊天时挑选发送。',
-    icon: 'image',
-    group: '人格与记忆',
-  },
-  {
-    id: 'memory',
-    label: '长期记忆',
-    title: '长期记忆',
-    subtitle: '群友画像、私聊隔离、群共享记忆与冲突裁决。',
-    icon: 'brain',
-    group: '人格与记忆',
+    id: 'system',
+    label: '系统与配置',
+    icon: 'sliders',
+    items: [
+      {
+        id: 'napcat',
+        label: 'QQ 连接',
+        title: 'QQ 连接',
+        subtitle: 'NapCat 扫码登录、网络适配器配置、运行监控与群聊白名单。',
+        icon: 'server',
+      },
+      {
+        id: 'plugins',
+        label: '插件管理',
+        title: '插件管理',
+        subtitle: '按需热开关 19 项功能插件与扩展，实时预估 Token 省流幅度。',
+        icon: 'puzzle',
+      },
+      {
+        id: 'settings',
+        label: '行为配置',
+        title: '行为配置',
+        subtitle: '场景预设、监听冒泡、模型与提示词、记忆会话及系统连接参数。',
+        icon: 'sliders',
+      },
+      {
+        id: 'runtime',
+        label: '引擎与诊断',
+        title: '引擎与诊断',
+        subtitle: '环境体检（doctor）、独立 BOT_AGY_HOME 与锁版、精简 Agent 映射与沉默判官观测。',
+        icon: 'cpu',
+      },
+    ],
   },
 ];
+
+const ROUTES = NAV_GROUPS.flatMap((g) =>
+  g.items.map((item) => ({
+    ...item,
+    groupId: g.id,
+    group: g.label,
+  })),
+);
 
 const ROUTE_ALIASES = {
   workbench: { route: 'settings', defaultParams: {} },
   config: { route: 'settings', defaultParams: { tab: 'system' } },
   workspace: { route: 'permissions', defaultParams: { tab: 'sandbox' } },
+  architecture: { route: 'settings', defaultParams: { tab: 'architecture' } },
+  doctor: { route: 'runtime', defaultParams: { tab: 'doctor' } },
+  audit: { route: 'tokens', defaultParams: { tab: 'audit' } },
+  judge: { route: 'runtime', defaultParams: { tab: 'silence_judge' } },
 };
 
 const ROUTE_MAP = Object.fromEntries(ROUTES.map((r) => [r.id, r]));
@@ -183,27 +220,77 @@ function navigate(route, params = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Sidebar navigation
+// Sidebar navigation (Two-level directory tree: Level-1 groups -> Level-2 pages)
 // ---------------------------------------------------------------------------
+function loadCollapsedGroups() {
+  try {
+    const raw = localStorage.getItem(NAV_COLLAPSED_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.map(String)) : new Set();
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function saveCollapsedGroups(set) {
+  try {
+    localStorage.setItem(NAV_COLLAPSED_KEY, JSON.stringify(Array.from(set)));
+  } catch (_) {}
+}
+
+const collapsedGroups = loadCollapsedGroups();
+
+function syncNavGroupAlerts() {
+  document.querySelectorAll('#sidebar-nav .nav-group').forEach((grp) => {
+    const hasWarn = Boolean(
+      grp.querySelector('.nav-badge.warn:not([style*="display:none"]), .nav-badge-dot.warn:not([style*="display:none"]), .nav-badge-dot.offline:not([style*="display:none"])'),
+    );
+    grp.classList.toggle('has-warn', hasWarn);
+  });
+}
+
 function renderSidebarNav() {
   const nav = document.getElementById('sidebar-nav');
   if (!nav) return;
   let html = '';
-  let lastGroup = '';
-  for (const r of ROUTES) {
-    if (r.group !== lastGroup) {
-      html += `<div class="nav-section-label">${escapeHtml(r.group)}</div>`;
-      lastGroup = r.group;
-    }
+  for (const grp of NAV_GROUPS) {
+    const isCollapsed = collapsedGroups.has(grp.id);
     html += `
-      <a class="nav-item" href="#${r.id}" data-route="${r.id}">
-        <span class="nav-icon">${createIcon(r.icon, 17)}</span>
-        <span class="nav-label">${escapeHtml(r.label)}</span>
-        <span class="nav-badge" data-nav-badge="${r.id}" style="display:none;"></span>
-      </a>
+      <div class="nav-group${isCollapsed ? ' is-collapsed' : ''}" data-nav-group="${escapeHtml(grp.id)}">
+        <button type="button" class="nav-group-toggle" data-toggle-group="${escapeHtml(grp.id)}" aria-expanded="${isCollapsed ? 'false' : 'true'}">
+          <span class="nav-group-chevron">${createIcon('chevronDown', 13)}</span>
+          <span class="nav-group-title">${escapeHtml(grp.label)}</span>
+          <span class="nav-group-alert" aria-hidden="true" title="该分组下有待处理提示"></span>
+        </button>
+        <div class="nav-group-items">
+          ${grp.items.map((r) => `
+            <a class="nav-item" href="#${r.id}" data-route="${r.id}">
+              <span class="nav-icon">${createIcon(r.icon, 16)}</span>
+              <span class="nav-label">${escapeHtml(r.label)}</span>
+              <span class="nav-badge" data-nav-badge="${r.id}" style="display:none;"></span>
+            </a>
+          `).join('')}
+        </div>
+      </div>
     `;
   }
   nav.innerHTML = html;
+
+  nav.querySelectorAll('[data-toggle-group]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const gid = btn.dataset.toggleGroup;
+      const groupEl = nav.querySelector(`.nav-group[data-nav-group="${CSS.escape(gid)}"]`);
+      if (!groupEl) return;
+      const nextCollapsed = !groupEl.classList.contains('is-collapsed');
+      groupEl.classList.toggle('is-collapsed', nextCollapsed);
+      btn.setAttribute('aria-expanded', nextCollapsed ? 'false' : 'true');
+      if (nextCollapsed) collapsedGroups.add(gid);
+      else collapsedGroups.delete(gid);
+      saveCollapsedGroups(collapsedGroups);
+    });
+  });
+
   nav.querySelectorAll('.nav-item').forEach((el) => {
     el.addEventListener('click', (e) => {
       e.preventDefault();
@@ -213,15 +300,27 @@ function renderSidebarNav() {
 }
 
 function updateActiveNav(route) {
+  const meta = ROUTE_MAP[route] || ROUTES[0];
   document.querySelectorAll('#sidebar-nav .nav-item').forEach((el) => {
     el.classList.toggle('active', el.dataset.route === route);
   });
-  const meta = ROUTE_MAP[route] || ROUTES[0];
+  document.querySelectorAll('#sidebar-nav .nav-group').forEach((grp) => {
+    const isActiveGrp = grp.dataset.navGroup === meta.groupId;
+    grp.classList.toggle('has-active', isActiveGrp);
+    if (isActiveGrp && grp.classList.contains('is-collapsed')) {
+      grp.classList.remove('is-collapsed');
+      grp.querySelector('[data-toggle-group]')?.setAttribute('aria-expanded', 'true');
+      collapsedGroups.delete(meta.groupId);
+      saveCollapsedGroups(collapsedGroups);
+    }
+  });
   const eyebrowEl = document.getElementById('page-eyebrow');
   const titleEl = document.getElementById('topbar-title');
   const subEl = document.getElementById('topbar-subtitle');
   const mobileEl = document.getElementById('mobile-title');
-  if (eyebrowEl) eyebrowEl.textContent = meta.group;
+  if (eyebrowEl) {
+    eyebrowEl.innerHTML = `<span>${escapeHtml(meta.group)}</span><span class="eyebrow-sep">/</span><span class="eyebrow-leaf">${escapeHtml(meta.label)}</span>`;
+  }
   if (titleEl) titleEl.textContent = meta.title || meta.label;
   if (subEl) subEl.textContent = meta.subtitle || '';
   if (mobileEl) mobileEl.textContent = meta.label;
@@ -236,6 +335,7 @@ function setNavBadge(routeId, text, variant = '', title = '') {
     badge.textContent = '';
     badge.className = 'nav-badge';
     badge.removeAttribute('title');
+    syncNavGroupAlerts();
     return;
   }
   badge.style.display = 'inline-flex';
@@ -243,6 +343,7 @@ function setNavBadge(routeId, text, variant = '', title = '') {
   badge.className = variant ? `nav-badge ${variant}` : 'nav-badge';
   if (title) badge.title = title;
   else badge.removeAttribute('title');
+  syncNavGroupAlerts();
 }
 
 function setNavDotBadge(routeId, status, title = '') {
@@ -253,6 +354,7 @@ function setNavDotBadge(routeId, status, title = '') {
     badge.innerHTML = '';
     badge.className = 'nav-badge';
     badge.removeAttribute('title');
+    syncNavGroupAlerts();
     return;
   }
   badge.style.display = 'inline-flex';
@@ -260,6 +362,7 @@ function setNavDotBadge(routeId, status, title = '') {
   badge.innerHTML = `<span class="status-dot ${status}"></span>`;
   if (title) badge.title = title;
   else badge.removeAttribute('title');
+  syncNavGroupAlerts();
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +541,34 @@ function applyGlobalStatusUI(overview) {
     setNavBadge('plugins', `${Number(ps.enabled_count ?? 0)}/${Number(ps.total_count ?? 0)}`, '', `已启用 ${ps.enabled_count}/${ps.total_count} 个插件`);
   } else {
     setNavBadge('plugins', '');
+  }
+
+  const stk = overview.stickers_summary;
+  if (stk && typeof stk === 'object') {
+    const stkWorking = Number(stk.pending || 0) + Number(stk.annotating || 0);
+    const stkFailed = Number(stk.failed || 0);
+    if (stkFailed > 0) {
+      setNavBadge('stickers', `${stkFailed}失败`, 'warn', `${stkFailed} 张表情包标注失败`);
+    } else if (stkWorking > 0) {
+      setNavBadge('stickers', `${stkWorking}`, 'accent', `${stkWorking} 张表情包待标注`);
+    } else if (Number(stk.total || 0) > 0) {
+      setNavBadge('stickers', `${stk.total}`, '', `本地表情包 ${stk.total} 张`);
+    } else {
+      setNavBadge('stickers', '');
+    }
+  } else {
+    setNavBadge('stickers', '');
+  }
+
+  const rt = overview.runtime || {};
+  if (rt.bot_agy_home_configured && rt.bot_agy_home_valid === false) {
+    setNavBadge('runtime', '异常', 'warn', `BOT_AGY_HOME 配置异常：${rt.bot_agy_home_error || ''}`);
+  } else if (rt.prompt_mode === 'v2') {
+    setNavBadge('runtime', 'V2', '', `Prompt V2${rt.lean_agent_enabled ? ' · 精简 Agent' : ''}${rt.silence_judge_mode && rt.silence_judge_mode !== 'off' ? ` · 判官 ${rt.silence_judge_mode}` : ''}`);
+  } else if (rt.silence_judge_mode && rt.silence_judge_mode !== 'off') {
+    setNavBadge('runtime', rt.silence_judge_mode === 'active' ? '判官' : '影子', '', `沉默判官：${rt.silence_judge_mode}`);
+  } else {
+    setNavBadge('runtime', '');
   }
 }
 

@@ -2143,25 +2143,117 @@ def list_persona_backups():
     return results
 
 
+_SANDBOX_IGNORED_NAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+_SANDBOX_ALLOWED_AGENT_FILE = "hajimi-chat.md"
+
+
+def _scan_sandbox_extra_files(sandbox_dir=None):
+    """Return unexpected entries inside chat-sandbox/.
+
+    Allowed structure:
+      - GEMINI.md (regular file, not symlink)
+      - .agents/agents/hajimi-chat.md (managed lean chat agent file, real dirs/file)
+      - OS metadata files (.DS_Store, Thumbs.db, desktop.ini)
+    Any other file, directory, symlink, or unexpected entry inside .agents/ is reported.
+    """
+    root = SANDBOX_DIR if sandbox_dir is None else sandbox_dir
+    extra = []
+    if not os.path.isdir(root):
+        return extra
+
+    try:
+        top_entries = sorted(os.listdir(root))
+    except OSError:
+        return extra
+
+    for entry in top_entries:
+        if entry.lower() in _SANDBOX_IGNORED_NAMES:
+            continue
+        full = os.path.join(root, entry)
+        if entry == "GEMINI.md":
+            if os.path.islink(full) or not os.path.isfile(full):
+                extra.append(entry)
+            continue
+        if entry == ".agents":
+            if os.path.islink(full) or not os.path.isdir(full):
+                extra.append(entry)
+                continue
+            try:
+                sub_entries = sorted(os.listdir(full))
+            except OSError:
+                extra.append(entry)
+                continue
+            for sub in sub_entries:
+                if sub.lower() in _SANDBOX_IGNORED_NAMES:
+                    continue
+                sub_full = os.path.join(full, sub)
+                sub_rel = f".agents/{sub}"
+                if sub != "agents" or os.path.islink(sub_full) or not os.path.isdir(sub_full):
+                    extra.append(sub_rel)
+                    continue
+                try:
+                    agent_entries = sorted(os.listdir(sub_full))
+                except OSError:
+                    extra.append(sub_rel)
+                    continue
+                for a_entry in agent_entries:
+                    if a_entry.lower() in _SANDBOX_IGNORED_NAMES:
+                        continue
+                    a_full = os.path.join(sub_full, a_entry)
+                    a_rel = f".agents/agents/{a_entry}"
+                    if (
+                        a_entry != _SANDBOX_ALLOWED_AGENT_FILE
+                        or os.path.islink(a_full)
+                        or not os.path.isfile(a_full)
+                    ):
+                        extra.append(a_rel)
+            continue
+        extra.append(entry)
+    return extra
+
+
+def _resolve_prompt_mode(env=None) -> str:
+    src = env if isinstance(env, dict) else parse_bot_env()
+    raw = str(src.get("BOT_PROMPT_MODE") or os.environ.get("BOT_PROMPT_MODE") or "lean").strip().lower()
+    return raw if raw in ("lean", "full", "v2") else "lean"
+
+
+def _sandbox_lean_agent_path() -> str:
+    return os.path.join(SANDBOX_DIR, ".agents", "agents", _SANDBOX_ALLOWED_AGENT_FILE)
+
+
+def _write_sandbox_compiled(compiled_text: str) -> str:
+    """Atomically write chat-sandbox/GEMINI.md and chat-sandbox/.agents/agents/hajimi-chat.md."""
+    os.makedirs(SANDBOX_DIR, exist_ok=True)
+    _atomic_write_text(SANDBOX_GEMINI_PATH, compiled_text)
+    lean_md = bot_plugins.render_lean_chat_agent_md(compiled_text)
+    agent_path = _sandbox_lean_agent_path()
+    os.makedirs(os.path.dirname(agent_path), exist_ok=True)
+    _atomic_write_text(agent_path, lean_md)
+    return lean_md
+
+
 def get_persona_sync_status(plugin_config=None):
     """Lightweight persona/sandbox sync check without walking backup/ or reading CHARACTER_CARD.md."""
     gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
     sb_text, sb_exists = _read_text_optional(SANDBOX_GEMINI_PATH)
+    env = parse_bot_env()
+    prompt_mode = _resolve_prompt_mode(env)
 
-    sandbox_extra = []
-    if os.path.isdir(SANDBOX_DIR):
-        for entry in sorted(os.listdir(SANDBOX_DIR)):
-            if entry != "GEMINI.md" and entry.lower() not in (".ds_store", "thumbs.db", "desktop.ini"):
-                sandbox_extra.append(entry)
+    sandbox_extra = _scan_sandbox_extra_files(SANDBOX_DIR)
 
     if plugin_config is None:
         plugin_config = bot_plugins.load_config(force=False)
     compiled_text = (
-        bot_plugins.render_sandbox_gemini_md(gem_text, config=plugin_config)
+        bot_plugins.render_sandbox_gemini_md(gem_text, config=plugin_config, prompt_mode=prompt_mode)
         if gem_exists
         else ""
     )
     in_sync = bool(gem_exists and sb_exists and sb_text == compiled_text)
+    agent_path = _sandbox_lean_agent_path()
+    agent_text, agent_exists = _read_text_optional(agent_path)
+    expected_agent_text = bot_plugins.render_lean_chat_agent_md(compiled_text) if gem_exists else ""
+    lean_agent_in_sync = bool(gem_exists and agent_exists and agent_text == expected_agent_text)
     saved_tokens = (
         max(0, bot_plugins.estimate_tokens(gem_text) - bot_plugins.estimate_tokens(compiled_text))
         if gem_exists
@@ -2171,6 +2263,9 @@ def get_persona_sync_status(plugin_config=None):
         "gemini_exists": gem_exists,
         "sandbox_exists": sb_exists,
         "in_sync": in_sync,
+        "prompt_mode": prompt_mode,
+        "lean_agent_exists": agent_exists,
+        "lean_agent_in_sync": lean_agent_in_sync,
         "saved_tokens": saved_tokens,
         "sandbox_clean": len(sandbox_extra) == 0,
         "sandbox_extra_files": sandbox_extra,
@@ -2182,20 +2277,23 @@ def get_persona():
     sb_text, sb_exists = _read_text_optional(SANDBOX_GEMINI_PATH)
     card_text, card_exists = _read_text_optional(CHARACTER_CARD_PATH)
     env = parse_bot_env()
+    prompt_mode = _resolve_prompt_mode(env)
 
-    sandbox_extra = []
-    if os.path.isdir(SANDBOX_DIR):
-        for entry in sorted(os.listdir(SANDBOX_DIR)):
-            if entry != "GEMINI.md" and entry.lower() not in (".ds_store", "thumbs.db", "desktop.ini"):
-                sandbox_extra.append(entry)
+    sandbox_extra = _scan_sandbox_extra_files(SANDBOX_DIR)
 
     plugin_cfg = bot_plugins.load_config(force=True)
     compiled_text = (
-        bot_plugins.render_sandbox_gemini_md(gem_text, config=plugin_cfg)
+        bot_plugins.render_sandbox_gemini_md(gem_text, config=plugin_cfg, prompt_mode=prompt_mode)
         if gem_exists
         else ""
     )
     in_sync = bool(gem_exists and sb_exists and sb_text == compiled_text)
+    agent_path = _sandbox_lean_agent_path()
+    agent_text, agent_exists = _read_text_optional(agent_path)
+    expected_agent_text = bot_plugins.render_lean_chat_agent_md(compiled_text) if gem_exists else ""
+    lean_agent_in_sync = bool(gem_exists and agent_exists and agent_text == expected_agent_text)
+    agent_mtime = _mtime_iso(agent_path)
+
     workspace_chars = len(gem_text)
     compiled_chars = len(compiled_text)
     workspace_tokens = bot_plugins.estimate_tokens(gem_text)
@@ -2208,6 +2306,9 @@ def get_persona():
         "saved_chars": max(0, workspace_chars - compiled_chars),
         "saved_tokens": max(0, workspace_tokens - compiled_tokens),
         "in_sync": in_sync,
+        "prompt_mode": prompt_mode,
+        "lean_agent_enabled": _bool_flag(env.get("BOT_LEAN_AGENT", "0"), False),
+        "lean_agent_in_sync": lean_agent_in_sync,
     }
     gem_mtime = _mtime_iso(GEMINI_PATH)
     sb_mtime = _mtime_iso(SANDBOX_GEMINI_PATH)
@@ -2226,8 +2327,11 @@ def get_persona():
         "gemini_md": gem_text,
         "gemini_mtime": gem_mtime,
         "sandbox_gemini_md": sb_text,
+        "compiled_gemini_md": compiled_text,
+        "lean_agent_md": expected_agent_text,
         "sandbox_mtime": sb_mtime,
         "synced": in_sync,
+        "prompt_mode": prompt_mode,
         "sandbox_prompt": sandbox_prompt,
         "sandbox_extra_files": sandbox_extra,
         "character_card_md": card_text,
@@ -2251,6 +2355,16 @@ def get_persona():
             "mtime": sb_mtime,
             "extra_files": sandbox_extra,
             "clean": len(sandbox_extra) == 0,
+            "prompt_mode": prompt_mode,
+        },
+        "lean_agent": {
+            "exists": agent_exists,
+            "path": "chat-sandbox/.agents/agents/hajimi-chat.md",
+            "enabled": _bool_flag(env.get("BOT_LEAN_AGENT", "0"), False),
+            "in_sync": lean_agent_in_sync,
+            "chars": len(expected_agent_text),
+            "tokens": bot_plugins.estimate_tokens(expected_agent_text),
+            "mtime": agent_mtime,
         },
         "character_card": {
             "exists": card_exists,
@@ -2259,6 +2373,7 @@ def get_persona():
             "chars": len(card_text),
             "lines": card_text.count("\n") + (1 if card_text else 0),
             "bytes": len(card_text.encode("utf-8")),
+            "sha256": _sha256_text(card_text)[:12],
             "mtime": card_mtime,
         },
         "backups": list_persona_backups(),
@@ -2270,33 +2385,35 @@ def _persona_lock_path():
 
 
 def _sync_sandbox_with_plugins() -> Tuple[bool, str]:
-    """Compile workspace/GEMINI.md via active plugins and write atomically to chat-sandbox/GEMINI.md."""
+    """Compile workspace/GEMINI.md via active plugins and write atomically to chat-sandbox/GEMINI.md & hajimi-chat.md."""
     try:
         with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
             gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
             if not gem_exists:
                 return False, "找不到 workspace/GEMINI.md"
             cfg = bot_plugins.load_config(force=True)
-            compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg)
-            os.makedirs(SANDBOX_DIR, exist_ok=True)
-            _atomic_write_text(SANDBOX_GEMINI_PATH, compiled)
+            prompt_mode = _resolve_prompt_mode()
+            compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg, prompt_mode=prompt_mode)
+            _write_sandbox_compiled(compiled)
             return True, ""
     except Exception as exc:
         return False, str(exc)
 
 
 def sync_sandbox():
-    """Immediately compile workspace/GEMINI.md (with active plugins) -> chat-sandbox/GEMINI.md atomically."""
+    """Immediately compile workspace/GEMINI.md (with active plugins & prompt mode) -> chat-sandbox/ atomically."""
     with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
         gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
         if not gem_exists:
             raise NotFoundError("找不到 workspace/GEMINI.md")
         cfg = bot_plugins.load_config(force=True)
-        compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg)
-        os.makedirs(SANDBOX_DIR, exist_ok=True)
-        _atomic_write_text(SANDBOX_GEMINI_PATH, compiled)
+        prompt_mode = _resolve_prompt_mode()
+        compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg, prompt_mode=prompt_mode)
+        _write_sandbox_compiled(compiled)
         return {
             "in_sync": True,
+            "lean_agent_in_sync": True,
+            "prompt_mode": prompt_mode,
             "bytes": len(compiled.encode("utf-8")),
             "sha256": _sha256_text(compiled)[:12],
             "mtime": _mtime_iso(SANDBOX_GEMINI_PATH),
@@ -2326,9 +2443,9 @@ def save_gemini(content, create_backup=True, sync_to_sandbox=True):
         synced = False
         if sync_to_sandbox:
             cfg = bot_plugins.load_config(force=True)
-            compiled = bot_plugins.render_sandbox_gemini_md(content, config=cfg)
-            os.makedirs(SANDBOX_DIR, exist_ok=True)
-            _atomic_write_text(SANDBOX_GEMINI_PATH, compiled)
+            prompt_mode = _resolve_prompt_mode()
+            compiled = bot_plugins.render_sandbox_gemini_md(content, config=cfg, prompt_mode=prompt_mode)
+            _write_sandbox_compiled(compiled)
             synced = True
 
         data = get_persona()
@@ -2665,7 +2782,7 @@ def list_workspace():
 
     workspace_files = _list_flat_files(WORKSPACE_DIR, max_depth=2)
     sandbox_files = _list_flat_files(SANDBOX_DIR, max_depth=2)
-    sandbox_extra = [f["rel_path"] for f in sandbox_files if f["rel_path"] != "GEMINI.md"]
+    sandbox_extra = _scan_sandbox_extra_files(SANDBOX_DIR)
 
     backups = []
     if os.path.isdir(BACKUP_DIR):
@@ -3243,8 +3360,9 @@ def get_plugins_state(force: bool = False) -> Dict[str, Any]:
         workspace_gemini_text=gem_text,
         force=bool(force),
     )
+    prompt_mode = _resolve_prompt_mode(raw_env)
     compiled = (
-        bot_plugins.render_sandbox_gemini_md(gem_text, config=state.get("config"))
+        bot_plugins.render_sandbox_gemini_md(gem_text, config=state.get("config"), prompt_mode=prompt_mode)
         if gem_exists
         else ""
     )

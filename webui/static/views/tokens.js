@@ -164,6 +164,7 @@ function renderStackedBar(replyTok, silentTok, memoryTok, totalTok) {
 }
 
 export async function mount(container, ctx) {
+  let topTab = ctx.params?.tab === 'audit' ? 'audit' : 'usage';
   let rangeKey = RANGES.some((r) => r.id === ctx.params?.range) ? ctx.params.range : '24h';
   let chatFilter = FILTERS.some((f) => f.id === ctx.params?.filter) ? ctx.params.filter : 'all';
   let sortBy = 'total_tokens';
@@ -181,33 +182,58 @@ export async function mount(container, ctx) {
   let dashboardReqSeq = 0;
   let detailReqSeq = 0;
 
+  // Prompt Audit tab state
+  let auditRoot = 'auto';
+  let auditConv = '';
+  let auditDays = 7;
+  let auditData = null;
+  let auditLoading = false;
+  let auditError = '';
+  let auditReqSeq = 0;
+
   container.innerHTML = `
-    <div id="tok-main" class="stack-lg">
-      <div id="tok-error-slot"></div>
-      <div id="tok-upper" class="stack-lg"></div>
-      <section class="section" id="tok-chats-section" style="display:none;">
-        <div class="section-head">
-          <div>
-            <h2 class="section-title">全部会话 <span class="text-muted" style="font-weight:500;" id="tok-chats-count">0</span></h2>
-            <p class="section-desc">点击任意一行，在右侧查看该会话的消耗明细。</p>
-          </div>
-          <div class="row-sm wrap">
-            <div class="search-box" style="width:220px;">
-              <span class="search-icon">${createIcon('search', 14)}</span>
-              <input type="text" id="tok-search-input" value="${escapeHtml(searchQuery)}" placeholder="搜索群名或 QQ 号" autocomplete="off" />
-              <button type="button" class="search-clear" id="tok-search-clear" title="清空" style="display:none;">${createIcon('x', 12)}</button>
-            </div>
-            <select class="select" id="tok-sort-select" style="width:132px;" aria-label="排序方式">
-              ${SORTS.map((s) => `<option value="${s.id}" ${sortBy === s.id ? 'selected' : ''}>${escapeHtml(s.label)}</option>`).join('')}
-            </select>
-          </div>
+    <div class="stack" style="gap:24px;">
+      <div class="page-tabs-row" id="tok-top-bar">
+        <div class="page-tabs" id="tok-top-tabs">
+          <button type="button" class="page-tab ${topTab === 'usage' ? 'active' : ''}" data-tok-tab="usage">用量统计</button>
+          <button type="button" class="page-tab ${topTab === 'audit' ? 'active' : ''}" data-tok-tab="audit">请求构成审计</button>
         </div>
-        <div class="card table-wrap" id="tok-chats-table-wrap"></div>
-      </section>
+        <div class="row-sm hide-xs" style="padding-bottom:10px;">
+          <button type="button" class="link-btn text-xs" id="tok-goto-runtime">引擎与沉默判官观测 ${createIcon('arrowRight', 12)}</button>
+        </div>
+      </div>
+
+      <div id="tok-main" class="stack-lg" style="${topTab === 'usage' ? '' : 'display:none;'}">
+        <div id="tok-error-slot"></div>
+        <div id="tok-upper" class="stack-lg"></div>
+        <section class="section" id="tok-chats-section" style="display:none;">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">全部会话 <span class="text-muted" style="font-weight:500;" id="tok-chats-count">0</span></h2>
+              <p class="section-desc">点击任意一行，在右侧查看该会话的消耗明细。</p>
+            </div>
+            <div class="row-sm wrap">
+              <div class="search-box" style="width:220px;">
+                <span class="search-icon">${createIcon('search', 14)}</span>
+                <input type="text" id="tok-search-input" value="${escapeHtml(searchQuery)}" placeholder="搜索群名或 QQ 号" autocomplete="off" />
+                <button type="button" class="search-clear" id="tok-search-clear" title="清空" style="display:none;">${createIcon('x', 12)}</button>
+              </div>
+              <select class="select" id="tok-sort-select" style="width:132px;" aria-label="排序方式">
+                ${SORTS.map((s) => `<option value="${s.id}" ${sortBy === s.id ? 'selected' : ''}>${escapeHtml(s.label)}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <div class="card table-wrap" id="tok-chats-table-wrap"></div>
+        </section>
+      </div>
+
+      <div id="tok-audit-pane" class="stack-lg" style="${topTab === 'audit' ? '' : 'display:none;'}"></div>
     </div>
     <div class="drawer-backdrop" id="tok-drawer-backdrop"></div>
     <aside class="drawer" id="tok-drawer" aria-label="会话消耗明细" aria-hidden="true"></aside>
   `;
+  const mainPaneEl = container.querySelector('#tok-main');
+  const auditPaneEl = container.querySelector('#tok-audit-pane');
   const errorSlotEl = container.querySelector('#tok-error-slot');
   const upperEl = container.querySelector('#tok-upper');
   const chatsSectionEl = container.querySelector('#tok-chats-section');
@@ -232,12 +258,267 @@ export async function mount(container, ctx) {
   container.addEventListener('error', onAvatarError, true);
 
   function renderHeaderActions() {
+    if (topTab === 'audit') {
+      const el = ctx.setActions(`
+        <button type="button" class="btn btn-secondary" id="tok-audit-refresh-btn" ${auditLoading ? 'disabled' : ''}>
+          <span class="${auditLoading ? 'spin' : ''}">${createIcon('refresh', 14)}</span>重新采样审计
+        </button>
+      `);
+      el?.querySelector('#tok-audit-refresh-btn')?.addEventListener('click', () => fetchPromptAudit());
+      return;
+    }
     const el = ctx.setActions(`
       <button type="button" class="btn btn-secondary" id="tok-sync-btn" ${syncing ? 'disabled' : ''} title="从 cc-connect.log 增量同步历史轮次">
         <span class="${syncing ? 'spin' : ''}">${createIcon('download', 15)}</span>同步日志
       </button>
     `);
     el?.querySelector('#tok-sync-btn')?.addEventListener('click', () => triggerSync());
+  }
+
+  async function fetchPromptAudit() {
+    const seq = ++auditReqSeq;
+    auditLoading = true;
+    auditError = '';
+    renderHeaderActions();
+    renderAuditPane();
+    try {
+      const qs = new URLSearchParams({ root: auditRoot, days: String(auditDays) });
+      if (auditConv) qs.set('conv', auditConv);
+      const data = await apiGet(`/api/tokens/prompt-audit?${qs.toString()}`);
+      if (destroyed || seq !== auditReqSeq) return;
+      auditData = data;
+      if (data?.root) auditRoot = data.root;
+      if (data?.selected_conv?.id) auditConv = data.selected_conv.id;
+    } catch (err) {
+      if (destroyed || seq !== auditReqSeq) return;
+      auditError = err.message || '加载请求构成审计失败';
+    } finally {
+      if (!destroyed && seq === auditReqSeq) {
+        auditLoading = false;
+        renderHeaderActions();
+        renderAuditPane();
+      }
+    }
+  }
+
+  function renderAuditPane() {
+    if (!auditPaneEl) return;
+    if (topTab !== 'audit') return;
+
+    if (auditLoading && !auditData) {
+      auditPaneEl.innerHTML = '<div class="loading-skeleton" style="height:320px;border-radius:12px;"></div>';
+      return;
+    }
+    if (auditError && !auditData) {
+      auditPaneEl.innerHTML = `
+        <div class="card"><div class="empty-state">
+          <div class="empty-state-icon">${createIcon('alert', 20)}</div>
+          <div class="empty-state-title">加载请求构成审计失败</div>
+          <div class="text-sm text-muted">${escapeHtml(auditError)}</div>
+          <button type="button" class="btn btn-primary btn-sm mt-8" id="tok-audit-retry">重试</button>
+        </div></div>
+      `;
+      auditPaneEl.querySelector('#tok-audit-retry')?.addEventListener('click', () => fetchPromptAudit());
+      return;
+    }
+
+    const d = auditData || {};
+    const roots = Array.isArray(d.roots_available) ? d.roots_available : [];
+    const convs = Array.isArray(d.conversations) ? d.conversations : [];
+    const req = d.request;
+    const shares = d.turn_shares || {};
+    const shareSections = Array.isArray(shares.sections) ? shares.sections : [];
+
+    if (!d.available) {
+      auditPaneEl.innerHTML = `
+        <div class="card"><div class="empty-state">
+          <div class="empty-state-icon">${createIcon('info', 20)}</div>
+          <div class="empty-state-title">暂未检测到本地 agy 会话库</div>
+          <div class="text-sm text-muted">${escapeHtml(d.error || '当机器人处理过至少一轮消息后，即可在此只读剖析真实请求的系统提示与工具开销。')}</div>
+        </div></div>
+      `;
+      return;
+    }
+
+    const sysSections = Array.isArray(req?.sections) ? req.sections : [];
+    const maxSysTok = Math.max(1, ...sysSections.map((s) => Number(s.tokens || 0)));
+    const tools = Array.isArray(req?.tools) ? req.tools : [];
+
+    auditPaneEl.innerHTML = `
+      <div class="toolbar-bar">
+        <div class="row-sm wrap">
+          ${roots.length > 1 ? `
+            <div class="tabs" role="tablist" aria-label="会话目录">
+              ${roots.map((r) => `
+                <button type="button" class="tab-btn ${d.root === r.id ? 'active' : ''}" data-audit-root="${escapeHtml(r.id)}">${escapeHtml(r.label)}</button>
+              `).join('')}
+            </div>
+          ` : roots.length === 1 ? `<span class="badge">${escapeHtml(roots[0].label)}</span>` : ''}
+          ${convs.length ? `
+            <select class="select select-sm" id="tok-audit-conv" style="max-width:300px;" aria-label="选择会话样本">
+              ${convs.map((c) => `
+                <option value="${escapeHtml(c.id)}" ${d.selected_conv?.id === c.id ? 'selected' : ''}>
+                  ${escapeHtml(c.chat || c.id.slice(0, 8))} · ${c.user_turns} 轮 (${escapeHtml(c.id.slice(0, 8))})
+                </option>
+              `).join('')}
+            </select>
+          ` : ''}
+        </div>
+        <div class="tabs" role="tablist" aria-label="每轮注入统计天数">
+          ${[1, 7, 30].map((day) => `
+            <button type="button" class="tab-btn ${auditDays === day ? 'active' : ''}" data-audit-days="${day}">近 ${day} 天</button>
+          `).join('')}
+        </div>
+      </div>
+
+      ${!req ? `
+        <div class="card"><div class="empty-state">
+          <div class="empty-state-title">当前目录暂无 QQ 对话样本</div>
+          <div class="text-sm text-muted">可切换上方目录（如机器人专用目录与 ~/.gemini）或等待机器人处理一轮消息后刷新。</div>
+        </div></div>
+      ` : `
+        <section class="kpi-strip">
+          <div class="kpi">
+            <span class="kpi-label">固定前缀合计（估算）</span>
+            <span class="kpi-value">${escapeHtml(formatTokens(req.total_prefix_tokens))}<span class="kpi-unit">tok</span></span>
+            <span class="kpi-sub">系统提示 + 工具声明（不含对话历史）</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">系统提示词</span>
+            <span class="kpi-value">${escapeHtml(formatTokens(req.system_prompt_tokens))}<span class="kpi-unit">tok</span></span>
+            <span class="kpi-sub">${Number(req.system_prompt_chars || 0).toLocaleString()} 字 · ${sysSections.length} 段</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">工具 Schema</span>
+            <span class="kpi-value">${escapeHtml(String(req.tool_count ?? 0))}<span class="kpi-unit">个 · ${escapeHtml(formatTokens(req.tool_tokens))} tok</span></span>
+            <span class="kpi-sub">${req.has_mcp ? '含全局 MCP 段' : '无全局 MCP 泄漏'}</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">底座形态</span>
+            <span class="kpi-value" style="font-size:20px;color:${req.is_custom_agent ? 'var(--success)' : 'var(--text)'};">${req.is_custom_agent ? '精简自定义 Agent' : '默认编码 Agent'}</span>
+            <span class="kpi-sub">该会话共 ${Number(req.user_requests || 0)} 轮用户请求</span>
+          </div>
+        </section>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">系统提示词段落构成</h3>
+              <span class="text-xs text-muted">按估算 Token 降序</span>
+            </div>
+            <div class="card-body">
+              ${sysSections.length ? `
+                <div class="audit-bar-list">
+                  ${sysSections.slice(0, 14).map((s) => {
+                    const pct = Math.max(3, (Number(s.tokens || 0) / maxSysTok) * 100);
+                    const isUserRule = s.tag === 'user_rules' || req.is_custom_agent;
+                    return `
+                      <div class="audit-bar-row">
+                        <span class="audit-bar-label mono" title="${escapeHtml(s.tag)}">${escapeHtml(s.tag)}</span>
+                        <div class="audit-bar-track"><div class="audit-bar-fill ${isUserRule ? 'is-success' : ''}" style="width:${pct.toFixed(1)}%;"></div></div>
+                        <span class="audit-bar-val">${escapeHtml(formatTokens(s.tokens))} tok</span>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              ` : '<div class="text-sm text-muted">未解析到段落标签</div>'}
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">近期每轮注入段占比</h3>
+              <span class="text-xs text-muted">抽样 ${Number(shares.turns || 0)} 轮 · 均值 ${Number(shares.avg_chars || 0).toLocaleString()} 字/轮</span>
+            </div>
+            <div class="card-body">
+              ${shareSections.length ? `
+                <div class="audit-bar-list">
+                  ${shareSections.slice(0, 12).map((s) => {
+                    const pct = Math.max(2, Math.min(100, Number(s.share || 0)));
+                    const isBody = s.tag === '(正文)';
+                    return `
+                      <div class="audit-bar-row">
+                        <span class="audit-bar-label" title="${escapeHtml(s.tag)} · 命中 ${s.hits} 次">${escapeHtml(s.tag)}</span>
+                        <div class="audit-bar-track"><div class="audit-bar-fill ${isBody ? 'is-success' : 'is-amber'}" style="width:${pct.toFixed(1)}%;"></div></div>
+                        <span class="audit-bar-val">${Number(s.share || 0).toFixed(1)}%</span>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              ` : '<div class="text-sm text-muted">选定时间窗内暂无用户轮次数据</div>'}
+            </div>
+          </div>
+        </div>
+
+        <details class="card accordion-card">
+          <summary>
+            <div>
+              <div class="font-semibold">工具声明明细 <span class="text-muted" style="font-weight:500;">${tools.length} 个 · 共约 ${escapeHtml(formatTokens(req.tool_tokens))} tok</span></div>
+              <div class="text-xs text-muted">精简 Agent（hajimi-chat）仅暴露 search_web；默认 Agent 会携带完整编码与子代理工具表</div>
+            </div>
+            <span class="accordion-chevron">${createIcon('chevronDown', 15)}</span>
+          </summary>
+          ${tools.length ? `
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>工具名</th><th style="text-align:right;">描述字数</th><th style="text-align:right;">Schema 字数</th><th style="text-align:right;">估算 Token</th></tr>
+                </thead>
+                <tbody>
+                  ${tools.map((t) => `
+                    <tr>
+                      <td class="mono text-xs">${escapeHtml(t.name || '?')}</td>
+                      <td class="tabular text-xs text-muted" style="text-align:right;">${Number(t.desc_chars || 0).toLocaleString()}</td>
+                      <td class="tabular text-xs text-muted" style="text-align:right;">${Number(t.schema_chars || 0).toLocaleString()}</td>
+                      <td class="tabular font-semibold" style="text-align:right;">${Number(t.tokens || 0).toLocaleString()}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : '<div class="card-body text-sm text-muted">无工具声明</div>'}
+        </details>
+      `}
+    `;
+
+    auditPaneEl.querySelectorAll('[data-audit-root]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.auditRoot;
+        if (next && next !== auditRoot) {
+          auditRoot = next;
+          auditConv = '';
+          fetchPromptAudit();
+        }
+      });
+    });
+    auditPaneEl.querySelector('#tok-audit-conv')?.addEventListener('change', (e) => {
+      auditConv = e.target.value || '';
+      fetchPromptAudit();
+    });
+    auditPaneEl.querySelectorAll('[data-audit-days]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = Number(btn.dataset.auditDays) || 7;
+        if (next !== auditDays) {
+          auditDays = next;
+          fetchPromptAudit();
+        }
+      });
+    });
+  }
+
+  function switchTopTab(nextTab) {
+    if (nextTab === topTab) return;
+    topTab = nextTab;
+    container.querySelectorAll('[data-tok-tab]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tokTab === topTab);
+    });
+    if (mainPaneEl) mainPaneEl.style.display = topTab === 'usage' ? '' : 'none';
+    if (auditPaneEl) auditPaneEl.style.display = topTab === 'audit' ? '' : 'none';
+    renderHeaderActions();
+    if (topTab === 'audit') {
+      if (!auditData && !auditLoading) fetchPromptAudit();
+      else renderAuditPane();
+    }
   }
 
   async function fetchDashboard({ silent = false, loadSelectedDetail = true } = {}) {
@@ -809,12 +1090,24 @@ export async function mount(container, ctx) {
   };
   document.addEventListener('keydown', onKeyDown);
 
+  container.querySelectorAll('[data-tok-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => switchTopTab(btn.dataset.tokTab));
+  });
+  container.querySelector('#tok-goto-runtime')?.addEventListener('click', () => {
+    ctx.navigate('runtime', { tab: 'silence_judge' });
+  });
+
   renderHeaderActions();
-  await fetchDashboard({ loadSelectedDetail: false });
-  if (selectedChatKey) fetchChatDetail(selectedChatKey);
+  if (topTab === 'audit') {
+    await fetchPromptAudit();
+    fetchDashboard({ silent: true, loadSelectedDetail: false });
+  } else {
+    await fetchDashboard({ loadSelectedDetail: false });
+    if (selectedChatKey) fetchChatDetail(selectedChatKey);
+  }
 
   pollTimer = setInterval(() => {
-    if (!destroyed && !document.hidden && !syncing && !hoveringChart && document.activeElement?.id !== 'tok-search-input') {
+    if (topTab === 'usage' && !destroyed && !document.hidden && !syncing && !hoveringChart && document.activeElement?.id !== 'tok-search-input') {
       fetchDashboard({ silent: true, loadSelectedDetail: Boolean(selectedChatKey) });
     }
   }, 20000);
@@ -827,7 +1120,11 @@ export async function mount(container, ctx) {
       container.removeEventListener('error', onAvatarError, true);
     },
     async refresh() {
-      await fetchDashboard({ silent: false, loadSelectedDetail: Boolean(selectedChatKey) });
+      if (topTab === 'audit') {
+        await fetchPromptAudit();
+      } else {
+        await fetchDashboard({ silent: false, loadSelectedDetail: Boolean(selectedChatKey) });
+      }
     },
   };
 }

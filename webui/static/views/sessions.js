@@ -94,15 +94,18 @@ export async function mount(container, ctx) {
   let listFilter = 'all';
   let listQuery = '';
 
-  let detailTab = 'cc'; // 'cc' | 'napcat'
+  let detailTab = 'cc'; // 'cc' | 'napcat' | 'archive'
   let ccLimit = 80;
   let napcatCount = 40;
+  let archiveLimit = 80;
   let hideSilent = false;
   let onlyBot = false;
   let chatQuery = '';
+  let archiveSearchTimer = null;
 
   let ccDetail = null;
   let napcatDetail = null;
+  let archiveDetail = null;
   let loadingDetail = false;
   let detailError = '';
   let detailLoadSeq = 0;
@@ -195,7 +198,9 @@ export async function mount(container, ctx) {
               <span class="truncate" style="font-size:13.5px;font-weight:550;">${escapeHtml(s.display_name)}</span>
               <span class="text-xs text-muted" style="flex-shrink:0;">${escapeHtml(formatRelativeTime(s.updated))}</span>
             </div>
-            <div class="text-xs text-muted truncate" style="margin-top:2px;">${kind} · ${s.count} 条记录</div>
+            <div class="text-xs text-muted truncate" style="margin-top:2px;">
+              ${kind} · ${s.count} 条记录${s.agy_agent === 'hajimi-chat' ? ' · 精简' : ''}${Number(s.rollover_count || 0) > 0 ? ` · 压缩×${s.rollover_count}` : ''}
+            </div>
           </div>
         </button>
       `;
@@ -232,9 +237,11 @@ export async function mount(container, ctx) {
             ${avUrl ? `<img class="js-avatar-img" src="${escapeHtml(avUrl)}" alt="" referrerpolicy="no-referrer" style="position:absolute;inset:0;" />` : ''}
           </span>
           <div style="min-width:0;line-height:1.35;">
-            <div class="row-sm" style="min-width:0;">
-              <span class="truncate" style="font-size:15px;font-weight:600;max-width:360px;">${escapeHtml(s.display_name)}</span>
+            <div class="row-sm wrap" style="min-width:0;">
+              <span class="truncate" style="font-size:15px;font-weight:600;max-width:340px;">${escapeHtml(s.display_name)}</span>
               ${s.is_live ? '<span class="badge badge-sm badge-success">活跃</span>' : ''}
+              ${s.agy_agent === 'hajimi-chat' ? '<span class="badge badge-sm badge-accent" title="使用精简 hajimi-chat Agent">精简 Agent</span>' : ''}
+              ${Number(s.rollover_count || 0) > 0 ? `<span class="badge badge-sm" title="已执行换会话压缩 ${s.rollover_count} 次">压缩×${s.rollover_count}</span>` : ''}
             </div>
             <div class="text-xs text-muted truncate">
               <span class="mono">${escapeHtml(s.session_key || s.id)}</span> · ${s.count} 条 · 工作目录 ${escapeHtml(workdir)}
@@ -252,6 +259,7 @@ export async function mount(container, ctx) {
         <div class="tabs">
           <button type="button" class="tab-btn ${detailTab === 'cc' ? 'active' : ''}" data-dtab="cc">AI 会话</button>
           ${s.is_group ? `<button type="button" class="tab-btn ${detailTab === 'napcat' ? 'active' : ''}" data-dtab="napcat">群聊原文</button>` : ''}
+          <button type="button" class="tab-btn ${detailTab === 'archive' ? 'active' : ''}" data-dtab="archive">本地归档</button>
         </div>
         <div class="row-sm wrap" id="sess-toolbar-filters"></div>
       </div>
@@ -349,7 +357,7 @@ export async function mount(container, ctx) {
         ccLimit = Number(e.target.value) || 80;
         loadDetail(true);
       });
-    } else {
+    } else if (detailTab === 'napcat') {
       slot.innerHTML = `
         <select class="select select-sm" id="sess-nc-count" style="width:auto;">
           <option value="30" ${napcatCount === 30 ? 'selected' : ''}>拉取 30 条</option>
@@ -365,10 +373,33 @@ export async function mount(container, ctx) {
         napcatCount = Number(e.target.value) || 40;
         loadDetail(true);
       });
+    } else {
+      slot.innerHTML = `
+        <select class="select select-sm" id="sess-arc-limit" style="width:auto;">
+          <option value="80" ${archiveLimit === 80 ? 'selected' : ''}>最近 80 条</option>
+          <option value="150" ${archiveLimit === 150 ? 'selected' : ''}>最近 150 条</option>
+          <option value="200" ${archiveLimit === 200 ? 'selected' : ''}>最近 200 条</option>
+        </select>
+        <div class="search-box" style="width:190px;">
+          <span class="search-icon">${createIcon('search', 13)}</span>
+          <input type="text" id="sess-chat-search" value="${escapeHtml(chatQuery)}" placeholder="检索本地归档（关键字/QQ）" style="height:30px;" />
+        </div>
+      `;
+      slot.querySelector('#sess-arc-limit')?.addEventListener('change', (e) => {
+        archiveLimit = Number(e.target.value) || 80;
+        loadDetail(true);
+      });
     }
     slot.querySelector('#sess-chat-search')?.addEventListener('input', (e) => {
       chatQuery = e.target.value;
-      renderChatStream();
+      if (detailTab === 'archive') {
+        if (archiveSearchTimer) clearTimeout(archiveSearchTimer);
+        archiveSearchTimer = setTimeout(() => {
+          if (!destroyed) loadDetail(true);
+        }, 280);
+      } else {
+        renderChatStream();
+      }
     });
   }
 
@@ -467,7 +498,7 @@ export async function mount(container, ctx) {
           </div>
         `;
       }).join('');
-    } else {
+    } else if (detailTab === 'napcat') {
       const msgs = Array.isArray(napcatDetail?.messages) ? napcatDetail.messages : [];
       const visible = msgs.filter((m) => {
         if (!q) return true;
@@ -504,6 +535,44 @@ export async function mount(container, ctx) {
           </div>
         `;
       }).join('');
+    } else {
+      const msgs = Array.isArray(archiveDetail?.messages) ? archiveDetail.messages : [];
+      const total = Number(archiveDetail?.total || 0);
+      const retDays = Number(archiveDetail?.retention_days ?? 30);
+      if (!archiveDetail?.available) {
+        stream.innerHTML = `<div class="empty-state"><div class="text-sm text-muted">本地历史归档库（data/chat_history.db）尚未生成</div></div>`;
+        return;
+      }
+      if (!msgs.length) {
+        stream.innerHTML = `<div class="empty-state"><div class="text-sm text-muted">${q ? `在本地归档中未搜索到「${escapeHtml(chatQuery.trim())}」` : '该会话暂无本地归档消息'}</div></div>`;
+        return;
+      }
+      const headerBanner = `<div class="chat-silent-pill">本地归档共 ${total.toLocaleString()} 条${q ? '匹配' : ''}（显示最新 ${msgs.length} 条 · 保留 ${retDays > 0 ? `${retDays} 天` : '永久'}）</div>`;
+      stream.innerHTML = headerBanner + msgs.map((m) => {
+        const uid = String(m.user_id || '');
+        const isBot = Boolean(m.is_bot) || (botUin && uid === botUin);
+        const sname = m.sender_name || (isBot ? '哈基米' : uid || '群友');
+        const avUrl = !isBot && uid ? getAvatarUrl(false, uid) : '';
+        const senderEl = !isBot && uid
+          ? `<button type="button" class="link-btn" style="font-size:11.5px;color:var(--text-secondary);" data-jump-uid="${escapeHtml(uid)}" title="查看 ${escapeHtml(uid)} 的记忆">${escapeHtml(sname)}</button>`
+          : `<span>${escapeHtml(sname)}</span>`;
+        return `
+          <div class="chat-msg ${isBot ? 'bot' : 'user'}">
+            <span class="avatar avatar-sm ${isBot ? 'avatar-bot' : ''}">
+              ${isBot ? createIcon('cat', 14) : `<span>${escapeHtml(sname.slice(0, 1))}</span>${avUrl ? `<img class="js-avatar-img" src="${escapeHtml(avUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" style="position:absolute;inset:0;" />` : ''}`}
+            </span>
+            <div style="min-width:0;">
+              <div class="chat-meta">
+                ${senderEl}
+                ${m.reply_to_id ? `<span class="badge badge-sm">回复 #${escapeHtml(m.reply_to_id)}</span>` : ''}
+                ${m.has_image ? '<span class="badge badge-sm">图</span>' : ''}
+                <span>${escapeHtml(formatTime(m.time_iso || m.ts))}</span>
+              </div>
+              <div class="chat-bubble">${escapeHtml(m.text || (m.has_image ? '[图片 / 表情包]' : ''))}</div>
+            </div>
+          </div>
+        `;
+      }).join('');
     }
 
     stream.querySelectorAll('[data-jump-uid]').forEach((btn) => {
@@ -529,12 +598,23 @@ export async function mount(container, ctx) {
         const data = await apiGet(`/api/sessions/${encodeURIComponent(s.id)}?${qs.toString()}`);
         if (seq !== detailLoadSeq || destroyed) return;
         ccDetail = data;
-      } else {
+      } else if (detailTab === 'napcat') {
         if (force || !napcatDetail || napcatDetail._gid !== s.target_id || napcatDetail._cnt !== napcatCount) {
           const data = await apiGet(`/api/napcat/group-history?group_id=${encodeURIComponent(s.target_id)}&count=${napcatCount}`);
           if (seq !== detailLoadSeq || destroyed) return;
           napcatDetail = { ...data, _gid: s.target_id, _cnt: napcatCount };
         }
+      } else {
+        const qs = new URLSearchParams({
+          session_key: s.session_key || '',
+          target_id: s.target_id || '',
+          is_group: s.is_group ? '1' : '0',
+          limit: String(archiveLimit),
+        });
+        if (chatQuery.trim()) qs.set('q', chatQuery.trim());
+        const data = await apiGet(`/api/sessions/archive?${qs.toString()}`);
+        if (seq !== detailLoadSeq || destroyed) return;
+        archiveDetail = data;
       }
     } catch (err) {
       if (seq !== detailLoadSeq || destroyed) return;
@@ -553,6 +633,7 @@ export async function mount(container, ctx) {
     detailTab = 'cc';
     ccDetail = null;
     napcatDetail = null;
+    archiveDetail = null;
     chatQuery = '';
     renderSessionList();
     renderDetailShell();
@@ -677,6 +758,10 @@ export async function mount(container, ctx) {
   return {
     cleanup() {
       destroyed = true;
+      if (archiveSearchTimer) {
+        clearTimeout(archiveSearchTimer);
+        archiveSearchTimer = null;
+      }
     },
     async refresh() {
       await loadSessions();

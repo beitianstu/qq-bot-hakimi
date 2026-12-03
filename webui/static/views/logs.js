@@ -90,6 +90,18 @@ function matchesPreset(entry, preset) {
   if (preset === 'repeat') {
     return msg.includes('repeat') || 'repeat' in f || msg.includes('复读');
   }
+  if (preset === 'judge') {
+    return msg.includes('silence_judge') || msg.includes('silence-judge') || msg.includes('judge') || msg.includes('判官');
+  }
+  if (preset === 'rollover') {
+    return msg.includes('rollover') || msg.includes('compact') || msg.includes('alias') || msg.includes('换会话');
+  }
+  if (preset === 'sticker') {
+    return msg.includes('sticker') || msg.includes('meme') || msg.includes('表情包');
+  }
+  if (preset === 'permission') {
+    return msg.includes('blocked') || msg.includes('denied') || msg.includes('forbid') || msg.includes('越权') || msg.includes('拦截');
+  }
   if (preset === 'slow') {
     const secs = parseDurationSecs(f.turn_duration ?? f.elapsed ?? f.duration ?? '');
     if (Number.isFinite(secs) && secs >= 10) return true;
@@ -158,7 +170,11 @@ export async function mount(container, ctx) {
             <option value="all">全部事件</option>
             <option value="replied">只看真实回复</option>
             <option value="silent">只看潜水</option>
+            <option value="judge">沉默判官</option>
+            <option value="rollover">换会话压缩</option>
             <option value="repeat">复读事件</option>
+            <option value="sticker">表情包</option>
+            <option value="permission">权限拦截</option>
             <option value="slow">慢响应（&gt;10s）</option>
           </select>
           <button type="button" class="pill-btn" id="logs-qr-compact-btn" style="display:none;">二维码紧凑排版</button>

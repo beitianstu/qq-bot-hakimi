@@ -13,8 +13,11 @@ import {
 } from '../api.js';
 
 export async function mount(container, ctx) {
-  let activeTab = 'gemini'; // 'gemini' | 'card' | 'backups'
+  const validTabs = new Set(['gemini', 'compiled', 'card', 'backups']);
+  let activeTab = validTabs.has(ctx.params?.tab) ? ctx.params.tab : 'gemini'; // 'gemini' | 'compiled' | 'card' | 'backups'
   let data = null;
+  let compiledTarget = 'sandbox'; // 'sandbox' | 'lean_agent'
+  let compiledView = 'preview'; // 'preview' | 'raw'
 
   let baseGemini = '';
   let draftGemini = '';
@@ -57,6 +60,9 @@ export async function mount(container, ctx) {
     if (!bar || !data) return;
 
     const synced = data.synced !== false && data.sandbox?.in_sync !== false;
+    const leanSynced = data.lean_agent?.in_sync !== false;
+    const allSynced = synced && leanSynced;
+    const pMode = String(data.prompt_mode || data.sandbox?.prompt_mode || 'lean').toUpperCase();
     const backupCount = (data.backups || []).length;
     const anyDirty = isGeminiDirty() || isCardDirty();
 
@@ -64,6 +70,9 @@ export async function mount(container, ctx) {
       <div class="page-tabs" id="per-tabs">
         <button type="button" class="page-tab ${activeTab === 'gemini' ? 'active' : ''}" data-tab="gemini">
           线上人设 ${isGeminiDirty() ? '<span class="dirty-dot"></span>' : ''}
+        </button>
+        <button type="button" class="page-tab ${activeTab === 'compiled' ? 'active' : ''}" data-tab="compiled">
+          沙盒编译预览 <span class="count">${escapeHtml(pMode)}</span>
         </button>
         <button type="button" class="page-tab ${activeTab === 'card' ? 'active' : ''}" data-tab="card">
           角色卡设计稿 ${isCardDirty() ? '<span class="dirty-dot"></span>' : ''}
@@ -75,8 +84,8 @@ export async function mount(container, ctx) {
 
       <div class="row-sm wrap" style="padding-bottom:10px;">
         ${anyDirty ? '<span class="text-xs text-amber" id="per-dirty-badge">有未保存修改</span><span class="metric-sep"></span>' : ''}
-        ${synced
-          ? '<span class="row-sm text-sm text-muted"><span class="status-dot online" style="width:6px;height:6px;"></span>沙盒已同步</span>'
+        ${allSynced
+          ? `<span class="row-sm text-sm text-muted"><span class="status-dot online" style="width:6px;height:6px;"></span>沙盒已同步（${escapeHtml(pMode)}）</span>`
           : `<span class="row-sm text-sm text-amber"><span class="status-dot warn" style="width:6px;height:6px;"></span>沙盒未同步</span>
              <button type="button" class="btn btn-secondary btn-xs" id="per-sync-btn">${createIcon('repeat', 12)}同步</button>`}
       </div>
@@ -443,9 +452,112 @@ export async function mount(container, ctx) {
     }
   }
 
+  function renderCompiledTab() {
+    const sp = data?.sandbox_prompt || {};
+    const la = data?.lean_agent || {};
+    const pMode = String(data?.prompt_mode || sp.prompt_mode || 'lean');
+    const isLeanTarget = compiledTarget === 'lean_agent';
+    const text = isLeanTarget
+      ? String(data?.lean_agent_md || '')
+      : String(data?.compiled_gemini_md ?? data?.sandbox_gemini_md ?? '');
+    const fileLabel = isLeanTarget ? 'chat-sandbox/.agents/agents/hajimi-chat.md' : 'chat-sandbox/GEMINI.md';
+    const inSync = isLeanTarget ? Boolean(la.in_sync) : Boolean(sp.in_sync ?? data?.synced);
+
+    return `
+      <div class="stack">
+        <div class="kpi-strip">
+          <div class="kpi">
+            <span class="kpi-label">编译模式（BOT_PROMPT_MODE）</span>
+            <span class="kpi-value" style="font-size:20px;">${escapeHtml(pMode === 'v2' ? 'v2 · 宪法省流' : pMode === 'full' ? 'full · 全量' : 'lean · 增量')}</span>
+            <span class="kpi-sub">决定 S 层静态编译方式</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">原稿 → 编译后字数</span>
+            <span class="kpi-value" style="font-size:20px;">${Number(sp.compiled_chars || 0).toLocaleString()}<span class="kpi-unit">/ ${Number(sp.workspace_chars || 0).toLocaleString()} 字</span></span>
+            <span class="kpi-sub">${Number(sp.saved_tokens || 0) > 0 ? `已精简约 ${Number(sp.saved_tokens)} tokens` : '未裁剪或已为宪法格式'}</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">GEMINI.md 同步</span>
+            <span class="kpi-value" style="font-size:20px;color:${sp.in_sync ? 'var(--success)' : 'var(--amber)'};">${sp.in_sync ? '已同步' : '待同步'}</span>
+            <span class="kpi-sub">${data?.sandbox_mtime ? `更新于 ${escapeHtml(formatTime(data.sandbox_mtime))}` : '尚未生成'}</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">hajimi-chat.md</span>
+            <span class="kpi-value" style="font-size:20px;color:${la.in_sync ? 'var(--success)' : 'var(--amber)'};">${la.in_sync ? '已同步' : '待同步'}</span>
+            <span class="kpi-sub">${la.enabled ? '精简 Agent 已启用' : '精简 Agent 未开启（已预编译）'} · ${Number(la.tokens || 0).toLocaleString()} tok</span>
+          </div>
+        </div>
+
+        <div class="card editor-frame">
+          <div class="editor-bar">
+            <div class="row wrap" style="gap:10px;">
+              <div class="tabs">
+                <button type="button" class="tab-btn ${!isLeanTarget ? 'active' : ''}" data-ctarget="sandbox">GEMINI.md</button>
+                <button type="button" class="tab-btn ${isLeanTarget ? 'active' : ''}" data-ctarget="lean_agent">hajimi-chat.md</button>
+              </div>
+              <span class="mono text-xs text-muted hide-xs">${escapeHtml(fileLabel)}</span>
+              <span class="badge badge-sm ${inSync ? 'badge-success' : 'badge-amber'}">${inSync ? '与磁盘一致' : '待同步到磁盘'}</span>
+            </div>
+            <div class="row-sm wrap">
+              <div class="tabs">
+                <button type="button" class="tab-btn ${compiledView === 'preview' ? 'active' : ''}" data-cview="preview">渲染预览</button>
+                <button type="button" class="tab-btn ${compiledView === 'raw' ? 'active' : ''}" data-cview="raw">编译原文</button>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="per-compiled-sync-btn" ${syncingSandbox ? 'disabled' : ''}>
+                ${createIcon('repeat', 14)}立即编译同步
+              </button>
+            </div>
+          </div>
+          <div style="max-height:62vh;overflow:auto;">
+            ${compiledView === 'raw'
+              ? `<pre class="code-block" style="border:none;margin:0;">${escapeHtml(text)}</pre>`
+              : `<div class="md-preview" style="padding:18px 22px;">${renderMarkdown(text)}</div>`}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderBody() {
     const body = container.querySelector('#per-body');
     if (!body || !data) return;
+
+    if (activeTab === 'compiled') {
+      body.innerHTML = renderCompiledTab();
+      body.querySelectorAll('[data-ctarget]').forEach((b) => {
+        b.addEventListener('click', () => {
+          compiledTarget = b.dataset.ctarget;
+          renderBody();
+        });
+      });
+      body.querySelectorAll('[data-cview]').forEach((b) => {
+        b.addEventListener('click', () => {
+          compiledView = b.dataset.cview;
+          renderBody();
+        });
+      });
+      body.querySelector('#per-compiled-sync-btn')?.addEventListener('click', async () => {
+        if (syncingSandbox) return;
+        syncingSandbox = true;
+        renderBody();
+        try {
+          await apiPost('/api/control/sync-sandbox', {});
+          if (destroyed) return;
+          showToast('已重新编译并同步 chat-sandbox/GEMINI.md 与 hajimi-chat.md', 'success');
+          await loadData({ preserveDrafts: true });
+          ctx.refreshGlobalStatus?.({ silent: true });
+        } catch (err) {
+          if (!destroyed) showToast(`同步失败：${err.message}`, 'error');
+        } finally {
+          syncingSandbox = false;
+          if (!destroyed) {
+            renderTopBar();
+            renderBody();
+          }
+        }
+      });
+      return;
+    }
 
     if (activeTab === 'backups') {
       body.innerHTML = renderBackupsTab();

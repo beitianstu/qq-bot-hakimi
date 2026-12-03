@@ -1302,6 +1302,14 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 force = bool(body.get("force", False)) if isinstance(body, dict) else False
                 return self._send_ok(services.sync_token_usage_logs(force=force))
 
+            if method == "GET" and path == "/api/tokens/prompt-audit":
+                root_choice = qs.get("root", ["auto"])[0] or "auto"
+                conv_id = qs.get("conv", [""])[0] or ""
+                days = _parse_int_param(qs.get("days", ["7"])[0], 7, min_val=1, max_val=90)
+                return self._send_ok(
+                    services.get_prompt_audit(root_choice=root_choice, conv_id=conv_id, days=days)
+                )
+
             if method == "GET" and path.startswith("/api/tokens/chat/"):
                 skey = urllib.parse.unquote(path[len("/api/tokens/chat/"):]).strip("/")
                 rng = qs.get("range", ["24h"])[0] or "24h"
@@ -1309,6 +1317,27 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 return self._send_ok(
                     services.get_token_chat_detail(skey, range_key=rng, limit=limit)
                 )
+
+            # --- Runtime Architecture, Doctor & BOT_AGY_HOME ---
+            if method == "GET" and path == "/api/runtime/status":
+                raw_days = (qs.get("days", ["7"])[0] or "7").strip()
+                try:
+                    wd = max(0.0, min(365.0, float(raw_days)))
+                except (TypeError, ValueError):
+                    wd = 7.0
+                return self._send_ok(services.get_runtime_status(window_days=wd))
+
+            if method == "GET" and path == "/api/runtime/doctor":
+                force = _parse_bool_param(qs.get("refresh", [""])[0], False)
+                return self._send_ok(services.run_doctor_checks(force=force))
+
+            if method == "POST" and path == "/api/runtime/agy-home/ensure":
+                self._read_json_body(allow_empty=True)
+                return self._send_ok(services.ensure_bot_agy_home())
+
+            if method == "POST" and path == "/api/runtime/agy-home/pin-agy":
+                self._read_json_body(allow_empty=True)
+                return self._send_ok(services.pin_agy_binary())
 
             # --- Service Control ---
             if method == "POST" and path.startswith("/api/control/"):
@@ -1320,18 +1349,39 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/sessions":
                 return self._send_ok(services.list_sessions())
 
+            if method == "GET" and path == "/api/sessions/archive":
+                chat_key = qs.get("chat_key", [""])[0]
+                session_key = qs.get("session_key", [""])[0]
+                target_id = qs.get("target_id", [""])[0]
+                is_group_raw = qs.get("is_group", [""])[0]
+                is_group = _parse_bool_param(is_group_raw, False) if is_group_raw != "" else None
+                q = qs.get("q", [""])[0]
+                limit = _parse_int_param(qs.get("limit", ["80"])[0], 80, min_val=1, max_val=200)
+                offset = _parse_int_param(qs.get("offset", ["0"])[0], 0, min_val=0)
+                return self._send_ok(
+                    services.get_session_archive(
+                        chat_key=chat_key,
+                        session_key=session_key,
+                        is_group=is_group,
+                        target_id=target_id,
+                        query=q,
+                        limit=limit,
+                        offset=offset,
+                    )
+                )
+
             if method == "POST" and path == "/api/sessions/send":
                 body = self._read_json_body()
                 return self._send_ok(services.send_session_message(body))
 
             if path.startswith("/api/sessions/"):
                 sid = urllib.parse.unquote(path[len("/api/sessions/"):]).strip("/")
-                if method == "GET":
+                if method == "GET" and sid not in ("archive", "send"):
                     limit = _parse_int_param(qs.get("limit", ["120"])[0], 120, min_val=1, max_val=1000)
                     hide_silent = _parse_bool_param(qs.get("hide_silent", [""])[0], False)
                     q = qs.get("q", [""])[0]
                     return self._send_ok(services.get_session_detail(sid, limit=limit, hide_silent=hide_silent, query=q))
-                if method == "DELETE":
+                if method == "DELETE" and sid not in ("archive", "send"):
                     return self._send_ok(services.delete_session(sid))
 
             if method == "GET" and path == "/api/napcat/group-history":

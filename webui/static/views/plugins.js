@@ -11,18 +11,20 @@ import {
 } from '../api.js';
 
 const VIEW_LINK_META = {
-  permissions: { label: '权限与沙盒', route: 'permissions' },
+  permissions: { label: '权限与分群', route: 'permissions' },
   memory: { label: '长期记忆', route: 'memory' },
-  config: { label: '行为与配置', route: 'settings' },
-  workbench: { label: '行为与配置', route: 'settings' },
-  settings: { label: '行为与配置', route: 'settings' },
+  config: { label: '行为配置', route: 'settings' },
+  workbench: { label: '行为配置', route: 'settings' },
+  settings: { label: '行为配置', route: 'settings' },
   persona: { label: '人设与指令', route: 'persona' },
   overview: { label: '运行总览', route: 'overview' },
+  tokens: { label: 'Token 与审计', route: 'tokens' },
   logs: { label: '实时日志', route: 'logs' },
-  sessions: { label: '会话与聊天', route: 'sessions' },
-  napcat: { label: 'QQ 与 NapCat', route: 'napcat' },
+  sessions: { label: '会话记录', route: 'sessions' },
+  napcat: { label: 'QQ 连接', route: 'napcat' },
   requests: { label: '入群监控', route: 'requests' },
   stickers: { label: '表情包库', route: 'stickers' },
+  runtime: { label: '引擎与诊断', route: 'runtime' },
 };
 
 const PRESET_FALLBACK_LABELS = {

@@ -1112,6 +1112,14 @@ CONFIG_SCHEMA = [
                 "restart": "full",
                 "desc": "仅针对未点名的普通群聊潜水/续聊/软呼/复读消息（点名、私聊、管理员始终直达主会话）。off（默认）= 关闭；shadow = 影子模式并行记录一致率、不改回复；active = 正式启用（判 NO 时直接静默、不撑大主会话，异常自动放行）。改完需要重启机器人。",
             },
+            {
+                "key": "BOT_SILENCE_JUDGE_MODEL",
+                "label": "沉默轮判官模型覆盖",
+                "type": "text",
+                "default": "",
+                "restart": "full",
+                "desc": "可选：指定沉默轮旁路判官独立使用的模型名（留空则沿用 MEMORY_MODEL）。改完需要重启机器人。",
+            },
         ],
     },
 ]

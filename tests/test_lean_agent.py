@@ -26,6 +26,7 @@ if PROJECT_DIR not in sys.path:
 import bot_env  # noqa: E402
 import bot_plugins  # noqa: E402
 import bot_runner  # noqa: E402
+from webui import stores as webui_stores  # noqa: E402
 from tests._isolation import IsolatedProjectMixin, build_subprocess_isolated_env  # noqa: E402
 
 FAKE_AGENT = r"""#!/usr/bin/env python3
@@ -123,6 +124,62 @@ class LeanChatAgentSyncTests(IsolatedProjectMixin, unittest.TestCase):
         out = buf.getvalue()
         self.assertIn("[OK] 6. 人设与沙箱同步", out)
         self.assertNotIn(".agents", out)
+
+    def test_webui_sandbox_clean_allows_lean_agent_and_catches_unexpected_files(self) -> None:
+        self.wrapper.prepare_chat_sandbox()
+        sb_gemini = os.path.join(self.sandbox_dir, "GEMINI.md")
+        ws_gemini = os.path.join(self.work_dir, "GEMINI.md")
+
+        with mock.patch.object(webui_stores, "WORKSPACE_DIR", self.work_dir), \
+                mock.patch.object(webui_stores, "GEMINI_PATH", ws_gemini), \
+                mock.patch.object(webui_stores, "SANDBOX_DIR", self.sandbox_dir), \
+                mock.patch.object(webui_stores, "SANDBOX_GEMINI_PATH", sb_gemini):
+            # 1. GEMINI.md + .agents/agents/hajimi-chat.md (+ OS junk) must be treated as clean
+            with open(os.path.join(self.sandbox_dir, ".DS_Store"), "wb") as f:
+                f.write(b"junk")
+            sync = webui_stores.get_persona_sync_status()
+            self.assertTrue(sync["in_sync"])
+            self.assertTrue(sync["sandbox_clean"])
+            self.assertEqual(sync["sandbox_extra_files"], [])
+
+            persona = webui_stores.get_persona()
+            self.assertTrue(persona["sandbox"]["clean"])
+            self.assertEqual(persona["sandbox_extra_files"], [])
+
+            ws = webui_stores.list_workspace()
+            self.assertTrue(ws["sandbox_clean"])
+            self.assertEqual(ws["sandbox_extra_files"], [])
+
+            # 2. Extra files in root, hidden dotfiles, or inside .agents/ must still be caught
+            leak_root = os.path.join(self.sandbox_dir, "leak.txt")
+            leak_hidden = os.path.join(self.sandbox_dir, ".env")
+            leak_agents = os.path.join(self.sandbox_dir, ".agents", "secret.txt")
+            leak_nested = os.path.join(self.sandbox_dir, ".agents", "agents", "other.md")
+            for p in (leak_root, leak_hidden, leak_agents, leak_nested):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("unexpected\n")
+
+            expected = [".agents/agents/other.md", ".agents/secret.txt", ".env", "leak.txt"]
+            sync_dirty = webui_stores.get_persona_sync_status()
+            self.assertFalse(sync_dirty["sandbox_clean"])
+            self.assertEqual(sync_dirty["sandbox_extra_files"], expected)
+
+            ws_dirty = webui_stores.list_workspace()
+            self.assertFalse(ws_dirty["sandbox_clean"])
+            self.assertEqual(ws_dirty["sandbox_extra_files"], expected)
+
+            for p in (leak_root, leak_hidden, leak_agents, leak_nested):
+                os.unlink(p)
+            self.assertTrue(webui_stores.get_persona_sync_status()["sandbox_clean"])
+
+            # 3. Symlinks posing as hajimi-chat.md or .agents must be rejected
+            if hasattr(os, "symlink"):
+                agent_md = os.path.join(self.sandbox_dir, ".agents", "agents", "hajimi-chat.md")
+                os.unlink(agent_md)
+                os.symlink(ws_gemini, agent_md)
+                sync_sym = webui_stores.get_persona_sync_status()
+                self.assertFalse(sync_sym["sandbox_clean"])
+                self.assertEqual(sync_sym["sandbox_extra_files"], [".agents/agents/hajimi-chat.md"])
 
     @unittest.skipIf(os.name == "nt", "fake agent script uses POSIX shebang")
     def test_wrapper_command_and_traffic_match_backup_byte_for_byte(self) -> None:

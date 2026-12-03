@@ -1756,7 +1756,7 @@ export async function mount(container, ctx) {
           <div class="card-header wrap">
             <div>
               <h3 class="card-title">会话目录隔离</h3>
-              <p class="card-subtitle"><span class="status-dot ${clean ? 'online' : 'offline'}" style="width:6px;height:6px;margin-right:6px;"></span>${clean ? 'chat-sandbox 洁净，只包含 GEMINI.md' : `chat-sandbox 中有 ${extras.length} 个多余文件`}</p>
+              <p class="card-subtitle"><span class="status-dot ${clean ? 'online' : 'offline'}" style="width:6px;height:6px;margin-right:6px;"></span>${clean ? 'chat-sandbox 洁净，仅含受控人设与精简 Agent 文件' : `chat-sandbox 中有 ${extras.length} 个多余文件`}</p>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="perm-sync-sandbox">${createIcon('repeat', 14)}同步人设到沙盒</button>
           </div>

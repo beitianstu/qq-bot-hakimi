@@ -12,10 +12,14 @@ Integrates with:
 import concurrent.futures
 import copy
 import datetime
+import glob
 import hashlib
 import json
 import os
+import platform
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -34,6 +38,36 @@ try:
     import group_requests  # noqa: E402
 except ImportError:
     group_requests = None
+
+try:
+    import agy_home  # noqa: E402
+except ImportError:
+    agy_home = None
+
+try:
+    import agy_session_alias  # noqa: E402
+except ImportError:
+    agy_session_alias = None
+
+try:
+    import silence_judge  # noqa: E402
+except ImportError:
+    silence_judge = None
+
+try:
+    import chat_history  # noqa: E402
+except ImportError:
+    chat_history = None
+
+try:
+    import sticker_library  # noqa: E402
+except ImportError:
+    sticker_library = None
+
+try:
+    import bot_runner  # noqa: E402
+except ImportError:
+    bot_runner = None
 
 PROJECT_DIR = stores.PROJECT_DIR
 DATA_DIR = stores.DATA_DIR
@@ -1393,7 +1427,65 @@ def _parse_session_key(session_key, admin_ids):
     return False, sk, False
 
 
-def _enrich_session_item(raw, group_map, mem_names, admin_ids):
+def _read_session_aliases_readonly():
+    """Read data/agy_session_alias.json without modifying or quarantining it."""
+    if agy_session_alias is None:
+        return {}
+    try:
+        path = agy_session_alias.get_alias_file()
+        if not os.path.isfile(path):
+            return {}
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _resolve_alias_meta(agent_sid, aliases):
+    sid = str(agent_sid or "").strip()
+    if not sid or not isinstance(aliases, dict) or sid not in aliases:
+        return {"agy_session_id": sid, "agy_agent": "", "rollover_count": 0, "alias_updated_at": 0}
+    cur = sid
+    seen = {cur}
+    agent = ""
+    history_sids = set()
+    updated_at = 0
+    hops = 0
+    while cur in aliases:
+        ent = aliases.get(cur)
+        if not isinstance(ent, dict):
+            break
+        raw_agent = str(ent.get("agent") or "").strip()
+        if raw_agent:
+            agent = raw_agent
+        hist = ent.get("history")
+        if isinstance(hist, list):
+            for h in hist:
+                if isinstance(h, str) and h:
+                    history_sids.add(h)
+        try:
+            ts_val = int(ent.get("updated_at") or 0)
+            if ts_val > updated_at:
+                updated_at = ts_val
+        except (TypeError, ValueError):
+            pass
+        tgt = str(ent.get("current") or "").strip()
+        if not tgt or tgt == cur or tgt in seen:
+            break
+        seen.add(tgt)
+        cur = tgt
+        hops += 1
+    rollover_count = max(hops, len(history_sids))
+    return {
+        "agy_session_id": cur,
+        "agy_agent": agent,
+        "rollover_count": rollover_count,
+        "alias_updated_at": updated_at,
+    }
+
+
+def _enrich_session_item(raw, group_map, mem_names, admin_ids, disk_agent_sids=None, aliases=None):
     sid = str(raw.get("id") or "")
     skey = str(raw.get("session_key") or "")
     is_group, target_id, is_admin_dm = _parse_session_key(skey, admin_ids)
@@ -1419,11 +1511,19 @@ def _enrich_session_item(raw, group_map, mem_names, admin_ids):
             "timestamp": str(last_msg.get("timestamp") or ""),
         }
 
+    agent_sid = str(raw.get("agent_session_id") or (disk_agent_sids or {}).get(sid) or "").strip()
+    alias_meta = _resolve_alias_meta(agent_sid, aliases or {})
+
     return {
         "id": sid,
         "session_key": skey,
         "platform": str(raw.get("platform") or "qq"),
         "agent_type": str(raw.get("agent_type") or "acp"),
+        "agent_session_id": agent_sid,
+        "agy_session_id": alias_meta["agy_session_id"],
+        "agy_agent": alias_meta["agy_agent"],
+        "rollover_count": alias_meta["rollover_count"],
+        "alias_updated_at": alias_meta["alias_updated_at"],
         "is_group": is_group,
         "type": "group" if is_group else "private",
         "target_id": target_id,
@@ -1451,6 +1551,13 @@ def list_sessions():
     admin_ids = set(stores._split_csv(env.get("ADMIN_QQ_IDS", "")))
     group_map = napcat_get_group_list().get("group_map", {})
     mem_names = stores._memory_user_map()
+    aliases = _read_session_aliases_readonly()
+    disk = _load_disk_session_store()
+    disk_agent_sids = {}
+    if isinstance(disk, dict):
+        for dsid, dobj in (disk.get("sessions") or {}).items():
+            if isinstance(dobj, dict) and dobj.get("agent_session_id"):
+                disk_agent_sids[str(dsid)] = str(dobj.get("agent_session_id"))
 
     _, _, proj, _ = _cc_cfg()
     ok, data, _ = _cc_call(f"/api/v1/projects/{urllib.parse.quote(proj, safe='')}/sessions")
@@ -1461,7 +1568,6 @@ def list_sessions():
         raw_list = data["sessions"]
     else:
         source = "disk-fallback"
-        disk = _load_disk_session_store()
         if isinstance(disk, dict):
             sessions_map = disk.get("sessions") or {}
             active_map = disk.get("active_session") or {}
@@ -1483,6 +1589,7 @@ def list_sessions():
                     "session_key": skey,
                     "platform": "qq",
                     "agent_type": sobj.get("agent_type", "acp"),
+                    "agent_session_id": sobj.get("agent_session_id", ""),
                     "active": active_map.get(skey) == sid,
                     "live": False,
                     "history_count": len(hist),
@@ -1494,7 +1601,17 @@ def list_sessions():
                     "last_message": hist[-1] if hist else None,
                 })
 
-    enriched = [_enrich_session_item(item, group_map, mem_names, admin_ids) for item in raw_list]
+    enriched = [
+        _enrich_session_item(
+            item,
+            group_map,
+            mem_names,
+            admin_ids,
+            disk_agent_sids=disk_agent_sids,
+            aliases=aliases,
+        )
+        for item in raw_list
+    ]
     enriched.sort(
         key=lambda s: (1 if s["live"] else 0, 1 if s["active"] else 0, s["updated_at"]),
         reverse=True,
@@ -3079,6 +3196,35 @@ def clear_group_requests(before_days=0):
 # Overview Aggregator
 # ---------------------------------------------------------------------------
 
+def _resolve_silence_judge_log_path(env=None):
+    """Resolve silence judge shadow log path while respecting isolated DATA_DIR overrides."""
+    if silence_judge is None:
+        return ""
+    default_data = os.path.abspath(os.path.join(PROJECT_DIR, "data"))
+    if os.path.abspath(DATA_DIR) != default_data:
+        return os.path.join(DATA_DIR, "silence_judge_shadow.jsonl")
+    return silence_judge.get_shadow_log_path(project_dir=PROJECT_DIR, env=env)
+
+
+def _get_overview_silence_judge_summary(env, judge_mode, judge_model):
+    if silence_judge is None:
+        return {}
+    try:
+        sj_path = _resolve_silence_judge_log_path(env)
+        sj_sum = silence_judge.summarize_shadow_agreement(sj_path, window_days=7.0)
+        return {
+            "mode": judge_mode,
+            "model": judge_model,
+            "total": sj_sum.get("total", 0),
+            "ok_count": sj_sum.get("ok_count", 0),
+            "agreement_rate": sj_sum.get("agreement_rate", 0.0),
+            "false_silence_rate": sj_sum.get("false_silence_rate", 0.0),
+            "active_bypassed": sj_sum.get("active_bypassed", 0),
+        }
+    except Exception:
+        return {"mode": judge_mode, "model": judge_model}
+
+
 def get_overview(force=False):
     now_mono = time.monotonic()
     with _overview_cache_lock:
@@ -3143,10 +3289,10 @@ def get_overview(force=False):
         "online": bool(nc_status.get("online")),
         "good": bool(nc_status.get("good")),
         "status": "online" if napcat_ok else ("degraded" if napcat_running else "offline"),
-        "docker_status": docker_info["status"],
-        "container_status": "native" if napcat_mode == "native" else docker_info["status"],
-        "docker_started_at": docker_info["started_at"],
-        "uptime_seconds": docker_info["uptime_seconds"],
+        "docker_status": docker_info.get("status", "unknown"),
+        "container_status": "native" if napcat_mode == "native" else docker_info.get("status", "unknown"),
+        "docker_started_at": docker_info.get("started_at", ""),
+        "uptime_seconds": docker_info.get("uptime_seconds", 0),
         "napcat_version": nc_vers.get("napcat", ""),
         "qq_version": nc_vers.get("qq", ""),
         "user_id": login_info.get("user_id") or env.get("BOT_QQ_ID", ""),
@@ -3170,22 +3316,22 @@ def get_overview(force=False):
         "ok": ws_ok,
         "running": ws_ok,
         "status": "running" if ws_ok else "stopped",
-        "pid": ws_worker["pid"] if ws_worker else None,
-        "worker_pid": ws_worker["pid"] if ws_worker else None,
+        "pid": ws_worker.get("pid") if ws_worker else None,
+        "worker_pid": ws_worker.get("pid") if ws_worker else None,
         "worker_alive": ws_ok,
-        "supervisor_pid": ws_sup["pid"] if ws_sup else None,
-        "supervisor_alive": bool(ws_sup is not None),
-        "rss_mb": ws_worker["rss_mb"] if ws_worker else 0.0,
-        "started": ws_worker["started"] if ws_worker else "",
-        "uptime_seconds": ws_worker["uptime_seconds"] if ws_worker else None,
+        "supervisor_pid": ws_sup.get("pid") if ws_sup else None,
+        "supervisor_alive": bool(ws_sup is not None and ws_sup.get("pid") is not None),
+        "rss_mb": ws_worker.get("rss_mb", 0.0) if ws_worker else 0.0,
+        "started": ws_worker.get("started", "") if ws_worker else "",
+        "uptime_seconds": ws_worker.get("uptime_seconds") if ws_worker else None,
         "listen_port": int(env.get("GUARD_LISTEN_PORT", "3002") or 3002),
         "udp_port": int(env.get("GUARD_UDP_PORT", "3003") or 3003),
         "last_event": ws_last_event,
     }
 
-    cc_running = bool(cc_ok or cc_proc is not None)
+    cc_running = bool(cc_ok or (cc_proc is not None and cc_proc.get("pid") is not None))
     cc_version = ""
-    cc_uptime = cc_proc["uptime_seconds"] if cc_proc else None
+    cc_uptime = cc_proc.get("uptime_seconds") if cc_proc else None
     cc_platforms = []
     cc_projects_count = 0
     if cc_ok and isinstance(cc_status_data, dict):
@@ -3199,9 +3345,9 @@ def get_overview(force=False):
         "ok": bool(cc_ok),
         "running": cc_running,
         "status": "running" if cc_ok else ("degraded" if cc_running else "stopped"),
-        "pid": cc_proc["pid"] if cc_proc else None,
-        "rss_mb": cc_proc["rss_mb"] if cc_proc else 0.0,
-        "started": cc_proc["started"] if cc_proc else "",
+        "pid": cc_proc.get("pid") if cc_proc else None,
+        "rss_mb": cc_proc.get("rss_mb", 0.0) if cc_proc else 0.0,
+        "started": cc_proc.get("started", "") if cc_proc else "",
         "version": cc_version,
         "uptime_seconds": cc_uptime,
         "connected_platforms": cc_platforms,
@@ -3263,6 +3409,35 @@ def get_overview(force=False):
         elif _pid == "forward_msg_read":
             forward_read_plugin_on = bool(_p.get("effective_enabled", _p.get("enabled", True)))
 
+    raw_agy_home = str(env.get("BOT_AGY_HOME") or "").strip()
+    valid_agy_home, agy_home_err = bot_env.validate_bot_agy_home(raw_agy_home, project_dir=PROJECT_DIR)
+    explicit_agy_bin = str(env.get("AGY_BIN") or "").strip()
+    agy_pinned = False
+    if explicit_agy_bin and valid_agy_home and bot_runner is not None:
+        try:
+            resolved_agy = bot_env.resolve_agy_bin(explicit=explicit_agy_bin)
+            agy_pinned = bool(bot_runner._is_pinned_agy_bin(resolved_agy, valid_agy_home))
+        except Exception:
+            agy_pinned = False
+
+    prompt_mode = stores._resolve_prompt_mode(env)
+    lean_agent_enabled = stores._bool_flag(env.get("BOT_LEAN_AGENT", "0"), False)
+    lean_agent_only = stores._split_csv(env.get("BOT_LEAN_AGENT_ONLY", ""))
+    mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "print").strip().lower()
+    if mem_transport not in ("print", "acp"):
+        mem_transport = "print"
+    judge_mode = (
+        silence_judge.get_judge_mode(env)
+        if silence_judge is not None
+        else (str(env.get("BOT_SILENCE_JUDGE_MODE") or "off").strip().lower())
+    )
+    judge_model = (
+        silence_judge.get_judge_model(env)
+        if silence_judge is not None
+        else (str(env.get("BOT_SILENCE_JUDGE_MODEL") or env.get("MEMORY_MODEL") or "gemini-4-neon").strip())
+    )
+    aliases_map = _read_session_aliases_readonly()
+
     runtime = {
         "thought_level": env.get("AGY_THOUGHT_LEVEL", "medium"),
         "lurk_thought_level": env.get("AGY_LURK_THOUGHT_LEVEL", "low"),
@@ -3273,6 +3448,19 @@ def get_overview(force=False):
         "forward_dm": stores._bool_flag(env.get("FORWARD_LONG_MSG_DM", "0"), False),
         "memory_enabled": stores._bool_flag(env.get("USER_MEMORY_ENABLED", "1"), True),
         "memory_model": env.get("MEMORY_MODEL", "gemini-4-neon"),
+        "memory_agy_transport": mem_transport,
+        "prompt_mode": prompt_mode,
+        "history_delta_enabled": stores._bool_flag(env.get("BOT_HISTORY_DELTA", "1"), True),
+        "bot_agy_home_enabled": bool(raw_agy_home and valid_agy_home and not agy_home_err),
+        "bot_agy_home_configured": bool(raw_agy_home),
+        "bot_agy_home_valid": bool(not agy_home_err),
+        "bot_agy_home_error": str(agy_home_err or ""),
+        "agy_pinned": agy_pinned,
+        "lean_agent_enabled": lean_agent_enabled,
+        "lean_agent_only_count": len(lean_agent_only),
+        "session_alias_count": len(aliases_map),
+        "silence_judge_mode": judge_mode,
+        "silence_judge_model": judge_model,
         "ambient_min_gap_secs": int(float(env.get("AMBIENT_MIN_GAP_SECS", "45") or 45)),
         "ambient_max_per_window": int(float(env.get("AMBIENT_MAX_PER_WINDOW", "4") or 4)),
         "ambient_listen_enabled": stores._bool_flag(env.get("GUARD_AMBIENT_LISTEN", "1"), True),
@@ -3333,6 +3521,14 @@ def get_overview(force=False):
     else:
         sync_detail = "chat-sandbox/GEMINI.md 与当前人设或插件编译结果不一致，建议一键同步"
 
+    lean_agent_path = os.path.join(stores.SANDBOX_DIR, ".agents", "agents", "hajimi-chat.md")
+    has_lean_agent = os.path.isfile(lean_agent_path) and not os.path.islink(lean_agent_path)
+    sandbox_clean_detail = (
+        "仅含 GEMINI.md 与精简 Agent（hajimi-chat.md）"
+        if has_lean_agent
+        else "仅含 GEMINI.md"
+    )
+
     config_health = {
         "ok": consistency["valid"] and sandbox_in_sync and sandbox_clean,
         "valid": consistency["valid"],
@@ -3346,7 +3542,7 @@ def get_overview(force=False):
             {
                 "name": "chat-sandbox 目录洁净",
                 "ok": sandbox_clean,
-                "detail": "仅含 GEMINI.md"
+                "detail": sandbox_clean_detail
                 if sandbox_clean
                 else f"发现多余文件：{', '.join(sandbox_extra_files)}",
             },
@@ -3400,6 +3596,25 @@ def get_overview(force=False):
     except Exception:
         group_requests_summary = {}
 
+    stickers_summary = {}
+    if sticker_library is not None:
+        try:
+            st_raw = sticker_library.get_stats() or {}
+            stickers_summary = {
+                "total": int(st_raw.get("total") or 0),
+                "ready": int(st_raw.get("ready") or 0),
+                "pending": int(st_raw.get("pending") or 0),
+                "annotating": int(st_raw.get("annotating") or 0),
+                "failed": int(st_raw.get("failed") or 0),
+                "disabled": int(st_raw.get("disabled") or 0),
+                "pending_review": int(st_raw.get("pending_review") or 0),
+                "worker_running": bool(st_raw.get("worker_running", False)),
+            }
+        except Exception:
+            stickers_summary = {}
+
+    silence_judge_summary = _get_overview_silence_judge_summary(env, judge_mode, judge_model)
+
     result = {
         "timestamp": _now_iso(),
         "overall": overall,
@@ -3425,6 +3640,8 @@ def get_overview(force=False):
         "plugins_summary": plugins_summary,
         "token_summary": token_summary,
         "group_requests_summary": group_requests_summary,
+        "stickers_summary": stickers_summary,
+        "silence_judge_summary": silence_judge_summary,
         "config_health": config_health,
         "runtime": runtime,
         "ports": {
@@ -3622,3 +3839,884 @@ def _run_control_locked(act, action):
         }
 
     raise ServiceError(f"不支持的控制操作：{action}", status_code=400)
+
+
+# ---------------------------------------------------------------------------
+# Local Chat History Archive (read-only query against data/chat_history.db)
+# ---------------------------------------------------------------------------
+
+_CHAT_KEY_STRICT_RE = re.compile(r"^(g|group|dm):([0-9]{4,20})$")
+
+
+def _resolve_archive_chat_key(chat_key="", session_key="", is_group=None, target_id=""):
+    ck = str(chat_key or "").strip()
+    if ck:
+        m = _CHAT_KEY_STRICT_RE.match(ck)
+        if m:
+            prefix = "g" if m.group(1) in ("g", "group") else "dm"
+            return f"{prefix}:{m.group(2)}"
+    sk = str(session_key or "").strip()
+    for pfx in ("qq:g:", "onebot:g:"):
+        if sk.startswith(pfx):
+            gid = sk[len(pfx):].strip()
+            if _is_ascii_digits(gid):
+                return f"g:{gid}"
+    for pfx in ("qq:", "onebot:"):
+        if sk.startswith(pfx):
+            uid = sk[len(pfx):].strip()
+            if _is_ascii_digits(uid):
+                return f"dm:{uid}"
+    tid = str(target_id or "").strip()
+    if _is_ascii_digits(tid):
+        return f"{'g' if is_group else 'dm'}:{tid}"
+    return ""
+
+
+def get_session_archive(chat_key="", session_key="", is_group=None, target_id="", query="", limit=80, offset=0):
+    """Read-only view of archived QQ chat messages in data/chat_history.db."""
+    resolved_key = _resolve_archive_chat_key(
+        chat_key=chat_key, session_key=session_key, is_group=is_group, target_id=target_id
+    )
+    if not resolved_key:
+        raise ServiceError("缺少有效的会话标识（chat_key / session_key / target_id）", status_code=400)
+
+    env = stores.parse_bot_env()
+    enabled = stores._bool_flag(env.get("CHAT_HISTORY_ENABLED", "1"), True)
+    try:
+        retention_days = max(0, int(env.get("CHAT_HISTORY_RETENTION_DAYS", "30") or 30))
+    except (TypeError, ValueError):
+        retention_days = 30
+
+    db_path = (
+        chat_history.HISTORY_DB_PATH
+        if chat_history is not None
+        else os.path.join(DATA_DIR, "chat_history.db")
+    )
+    if not os.path.isfile(db_path):
+        return {
+            "available": False,
+            "enabled": enabled,
+            "retention_days": retention_days,
+            "chat_key": resolved_key,
+            "total": 0,
+            "messages": [],
+        }
+
+    lim = max(1, min(200, int(limit or 80)))
+    off = max(0, int(offset or 0))
+    q = str(query or "").strip()
+    uri = f"file:{urllib.parse.quote(os.path.abspath(db_path), safe='/:')}?mode=ro"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+        conn.row_factory = sqlite3.Row
+        where = "chat_key = ?"
+        params = [resolved_key]
+        if q:
+            like = f"%{q}%"
+            where += " AND (text LIKE ? OR sender_name LIKE ? OR user_id LIKE ?)"
+            params.extend([like, like, like])
+        total_row = conn.execute(f"SELECT COUNT(1) AS cnt FROM messages WHERE {where}", params).fetchone()
+        total = int(total_row["cnt"] if total_row else 0)
+        rows = conn.execute(
+            f"""
+            SELECT id, message_id, ts, user_id, sender_name, is_bot, reply_to_id, text, has_image, source
+            FROM messages
+            WHERE {where}
+            ORDER BY ts DESC, id DESC
+            LIMIT ? OFFSET ?
+            """,
+            params + [lim, off],
+        ).fetchall()
+    except sqlite3.Error:
+        return {
+            "available": False,
+            "enabled": enabled,
+            "retention_days": retention_days,
+            "chat_key": resolved_key,
+            "total": 0,
+            "messages": [],
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    messages = []
+    for row in reversed(rows):
+        ts_val = int(row["ts"] or 0)
+        time_iso = (
+            datetime.datetime.fromtimestamp(ts_val).astimezone().isoformat(timespec="seconds")
+            if ts_val > 0
+            else ""
+        )
+        messages.append({
+            "id": int(row["id"] or 0),
+            "message_id": str(row["message_id"] or ""),
+            "ts": ts_val,
+            "time_iso": time_iso,
+            "user_id": str(row["user_id"] or ""),
+            "sender_name": str(row["sender_name"] or ""),
+            "is_bot": bool(row["is_bot"]),
+            "reply_to_id": str(row["reply_to_id"] or ""),
+            "text": str(row["text"] or ""),
+            "has_image": bool(row["has_image"]),
+            "source": str(row["source"] or "live"),
+        })
+
+    return {
+        "available": True,
+        "enabled": enabled,
+        "retention_days": retention_days,
+        "chat_key": resolved_key,
+        "total": total,
+        "offset": off,
+        "limit": lim,
+        "messages": messages,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Runtime Architecture, BOT_AGY_HOME, Lean Agent, Silence Judge & Doctor
+# ---------------------------------------------------------------------------
+
+_doctor_cache_lock = threading.Lock()
+_doctor_cache = {"ts": 0.0, "data": None}
+_DOCTOR_CACHE_TTL = 5.0
+
+_PROMPT_AUDIT_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _friendly_path(path):
+    s = str(path or "").strip()
+    if not s:
+        return ""
+    if bot_runner is not None and hasattr(bot_runner, "_friendly_tilde_path"):
+        try:
+            return bot_runner._friendly_tilde_path(s)
+        except Exception:
+            pass
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        try:
+            abs_p = os.path.abspath(s)
+            abs_h = os.path.abspath(home)
+            if os.path.normcase(abs_p).startswith(os.path.normcase(abs_h) + os.sep):
+                return "~" + abs_p[len(abs_h):]
+        except Exception:
+            pass
+    return s
+
+
+def _count_conv_dbs(root_dir):
+    if not root_dir:
+        return 0
+    conv_dir = os.path.join(root_dir, "antigravity-cli", "conversations")
+    if not os.path.isdir(conv_dir):
+        return 0
+    try:
+        return sum(1 for name in os.listdir(conv_dir) if name.endswith(".db"))
+    except OSError:
+        return 0
+
+
+def get_runtime_status(window_days=7.0):
+    """Unified status for BOT_AGY_HOME, pin-agy, lean agent aliases, Prompt Diet V2 & silence judge."""
+    env = stores.parse_bot_env()
+    prompt_mode = stores._resolve_prompt_mode(env)
+    history_delta = stores._bool_flag(env.get("BOT_HISTORY_DELTA", "1"), True)
+    try:
+        refresh_turns = max(0, int(env.get("BOT_PROMPT_REFRESH_TURNS", "30") or 30))
+    except (TypeError, ValueError):
+        refresh_turns = 30
+    mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "print").strip().lower()
+    if mem_transport not in ("print", "acp"):
+        mem_transport = "print"
+
+    # 1. BOT_AGY_HOME & pin-agy
+    raw_home = str(env.get("BOT_AGY_HOME") or "").strip()
+    valid_home, home_err = bot_env.validate_bot_agy_home(raw_home, project_dir=PROJECT_DIR)
+    default_root = os.path.abspath(os.path.expanduser("~/.gemini"))
+    explicit_agy = str(env.get("AGY_BIN") or "").strip()
+    resolved_agy = bot_env.resolve_agy_bin(explicit=explicit_agy)
+    agy_pinned = False
+    if explicit_agy and valid_home and bot_runner is not None:
+        try:
+            agy_pinned = bool(bot_runner._is_pinned_agy_bin(resolved_agy, valid_home))
+        except Exception:
+            agy_pinned = False
+
+    launcher_name = "agy-pinned.cmd" if os.name == "nt" else "agy-pinned"
+    pinned_launcher_path = os.path.join(valid_home, "bin", launcher_name) if valid_home else ""
+    pinned_launcher_exists = bool(pinned_launcher_path and os.path.isfile(pinned_launcher_path))
+
+    home_dir_exists = bool(valid_home and os.path.isdir(valid_home))
+    settings_path = os.path.join(valid_home, "antigravity-cli", "settings.json") if valid_home else ""
+    settings_exists = bool(settings_path and os.path.isfile(settings_path))
+
+    restore_preview = []
+    restore_error = ""
+    if valid_home and home_dir_exists and agy_home is not None:
+        try:
+            alias_path = agy_session_alias.get_alias_file() if agy_session_alias is not None else ""
+            refs = agy_home.referenced_session_ids(SESSIONS_DIR, alias_file=alias_path)
+            rows = agy_home.plan_restore(valid_home, default_root, refs)
+            restore_preview = rows[:50]
+        except Exception as exc:
+            restore_error = str(exc)
+
+    agy_home_info = {
+        "enabled": bool(raw_home and valid_home and not home_err),
+        "configured": bool(raw_home),
+        "raw_value": raw_home,
+        "display_path": _friendly_path(valid_home) if valid_home else raw_home,
+        "valid": bool(not home_err),
+        "error": str(home_err or ""),
+        "dir_exists": home_dir_exists,
+        "settings_exists": settings_exists,
+        "bot_conv_count": _count_conv_dbs(valid_home) if home_dir_exists else 0,
+        "default_conv_count": _count_conv_dbs(default_root),
+        "agy_bin_display": _friendly_path(resolved_agy),
+        "agy_bin_explicit": bool(explicit_agy),
+        "agy_pinned": agy_pinned,
+        "pinned_launcher_exists": pinned_launcher_exists,
+        "pinned_launcher_display": _friendly_path(pinned_launcher_path) if pinned_launcher_path else "",
+        "restore_preview": restore_preview,
+        "restore_preview_count": len(restore_preview),
+        "restore_error": restore_error,
+    }
+
+    # 2. Lean agent & session aliases
+    lean_enabled = stores._bool_flag(env.get("BOT_LEAN_AGENT", "0"), False)
+    lean_only = stores._split_csv(env.get("BOT_LEAN_AGENT_ONLY", ""))
+    persona_sync = stores.get_persona_sync_status()
+    agent_path = stores._sandbox_lean_agent_path()
+    agent_text, agent_exists = stores._read_text_optional(agent_path)
+    agent_mtime = stores._mtime_iso(agent_path)
+
+    aliases_raw = _read_session_aliases_readonly()
+    # Map agent_session_id -> cc session info for friendly display
+    sess_by_agent_sid = {}
+    try:
+        sess_data = list_sessions()
+        for s in sess_data.get("sessions") or []:
+            asid = str(s.get("agent_session_id") or "").strip()
+            if asid:
+                sess_by_agent_sid[asid] = s
+    except Exception:
+        pass
+
+    alias_rows = []
+    for cc_sid, ent in aliases_raw.items():
+        if not isinstance(ent, dict):
+            continue
+        meta = _resolve_alias_meta(cc_sid, aliases_raw)
+        s_info = sess_by_agent_sid.get(cc_sid) or {}
+        alias_rows.append({
+            "cc_sid": str(cc_sid),
+            "current_sid": meta["agy_session_id"],
+            "agent": meta["agy_agent"] or str(ent.get("agent") or ""),
+            "rollover_count": meta["rollover_count"],
+            "updated_at": meta["alias_updated_at"],
+            "updated_iso": (
+                datetime.datetime.fromtimestamp(meta["alias_updated_at"]).astimezone().isoformat(timespec="seconds")
+                if meta["alias_updated_at"] > 0
+                else ""
+            ),
+            "session_key": str(s_info.get("session_key") or ""),
+            "display_name": str(s_info.get("display_name") or ""),
+            "is_group": bool(s_info.get("is_group", False)),
+        })
+    alias_rows.sort(key=lambda r: int(r.get("updated_at") or 0), reverse=True)
+
+    lean_agent_info = {
+        "enabled": lean_enabled,
+        "only_list": lean_only,
+        "file_exists": agent_exists,
+        "file_in_sync": bool(persona_sync.get("lean_agent_in_sync")),
+        "file_chars": len(agent_text),
+        "file_tokens": stores.bot_plugins.estimate_tokens(agent_text) if agent_exists else 0,
+        "file_mtime": agent_mtime,
+        "alias_count": len(alias_rows),
+        "aliases": alias_rows[:100],
+    }
+
+    # 3. Silence judge
+    try:
+        wd = float(window_days)
+        if wd < 0:
+            wd = 0.0
+    except (TypeError, ValueError):
+        wd = 7.0
+    judge_mode = silence_judge.get_judge_mode(env) if silence_judge is not None else "off"
+    judge_model = silence_judge.get_judge_model(env) if silence_judge is not None else (env.get("MEMORY_MODEL") or "gemini-4-neon")
+    judge_model_override = str(env.get("BOT_SILENCE_JUDGE_MODEL") or "").strip()
+    judge_timeout = silence_judge.get_judge_timeout_secs(env) if silence_judge is not None else 12.0
+    log_path = _resolve_silence_judge_log_path(env)
+    log_exists = bool(log_path and os.path.isfile(log_path))
+    try:
+        log_bytes = os.path.getsize(log_path) if log_exists else 0
+    except OSError:
+        log_bytes = 0
+    if silence_judge is not None:
+        judge_summary = silence_judge.summarize_shadow_agreement(log_path, window_days=wd)
+    else:
+        judge_summary = {
+            "total": 0,
+            "ok_count": 0,
+            "agreed": 0,
+            "agreement_rate": 0.0,
+            "false_silence": 0,
+            "false_silence_rate": 0.0,
+            "false_speak": 0,
+            "active_bypassed": 0,
+            "by_mode": {},
+        }
+
+    return {
+        "timestamp": _now_iso(),
+        "prompt_mode": prompt_mode,
+        "history_delta_enabled": history_delta,
+        "prompt_refresh_turns": refresh_turns,
+        "memory_agy_transport": mem_transport,
+        "memory_model": str(env.get("MEMORY_MODEL") or "gemini-4-neon"),
+        "agy_home": agy_home_info,
+        "lean_agent": lean_agent_info,
+        "silence_judge": {
+            "mode": judge_mode,
+            "model": judge_model,
+            "model_override": judge_model_override,
+            "timeout_secs": judge_timeout,
+            "log_exists": log_exists,
+            "log_bytes": log_bytes,
+            "window_days": wd,
+            "summary": judge_summary,
+        },
+    }
+
+
+def run_doctor_checks(force=False):
+    """Structured 9-item environment & runtime diagnostics mirroring bot_runner.py doctor."""
+    now_mono = time.monotonic()
+    with _doctor_cache_lock:
+        if (
+            not force
+            and _doctor_cache["data"] is not None
+            and (now_mono - _doctor_cache["ts"]) < _DOCTOR_CACHE_TTL
+        ):
+            return copy.deepcopy(_doctor_cache["data"])
+
+    env_cfg = stores.parse_bot_env()
+    sub_env = bot_env.build_subprocess_env()
+    py_bin = bot_env.resolve_python_bin(PROJECT_DIR)
+    venv_dir = os.path.join(PROJECT_DIR, ".venv")
+    venv_active = os.path.normcase(os.path.abspath(py_bin)).startswith(
+        os.path.normcase(os.path.abspath(venv_dir))
+    )
+
+    checks = []
+    next_steps = []
+    core_ok = True
+
+    def _add(cid, idx, title, status, detail, action_route="", action_tab="", action_label=""):
+        checks.append({
+            "id": cid,
+            "index": idx,
+            "title": title,
+            "status": status,  # ok | warn | fail | info
+            "detail": detail,
+            "action_route": action_route,
+            "action_tab": action_tab,
+            "action_label": action_label,
+        })
+
+    # 1. OS & Python
+    os_name = f"{platform.system()} {platform.release()} ({platform.machine()})"
+    py_ver_str = platform.python_version()
+    py_ok = sys.version_info[:2] >= (3, 9)
+    if bot_runner is not None and hasattr(bot_runner, "_probe_python_version"):
+        try:
+            ver_tup, ver_s = bot_runner._probe_python_version(py_bin, sub_env)
+            if ver_s:
+                py_ver_str = ver_s
+            if ver_tup is not None:
+                py_ok = ver_tup[:2] >= (3, 9)
+        except Exception:
+            pass
+    venv_note = "已启用项目 .venv" if venv_active else ("存在 .venv 但当前未激活" if os.path.isdir(venv_dir) else "使用系统 Python")
+    _add("python", 1, "系统与 Python", "ok" if py_ok else "fail", f"{os_name} · Python {py_ver_str} · {venv_note}")
+    if not py_ok:
+        core_ok = False
+        next_steps.append("请安装 Python 3.9 及以上版本后重试。")
+
+    # 2. Pillow
+    pil_ok, pil_ver = False, ""
+    if bot_runner is not None and hasattr(bot_runner, "_check_pillow"):
+        try:
+            pil_ok, pil_ver = bot_runner._check_pillow(py_bin, sub_env)
+        except Exception:
+            pil_ok = False
+    else:
+        try:
+            import PIL  # noqa: F401
+            pil_ok = True
+            pil_ver = getattr(PIL, "__version__", "")
+        except Exception:
+            pil_ok = False
+    if pil_ok:
+        _add("pillow", 2, "可选依赖 Pillow", "ok", f"已安装 (v{pil_ver})，支持 GIF 动图表情包抽帧与 dHash 去重")
+    else:
+        _add("pillow", 2, "可选依赖 Pillow", "warn", "未安装（不影响文字聊天，但无法识别 GIF 动图表情包）")
+        next_steps.append("如需识别 GIF 动图表情包，请安装 Pillow>=10.4,<12。")
+
+    # 3. agy CLI
+    explicit_agy = str(env_cfg.get("AGY_BIN") or "").strip()
+    agy_bin = bot_env.resolve_agy_bin(explicit=explicit_agy)
+    agy_found = bool(agy_bin and os.path.isfile(agy_bin) and os.access(agy_bin, os.X_OK))
+    if not agy_found:
+        w = shutil.which(agy_bin, path=sub_env.get("PATH", ""))
+        if w and os.path.isfile(w) and os.access(w, os.X_OK):
+            agy_bin = w
+            agy_found = True
+    bot_home_valid, _ = bot_env.validate_bot_agy_home(env_cfg.get("BOT_AGY_HOME", ""), project_dir=PROJECT_DIR)
+    if agy_found:
+        ver_note = "可执行"
+        if bot_runner is not None and hasattr(bot_runner, "_probe_version"):
+            try:
+                vok, vs = bot_runner._probe_version([agy_bin, "--version"], env=sub_env, timeout=4.0)
+                if vok and vs:
+                    ver_note = vs
+            except Exception:
+                pass
+        pin_note = ""
+        if explicit_agy and bot_home_valid and bot_runner is not None:
+            try:
+                if bot_runner._is_pinned_agy_bin(agy_bin, bot_home_valid):
+                    pin_note = "（已固定版本）"
+            except Exception:
+                pass
+        _add(
+            "agy",
+            3,
+            "Antigravity CLI (agy)",
+            "ok",
+            f"{_friendly_path(agy_bin)} ({ver_note}){pin_note}",
+            action_route="runtime",
+            action_tab="agy_home",
+            action_label="锁版管理",
+        )
+    else:
+        core_ok = False
+        _add("agy", 3, "Antigravity CLI (agy)", "fail", f"未找到可执行文件（当前解析：{_friendly_path(agy_bin)}）")
+        next_steps.append("请先安装 Antigravity CLI (agy) 并登录，再检查 bot.env 中的 AGY_BIN。")
+
+    # 4. cc-connect
+    cc_bin = bot_env.resolve_cc_connect_bin(PROJECT_DIR)
+    cc_found = bool(cc_bin and os.path.isfile(cc_bin) and os.access(cc_bin, os.X_OK))
+    if cc_found:
+        ver_note = "可执行"
+        if bot_runner is not None and hasattr(bot_runner, "_probe_version"):
+            try:
+                vok, vs = bot_runner._probe_version([cc_bin, "--version"], env=sub_env, timeout=4.0)
+                if vok and vs:
+                    ver_note = vs
+            except Exception:
+                pass
+        _add("cc_connect_bin", 4, "cc-connect 二进制", "ok", f"{_friendly_path(cc_bin)} ({ver_note})")
+    else:
+        core_ok = False
+        _add("cc_connect_bin", 4, "cc-connect 二进制", "fail", f"未找到可执行文件（期望位置：{_friendly_path(cc_bin)}）")
+        next_steps.append("请编译或放置补丁版 cc-connect 至 .tools/cc-connect。")
+
+    # 5. bot.env + config.toml consistency
+    consistency = stores.check_config_consistency()
+    if consistency["valid"]:
+        _add("config", 5, "配置文件一致性", "ok", "bot.env 与 config.toml 关键字段校验通过")
+    else:
+        core_ok = False
+        _add(
+            "config",
+            5,
+            "配置文件一致性",
+            "fail",
+            "；".join(consistency["problems"][:3]) or "存在配置不一致",
+            action_route="settings",
+            action_tab="system",
+            action_label="前往修复",
+        )
+        next_steps.append("前往「行为配置 → 基础与连接」一键同步 bot.env 与 config.toml。")
+
+    # 6. Persona & chat-sandbox sync
+    psync = stores.get_persona_sync_status()
+    if not psync.get("gemini_exists"):
+        _add("sandbox", 6, "人设与沙盒同步", "warn", "缺少 workspace/GEMINI.md", action_route="persona", action_label="前往人设")
+    elif psync.get("in_sync") and psync.get("sandbox_clean") and psync.get("lean_agent_in_sync"):
+        _add(
+            "sandbox",
+            6,
+            "人设与沙盒同步",
+            "ok",
+            f"GEMINI.md 与 hajimi-chat.md 已同步（模式：{psync.get('prompt_mode', 'lean')}），沙盒洁净",
+        )
+    else:
+        issues = []
+        if not psync.get("in_sync"):
+            issues.append("GEMINI.md 未同步")
+        if not psync.get("lean_agent_in_sync"):
+            issues.append("hajimi-chat.md 未同步")
+        if not psync.get("sandbox_clean"):
+            issues.append(f"存在多余文件：{', '.join((psync.get('sandbox_extra_files') or [])[:3])}")
+        _add(
+            "sandbox",
+            6,
+            "人设与沙盒同步",
+            "warn",
+            "；".join(issues),
+            action_route="persona",
+            action_tab="compiled",
+            action_label="检查编译",
+        )
+        next_steps.append("点击「同步沙盒」重新编译 chat-sandbox/GEMINI.md 与 hajimi-chat.md。")
+
+    # 7. Docker & NapCat
+    docker_info = get_napcat_docker_status()
+    http_url = (env_cfg.get("NAPCAT_HTTP_URL") or "http://127.0.0.1:3000").strip()
+    ws_url = (env_cfg.get("NAPCAT_WS_URL") or "ws://127.0.0.1:3001").strip()
+    http_port = _extract_url_port(http_url, 3000)
+    ws_port = _extract_url_port(ws_url, 3001)
+    webui_meta = stores.get_napcat_webui_meta()
+    h_ok = _probe_http_reachable(http_url, timeout=0.6)
+    u_ok = _probe_http_reachable(webui_meta["url"], timeout=0.6) if not webui_meta.get("disabled") else False
+    nc_status = napcat_get_status()
+    nc_online = bool(nc_status.get("ok") and nc_status.get("online"))
+    docker_desc = (
+        f"Docker 容器 napcat ({docker_info.get('status') or 'unknown'})"
+        if docker_info.get("available")
+        else "原生模式 / 未检测 Docker"
+    )
+    napcat_detail = f"{docker_desc} · QQ {'在线' if nc_online else '未登录/离线'} · HTTP({http_port}):{'通' if h_ok else '断'} · WebUI({webui_meta['port']}):{'通' if u_ok else '断'}"
+    _add(
+        "napcat",
+        7,
+        "Docker 与 NapCat",
+        "ok" if nc_online else "warn",
+        napcat_detail,
+        action_route="napcat",
+        action_label="QQ 连接",
+    )
+    if not nc_online:
+        next_steps.append("前往「QQ 连接」启动 NapCat 或扫码登录机器人 QQ。")
+
+    # 8. Running services
+    procs = inspect_processes(force=force)
+    ws_up = procs.get("ws_guard_worker") is not None
+    cc_ok_flag, _ = cc_get_status()
+    cc_up = bool(cc_ok_flag or procs.get("cc_connect") is not None)
+    acp_cnt = len(procs.get("acp_wrappers") or [])
+    _add(
+        "services",
+        8,
+        "机器人服务状态",
+        "ok" if (ws_up and cc_up) else "info",
+        f"ws-guard:{'运行中' if ws_up else '未运行'} · cc-connect:{'运行中' if cc_up else '未运行'} · ACP 进程:{acp_cnt} 个",
+        action_route="overview",
+        action_label="运行总览",
+    )
+    if core_ok and not cc_up:
+        next_steps.append("可在「运行总览」点击「启动机器人」拉起服务。")
+
+    # 9. BOT_AGY_HOME
+    raw_home = str(env_cfg.get("BOT_AGY_HOME") or "").strip()
+    if bot_runner is not None and hasattr(bot_runner, "_check_bot_agy_home"):
+        try:
+            tag, detail, step = bot_runner._check_bot_agy_home(raw_home, project_dir=PROJECT_DIR)
+            st_map = {"OK": "ok", "WARN": "warn", "FAIL": "fail", "INFO": "info"}
+            st_val = st_map.get(str(tag).upper(), "info")
+            if st_val == "fail":
+                core_ok = False
+            if step:
+                next_steps.append(step)
+            home_dir = os.path.expanduser("~")
+            friendly_detail = detail
+            if home_dir and home_dir != "~" and home_dir in friendly_detail:
+                friendly_detail = friendly_detail.replace(home_dir, "~")
+            _add(
+                "bot_agy_home",
+                9,
+                "机器人专用 agy 目录",
+                st_val,
+                friendly_detail,
+                action_route="runtime",
+                action_tab="agy_home",
+                action_label="管理目录",
+            )
+        except Exception:
+            _add("bot_agy_home", 9, "机器人专用 agy 目录", "info", "未启用（沿用默认 ~/.gemini）")
+    else:
+        _add("bot_agy_home", 9, "机器人专用 agy 目录", "info", "未启用（沿用默认 ~/.gemini）")
+
+    result = {
+        "ok": core_ok,
+        "checked_at": _now_iso(),
+        "pass_count": sum(1 for c in checks if c["status"] == "ok"),
+        "warn_count": sum(1 for c in checks if c["status"] == "warn"),
+        "fail_count": sum(1 for c in checks if c["status"] == "fail"),
+        "total_count": len(checks),
+        "checks": checks,
+        "next_steps": next_steps,
+    }
+    with _doctor_cache_lock:
+        _doctor_cache["ts"] = time.monotonic()
+        _doctor_cache["data"] = copy.deepcopy(result)
+    return result
+
+
+def ensure_bot_agy_home():
+    """Initialize BOT_AGY_HOME directory and seed settings.json if absent."""
+    if agy_home is None:
+        raise ServiceError("缺少 agy_home 模块", status_code=500)
+    env = stores.parse_bot_env()
+    raw_home = str(env.get("BOT_AGY_HOME") or "").strip()
+    valid_home, home_err = bot_env.validate_bot_agy_home(raw_home, project_dir=PROJECT_DIR)
+    if home_err:
+        raise ServiceError(f"BOT_AGY_HOME 配置无效：{home_err}", status_code=400)
+    if not valid_home:
+        raise ServiceError("尚未配置 BOT_AGY_HOME，请先在「行为配置 → 精简架构与隔离」中设置独立目录（如 ~/.gemini-hajimi）", status_code=400)
+    res = agy_home.ensure_home(valid_home)
+    invalidate_overview_cache()
+    with _doctor_cache_lock:
+        _doctor_cache["ts"] = 0.0
+    if not res.get("ok"):
+        raise ServiceError(f"初始化独立目录失败：{res.get('error') or '未知错误'}", status_code=500)
+    settings_state = res.get("settings") or ""
+    msg_map = {
+        "copied": "已初始化独立目录并从 ~/.gemini 复制 settings.json",
+        "kept": "独立目录已就绪（保留现有 settings.json）",
+        "source_missing": "已创建独立目录（~/.gemini/antigravity-cli/settings.json 尚未存在）",
+    }
+    return {
+        "ok": True,
+        "display_path": _friendly_path(valid_home),
+        "settings": settings_state,
+        "message": msg_map.get(settings_state, "独立目录已就绪"),
+    }
+
+
+def pin_agy_binary():
+    """Run `bot_runner.py pin-agy` to copy verified agy into BOT_AGY_HOME/bin/ without modifying bot.env."""
+    if not _control_lock.acquire(timeout=5.0):
+        raise ServiceError("另一项服务操作正在执行中，请稍候再试", status_code=409)
+    try:
+        env = stores.parse_bot_env()
+        raw_home = str(env.get("BOT_AGY_HOME") or "").strip()
+        valid_home, home_err = bot_env.validate_bot_agy_home(raw_home, project_dir=PROJECT_DIR)
+        if home_err:
+            raise ServiceError(f"BOT_AGY_HOME 无效：{home_err}", status_code=400)
+        if not valid_home:
+            raise ServiceError("请先配置 BOT_AGY_HOME（如 ~/.gemini-hajimi）后再固定 agy 版本", status_code=400)
+        rc, output = _run_bot_runner("pin-agy", timeout=45.0)
+        with _doctor_cache_lock:
+            _doctor_cache["ts"] = 0.0
+        suggested_line = ""
+        for line in (output or "").splitlines():
+            s = line.strip()
+            if s.startswith("AGY_BIN="):
+                suggested_line = s
+                break
+        if rc != 0:
+            raise ServiceError(output or f"固定 agy 版本失败（退出码 {rc}）", status_code=400)
+        return {
+            "ok": True,
+            "returncode": rc,
+            "output": stores.redact_log_secrets(output),
+            "suggested_env_line": suggested_line,
+            "message": "已将当前 agy 固定到独立目录（未自动修改 bot.env，请按提示更新 AGY_BIN 并重启）",
+        }
+    finally:
+        _control_lock.release()
+
+
+def _load_prompt_audit_module():
+    tools_dir = os.path.join(PROJECT_DIR, "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import prompt_audit  # noqa: E402
+    return prompt_audit
+
+
+def get_prompt_audit(root_choice="auto", conv_id="", days=7):
+    """Read-only Prompt Diet request breakdown powered by tools/prompt_audit.py."""
+    try:
+        pa = _load_prompt_audit_module()
+    except Exception as exc:
+        return {
+            "available": False,
+            "error": f"无法加载 prompt_audit 工具：{type(exc).__name__}",
+            "roots_available": [],
+            "conversations": [],
+        }
+
+    env = stores.parse_bot_env()
+    raw_home = str(env.get("BOT_AGY_HOME") or "").strip()
+    valid_home, home_err = bot_env.validate_bot_agy_home(raw_home, project_dir=PROJECT_DIR)
+    bot_conv_dir = (
+        os.path.join(valid_home, "antigravity-cli", "conversations")
+        if (valid_home and not home_err)
+        else ""
+    )
+    default_conv_dir = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "conversations")
+
+    roots = {}
+    if bot_conv_dir and os.path.isdir(bot_conv_dir):
+        roots["bot"] = {"id": "bot", "label": f"机器人专用 ({_friendly_path(valid_home)})", "dir": bot_conv_dir}
+    if os.path.isdir(default_conv_dir):
+        roots["default"] = {"id": "default", "label": "默认目录 (~/.gemini)", "dir": default_conv_dir}
+
+    choice = str(root_choice or "auto").strip().lower()
+    if choice in roots:
+        active_root = choice
+    elif "bot" in roots and _count_conv_dbs(valid_home) > 0:
+        active_root = "bot"
+    elif "default" in roots:
+        active_root = "default"
+    elif "bot" in roots:
+        active_root = "bot"
+    else:
+        return {
+            "available": False,
+            "error": "未找到本地 agy 会话数据库目录",
+            "roots_available": [],
+            "conversations": [],
+        }
+
+    conv_dir = roots[active_root]["dir"]
+    db_files = pa.recent_dbs(limit=25, directory=conv_dir)
+    qq_convs = []
+    conv_path_by_id = {}
+    for dbp in db_files:
+        try:
+            info = pa.describe_conversation(dbp)
+        except Exception:
+            continue
+        if not info.get("qq"):
+            continue
+        cid = str(info.get("id") or "")
+        if not cid:
+            continue
+        conv_path_by_id[cid] = dbp
+        qq_convs.append({
+            "id": cid,
+            "chat": str(info.get("chat") or ""),
+            "user_turns": int(info.get("user_turns") or 0),
+            "mtime": float(info.get("mtime") or 0.0),
+            "mtime_iso": (
+                datetime.datetime.fromtimestamp(float(info["mtime"])).astimezone().isoformat(timespec="seconds")
+                if info.get("mtime")
+                else ""
+            ),
+        })
+
+    if not qq_convs:
+        return {
+            "available": True,
+            "root": active_root,
+            "roots_available": [{"id": r["id"], "label": r["label"]} for r in roots.values()],
+            "conversations": [],
+            "selected_conv": None,
+            "request": None,
+            "turn_shares": {"turns": 0, "total_chars": 0, "avg_chars": 0, "sections": []},
+        }
+
+    req_cid = str(conv_id or "").strip()
+    if req_cid and req_cid in conv_path_by_id:
+        selected_id = req_cid
+    elif req_cid and _PROMPT_AUDIT_UUID_RE.match(req_cid):
+        cand_path = os.path.join(conv_dir, f"{req_cid}.db")
+        if os.path.isfile(cand_path) and stores._is_confined(cand_path, conv_dir):
+            selected_id = req_cid
+            conv_path_by_id[req_cid] = cand_path
+        else:
+            selected_id = qq_convs[0]["id"]
+    else:
+        selected_id = qq_convs[0]["id"]
+
+    selected_path = conv_path_by_id[selected_id]
+    try:
+        audit_res = pa.audit_conversation(selected_path)
+    except Exception as exc:
+        return {
+            "available": False,
+            "root": active_root,
+            "roots_available": [{"id": r["id"], "label": r["label"]} for r in roots.values()],
+            "error": f"解析会话数据库失败：{type(exc).__name__}",
+            "conversations": qq_convs,
+        }
+
+    req_obj = audit_res.get("request")
+    req_safe = None
+    if isinstance(req_obj, dict):
+        sections = sorted(
+            req_obj.get("sections") or [],
+            key=lambda s: int(s.get("tokens") or 0),
+            reverse=True,
+        )
+        tools_list = sorted(
+            req_obj.get("tools") or [],
+            key=lambda t: int(t.get("tokens") or 0),
+            reverse=True,
+        )
+        section_tags = {str(s.get("tag") or "") for s in sections}
+        is_custom_agent = bool(sections and "identity" not in section_tags)
+        req_safe = {
+            "blob_bytes": int(req_obj.get("blob_bytes") or 0),
+            "system_prompt_chars": int(req_obj.get("system_prompt_chars") or 0),
+            "system_prompt_tokens": int(req_obj.get("system_prompt_tokens") or 0),
+            "untagged_chars": int(req_obj.get("untagged_chars") or 0),
+            "sections": sections,
+            "tool_count": len(tools_list),
+            "tool_tokens": int(req_obj.get("tool_tokens") or 0),
+            "tools": tools_list,
+            "total_prefix_tokens": int(req_obj.get("system_prompt_tokens") or 0) + int(req_obj.get("tool_tokens") or 0),
+            "has_mcp": bool((req_obj.get("mcp_servers_text") or "").strip()),
+            "rule_basenames": [os.path.basename(str(p)) for p in (req_obj.get("rule_files") or [])],
+            "user_requests": int(req_obj.get("user_requests") or 0),
+            "is_custom_agent": is_custom_agent,
+        }
+
+    # Aggregate recent turn injected section shares
+    try:
+        win_days = max(1, min(90, int(days or 7)))
+    except (TypeError, ValueError):
+        win_days = 7
+    cutoff = time.time() - win_days * 86400.0
+    turn_texts = []
+    for item in qq_convs[:15]:
+        if item["mtime"] < cutoff:
+            continue
+        p_db = conv_path_by_id.get(item["id"])
+        if not p_db:
+            continue
+        try:
+            turn_texts.extend(pa.user_turns(p_db)[-20:])
+        except Exception:
+            continue
+    turn_shares = pa.section_shares(turn_texts[-120:]) if turn_texts else {
+        "turns": 0, "total_chars": 0, "avg_chars": 0, "sections": []
+    }
+
+    selected_meta = next((c for c in qq_convs if c["id"] == selected_id), {
+        "id": selected_id, "chat": "", "user_turns": int(audit_res.get("user_turns") or 0), "mtime_iso": ""
+    })
+
+    return {
+        "available": True,
+        "root": active_root,
+        "roots_available": [{"id": r["id"], "label": r["label"]} for r in roots.values()],
+        "conversations": qq_convs[:15],
+        "selected_conv": selected_meta,
+        "days": win_days,
+        "request": req_safe,
+        "turn_shares": turn_shares,
+    }

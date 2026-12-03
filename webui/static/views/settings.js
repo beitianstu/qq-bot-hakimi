@@ -152,13 +152,39 @@ const THOUGHT_LABELS = {
   xhigh: '深度',
 };
 
+const SEGMENT_SELECT_LABELS = {
+  BOT_PROMPT_MODE: {
+    lean: 'lean · 增量规则',
+    v2: 'v2 · 宪法省流',
+    full: 'full · 每轮全量',
+  },
+  BOT_SILENCE_JUDGE_MODE: {
+    off: '关闭',
+    shadow: '影子观测',
+    active: '正式启用',
+  },
+  MEMORY_AGY_TRANSPORT: {
+    print: 'print · 旧版 CLI',
+    acp: 'acp · 精简 ACP',
+  },
+};
+
+const MODEL_PICKER_KEYS = new Set([
+  'MEMORY_MODEL',
+  'BOT_SILENCE_JUDGE_MODEL',
+]);
+
 const ENV_TAB_MAP = {
-  // Listening & pacing
+  // 1. Listening & wakeup
   GUARD_AMBIENT_LISTEN: 'listening',
   GUARD_AMBIENT_GAP_SECS: 'listening',
   GUARD_AMBIENT_TRAILING: 'listening',
   GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS: 'listening',
   GUARD_AMBIENT_MAX_AGE_SECS: 'listening',
+  GUARD_AMBIENT_BACKOFF: 'listening',
+  GUARD_AMBIENT_MAX_GAP_SECS: 'listening',
+  GUARD_AMBIENT_MAX_PER_HOUR: 'listening',
+  LOW_SIGNAL_FILLER: 'listening',
   GUARD_POKE_LISTEN: 'listening',
   GUARD_POKE_COOLDOWN_SECS: 'listening',
   GUARD_JOIN_LISTEN: 'listening',
@@ -170,31 +196,29 @@ const ENV_TAB_MAP = {
   ACTIVE_CONV_WINDOW_SECS: 'listening',
   ACTIVE_CONV_MIN_GAP_SECS: 'listening',
   ACTIVE_CONV_MAX_PER_WINDOW: 'listening',
-  GROUP_HISTORY_COUNT: 'listening',
-  // Reasoning & models
-  AGY_LURK_THOUGHT_LEVEL: 'reasoning',
-  AGY_THOUGHT_LEVEL: 'reasoning',
-  AGY_TASK_THOUGHT_LEVEL: 'reasoning',
-  MEMORY_EFFORT: 'reasoning',
-  MEMORY_MODEL: 'reasoning',
-  // Repeat & forward
-  VISION_QUOTED_IMAGES: 'repeat',
-  FORWARD_MSG_READ_ENABLED: 'repeat',
-  FORWARD_MSG_READ_IMAGES: 'repeat',
-  REPEAT_ENABLED: 'repeat',
-  REPEAT_PHOTOS: 'repeat',
-  REPEAT_MIN_COUNT: 'repeat',
-  REPEAT_WINDOW_SECS: 'repeat',
-  REPEAT_COOLDOWN_SECS: 'repeat',
-  REPEAT_MAX_CHARS: 'repeat',
-  REPEAT_BLOCK_WORDS: 'repeat',
-  FORWARD_LONG_MSG_GROUP: 'repeat',
-  FORWARD_LONG_MSG_DM: 'repeat',
-  FORWARD_MIN_CHARS: 'repeat',
-  FORWARD_MIN_LINES: 'repeat',
-  FORWARD_NODE_MAX_CHARS: 'repeat',
-  FORWARD_NICKNAME: 'repeat',
-  // Style & display
+  // 2. Media, image budget, repeat & forward
+  VISION_QUOTED_IMAGES: 'media',
+  FORWARD_MSG_READ_ENABLED: 'media',
+  FORWARD_MSG_READ_IMAGES: 'media',
+  GUARD_IMAGE_BUDGET: 'media',
+  GUARD_IMAGE_DEDUP_SECS: 'media',
+  GUARD_IMAGE_AMBIENT_WINDOW_SECS: 'media',
+  GUARD_IMAGE_AMBIENT_MAX: 'media',
+  LURK_IMAGE_MAX_DIM: 'media',
+  REPEAT_ENABLED: 'media',
+  REPEAT_PHOTOS: 'media',
+  REPEAT_MIN_COUNT: 'media',
+  REPEAT_WINDOW_SECS: 'media',
+  REPEAT_COOLDOWN_SECS: 'media',
+  REPEAT_MAX_CHARS: 'media',
+  REPEAT_BLOCK_WORDS: 'media',
+  FORWARD_LONG_MSG_GROUP: 'media',
+  FORWARD_LONG_MSG_DM: 'media',
+  FORWARD_MIN_CHARS: 'media',
+  FORWARD_MIN_LINES: 'media',
+  FORWARD_NODE_MAX_CHARS: 'media',
+  FORWARD_NICKNAME: 'media',
+  // 3. Naming, style & display
   BOT_CALL_NAMES: 'style',
   BOT_SOFT_CALL_CUES: 'style',
   BOT_OVERUSED_MOTIFS: 'style',
@@ -205,6 +229,41 @@ const ENV_TAB_MAP = {
   CC_SILENT_AUTO_COMPRESS: 'style',
   CC_SILENT_IDLE_RESET: 'style',
   ADMIN_DM_TURBO: 'style',
+  // 4. Reasoning, Prompt Diet & Silence Judge
+  AGY_LURK_THOUGHT_LEVEL: 'reasoning',
+  AGY_THOUGHT_LEVEL: 'reasoning',
+  AGY_TASK_THOUGHT_LEVEL: 'reasoning',
+  BOT_PROMPT_MODE: 'reasoning',
+  BOT_PROMPT_REFRESH_TURNS: 'reasoning',
+  GROUP_HISTORY_COUNT: 'reasoning',
+  BOT_HISTORY_DELTA: 'reasoning',
+  BOT_SILENCE_JUDGE_MODE: 'reasoning',
+  BOT_SILENCE_JUDGE_MODEL: 'reasoning',
+  MEMORY_MODEL: 'reasoning',
+  MEMORY_EFFORT: 'reasoning',
+  MEMORY_AGY_TRANSPORT: 'reasoning',
+  // 5. Architecture & isolation
+  BOT_AGY_HOME: 'architecture',
+  BOT_LEAN_AGENT: 'architecture',
+  BOT_LEAN_AGENT_ONLY: 'architecture',
+  // 6. Identity & system connection
+  BOT_QQ_ID: 'system',
+  ADMIN_QQ_IDS: 'system',
+  GROUP_WHITELIST_ENABLED: 'system',
+  GROUP_WHITELIST_IDS: 'system',
+  IGNORED_BOT_QQ_IDS: 'system',
+  IGNORED_BOT_NAMES: 'system',
+  UPSTREAM_ERROR_REPLY: 'system',
+  NAPCAT_HTTP_URL: 'system',
+  NAPCAT_WS_URL: 'system',
+  NAPCAT_TOKEN: 'system',
+  GUARD_LISTEN_PORT: 'system',
+  GUARD_UDP_PORT: 'system',
+  GUARD_BUSY_TTL_SECS: 'system',
+  GUARD_DM_BUSY_TTL_SECS: 'system',
+  AGY_BIN: 'system',
+  AGY_WORK_DIR: 'system',
+  CHAT_SANDBOX_DIR: 'system',
 };
 
 const MEMORY_COMMON_KEYS = new Set([
@@ -214,15 +273,42 @@ const MEMORY_COMMON_KEYS = new Set([
   'CHAT_HISTORY_ENABLED',
 ]);
 
-const TABS = [
-  { id: 'presets', label: '场景预设', icon: 'layers' },
-  { id: 'listening', label: '监听与冒泡', icon: 'activity' },
-  { id: 'reasoning', label: '模型与思考', icon: 'cpu' },
-  { id: 'repeat', label: '复读与转发', icon: 'repeat' },
-  { id: 'style', label: '口癖与显示', icon: 'chat' },
-  { id: 'memory_cfg', label: '记忆与会话', icon: 'brain' },
-  { id: 'system', label: '基础与连接', icon: 'server' },
+const TAB_GROUPS = [
+  {
+    label: '快速切换',
+    items: [
+      { id: 'presets', label: '场景预设', icon: 'layers' },
+    ],
+  },
+  {
+    label: '互动与发言',
+    items: [
+      { id: 'listening', label: '监听与唤醒', icon: 'activity' },
+      { id: 'media', label: '媒体与转发', icon: 'repeat' },
+      { id: 'style', label: '点名与显示', icon: 'chat' },
+    ],
+  },
+  {
+    label: '模型与记忆',
+    items: [
+      { id: 'reasoning', label: '模型与提示词', icon: 'cpu' },
+      { id: 'memory_cfg', label: '记忆与会话', icon: 'brain' },
+    ],
+  },
+  {
+    label: '系统与架构',
+    items: [
+      { id: 'architecture', label: '精简与隔离', icon: 'box' },
+      { id: 'system', label: '基础与连接', icon: 'server' },
+    ],
+  },
 ];
+
+const TABS = TAB_GROUPS.flatMap((g) => g.items);
+const TAB_ALIASES = {
+  repeat: 'media',
+  advanced: 'architecture',
+};
 
 const REPEAT_QUICK_SAMPLES = [
   '666',
@@ -288,7 +374,9 @@ function isWsGuardOnlyKey(key) {
 
 export async function mount(container, ctx) {
   const validTabIds = new Set(TABS.map((t) => t.id));
-  let activeTab = validTabIds.has(ctx.params?.tab) ? ctx.params.tab : 'presets';
+  const rawParamTab = String(ctx.params?.tab || '').trim();
+  const resolvedParamTab = TAB_ALIASES[rawParamTab] || rawParamTab;
+  let activeTab = validTabIds.has(resolvedParamTab) ? resolvedParamTab : 'presets';
   let searchQuery = '';
 
   let wbData = null;
@@ -362,12 +450,17 @@ export async function mount(container, ctx) {
           <button type="button" class="search-clear" id="set-search-clear" style="display:none;" aria-label="清除搜索">${createIcon('x', 12)}</button>
         </div>
         <nav class="vnav" id="set-tabs">
-          ${TABS.map((t) => `
-            <button type="button" class="vnav-item ${t.id === activeTab ? 'active' : ''}" data-tab="${t.id}">
-              ${createIcon(t.icon, 16)}
-              <span>${escapeHtml(t.label)}</span>
-              <span class="dirty-dot" data-tab-dot="${t.id}" style="display:none;" title="有未保存的改动"></span>
-            </button>
+          ${TAB_GROUPS.map((grp) => `
+            <div class="vnav-group">
+              <div class="vnav-group-label">${escapeHtml(grp.label)}</div>
+              ${grp.items.map((t) => `
+                <button type="button" class="vnav-item ${t.id === activeTab ? 'active' : ''}" data-tab="${t.id}">
+                  ${createIcon(t.icon, 16)}
+                  <span>${escapeHtml(t.label)}</span>
+                  <span class="dirty-dot" data-tab-dot="${t.id}" style="display:none;" title="有未保存的改动"></span>
+                </button>
+              `).join('')}
+            </div>
           `).join('')}
         </nav>
       </aside>
@@ -399,10 +492,12 @@ export async function mount(container, ctx) {
             tab = 'system';
           } else if (gid === 'persona_cues') {
             tab = 'style';
-          } else if (gid === 'repeat' || gid === 'forward') {
-            tab = 'repeat';
+          } else if (gid === 'repeat' || gid === 'forward' || gid === 'media_read') {
+            tab = 'media';
           } else if (gid === 'pacing') {
             tab = 'listening';
+          } else if (gid === 'advanced') {
+            tab = 'architecture';
           } else {
             tab = 'system';
           }
@@ -489,6 +584,9 @@ export async function mount(container, ctx) {
       return field.zero_label;
     }
     if (THOUGHT_KEYS.has(field.key) && THOUGHT_LABELS[s]) return THOUGHT_LABELS[s];
+    if (SEGMENT_SELECT_LABELS[field.key] && SEGMENT_SELECT_LABELS[field.key][s]) {
+      return SEGMENT_SELECT_LABELS[field.key][s];
+    }
     return field.unit && s ? `${s}${field.unit}` : (s || '(空)');
   }
 
@@ -601,7 +699,7 @@ export async function mount(container, ctx) {
     const ro = isFieldReadonly(field);
     const disAttr = ro ? ' disabled' : '';
     const dirty = !ro && !valuesEqual(getVal(field, true), val, field.type);
-    const isStack = field.type === 'tags' || field.key === 'MEMORY_MODEL';
+    const isStack = field.type === 'tags' || MODEL_PICKER_KEYS.has(field.key);
 
     let controlHtml = '';
     if (field.type === 'boolean') {
@@ -626,19 +724,34 @@ export async function mount(container, ctx) {
           `).join('')}
         </div>
       `;
-    } else if (field.key === 'MEMORY_MODEL') {
+    } else if (SEGMENT_SELECT_LABELS[field.key]) {
+      const labelsMap = SEGMENT_SELECT_LABELS[field.key];
+      const opts = Array.isArray(field.options) && field.options.length ? field.options : Object.keys(labelsMap);
+      const cur = String(val || field.default || opts[0] || '');
+      controlHtml = `
+        <div class="segment-group" data-seg-fid="${escapeHtml(fid)}">
+          ${opts.map((o) => `
+            <button type="button" class="segment-btn ${cur === o ? 'active' : ''}" data-seg-val="${escapeHtml(o)}"${disAttr}>
+              ${escapeHtml(labelsMap[o] || o)}
+            </button>
+          `).join('')}
+        </div>
+      `;
+    } else if (MODEL_PICKER_KEYS.has(field.key)) {
       const presets = Array.isArray(wbData?.memory_model_options)
         ? wbData.memory_model_options
         : ['gemini-4-neon', 'gemini-3-flash', 'gemini-2.5-pro', 'gemini-2.5-flash'];
       const cur = String(val || '');
+      const allowInherit = field.key === 'BOT_SILENCE_JUDGE_MODEL';
       controlHtml = `
         <div class="stack-sm" style="width:100%;">
           <div class="filter-pills">
+            ${allowInherit ? `<button type="button" class="pill-btn ${cur === '' ? 'active' : ''}" data-model-fid="${escapeHtml(fid)}" data-model-pick=""${disAttr}>沿用记忆模型</button>` : ''}
             ${presets.map((m) => `
-              <button type="button" class="pill-btn ${cur === m ? 'active' : ''}" data-model-pick="${escapeHtml(m)}"${disAttr}>${escapeHtml(m)}</button>
+              <button type="button" class="pill-btn ${cur === m ? 'active' : ''}" data-model-fid="${escapeHtml(fid)}" data-model-pick="${escapeHtml(m)}"${disAttr}>${escapeHtml(m)}</button>
             `).join('')}
           </div>
-          <input type="text" class="input input-sm mono" data-fid="${escapeHtml(fid)}" value="${escapeHtml(cur)}" placeholder="或输入自定义模型 ID" style="max-width:340px;"${disAttr} />
+          <input type="text" class="input input-sm mono" data-fid="${escapeHtml(fid)}" value="${escapeHtml(cur)}" placeholder="${allowInherit ? '留空则沿用 MEMORY_MODEL，或输入模型 ID' : '或输入自定义模型 ID'}" style="max-width:340px;"${disAttr} />
         </div>
       `;
     } else if (field.type === 'select') {
@@ -949,15 +1062,46 @@ export async function mount(container, ctx) {
       return;
     }
 
+    const pickByKeys = (keys) => {
+      const list = [];
+      for (const k of keys) {
+        const f = allFields.find((x) => x.key === k);
+        if (f) list.push(f);
+      }
+      return list;
+    };
+    const remainingForTab = (tabId, usedFields) => {
+      const used = new Set(usedFields.map((f) => `${f.source}:${f.key}`));
+      return allFields.filter((f) => f.tab === tabId && !used.has(`${f.source}:${f.key}`));
+    };
+
     let html = '';
     if (activeTab === 'presets') {
       html = renderPresetsTab();
     } else if (activeTab === 'listening') {
-      const pokeFields = allFields.filter((f) => f.tab === 'listening' && f.key.startsWith('GUARD_POKE_'));
-      const joinFields = allFields.filter((f) => f.tab === 'listening' && f.key.startsWith('GUARD_JOIN_'));
-      const fields = allFields.filter(
-        (f) => f.tab === 'listening' && !f.key.startsWith('GUARD_POKE_') && !f.key.startsWith('GUARD_JOIN_'),
-      );
+      const coreListening = pickByKeys([
+        'require_mention',
+        'GUARD_AMBIENT_LISTEN',
+        'GUARD_AMBIENT_GAP_SECS',
+        'AMBIENT_MIN_GAP_SECS',
+        'AMBIENT_WINDOW_SECS',
+        'AMBIENT_MAX_PER_WINDOW',
+        'ACTIVE_CONV_WINDOW_SECS',
+        'ACTIVE_CONV_MIN_GAP_SECS',
+        'ACTIVE_CONV_MAX_PER_WINDOW',
+      ]);
+      const guardBackoff = pickByKeys([
+        'GUARD_AMBIENT_TRAILING',
+        'GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS',
+        'GUARD_AMBIENT_MAX_AGE_SECS',
+        'GUARD_AMBIENT_BACKOFF',
+        'GUARD_AMBIENT_MAX_GAP_SECS',
+        'GUARD_AMBIENT_MAX_PER_HOUR',
+        'LOW_SIGNAL_FILLER',
+      ]);
+      const pokeFields = pickByKeys(['GUARD_POKE_LISTEN', 'GUARD_POKE_COOLDOWN_SECS']);
+      const joinFields = pickByKeys(['GUARD_JOIN_LISTEN', 'GUARD_JOIN_BATCH_SECS', 'GUARD_JOIN_COOLDOWN_SECS']);
+      const extraListening = remainingForTab('listening', [...coreListening, ...guardBackoff, ...pokeFields, ...joinFields]);
       html = `
         <div class="stack-lg">
           ${renderPacingSummary()}
@@ -965,25 +1109,47 @@ export async function mount(container, ctx) {
             <div class="text-sm text-secondary">需要让不同 QQ 群使用不同的冒泡开关、唤醒方式或发言频率？</div>
             <button type="button" class="btn btn-secondary btn-sm" id="set-goto-group-listening">按群独立管理权限与冒泡 →</button>
           </div>
+          ${renderFieldsCard('核心监听与冒泡节流', '控制全群被动监听、主动接话频率与热聊连续追问节奏', [...coreListening, ...extraListening], 'ambient_listen')}
+          ${renderFieldsCard('尾沿补看、退避与噪点过滤', '控制潜水连续沉默自动退避、尾沿末条补看、小时上限与水群叠词过滤', guardBackoff, 'ambient_listen')}
           ${renderFieldsCard('戳一戳感知与唤醒', '控制群聊或私聊中有人戳机器人时是否唤醒回应，以及防连戳冷却时间', pokeFields, 'poke_wakeup')}
           ${renderFieldsCard('新人进群感知与欢迎', '控制群里有新成员进群时是否通知机器人并主动欢迎，以及批量合并与冷却时间', joinFields, 'group_join_welcome')}
-          ${renderFieldsCard('监听与群聊冒泡节流', '控制全群被动监听、主动接话频率与热聊连续追问节奏', fields, 'ambient_listen')}
         </div>
       `;
-    } else if (activeTab === 'reasoning') {
-      const fields = allFields.filter((f) => f.tab === 'reasoning');
-      html = renderFieldsCard('思考强度与记忆模型', '按场景分层调节思考深度（潜水 / 闲聊 / 复杂任务），平衡智商与响应速度', fields);
-    } else if (activeTab === 'repeat') {
-      const mediaReadFields = allFields.filter(
-        (f) => f.tab === 'repeat' && (f.key === 'VISION_QUOTED_IMAGES' || f.key.startsWith('FORWARD_MSG_READ_')),
-      );
-      const repeatFields = allFields.filter((f) => f.tab === 'repeat' && f.key.startsWith('REPEAT_'));
-      const fwdFields = allFields.filter(
-        (f) => f.tab === 'repeat' && f.key.startsWith('FORWARD_') && !f.key.startsWith('FORWARD_MSG_READ_'),
-      );
+    } else if (activeTab === 'media') {
+      const mediaReadFields = pickByKeys([
+        'VISION_QUOTED_IMAGES',
+        'FORWARD_MSG_READ_ENABLED',
+        'FORWARD_MSG_READ_IMAGES',
+      ]);
+      const imgBudgetFields = pickByKeys([
+        'GUARD_IMAGE_BUDGET',
+        'GUARD_IMAGE_DEDUP_SECS',
+        'GUARD_IMAGE_AMBIENT_WINDOW_SECS',
+        'GUARD_IMAGE_AMBIENT_MAX',
+        'LURK_IMAGE_MAX_DIM',
+      ]);
+      const repeatFields = pickByKeys([
+        'REPEAT_ENABLED',
+        'REPEAT_MIN_COUNT',
+        'REPEAT_WINDOW_SECS',
+        'REPEAT_COOLDOWN_SECS',
+        'REPEAT_MAX_CHARS',
+        'REPEAT_PHOTOS',
+        'REPEAT_BLOCK_WORDS',
+      ]);
+      const fwdFields = pickByKeys([
+        'FORWARD_LONG_MSG_GROUP',
+        'FORWARD_LONG_MSG_DM',
+        'FORWARD_MIN_CHARS',
+        'FORWARD_MIN_LINES',
+        'FORWARD_NODE_MAX_CHARS',
+        'FORWARD_NICKNAME',
+      ]);
+      const extraMedia = remainingForTab('media', [...mediaReadFields, ...imgBudgetFields, ...repeatFields, ...fwdFields]);
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('引用图片与转发聊天记录读取', '控制机器人能否看见被引用消息里的图片，以及展开阅读收到的 QQ 合并转发聊天记录（保存后热生效）', mediaReadFields, 'forward_msg_read')}
+          ${renderFieldsCard('引用图片与转发聊天记录读取', '控制机器人能否看见被引用消息里的图片，以及展开阅读收到的 QQ 合并转发聊天记录（热生效）', [...mediaReadFields, ...extraMedia], 'forward_msg_read')}
+          ${renderFieldsCard('潜水看图预算与缩放', '未点名纯图/表情包的去重时长、频控上限与视觉缩放分辨率，直接节省视觉 Token', imgBudgetFields, 'multimodal_vision')}
           ${renderFieldsCard('群聊复读机制', '控制复读阈值、窗口、冷却与屏蔽词', repeatFields, 'repeat_chain')}
           ${renderRepeatTesterCard()}
           ${renderFieldsCard('长消息合并转发', '长回复自动转为 QQ 合并转发卡片，避免刷屏', fwdFields, 'long_msg_forward')}
@@ -994,8 +1160,45 @@ export async function mount(container, ctx) {
       const dispFields = allFields.filter((f) => f.tab === 'style' && !f.key.startsWith('BOT_'));
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('点名唤起与口癖兜底', '配置唤起昵称、软点名提示词以及高频口癖防复读规则', cueFields, 'style_hygiene')}
-          ${renderFieldsCard('过程消息显示与静默抑制', '控制思考/工具提示显示、队列通知静默与管理员私聊 Turbo', dispFields)}
+          ${renderFieldsCard('点名唤起与口癖防重', '配置唤起昵称、软点名提示词以及高频口癖与短句标点规则', cueFields, 'style_hygiene')}
+          ${renderFieldsCard('窗口显示与静默抑制', '控制思考/工具提示显示、队列通知静默与管理员私聊 Turbo', dispFields)}
+        </div>
+      `;
+    } else if (activeTab === 'reasoning') {
+      const thoughtFields = pickByKeys([
+        'AGY_LURK_THOUGHT_LEVEL',
+        'AGY_THOUGHT_LEVEL',
+        'AGY_TASK_THOUGHT_LEVEL',
+      ]);
+      const promptFields = pickByKeys([
+        'BOT_PROMPT_MODE',
+        'BOT_PROMPT_REFRESH_TURNS',
+        'GROUP_HISTORY_COUNT',
+        'BOT_HISTORY_DELTA',
+      ]);
+      const judgeFields = pickByKeys([
+        'BOT_SILENCE_JUDGE_MODE',
+        'BOT_SILENCE_JUDGE_MODEL',
+      ]);
+      const memModelFields = pickByKeys([
+        'MEMORY_MODEL',
+        'MEMORY_EFFORT',
+        'MEMORY_AGY_TRANSPORT',
+      ]);
+      const extraReasoning = remainingForTab('reasoning', [...thoughtFields, ...promptFields, ...judgeFields, ...memModelFields]);
+      html = `
+        <div class="stack-lg">
+          ${renderFieldsCard('分层思考强度', '按场景分层调节思考深度（潜水 / 常规对话 / 管理员复杂任务），平衡智商与响应速度', [...thoughtFields, ...extraReasoning])}
+          ${renderFieldsCard('Prompt Diet 提示词与历史注入', '切换增量规则（lean）/ 宪法省流（v2）/ 每轮全量（full），并控制群聊历史条数与增量注入', promptFields)}
+          <div class="alert-banner">
+            <div class="row-sm text-sm text-secondary">
+              <span class="text-accent">${createIcon('compass', 15)}</span>
+              <span>已启用沉默判官影子/正式模式？可在「引擎与诊断」查看实时一致率、误静默率与旁路拦截统计。</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" data-goto-runtime="silence_judge">查看判官观测 →</button>
+          </div>
+          ${renderFieldsCard('沉默轮旁路判官', '未点名普通群聊先由轻量判官判断是否需要主会话插嘴，减少无意义上下文膨胀', judgeFields)}
+          ${renderFieldsCard('后台记忆模型与调用通道', '控制后台记忆提炼与夜间 Sleep 使用的模型、思考深度与调用通道（acp 省流约 13.5K tok/次）', memModelFields)}
         </div>
       `;
     } else if (activeTab === 'memory_cfg') {
@@ -1003,12 +1206,12 @@ export async function mount(container, ctx) {
       const advFields = allFields.filter((f) => f.tab === 'memory_cfg' && f.advanced);
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('常用记忆与会话生命周期', '开关长期记忆、群共享记忆、Sleep 整理与会话自动压缩/回收', commonFields, 'memory_recall')}
+          ${renderFieldsCard('常用记忆与会话生命周期', '开关长期记忆、群共享记忆、Sleep 整理，以及上下文自动压缩软/硬上限与进程回收', commonFields, 'memory_recall')}
           <details class="card accordion-card">
             <summary>
               <div>
-                <div class="font-semibold">高级参数 <span class="text-muted" style="font-weight:500;">${advFields.length}</span></div>
-                <div class="text-xs text-muted">SQLite 路径、提取窗口、衰减半衰期、Embedding 与历史查询</div>
+                <div class="font-semibold">记忆与历史高级参数 <span class="text-muted" style="font-weight:500;">${advFields.length}</span></div>
+                <div class="text-xs text-muted">窗口提炼、混合召回预算、事件半衰期、Sleep 时段、外接 Embedding、历史翻查与只读路径</div>
               </div>
               <span class="accordion-chevron">${createIcon('chevronDown', 15)}</span>
             </summary>
@@ -1016,14 +1219,51 @@ export async function mount(container, ctx) {
           </details>
         </div>
       `;
+    } else if (activeTab === 'architecture') {
+      const homeFields = pickByKeys(['BOT_AGY_HOME']);
+      const leanFields = pickByKeys(['BOT_LEAN_AGENT', 'BOT_LEAN_AGENT_ONLY']);
+      const usedArch = new Set([...homeFields, ...leanFields].map((f) => `${f.source}:${f.key}`));
+      const advFields = allFields.filter(
+        (f) => f.tab === 'architecture' && f.schemaGroup === 'advanced' && !usedArch.has(`${f.source}:${f.key}`),
+      );
+      const extraArch = remainingForTab('architecture', [...homeFields, ...leanFields, ...advFields]);
+      html = `
+        <div class="stack-lg">
+          <div class="alert-banner">
+            <div class="row-sm text-sm text-secondary">
+              <span class="text-accent">${createIcon('cpu', 15)}</span>
+              <span>需要初始化独立目录、执行 <code class="mono">pin-agy</code> 锁版、或查看精简 Agent 会话映射与回迁预览？</span>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" data-goto-runtime="agy_home">前往引擎与诊断 →</button>
+          </div>
+          ${renderFieldsCard('机器人独立 agy 数据目录', '将机器人会话与配置和日常 ~/.gemini 隔离，不再混入个人会话列表或继承宿主全局 MCP', homeFields)}
+          ${renderFieldsCard('群聊精简 Agent（hajimi-chat）', '群聊与非管理员私聊使用精简系统前缀的自定义 Agent（仅保留 search_web），并由 wrapper 接管换会话压缩', leanFields)}
+          ${renderFieldsCard('高级', '独立数据目录、底层隔离与实验性运行参数', [...advFields, ...extraArch])}
+        </div>
+      `;
     } else if (activeTab === 'system') {
       const consistency = cfgData.consistency || {};
       const problems = Array.isArray(consistency.problems) ? consistency.problems : [];
-      const idFields = allFields.filter((f) => f.tab === 'system' && f.schemaGroup === 'identity');
-      const advFields = allFields.filter((f) => f.tab === 'system' && f.schemaGroup === 'advanced');
-      const connFields = allFields.filter(
-        (f) => f.tab === 'system' && f.schemaGroup !== 'identity' && f.schemaGroup !== 'advanced',
-      );
+      const idFields = pickByKeys([
+        'BOT_QQ_ID',
+        'ADMIN_QQ_IDS',
+        'GROUP_WHITELIST_ENABLED',
+        'GROUP_WHITELIST_IDS',
+        'IGNORED_BOT_QQ_IDS',
+        'IGNORED_BOT_NAMES',
+        'UPSTREAM_ERROR_REPLY',
+      ]);
+      const connFields = pickByKeys([
+        'NAPCAT_HTTP_URL',
+        'NAPCAT_WS_URL',
+        'NAPCAT_TOKEN',
+        'GUARD_LISTEN_PORT',
+        'GUARD_UDP_PORT',
+        'GUARD_BUSY_TTL_SECS',
+        'GUARD_DM_BUSY_TTL_SECS',
+      ]);
+      const pathFields = pickByKeys(['AGY_BIN', 'AGY_WORK_DIR', 'CHAT_SANDBOX_DIR']);
+      const extraSys = remainingForTab('system', [...idFields, ...connFields, ...pathFields]);
 
       const consistencyHtml = consistency.valid === false || problems.length > 0
         ? `
@@ -1048,9 +1288,9 @@ export async function mount(container, ctx) {
       html = `
         <div class="stack-lg">
           ${consistencyHtml}
-          ${renderFieldsCard('身份、管理员与群白名单', '配置机器人 QQ、管理员白名单与忽略的其他机器人', idFields)}
-          ${renderFieldsCard('NapCat 连接、端口与路径', '修改端口或连接地址后需重启对应服务生效', connFields)}
-          ${renderFieldsCard('高级', '默认不需要改动的底层选项（修改后需重启机器人）', advFields)}
+          ${renderFieldsCard('身份、管理员与群白名单', '配置机器人 QQ、管理员白名单、群聊白名单与忽略的其他机器人', idFields)}
+          ${renderFieldsCard('NapCat 连接、端口与保护超时', '修改端口或连接地址后需重启对应服务生效', [...connFields, ...extraSys])}
+          ${renderFieldsCard('本地运行路径（只读）', '出于安全限制，可执行文件与工作目录路径仅支持在本地 bot.env 中手动修改', pathFields)}
           <details class="card accordion-card">
             <summary>
               <div>
@@ -1206,8 +1446,10 @@ export async function mount(container, ctx) {
           syncZeroControlUi(body, fid, field, v);
         } else {
           setVal(field, el.value);
-          if (fid === 'env:MEMORY_MODEL') {
-            body.querySelectorAll('[data-model-pick]').forEach((b) => b.classList.toggle('active', b.dataset.modelPick === el.value));
+          if (MODEL_PICKER_KEYS.has(field.key)) {
+            body.querySelectorAll(`[data-model-fid="${CSS.escape(fid)}"]`).forEach((b) => {
+              b.classList.toggle('active', b.dataset.modelPick === el.value);
+            });
           }
         }
         const row = body.querySelector(`[data-row-fid="${CSS.escape(fid)}"]`);
@@ -1288,21 +1530,29 @@ export async function mount(container, ctx) {
       });
     });
 
-    // Model quick pick chips
+    // Model quick pick chips (MEMORY_MODEL & BOT_SILENCE_JUDGE_MODEL)
     body.querySelectorAll('[data-model-pick]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const field = fieldMap.get('env:MEMORY_MODEL');
+        const fid = btn.dataset.modelFid || 'env:MEMORY_MODEL';
+        const field = fieldMap.get(fid);
         if (!field) return;
-        const val = btn.dataset.modelPick;
+        const val = btn.dataset.modelPick ?? '';
         setVal(field, val);
-        const inp = body.querySelector('[data-fid="env:MEMORY_MODEL"]');
+        const inp = body.querySelector(`[data-fid="${CSS.escape(fid)}"]`);
         if (inp) inp.value = val;
-        body.querySelectorAll('[data-model-pick]').forEach((b) => b.classList.toggle('active', b === btn));
-        const row = body.querySelector('[data-row-fid="env:MEMORY_MODEL"]');
+        body.querySelectorAll(`[data-model-fid="${CSS.escape(fid)}"]`).forEach((b) => b.classList.toggle('active', b === btn));
+        const row = body.querySelector(`[data-row-fid="${CSS.escape(fid)}"]`);
         if (row) {
           row.classList.toggle('is-dirty', !valuesEqual(getVal(field, true), getVal(field, false), field.type));
         }
         updateTabDirtyDots();
+      });
+    });
+
+    body.querySelectorAll('[data-goto-runtime]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sub = btn.dataset.gotoRuntime || 'doctor';
+        ctx.navigate?.('runtime', { tab: sub });
       });
     });
 
