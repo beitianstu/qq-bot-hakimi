@@ -105,6 +105,12 @@ AGY_BIN = bot_env.resolve_agy_bin()
 CHAT_THOUGHT_LEVEL = os.environ.get("AGY_THOUGHT_LEVEL", "medium").strip() or "medium"
 LURK_THOUGHT_LEVEL = os.environ.get("AGY_LURK_THOUGHT_LEVEL", "low").strip() or "low"
 TASK_THOUGHT_LEVEL = os.environ.get("AGY_TASK_THOUGHT_LEVEL", "xhigh").strip() or "xhigh"
+# Model family for chat sessions (e.g. "gemini-4-hydrogen"). `agy acp` ignores the
+# "model" in settings.json, so the wrapper pushes this per session via
+# session/set_config_option before the thought level. Hot-reloaded from bot.env.
+# Empty = leave agy's default. To go back, set the old family explicitly: emptying
+# it does not switch sessions that were already moved.
+CHAT_MODEL = os.environ.get("AGY_CHAT_MODEL", "").strip()
 
 NAPCAT_HTTP_URL = os.environ.get("NAPCAT_HTTP_URL", "http://127.0.0.1:3000").rstrip("/")
 NAPCAT_TOKEN = os.environ.get("NAPCAT_TOKEN", "")
@@ -375,7 +381,8 @@ BLOCKED_TOOL_REPLY = os.environ.get("BLOCKED_TOOL_REPLY", "这个不行").strip(
 # back as if it were the model's reply. Anchored at the start so a normal answer
 # that merely mentions such an error is left alone.
 UPSTREAM_ERROR_RE = re.compile(
-    r"^\s*(?:"
+    # Leading warning icons / punctuation (e.g. "⚠ ", "❌ ") are skipped
+    r"^[\s\W_]*?(?:"
     r"The prompt could not be submitted"
     r"|The prompt contains sensitive words"
     r"|An? (?:internal|unexpected|unknown) error (?:has )?occurred"
@@ -388,12 +395,59 @@ UPSTREAM_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 CJK_CHAR_RE = re.compile(r"[一-鿿]")
+# Quota / rate-limit notices, e.g. "⚠ Individual quota reached. Please upgrade
+# your subscription to increase your limits. Resets in 51s." They arrive as the
+# reply text (or as a JSON-RPC error) and, unlike other upstream errors, get no
+# stand-in reply either: the bot just stays quiet until the quota resets.
+QUOTA_ERROR_RE = re.compile(
+    r"quota\s+(?:reached|exceeded|exhausted|limit)"
+    r"|upgrade\s+your\s+(?:subscription|plan)"
+    r"|exhausted\s+your\s+(?:capacity|quota)"
+    r"|RESOURCE_EXHAUSTED"
+    r"|rate[\s_-]?limit(?:ed|\s+(?:reached|exceeded|hit))"
+    r"|too\s+many\s+requests"
+    r"|\b429\b"
+    r"|usage\s+limit"
+    r"|resets?\s+in\s+\d",
+    re.IGNORECASE,
+)
+# A quota notice is one short line; a long English answer that merely talks
+# about quotas is left alone.
+QUOTA_ERROR_MAX_CHARS = 400
+
+
+def is_quota_error_text(text):
+    return (
+        bool(text)
+        and len(text) <= QUOTA_ERROR_MAX_CHARS
+        and not CJK_CHAR_RE.search(text)
+        and bool(QUOTA_ERROR_RE.search(text))
+    )
 
 
 def is_upstream_error_text(text):
     """Raw upstream errors are English-only; a Chinese answer that starts by
     quoting an error name (e.g. explaining RESOURCE_EXHAUSTED) is a real reply."""
-    return bool(text) and bool(UPSTREAM_ERROR_RE.match(text)) and not CJK_CHAR_RE.search(text)
+    if not text or CJK_CHAR_RE.search(text):
+        return False
+    return bool(UPSTREAM_ERROR_RE.match(text)) or is_quota_error_text(text)
+
+
+def quota_rpc_error_text(resp_obj):
+    """The message of a JSON-RPC error response when it is a quota / rate-limit
+    error, else "". (cc-connect would post any error as "❌ 错误: ...")."""
+    err = resp_obj.get("error") if isinstance(resp_obj, dict) else None
+    if not isinstance(err, dict):
+        return ""
+    parts = [str(err.get("message") or "")]
+    data = err.get("data")
+    if data is not None:
+        try:
+            parts.append(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
+        except (TypeError, ValueError):
+            parts.append(str(data))
+    blob = " ".join(p for p in parts if p)[:4000]
+    return blob if QUOTA_ERROR_RE.search(blob) else ""
 
 
 # What a group / ordinary DM gets instead (lurking turns just stay silent)
@@ -491,8 +545,8 @@ _group_name_cache_lock = threading.Lock()
 
 
 def _maybe_reload_live_wrapper_flags():
-    """Hot-reload VISION_QUOTED_IMAGES / FORWARD_MSG_READ_* when bot.env changes on disk."""
-    global VISION_QUOTED_IMAGES, FORWARD_MSG_READ_ENABLED, FORWARD_MSG_READ_IMAGES
+    """Hot-reload VISION_QUOTED_IMAGES / FORWARD_MSG_READ_* / AGY_CHAT_MODEL when bot.env changes on disk."""
+    global VISION_QUOTED_IMAGES, FORWARD_MSG_READ_ENABLED, FORWARD_MSG_READ_IMAGES, CHAT_MODEL
     global _LIVE_WRAPPER_ENV_LAST_CHECK, _LIVE_WRAPPER_ENV_MTIME
     now = time.monotonic()
     with _LIVE_WRAPPER_ENV_LOCK:
@@ -526,6 +580,7 @@ def _maybe_reload_live_wrapper_flags():
         VISION_QUOTED_IMAGES = _to_flag("VISION_QUOTED_IMAGES", "1")
         FORWARD_MSG_READ_ENABLED = _to_flag("FORWARD_MSG_READ_ENABLED", "1")
         FORWARD_MSG_READ_IMAGES = _to_flag("FORWARD_MSG_READ_IMAGES", "1")
+        CHAT_MODEL = str(parsed.get("AGY_CHAT_MODEL", "") or "").strip()
 
 
 def is_quoted_image_vision_enabled():
@@ -3759,6 +3814,8 @@ def main():
 
     # Bounded per-session caches (OrderedDict LRU capped at MAX_SESSION_CACHE_ENTRIES)
     session_thought_levels = collections.OrderedDict()
+    # AGY_CHAT_MODEL value last pushed to each session (see ensure_session_chat_model)
+    session_chat_models = collections.OrderedDict()
     session_models = collections.OrderedDict()
     session_ctx_usage = collections.OrderedDict()
     session_lifecycle = collections.OrderedDict()
@@ -4164,6 +4221,7 @@ def main():
             _register_alias_mapping(cc_sid, new_sid, retired_old_sid=old_agy_sid)
             with state_lock:
                 session_thought_levels.pop(cc_sid, None)
+                session_chat_models.pop(cc_sid, None)
                 session_ctx_usage.pop(cc_sid, None)
             if CHAT_THOUGHT_LEVEL:
                 try:
@@ -4798,6 +4856,7 @@ def main():
             _register_alias_mapping(cc_sid, new_sid, retired_old_sid=old_agy_sid)
             with state_lock:
                 session_thought_levels.pop(cc_sid, None)
+                session_chat_models.pop(cc_sid, None)
                 session_ctx_usage.pop(cc_sid, None)
                 last_main_session_reply_by_sid.pop(cc_sid, None)
             if CHAT_THOUGHT_LEVEL:
@@ -5133,9 +5192,68 @@ def main():
                     hist.append(now)
                     _bounded_put(ambient_reply_times, group_id, hist)
 
+    def ensure_session_chat_model(session_id, timeout=4.0):
+        """Push AGY_CHAT_MODEL to the session if it is not the value last pushed there.
+
+        A model switch resets the thought level to the family default, so on success the
+        cached level is dropped and the caller's next set_session_thought_level re-sends it.
+        An error reply is cached too, so a bad model name is not retried every turn.
+        """
+        _maybe_reload_live_wrapper_flags()
+        target = CHAT_MODEL
+        if not target or not session_id:
+            return False
+        with state_lock:
+            if session_chat_models.get(session_id) == target:
+                return False
+            internal_seq[0] += 1
+            req_id = f"__agy_wrapper_model_{internal_seq[0]}"
+            ev = threading.Event()
+            holder = {"resp": None}
+            internal_waiters[req_id] = (ev, holder)
+        try:
+            send_to_child(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": target,
+                    },
+                }
+            )
+            if ev.wait(timeout=timeout) and isinstance(holder["resp"], dict):
+                resp = holder["resp"]
+                with state_lock:
+                    _bounded_put(session_chat_models, session_id, target)
+                if "result" in resp:
+                    res = resp.get("result")
+                    new_model = _extract_model_from_config_options(
+                        res.get("configOptions") if isinstance(res, dict) else None
+                    )
+                    with state_lock:
+                        session_thought_levels.pop(session_id, None)
+                        if new_model:
+                            _bounded_put(session_models, session_id, new_model)
+                    return True
+                sys.stderr.write(
+                    f"[agy-wrapper] AGY_CHAT_MODEL={target!r} rejected by agy: "
+                    f"{str(resp.get('error'))[:200]}\n"
+                )
+        finally:
+            with state_lock:
+                internal_waiters.pop(req_id, None)
+        return False
+
     def set_session_thought_level(session_id, target_level, timeout=4.0):
         if not target_level or not session_id:
             return None
+        try:
+            ensure_session_chat_model(session_id, timeout=timeout)
+        except Exception:
+            pass
         with state_lock:
             if session_thought_levels.get(session_id) == target_level:
                 return None
@@ -5180,7 +5298,8 @@ def main():
                     cur = str(models.get("currentModelId", ""))
                     for suffix in ("-low", "-medium", "-high", "-xhigh", "-max"):
                         if cur.endswith(suffix):
-                            candidate = cur[: -len(suffix)] + "-" + CHAT_THOUGHT_LEVEL
+                            family = session_chat_models.get(session_id) or cur[: -len(suffix)]
+                            candidate = family + "-" + CHAT_THOUGHT_LEVEL
                             avail = {
                                 m.get("modelId")
                                 for m in models.get("availableModels", [])
@@ -7366,6 +7485,22 @@ def main():
 
     def finalize_turn(turn, resp_obj, skip_usage_record=False):
         sid = turn["session_id"]
+        quota_err = "" if PRIVILEGED_SESSION else quota_rpc_error_text(resp_obj)
+        if quota_err:
+            # cc-connect would post this into the chat as "❌ 错误: ...": end the turn
+            # quietly instead (upstream_error keeps the prompt diet uncommitted so
+            # the next turn re-sends the full prompt)
+            sys.stderr.write(
+                "[agy-wrapper] suppressed upstream quota error: "
+                + quota_err[:160].replace("\n", " ")
+                + "\n"
+            )
+            turn["upstream_error"] = True
+            resp_obj = {
+                "jsonrpc": "2.0",
+                "id": resp_obj.get("id"),
+                "result": {"stopReason": "end_turn"},
+            }
         any_action_executed = False
         had_residual_history = False
         had_residual_internal_lookup = False
@@ -7415,12 +7550,16 @@ def main():
                         if not PRIVILEGED_SESSION and is_upstream_error_text(text):
                             # Never forward raw upstream errors to a group / ordinary DM;
                             # the admin's own DM still sees them for debugging.
+                            # Out of quota: no stand-in reply either, just stay quiet.
+                            quota_hit = is_quota_error_text(text)
                             sys.stderr.write(
-                                "[agy-wrapper] suppressed upstream error text: "
+                                "[agy-wrapper] suppressed upstream "
+                                + ("quota" if quota_hit else "error")
+                                + " text: "
                                 + text[:160].replace("\n", " ")
                                 + "\n"
                             )
-                            text = "" if silent_on_error else UPSTREAM_ERROR_REPLY
+                            text = "" if (silent_on_error or quota_hit) else UPSTREAM_ERROR_REPLY
                         elif text:
                             casual_post_on = bool(
                                 bot_plugins.is_enabled("style_hygiene")

@@ -51,7 +51,9 @@ from .config_schema import (  # noqa: E402,F401
     NotFoundError,
     SensitiveMemoryError,
     StoreError,
+    HOT_RELOAD_ENV_KEYS,
     _BUILTIN_PRESET_IDS,
+    _CHAT_MODEL_OPTIONS,
     _ENV_DEFAULTS,
     _MEMORY_MODEL_OPTIONS,
     _READONLY_ENV_KEYS,
@@ -1330,6 +1332,8 @@ _WS_GUARD_PORT_KEYS = frozenset({"GUARD_LISTEN_PORT", "GUARD_UDP_PORT"})
 
 
 def _compute_restart_scope(changed_env_keys, changed_toml_keys=None):
+    # Hot-reloaded keys take effect on the next turn without any restart.
+    changed_env_keys = [k for k in (changed_env_keys or []) if k not in HOT_RELOAD_ENV_KEYS]
     has_env = bool(changed_env_keys)
     has_toml = bool(changed_toml_keys)
     if not has_env and not has_toml:
@@ -1899,6 +1903,10 @@ def get_workbench_state():
     cur_model = (env.get("MEMORY_MODEL") or "").strip()
     if cur_model and cur_model not in model_opts:
         model_opts.append(cur_model)
+    chat_model_opts = list(_CHAT_MODEL_OPTIONS)
+    cur_chat = (env.get("AGY_CHAT_MODEL") or "").strip()
+    if cur_chat and cur_chat not in chat_model_opts:
+        chat_model_opts.append(cur_chat)
 
     return {
         "env": _strip_secret_env(env),
@@ -1908,6 +1916,7 @@ def get_workbench_state():
         "consistency": check_config_consistency(),
         "thought_options": list(_THOUGHT_OPTIONS),
         "memory_model_options": model_opts,
+        "chat_model_options": chat_model_opts,
     }
 
 

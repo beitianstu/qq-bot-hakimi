@@ -171,8 +171,15 @@ const SEGMENT_SELECT_LABELS = {
 };
 
 const MODEL_PICKER_KEYS = new Set([
+  'AGY_CHAT_MODEL',
   'MEMORY_MODEL',
   'BOT_SILENCE_JUDGE_MODEL',
+]);
+
+// Keys the running wrapper re-reads from bot.env on the next turn: no restart needed
+// (mirrors HOT_RELOAD_ENV_KEYS in webui/config_schema.py).
+const HOT_RELOAD_KEYS = new Set([
+  'AGY_CHAT_MODEL',
 ]);
 
 const ENV_TAB_MAP = {
@@ -231,6 +238,7 @@ const ENV_TAB_MAP = {
   CC_SILENT_IDLE_RESET: 'style',
   ADMIN_DM_TURBO: 'style',
   // 4. Reasoning, Prompt Diet & Silence Judge
+  AGY_CHAT_MODEL: 'reasoning',
   AGY_LURK_THOUGHT_LEVEL: 'reasoning',
   AGY_THOUGHT_LEVEL: 'reasoning',
   AGY_TASK_THOUGHT_LEVEL: 'reasoning',
@@ -564,10 +572,11 @@ export async function mount(container, ctx) {
     }
     const envKeys = Object.keys(envChanged);
     const tomlKeys = Object.keys(tomlChanged);
+    const restartEnvKeys = envKeys.filter((k) => !HOT_RELOAD_KEYS.has(k));
     let scope = 'none';
     if (tomlKeys.length > 0) scope = 'full';
-    else if (envKeys.length > 0) {
-      scope = envKeys.every(isWsGuardOnlyKey) ? 'ws-guard' : 'full';
+    else if (restartEnvKeys.length > 0) {
+      scope = restartEnvKeys.every(isWsGuardOnlyKey) ? 'ws-guard' : 'full';
     }
     return { envChanged, tomlChanged, items, total: items.length, scope };
   }
@@ -606,8 +615,12 @@ export async function mount(container, ctx) {
       return;
     }
 
+    const isHotOnly = diff.scope === 'none';
     const isWsOnly = diff.scope === 'ws-guard';
-    const primaryLabel = isWsOnly ? '保存并重启 ws-guard' : '保存并重启机器人';
+    const primaryLabel = isHotOnly ? '保存并生效' : isWsOnly ? '保存并重启 ws-guard' : '保存并重启机器人';
+    const scopeHint = isHotOnly
+      ? '保存后下一条消息起生效，无需重启'
+      : isWsOnly ? '保存后无感重启 ws-guard 即可生效' : '需要重启机器人才能完全生效';
 
     root.innerHTML = `
       <div class="sticky-action-bar">
@@ -615,12 +628,12 @@ export async function mount(container, ctx) {
           <div class="row-sm wrap">
             <span class="dirty-dot"></span>
             <span class="font-semibold text-sm">${diff.total} 项改动未保存</span>
-            <span class="text-xs text-muted">${isWsOnly ? '保存后无感重启 ws-guard 即可生效' : '需要重启机器人才能完全生效'}</span>
+            <span class="text-xs text-muted">${scopeHint}</span>
             <button type="button" class="link-btn text-xs" id="set-toggle-diff">${showDiffDrawer ? '收起' : '查看改动'}</button>
           </div>
           <div class="row-sm wrap">
             <button type="button" class="btn btn-ghost btn-sm" id="set-revert-btn" ${saving ? 'disabled' : ''}>撤销</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="set-save-only-btn" ${saving ? 'disabled' : ''}>仅保存 <span class="text-muted">${saveShortcutLabel()}</span></button>
+            ${isHotOnly ? '' : `<button type="button" class="btn btn-secondary btn-sm" id="set-save-only-btn" ${saving ? 'disabled' : ''}>仅保存 <span class="text-muted">${saveShortcutLabel()}</span></button>`}
             <button type="button" class="btn btn-primary btn-sm" id="set-save-apply-btn" ${saving ? 'disabled' : ''}>${escapeHtml(primaryLabel)}</button>
           </div>
         </div>
@@ -647,7 +660,7 @@ export async function mount(container, ctx) {
     });
     root.querySelector('#set-save-only-btn')?.addEventListener('click', () => saveChanges('none'));
     root.querySelector('#set-save-apply-btn')?.addEventListener('click', () => {
-      saveChanges(isWsOnly ? 'ws-guard' : 'restart-bot');
+      saveChanges(isHotOnly ? 'none' : isWsOnly ? 'ws-guard' : 'restart-bot');
     });
   }
 
@@ -745,20 +758,29 @@ export async function mount(container, ctx) {
         </div>
       `;
     } else if (MODEL_PICKER_KEYS.has(field.key)) {
-      const presets = Array.isArray(wbData?.memory_model_options)
-        ? wbData.memory_model_options
-        : ['gemini-4-neon', 'gemini-3-flash', 'gemini-2.5-pro', 'gemini-2.5-flash'];
+      const isChatModel = field.key === 'AGY_CHAT_MODEL';
+      const presets = isChatModel
+        ? (Array.isArray(wbData?.chat_model_options)
+          ? wbData.chat_model_options
+          : ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon'])
+        : (Array.isArray(wbData?.memory_model_options)
+          ? wbData.memory_model_options
+          : ['gemini-4-neon', 'gemini-3-flash', 'gemini-2.5-pro', 'gemini-2.5-flash']);
       const cur = String(val || '');
-      const allowInherit = field.key === 'BOT_SILENCE_JUDGE_MODEL';
+      const inheritLabel = isChatModel ? 'agy 默认'
+        : field.key === 'BOT_SILENCE_JUDGE_MODEL' ? '沿用记忆模型' : '';
+      const allowInherit = Boolean(inheritLabel);
+      const placeholder = isChatModel ? '留空则用 agy 默认，或输入模型系列 ID'
+        : allowInherit ? '留空则沿用 MEMORY_MODEL，或输入模型 ID' : '或输入自定义模型 ID';
       controlHtml = `
         <div class="stack-sm" style="width:100%;">
           <div class="filter-pills">
-            ${allowInherit ? `<button type="button" class="pill-btn ${cur === '' ? 'active' : ''}" data-model-fid="${escapeHtml(fid)}" data-model-pick=""${disAttr}>沿用记忆模型</button>` : ''}
+            ${allowInherit ? `<button type="button" class="pill-btn ${cur === '' ? 'active' : ''}" data-model-fid="${escapeHtml(fid)}" data-model-pick=""${disAttr}>${escapeHtml(inheritLabel)}</button>` : ''}
             ${presets.map((m) => `
               <button type="button" class="pill-btn ${cur === m ? 'active' : ''}" data-model-fid="${escapeHtml(fid)}" data-model-pick="${escapeHtml(m)}"${disAttr}>${escapeHtml(m)}</button>
             `).join('')}
           </div>
-          <input type="text" class="input input-sm mono" data-fid="${escapeHtml(fid)}" value="${escapeHtml(cur)}" placeholder="${allowInherit ? '留空则沿用 MEMORY_MODEL，或输入模型 ID' : '或输入自定义模型 ID'}" style="max-width:340px;"${disAttr} />
+          <input type="text" class="input input-sm mono" data-fid="${escapeHtml(fid)}" value="${escapeHtml(cur)}" placeholder="${escapeHtml(placeholder)}" style="max-width:340px;"${disAttr} />
         </div>
       `;
     } else if (field.type === 'select') {
@@ -1172,6 +1194,7 @@ export async function mount(container, ctx) {
         </div>
       `;
     } else if (activeTab === 'reasoning') {
+      const chatModelFields = pickByKeys(['AGY_CHAT_MODEL']);
       const thoughtFields = pickByKeys([
         'AGY_LURK_THOUGHT_LEVEL',
         'AGY_THOUGHT_LEVEL',
@@ -1200,10 +1223,10 @@ export async function mount(container, ctx) {
         'MEMORY_EFFORT',
         'MEMORY_AGY_TRANSPORT',
       ]);
-      const extraReasoning = remainingForTab('reasoning', [...thoughtFields, ...promptFields, ...routerFields, ...judgeFields, ...memModelFields]);
+      const extraReasoning = remainingForTab('reasoning', [...chatModelFields, ...thoughtFields, ...promptFields, ...routerFields, ...judgeFields, ...memModelFields]);
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('分层思考强度', '按场景分层调节思考深度（潜水 / 常规对话 / 管理员复杂任务），平衡智商与响应速度', [...thoughtFields, ...extraReasoning])}
+          ${renderFieldsCard('聊天模型与分层思考强度', '选择对话用的模型系列，并按场景分层调节思考深度（潜水 / 常规对话 / 管理员复杂任务），平衡智商与响应速度', [...chatModelFields, ...thoughtFields, ...extraReasoning])}
           ${renderFieldsCard('Prompt Diet 提示词与历史注入', '切换增量规则（lean）/ 宪法省流（v2）/ 技能卡与洗白（v4）/ 每轮全量（full），并控制洗白轮数与群聊历史注入', promptFields)}
           ${routerFields.length ? renderFieldsCard('V4 前置并发路由小模型（可选）', '留空默认纯本地规则 <5ms 零费用；配置后在 V4 模式下并发调用轻量 OpenAI 兼容端点路由技能卡', routerFields) : ''}
           <div class="alert-banner">
@@ -1546,7 +1569,7 @@ export async function mount(container, ctx) {
       });
     });
 
-    // Model quick pick chips (MEMORY_MODEL & BOT_SILENCE_JUDGE_MODEL)
+    // Model quick pick chips (AGY_CHAT_MODEL, MEMORY_MODEL & BOT_SILENCE_JUDGE_MODEL)
     body.querySelectorAll('[data-model-pick]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const fid = btn.dataset.modelFid || 'env:MEMORY_MODEL';

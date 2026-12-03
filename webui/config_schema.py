@@ -38,6 +38,10 @@ class SensitiveMemoryError(StoreError):
 
 _THOUGHT_OPTIONS = ["minimal", "low", "medium", "high", "xhigh"]
 _MEMORY_MODEL_OPTIONS = ["gemini-4-neon", "gemini-3-flash", "gemini-2.5-pro", "gemini-2.5-flash"]
+# Chat model families offered as quick picks (`agy models` lists each with -low/-medium/-high[/-xhigh]).
+_CHAT_MODEL_OPTIONS = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]
+# bot.env keys the running wrapper re-reads on the next turn: saving them needs no restart.
+HOT_RELOAD_ENV_KEYS = frozenset({"AGY_CHAT_MODEL"})
 
 # ---------------------------------------------------------------------------
 # Config Schema (8 groups covering every bot.env key)
@@ -368,6 +372,14 @@ CONFIG_SCHEMA = [
                 "restore_default": 60,
                 "restart": "ws-guard",
                 "desc": "同一群两次进群唤醒之间的最小间隔秒数；冷却期内进群的新成员只写入群聊记录，不重复唤醒模型（设为 0 或开启「无冷却」表示不限制，支持热加载）。",
+            },
+            {
+                "key": "AGY_CHAT_MODEL",
+                "label": "聊天模型",
+                "type": "text",
+                "default": "",
+                "restart": "none",
+                "desc": "群聊和私聊对话用的模型系列（如 gemini-4-neon、gemini-4-hydrogen），思考强度仍按下面三档自动切换。保存后下一条消息起生效，无需重启。留空 = 用 agy 服务端默认（目前是 Neon，但可能变）；想换回原模型请选回对应系列，留空不会把已切换的会话切回去。",
             },
             {
                 "key": "AGY_THOUGHT_LEVEL",

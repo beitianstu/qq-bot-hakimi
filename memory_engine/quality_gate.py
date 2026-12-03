@@ -726,6 +726,7 @@ _CONTROL_REPLY_RE = re.compile(
 
 _UPSTREAM_ERROR_RE = re.compile(
     r"(?:这个我接不住|RESOURCE_EXHAUSTED|"
+    r"quota\s+(?:reached|exceeded)|upgrade\s+your\s+subscription|exhausted\s+your\s+capacity|"
     r"HTTP\s*(?:429|500|502|503|504)\b|"
     r"500\s+Internal\s+Server\s+Error|502\s+Bad\s+Gateway|"
     r"503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout|"
