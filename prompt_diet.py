@@ -134,12 +134,21 @@ def make_entry(key, uid, name, text, time_str="", tag="", mid_prefix=""):
 
 class GroupHistoryCursor:
     MAX_SEEN = 600
+    MAX_COVERED = 200
 
     def __init__(self):
         self.seen = collections.OrderedDict()
         self.roster = {}  # uid -> label the model was last told
         self.last_time = ""
         self.needs_full = True
+        # Messages that arrived after a turn's current message, were shown in
+        # that turn, and the model replied in it: answered together already,
+        # so their own queued turn is not offered again. Survives reset():
+        # the reply is already in the chat even when the model's context is not.
+        self.covered = collections.OrderedDict()
+
+    def is_covered(self, key):
+        return bool(key) and str(key) in self.covered
 
     def reset(self):
         self.seen.clear()
@@ -157,6 +166,12 @@ class GroupHistoryCursor:
             self.seen[k] = True
         while len(self.seen) > self.MAX_SEEN:
             self.seen.popitem(last=False)
+        if pending.get("replied"):
+            for k in pending.get("later_keys", ()):
+                self.covered.pop(k, None)
+                self.covered[k] = True
+            while len(self.covered) > self.MAX_COVERED:
+                self.covered.popitem(last=False)
         self.roster.update(pending.get("roster") or {})
         if pending.get("last_time") is not None:
             self.last_time = pending["last_time"]
@@ -192,7 +207,20 @@ def _assign_labels(entries, roster):
     return labels
 
 
-def render_group_history(entries, cursor, title, current_key="", full_limit=30, delta=True, v2=False, last_main_reply=""):
+LATER_MESSAGES_MARKER = "[↓以下在当前消息之后才发：这轮回复时可一并回应，回过就不会再单独发给你]"
+
+
+def render_group_history(
+    entries,
+    cursor,
+    title,
+    current_key="",
+    full_limit=30,
+    delta=True,
+    v2=False,
+    last_main_reply="",
+    track_later=True,
+):
     """Render the group-history section for one turn.
 
     Returns (text, pending). text may be "" (nothing new); pending must be
@@ -232,11 +260,29 @@ def render_group_history(entries, cursor, title, current_key="", full_limit=30, 
                         skip_idx = idx
                     break
 
+    # Entries after the current message arrived while it waited in the queue.
+    # They are shown (so the model can answer them together) under a marker;
+    # once a turn that showed them gets a reply, their own turns are skipped.
+    # Only enabled when the caller is certain which entry is the current message.
+    after_current = set()
+    if current_key and track_later:
+        for i in range(len(entries) - 1, -1, -1):
+            if entries[i]["key"] == current_key:
+                after_current = {e["key"] for e in entries[i + 1:]}
+                break
+
     prev_time = "" if full_mode else cursor.last_time
     lines = []
+    later_keys = []
+    later_at = None
     for idx, e in enumerate(show):
         if idx == skip_idx:
             continue
+        if e["key"] in after_current:
+            if later_at is None:
+                later_at = len(lines)
+            if e["tag"] != "self":
+                later_keys.append(e["key"])
         who = "你" if e["tag"] == "self" else labels.get(e["uid"], _entry_safe_name(e))
         prefix = ""
         if e["time"] and e["time"] != prev_time:
@@ -253,9 +299,13 @@ def render_group_history(entries, cursor, title, current_key="", full_limit=30, 
         "roster": roster_add,
         "full": full_mode,
         "last_time": prev_time,
+        "later_keys": later_keys,
     }
     if not lines:
         return "", pending
+    n_msgs = len(lines)
+    if later_keys and later_at is not None:
+        lines.insert(later_at, LATER_MESSAGES_MARKER)
 
     roster_txt = "，".join(
         f"{label}={uid}" + ("(管理员)" if any(x["uid"] == uid and x["tag"] == "admin" for x in show) else "")
@@ -272,7 +322,7 @@ def render_group_history(entries, cursor, title, current_key="", full_limit=30, 
                 out.append(f"[成员: {roster_txt}]")
         else:
             note = "·前有遗漏可翻记录" if gap else ""
-            out.append(f"[新消息+{len(lines)}{note}]")
+            out.append(f"[新消息+{n_msgs}{note}]")
             if roster_txt:
                 out.append(f"[成员+: {roster_txt}]")
         out.extend(lines)
@@ -290,7 +340,7 @@ def render_group_history(entries, cursor, title, current_key="", full_limit=30, 
         out.append("[以上为近期群聊上下文；下面是对你发出的当前消息]")
     else:
         note = "，更早还有没显示的消息，需要时可翻记录" if gap else ""
-        out.append(f"[群聊新消息 — 你上一轮之后新增的 {len(lines)} 条{note}]")
+        out.append(f"[群聊新消息 — 你上一轮之后新增的 {n_msgs} 条{note}]")
         if roster_txt:
             out.append(f"[群成员新增: {roster_txt}]")
         out.extend(lines)

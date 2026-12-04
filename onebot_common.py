@@ -57,6 +57,17 @@ FAKE_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Cues that a follow-up message refers to an immediately preceding unquoted
+# image/sticker or merged-forward chat record (shared by ws-guard and wrapper).
+IMAGE_CUE_RE = re.compile(
+    r"(?:图|表情|截图|截屏|照片|相片|上面|楼上|这张|那张|这图|那图|看看|识图|认一下|翻译|什么梗|啥梗|啥意思|什么意思|评价|咋样|怎么样|画的|p的|谁啊|这是谁|这是什么|这啥|好看吗|像谁)",
+    re.IGNORECASE,
+)
+FORWARD_CUE_RE = re.compile(
+    r"(?:转发|聊天记录|对话记录|上面|楼上|总结|概括|归纳|整理|看看|看下|这段|那段|这条|那条|那个记录|合集|说了啥|说的啥|聊了啥|聊的啥|什么内容|啥内容|分析)",
+    re.IGNORECASE,
+)
+
 _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 )

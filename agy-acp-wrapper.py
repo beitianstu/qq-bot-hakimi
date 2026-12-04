@@ -480,14 +480,8 @@ IMAGE_REF_RE = re.compile(
     r"\n*\(Image files saved locally:\s*([^\n)]+)\)\s*$"
 )
 CC_IMG_NAME_RE = re.compile(r"^img_[0-9]+_[0-9]+\.[a-zA-Z0-9]+$")
-IMAGE_CUE_RE = re.compile(
-    r"(?:图|表情|截图|截屏|照片|相片|上面|楼上|这张|那张|这图|那图|看看|识图|认一下|翻译|什么梗|啥梗|啥意思|什么意思|评价|咋样|怎么样|画的|p的|谁啊|这是谁|这是什么|这啥|好看吗|像谁)",
-    re.IGNORECASE,
-)
-FORWARD_CUE_RE = re.compile(
-    r"(?:转发|聊天记录|对话记录|上面|楼上|总结|概括|归纳|整理|看看|看下|这段|那段|这条|那条|那个记录|合集|说了啥|说的啥|聊了啥|聊的啥|什么内容|啥内容|分析)",
-    re.IGNORECASE,
-)
+IMAGE_CUE_RE = onebot_common.IMAGE_CUE_RE
+FORWARD_CUE_RE = onebot_common.FORWARD_CUE_RE
 _CQ_TOKEN_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,([^\]]*))?\]")
 
 # Inbound quoted image vision & merged-forward chat record reading (hot-reloaded from bot.env)
@@ -2556,8 +2550,14 @@ def inspect_latest_sender_message(
         # certainly the same message (identical text), keep a copy with the @
         # written back in place so the model can see who was @-ed.
         norm_clean = re.sub(r"\s+", " ", str(clean_body or "")).strip()
-        if norm_clean and _plain_text_of_segments(segments) == norm_clean:
+        same_text = bool(norm_clean and _plain_text_of_segments(segments) == norm_clean)
+        if same_text:
             meta["body_with_mentions"] = render_text_with_mentions(segments, member_map)
+        # Found by its verified id or by identical text, not by a "latest from
+        # this sender" guess: safe to act on which message this turn is
+        meta["current_mid_certain"] = bool(
+            same_text or (wire_mid and meta["current_mid"] == wire_mid)
+        )
         if isinstance(segments, list):
             for seg in segments:
                 if not isinstance(seg, dict):
@@ -2603,6 +2603,7 @@ def inspect_latest_sender_message(
 
     if wire_mid and not meta["current_mid"]:
         meta["current_mid"] = wire_mid
+        meta["current_mid_certain"] = True
     if wire_reply_id and not meta["reply_id"]:
         meta["reply_id"] = wire_reply_id
         ref = msg_index.get(wire_reply_id)
@@ -3066,12 +3067,16 @@ def notify_guard_busy(is_group, chat_id, sender_id):
         pass
 
 
-def notify_guard_done(is_group, chat_id, sender_id, silent=False, woke_model=False, ambient=False):
+def notify_guard_done(
+    is_group, chat_id, sender_id, silent=False, woke_model=False, ambient=False, covered_mids=None
+):
     """Fire-and-forget HMAC-signed UDP signal to onebot-ws-guard.py that this chat turn finished.
 
     woke_model: the model actually ran this turn (False for the wrapper's own
     zero-cost silent filters); ambient: it was an unaddressed lurking turn.
     ws-guard backs off its lurking dispatch gap on woke_model+ambient+silent.
+    covered_mids: group messages that came in during this turn, were shown in it
+    and got answered with it; ws-guard drops their queued copies.
     """
     if GUARD_UDP_PORT <= 0:
         return
@@ -3088,6 +3093,9 @@ def notify_guard_done(is_group, chat_id, sender_id, silent=False, woke_model=Fal
                 "ambient": bool(ambient),
                 "ts": round(time.time(), 3),
             }
+            mids = [str(m) for m in (covered_mids or ()) if re.fullmatch(r"-?\d{1,20}", str(m))]
+            if is_group and mids:
+                body["covered_mids"] = mids[-50:]
             sec = _udp_hmac_secret()
             if sec:
                 body["sig"] = _sign_udp_payload(body, sec)
@@ -3633,6 +3641,7 @@ def _empty_group_meta():
         "member_map": {},
         # Structured history for prompt_diet (incremental group context)
         "current_mid": "",
+        "current_mid_certain": False,
         "history_entries": [],
         "group_title": "",
         "history_full_limit": GROUP_HISTORY_COUNT,
@@ -5814,6 +5823,56 @@ def main():
             and repeat_chain.is_offer(repeat_run)
         )
 
+        # This message reached the model already: it came in while an earlier turn
+        # waited in the queue, was shown there after that turn's message, and the
+        # model replied then. Offering it again made the bot answer it twice.
+        # Pictures, forwarded records, older quoted messages, and follow-up
+        # references to just-posted media were only placeholders (or absent) there,
+        # so those still get their own look.
+        has_quoted_or_context_media = bool(
+            (vision_quoted and meta.get("replied_images"))
+            or (forward_read_on and meta.get("replied_forward_refs"))
+            or meta.get("replied_older_text")
+            or (
+                vision_context
+                and (directly_addressed or soft_calling)
+                and (
+                    meta.get("recent_sender_images")
+                    or (
+                        meta.get("recent_group_images")
+                        and IMAGE_CUE_RE.search(clean_body or "")
+                    )
+                )
+            )
+            or (
+                forward_read_on
+                and (directly_addressed or soft_calling)
+                and meta.get("recent_forward_info")
+                and FORWARD_CUE_RE.search(clean_body or "")
+            )
+        )
+        if (
+            is_qq_group
+            and session_id
+            and not is_synthetic_notice
+            and not repeat_offer
+            and not has_current_images
+            and not has_current_forward
+            and not has_quoted_or_context_media
+            and meta.get("current_mid_certain")
+            and meta.get("current_mid")
+        ):
+            covered_diet = diet_for(session_id)  # takes state_lock itself
+            with state_lock:
+                already_covered = covered_diet.history.is_covered(meta["current_mid"])
+            if already_covered:
+                sys.stderr.write(
+                    f"[agy-wrapper] skip msg {meta['current_mid']} in g:{chat_id}: "
+                    "already answered together with an earlier turn\n"
+                )
+                notify_guard_done(True, chat_id, sender_id, silent=True)
+                return True, msg, None, None
+
         # Ambient group chat fast silent filters (zero latency, zero token waste)
         if is_qq_group and not directly_addressed and not repeat_offer:
             if not ambient_on and not soft_calling:
@@ -6886,6 +6945,7 @@ def main():
                     full_limit=eff_full_limit,
                     v2=compact_mode,
                     last_main_reply=(last_main_reply if v4_mode else ""),
+                    track_later=bool(meta.get("current_mid_certain")),
                 )
         if compact_mode and ctx_block:
             ctx_block = prompt_spec.neutralize_v2_delimiters(ctx_block)
@@ -7504,6 +7564,7 @@ def main():
         any_action_executed = False
         had_residual_history = False
         had_residual_internal_lookup = False
+        synthetic_fallback_reply = False
         silent_on_error = bool(turn["buffer_ambient"] or turn.get("is_join"))
         if turn.get("blocked"):
             # Turn was cancelled for touching a disallowed tool: stay silent when
@@ -7629,6 +7690,7 @@ def main():
                                 and not silent_on_error
                             ):
                                 text = "这个权限我这边没开哦"
+                                synthetic_fallback_reply = True
                         if (
                             not text
                             and not any_action_executed
@@ -7637,6 +7699,7 @@ def main():
                             and not silent_on_error
                         ):
                             text = "刚往前翻了一下聊天记录 没找到这段原文"
+                            synthetic_fallback_reply = True
                         elif (
                             not text
                             and not any_action_executed
@@ -7645,6 +7708,7 @@ def main():
                             and not silent_on_error
                         ):
                             text = "刚才查了一下没找到更多信息 你可以再多说一点吗"
+                            synthetic_fallback_reply = True
 
         # Streamed turns already sent their chunks; buffered ones send now
         if (turn["buffered"] or turn.get("blocked")) and not turn.get("cancelled"):
@@ -7685,6 +7749,7 @@ def main():
                 is_silent=is_silent,
                 response_len=0 if is_silent else len(text or ""),
             )
+        covered_mids = []
         # The model has now seen this prompt: remember which history lines / rule
         # blocks it carried (not for errored or cancelled turns: re-send those)
         if (
@@ -7696,6 +7761,20 @@ def main():
             and not turn.get("upstream_error")
         ):
             if turn.get("diet_pending"):
+                hp = turn["diet_pending"].get("history")
+                if isinstance(hp, dict):
+                    # Messages shown after this turn's own count as answered only
+                    # when the model actually produced a real reply here (not a
+                    # silent turn, repeat-follow token, or wrapper fallback text).
+                    hp["replied"] = bool(
+                        not is_silent
+                        and not synthetic_fallback_reply
+                        and text
+                        and text != repeat_chain.FOLLOW_TOKEN
+                        and text != UPSTREAM_ERROR_REPLY
+                    )
+                    if hp["replied"] and turn["is_group"]:
+                        covered_mids = list(hp.get("later_keys") or ())
                 d = diet_for(sid)
                 with state_lock:
                     d.commit(turn["diet_pending"])
@@ -7744,6 +7823,7 @@ def main():
             silent=is_silent,
             woke_model=True,
             ambient=bool(turn.get("lurk_turn")),
+            covered_mids=covered_mids,
         )
         sj = turn.get("shadow_judge")
         if isinstance(sj, dict):

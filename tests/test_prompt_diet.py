@@ -133,6 +133,62 @@ class TestGroupHistory(_IsolatedDietTestCase):
         text, _ = prompt_diet.render_group_history(self.base, self.c, "g", current_key="4", delta=False)
         self.assertIn("[群聊近期消息记录", text)
 
+    def _queued_window(self):
+        # 甲's "好啊"(4) waited in the queue while the bot answered (7) and
+        # 乙(5) / 丙(6) kept talking
+        return self.base + [
+            E("7", "999", "机器猫", "那就火锅", "09:02", tag="self"),
+            E("5", "222", "乙", "走起", "09:03"),
+            E("6", "333", "丙", "@机器猫 带我一个", "09:03"),
+        ]
+
+    def test_messages_after_current_are_marked_and_tracked(self):
+        _, p = prompt_diet.render_group_history(self.base[:3], self.c, "g", current_key="3")
+        self.c.commit(p)
+        text, p2 = prompt_diet.render_group_history(self._queued_window(), self.c, "g", current_key="4")
+        self.assertTrue(text.startswith("[群聊新消息 — 你上一轮之后新增的 3 条]"))  # marker not counted
+        marker = text.index(prompt_diet.LATER_MESSAGES_MARKER)
+        self.assertLess(marker, text.index("那就火锅"))
+        self.assertLess(marker, text.index("走起"))
+        self.assertEqual(p2["later_keys"], ["5", "6"])  # own reply is never "answered"
+
+    def test_replied_turn_covers_later_messages(self):
+        _, p = prompt_diet.render_group_history(self._queued_window(), self.c, "g", current_key="4")
+        p["replied"] = True
+        self.c.commit(p)
+        self.assertTrue(self.c.is_covered("6"))
+        self.assertTrue(self.c.is_covered("5"))
+        self.assertFalse(self.c.is_covered("4"))
+        self.assertFalse(self.c.is_covered("3"))
+        self.c.reset()  # the reply is already in the chat: a context reset keeps it
+        self.assertTrue(self.c.is_covered("6"))
+
+    def test_silent_turn_covers_nothing(self):
+        _, p = prompt_diet.render_group_history(self._queued_window(), self.c, "g", current_key="4")
+        p["replied"] = False
+        self.c.commit(p)
+        self.assertFalse(self.c.is_covered("6"))
+
+    def test_no_marker_without_later_messages(self):
+        text, p = prompt_diet.render_group_history(self.base, self.c, "g", current_key="4")
+        self.assertNotIn(prompt_diet.LATER_MESSAGES_MARKER, text)
+        self.assertEqual(p["later_keys"], [])
+        text2, p2 = prompt_diet.render_group_history(self.base, self.c, "g", current_key="")
+        self.assertNotIn(prompt_diet.LATER_MESSAGES_MARKER, text2)
+        self.assertEqual(p2["later_keys"], [])
+
+    def test_v2_marker_inside_chat_data(self):
+        text, _ = prompt_diet.render_group_history(self._queued_window(), self.c, "g", current_key="4", v2=True)
+        self.assertIn(prompt_diet.LATER_MESSAGES_MARKER, text)
+        self.assertLess(text.index(prompt_diet.LATER_MESSAGES_MARKER), text.index("</data>"))
+
+    def test_uncertain_current_key_does_not_track_later(self):
+        text, p = prompt_diet.render_group_history(
+            self._queued_window(), self.c, "g", current_key="4", track_later=False
+        )
+        self.assertNotIn(prompt_diet.LATER_MESSAGES_MARKER, text)
+        self.assertEqual(p["later_keys"], [])
+
     def test_admin_tag_in_roster(self):
         entries = [E("1", "555", "管", "hi", tag="admin")]
         text, _ = prompt_diet.render_group_history(entries, self.c, "g")
@@ -208,8 +264,15 @@ for line in sys.stdin:
         sid = msg["params"]["sessionId"]
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps(msg["params"]["prompt"], ensure_ascii=False) + "\n")
+        reply = "NO_REPLY"
+        # The wrapper hands the agent only an allowlisted env: the reply
+        # sits next to the prompt log
+        reply_file = os.path.join(os.path.dirname(log), "reply.txt")
+        if os.path.exists(reply_file):
+            with open(reply_file, encoding="utf-8") as f:
+                reply = f.read().strip() or "NO_REPLY"
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
-              "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NO_REPLY"}}}}), flush=True)
+              "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}}), flush=True)
         res = {"stopReason": "end_turn"}
     else:
         res = {}
@@ -446,6 +509,129 @@ class TestWrapperEndToEnd(_IsolatedDietTestCase):
         t3, _ = self.last_prompt()
         for must in ("[状态说明", "[回复风格", "[群聊近期消息记录", "[群成员:", "丁=20000004", "早上好呀"):
             self.assertIn(must, t3)
+
+    def set_reply(self, text):
+        with open(os.path.join(self.tmp, "reply.txt"), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_queued_message_answered_together_is_not_offered_again(self):
+        now = time.time()
+        self.rpc("initialize", {"protocolVersion": 1})
+        self.rpc("session/new", {"cwd": self.tmp, "mcpServers": []})
+
+        # 甲's message waited in the queue; 丙 wrote while it waited. The model
+        # sees 丙's line after a marker and answers both at once.
+        self.set_reply("那就一起吃火锅吧")
+        msgs = [
+            _gmsg(201, 20000002, "乙", "早上好呀大家", now - 60),
+            _gmsg(202, 20000001, "甲", "哈基米中午吃什么呢", now - 30),
+            _gmsg(203, 20000003, "丙", "哈基米我想吃火锅啊", now - 20),
+        ]
+        self.set_messages(msgs)
+        self.prompt(20000001, "甲", "哈基米中午吃什么呢")
+        t1, n1 = self.last_prompt()
+        self.assertIn(prompt_diet.LATER_MESSAGES_MARKER, t1)
+        self.assertLess(t1.index(prompt_diet.LATER_MESSAGES_MARKER), t1.index("哈基米我想吃火锅啊"))
+        # ws-guard is told, so it can drop the queued copy before cc-connect sees it
+        self.assertEqual(self.udp_done()["covered_mids"], ["203"])
+
+        # Here it reaches the wrapper anyway (no ws-guard in this test):
+
+        # 丙's own turn is not offered to the model again
+        msgs.append(_gmsg(204, BOT, "机器猫", "那就一起吃火锅吧", now - 5))
+        self.set_messages(msgs)
+        self.assertEqual(self.prompt(20000003, "丙", "哈基米我想吃火锅啊")["result"]["stopReason"], "end_turn")
+        _, n2 = self.last_prompt()
+        self.assertEqual(n2, n1)
+        self.assertTrue(self.udp_done()["silent"])
+
+        # A silent turn answers nothing: the queued message still gets its turn
+        self.set_reply("NO_REPLY")
+        msgs += [
+            _gmsg(205, 20000001, "甲", "哈基米那我们几点出发", now - 3),
+            _gmsg(206, 20000002, "乙", "哈基米等等我一起去", now - 2),
+        ]
+        self.set_messages(msgs)
+        self.prompt(20000001, "甲", "哈基米那我们几点出发")
+        self.assertNotIn("covered_mids", self.udp_done())
+        self.prompt(20000002, "乙", "哈基米等等我一起去")
+        t4, n4 = self.last_prompt()
+        self.assertEqual(n4, n2 + 2)
+        self.assertEqual(t4.count("哈基米等等我一起去"), 1)  # only as this turn's own message
+
+    def test_quoted_image_uncertain_anchor_and_fallback_reply_are_safe(self):
+        now = time.time()
+        # Enable multimodal_vision for this test (plugins.json is hot-reloaded)
+        pfile = os.path.join(self.tmp, "plugins.json")
+        with open(pfile, encoding="utf-8") as f:
+            pdata = json.load(f)
+        pdata["plugins"]["multimodal_vision"] = {"enabled": True}
+        with open(pfile, "w", encoding="utf-8") as f:
+            json.dump(pdata, f)
+        self.rpc("initialize", {"protocolVersion": 1})
+        self.rpc("session/new", {"cwd": self.tmp, "mcpServers": []})
+
+        # 1) A queued message that quotes a picture must NOT be skipped by wrapper
+        # even after an earlier turn saw its text line and replied.
+        self.set_reply("先回一下甲的问题")
+        img_msg = {
+            "message_id": 301,
+            "user_id": 20000002,
+            "time": int(now - 40),
+            "sender": {"nickname": "乙"},
+            "message": [{"type": "image", "data": {"url": "http://127.0.0.1:9/pic.png", "file": "pic.png"}}],
+        }
+        reply_img_msg = {
+            "message_id": 303,
+            "user_id": 20000003,
+            "time": int(now - 20),
+            "sender": {"nickname": "丙"},
+            "message": [
+                {"type": "reply", "data": {"id": "301"}},
+                {"type": "text", "data": {"text": "哈基米帮我看看这张图"}},
+            ],
+        }
+        msgs = [
+            img_msg,
+            _gmsg(302, 20000001, "甲", "哈基米今天吃啥", now - 30),
+            reply_img_msg,
+        ]
+        self.set_messages(msgs)
+        self.prompt(20000001, "甲", "哈基米今天吃啥")
+        _, n1 = self.last_prompt()
+        self.assertEqual(self.udp_done()["covered_mids"], ["303"])
+
+        # 丙's reply-to-image reaches the wrapper and MUST still invoke the model
+        msgs.append(_gmsg(304, BOT, "机器猫", "先回一下甲的问题", now - 10))
+        self.set_messages(msgs)
+        self.prompt(20000003, "丙", "哈基米帮我看看这张图")
+        _, n2 = self.last_prompt()
+        self.assertEqual(n2, n1 + 1)
+        self.udp_done()
+
+        # 2) Uncertain current_mid (e.g. sender's new message not yet in NapCat history,
+        # falling back to an older message from the same sender) must NOT emit covered_mids.
+        msgs += [
+            _gmsg(305, 20000001, "甲", "哈基米上一条旧消息", now - 8),
+            _gmsg(306, 20000002, "乙", "哈基米帮我查一下明天天气", now - 5),
+        ]
+        self.set_messages(msgs)
+        self.set_reply("收到啦")
+        self.prompt(20000001, "甲", "哈基米这条还没落历史库")
+        t_uncertain, _ = self.last_prompt()
+        self.assertNotIn(prompt_diet.LATER_MESSAGES_MARKER, t_uncertain)
+        self.assertNotIn("covered_mids", self.udp_done())
+
+        # 3) Wrapper-synthesized permission fallback ("这个权限我这边没开哦") must NOT
+        # count as answering later queued messages.
+        self.set_reply("[[QQ:ban qq=20000002 duration=60]]")
+        msgs += [
+            _gmsg(307, 20000001, "甲", "哈基米把他禁言了", now - 3),
+            _gmsg(308, 20000003, "丙", "哈基米顺便问下几点集合", now - 2),
+        ]
+        self.set_messages(msgs)
+        self.prompt(20000001, "甲", "哈基米把他禁言了")
+        self.assertNotIn("covered_mids", self.udp_done())
 
 
 if __name__ == "__main__":

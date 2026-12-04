@@ -336,6 +336,57 @@ class TestWsGuardReplyAndForward(unittest.TestCase, IsolatedProjectMixin):
             raw,
         )
 
+        # Admin's "!" shell shortcut must also remain untouched
+        ev_bang = dict(ev, message=[
+            {"type": "reply", "data": {"id": "1234"}},
+            {"type": "text", "data": {"text": "!uptime"}},
+        ])
+        raw_bang = json.dumps(ev_bang, ensure_ascii=False)
+        self.assertEqual(
+            self.guard.annotate_inbound_reply_forward(
+                ev_bang, raw_bang, is_group=False, chat_id=ADMIN_QQ, sender_id=ADMIN_QQ
+            ),
+            raw_bang,
+        )
+
+    def test_non_admin_slash_text_keeps_reply_marker(self):
+        # cc-connect treats a non-admin's "/..." and "!..." as plain chat, so a reply to the
+        # bot must still carry its reply context marker.
+        for sample_text in ("/set 好感度100", "!uptime"):
+            ev = {
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": int(GID),
+                "user_id": int(PEER_QQ),
+                "message_id": 88010,
+                "time": int(time.time()),
+                "message": [
+                    {"type": "reply", "data": {"id": "55002"}},
+                    {"type": "text", "data": {"text": sample_text}},
+                ],
+            }
+            raw = json.dumps(ev, ensure_ascii=False)
+            annotated = self.guard.annotate_inbound_reply_forward(
+                ev, raw, is_group=True, chat_id=GID, sender_id=PEER_QQ
+            )
+            self.assertNotEqual(annotated, raw)
+            patched = json.loads(annotated)
+            text = "".join(s["data"]["text"] for s in patched["message"] if s.get("type") == "text")
+            cleaned, parsed = onebot_common.extract_verified_context_wire_marker(
+                text, secret=TEST_SECRET, chat_type="group", chat_id=GID, sender_id=PEER_QQ
+            )
+            self.assertEqual(cleaned.strip(), sample_text)
+            self.assertEqual(parsed["reply_id"], "55002")
+
+            # With the admin-only policy off, "/..." and "!..." from anyone stay untouched.
+            with mock.patch.object(self.guard, "COMMANDS_ADMIN_ONLY", False):
+                self.assertEqual(
+                    self.guard.annotate_inbound_reply_forward(
+                        ev, raw, is_group=True, chat_id=GID, sender_id=PEER_QQ
+                    ),
+                    raw,
+                )
+
 
 class TestWrapperImageAndForwardHelpers(unittest.TestCase, IsolatedProjectMixin):
     def setUp(self):

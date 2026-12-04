@@ -709,6 +709,27 @@ _IDLE_RESET_OUTBOUND_RE = re.compile(
     r")$"
 )
 
+# Mirrors the patched cc-connect's CC_COMMANDS_ADMIN_ONLY (default on): only
+# ADMIN_QQ_IDS can trigger cc-connect "/" commands; for everyone else a leading
+# "/" is ordinary chat text.
+COMMANDS_ADMIN_ONLY = _env_flag("CC_COMMANDS_ADMIN_ONLY", "1")
+
+# A message that came in while the group was busy is shown to the model in the
+# running turn (after that turn's own message). When the model replies there,
+# the wrapper lists those message ids in its done signal and they are dropped
+# from the queue here instead of waking cc-connect for an empty turn. Only plain
+# chat is dropped: pictures, stickers, forwards, cards, real commands and
+# replies (which may quote a picture, forward card or older message outside the
+# recent window) still go to the wrapper, which has full metadata.
+COVERED_TTL_SECS = 900.0
+COVERED_MAX_PER_CHAT = 200
+_COVERED_MAX_PER_SIGNAL = 50
+_COVERED_DROPPABLE_SEG_TYPES = frozenset({"text", "at", "face"})
+_COVERED_MID_RE = re.compile(r"-?\d{1,20}")
+_COVERED_SENDER_IMAGE_WINDOW_SECS = 65.0
+_COVERED_GROUP_IMAGE_WINDOW_SECS = 95.0
+_COVERED_GROUP_FORWARD_WINDOW_SECS = 125.0
+
 # cc-connect's permission prompt and its "still waiting" hint (core/i18n.go
 # MsgPermissionPrompt / MsgPermissionHint) both end with this choice line.
 # While one is outstanding the turn is blocked on the user's reply, so that
@@ -1351,7 +1372,13 @@ def annotate_inbound_reply_forward(
     if not isinstance(obj, dict):
         return raw
     plain = extract_outbound_text(obj).strip()
-    if plain.startswith("/"):
+    # A marker suffix would land in a command's arguments, so leave real
+    # commands alone. Under CC_COMMANDS_ADMIN_ONLY cc-connect parses "/" and
+    # "!" text as commands only for admins; anyone else's "/..." or "!..." is
+    # plain chat and keeps its reply/forward context like any other message.
+    if plain[:1] in ("/", "!") and (
+        not COMMANDS_ADMIN_ONLY or str(sender_id or "").strip() in ADMIN_QQ_IDS
+    ):
         return raw
 
     reply_id, forward_ids = onebot_common.extract_reply_and_forward_ids(obj.get("message"))
@@ -1939,6 +1966,14 @@ class GuardBridge:
         self.priority_queues = collections.defaultdict(lambda: collections.deque(maxlen=10))
         # Latest coalesced ambient message per group: chat_key -> raw_json_str
         self.latest_ambient = {}
+        # Messages the model already answered together with an earlier turn:
+        # chat_key -> OrderedDict[message_id -> reported_ts]
+        self.covered_mids = {}
+        # Recent inbound media timestamps per group so follow-up messages that
+        # refer to just-posted pictures or forward cards are not dropped upstream
+        self.recent_sender_image_ts = collections.defaultdict(dict)
+        self.recent_group_image_ts = {}
+        self.recent_group_forward_ts = {}
         # Ambient (lurking) pacing: gap + NO_REPLY back-off + hourly cap + image budget
         self.ambient_gate = AmbientGate(
             active_conv_secs=ACTIVE_CONV_WINDOW_SECS,
@@ -2785,6 +2820,164 @@ class GuardBridge:
             except queue.Full:
                 log("Skipped-memory queue full; dropped message")
 
+    def _note_inbound_group_media(self, chat_key: str, obj: dict):
+        """Record recent inbound image/forward timestamps so follow-up questions aren't dropped."""
+        if not str(chat_key).startswith("g:") or not isinstance(obj, dict):
+            return
+        msg = obj.get("message")
+        has_img = False
+        has_fwd = False
+        sticker_on = _sticker_vision_enabled()
+        fwd_on = _forward_read_enabled(is_group=True)
+        if isinstance(msg, list):
+            for seg in msg:
+                if not isinstance(seg, dict):
+                    continue
+                st = seg.get("type")
+                dt = seg.get("data") or {}
+                if st == "image" or (st == "mface" and sticker_on and dt.get("url")):
+                    has_img = True
+                elif st == "forward" and fwd_on:
+                    has_fwd = True
+        elif isinstance(msg, str):
+            if "[CQ:image," in msg or "[CQ:image]" in msg:
+                has_img = True
+            if fwd_on and onebot_common.extract_reply_and_forward_ids(msg)[1]:
+                has_fwd = True
+        if not has_img and not has_fwd:
+            return
+        now = time.time()
+        if has_img:
+            self.recent_group_image_ts[chat_key] = now
+            uid = str(obj.get("user_id") or "").strip()
+            if uid:
+                sender_map = self.recent_sender_image_ts[chat_key]
+                sender_map[uid] = now
+                if len(sender_map) > 32:
+                    cutoff = now - _COVERED_SENDER_IMAGE_WINDOW_SECS
+                    for k in [k for k, ts in sender_map.items() if ts < cutoff]:
+                        sender_map.pop(k, None)
+        if has_fwd:
+            self.recent_group_forward_ts[chat_key] = now
+
+    def mark_covered(self, chat_key: str, mids) -> int:
+        """Remember ids the model already answered and drop their queued copies."""
+        if not str(chat_key).startswith("g:") or not isinstance(mids, (list, tuple)):
+            return 0
+        now = time.time()
+        book = self.covered_mids.setdefault(chat_key, collections.OrderedDict())
+        for mid in mids[-_COVERED_MAX_PER_SIGNAL:]:
+            m = str(mid).strip()
+            if _COVERED_MID_RE.fullmatch(m):
+                book.pop(m, None)
+                book[m] = now
+        while len(book) > COVERED_MAX_PER_CHAT:
+            book.popitem(last=False)
+        return self.purge_covered(chat_key)
+
+    def _covered_info(self, chat_key: str, raw):
+        """The analyzed event if `raw` is plain chat the model already answered, else None."""
+        book = self.covered_mids.get(chat_key)
+        if not book:
+            return None
+        try:
+            obj = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        mid = str(obj.get("message_id") or "").strip()
+        reported = book.get(mid)
+        if reported is None:
+            return None
+        now = time.time()
+        if now - reported > COVERED_TTL_SECS:
+            book.pop(mid, None)
+            return None
+        segs = obj.get("message")
+        if not isinstance(segs, list) or not segs:
+            return None
+        for seg in segs:
+            if not isinstance(seg, dict) or seg.get("type") not in _COVERED_DROPPABLE_SEG_TYPES:
+                return None
+        info = analyze_inbound_group_event(obj, self.bot_msg_id_set)
+        clean_plain = onebot_common.strip_bare_mention_markers(
+            onebot_common.strip_context_wire_markers(str(info.get("plain_text") or ""))
+        )
+        info["plain_text"] = clean_plain
+        plain = clean_plain.lstrip()
+        uid = str(info.get("user_id") or "").strip()
+        if plain[:1] in ("/", "!") and (
+            not COMMANDS_ADMIN_ONLY or uid in ADMIN_QQ_IDS
+        ):
+            return None
+        # Keep addressed/soft-call follow-ups that may pull recently posted group
+        # pictures or forward cards via wrapper context vision/forward expansion.
+        if info.get("priority") or info.get("soft_call"):
+            sender_img_ts = (self.recent_sender_image_ts.get(chat_key) or {}).get(uid, 0.0)
+            if sender_img_ts and (now - sender_img_ts) <= _COVERED_SENDER_IMAGE_WINDOW_SECS:
+                return None
+            grp_img_ts = self.recent_group_image_ts.get(chat_key, 0.0)
+            if (
+                grp_img_ts
+                and (now - grp_img_ts) <= _COVERED_GROUP_IMAGE_WINDOW_SECS
+                and onebot_common.IMAGE_CUE_RE.search(plain)
+            ):
+                return None
+            grp_fwd_ts = self.recent_group_forward_ts.get(chat_key, 0.0)
+            if (
+                grp_fwd_ts
+                and (now - grp_fwd_ts) <= _COVERED_GROUP_FORWARD_WINDOW_SECS
+                and onebot_common.FORWARD_CUE_RE.search(plain)
+            ):
+                return None
+        return info
+
+    def _covered_queue_item_info(self, chat_key: str, item):
+        if isinstance(item, tuple):
+            if len(item) >= 4:
+                raw = item[0]  # soft call
+            elif len(item) >= 2 and item[1] in ("admin", "member"):
+                raw = item[0]  # @ / reply / name call
+            else:
+                return None  # repeat-chain offer: the model decides on joining anew
+        else:
+            raw = item
+        return self._covered_info(chat_key, raw)
+
+    def purge_covered(self, chat_key: str) -> int:
+        """Drop queued messages of chat_key that the model already answered."""
+        dropped = 0
+        pq = self.priority_queues.get(chat_key)
+        if pq:
+            keep = []
+            for item in list(pq):
+                info = self._covered_queue_item_info(chat_key, item)
+                if info is None:
+                    keep.append(item)
+                    continue
+                dropped += 1
+                skip_info = (
+                    item[3]
+                    if (isinstance(item, tuple) and len(item) >= 4 and isinstance(item[3], dict))
+                    else info
+                )
+                self.record_skipped(skip_info)
+            if dropped:
+                pq.clear()
+                pq.extend(keep)
+        amb = self.latest_ambient.get(chat_key)
+        if amb:
+            info = self._covered_info(chat_key, amb[0])
+            if info is not None:
+                self.latest_ambient.pop(chat_key, None)
+                self._cancel_trailing_task(chat_key)
+                self.record_skipped(amb[3] if isinstance(amb[3], dict) else info)
+                dropped += 1
+        if dropped:
+            log(f"Dropped {dropped} queued message(s) in {chat_key}: already answered together with an earlier turn")
+        return dropped
+
     def schedule_chat_release(self, chat_key: str, silent: bool = False):
         prev = self.release_tasks.get(chat_key)
         if prev and not prev.done():
@@ -2832,6 +3025,9 @@ class GuardBridge:
             self.latest_ambient.pop(chat_key, None)
             self._cancel_trailing_task(chat_key)
             return
+
+        if gid and self.covered_mids.get(chat_key):
+            self.purge_covered(chat_key)
 
         soft_on = _group_soft_call_enabled(gid) if gid else _plugin_enabled("soft_call_wakeup")
         amb_on = _group_ambient_listen_enabled(gid) if gid else _ambient_listen_enabled()
@@ -3113,6 +3309,7 @@ class GuardBridge:
                 )
             info = analyze_inbound_group_event(obj, self.bot_msg_id_set)
             chat_key = f"g:{info['group_id']}"
+            self._note_inbound_group_media(chat_key, obj)
             repeat = (
                 self.track_repeat(chat_key, obj, info)
                 if _plugin_enabled("repeat_chain")
@@ -3185,6 +3382,14 @@ class GuardBridge:
                 # meaningful text into per-user long-term memory!
                 if info["mentioned_other_only"] and info["user_id"] not in IGNORED_BOT_QQ_IDS:
                     self.record_skipped(info)
+                return
+
+            if self.covered_mids.get(chat_key) and self._covered_info(chat_key, raw) is not None:
+                log(
+                    f"Dropped 1 late message in {chat_key}: "
+                    "already answered together with an earlier turn"
+                )
+                self.record_skipped(info)
                 return
 
             sender_role = "admin" if eff_admin else "member"
@@ -3504,6 +3709,10 @@ class GuardBridge:
         for _amb in self.latest_ambient.values():
             self.record_skipped(_amb[3])
         self.latest_ambient.clear()
+        self.covered_mids.clear()
+        self.recent_sender_image_ts.clear()
+        self.recent_group_image_ts.clear()
+        self.recent_group_forward_ts.clear()
         self.pending_send_echoes.clear()
         self.pending_outbound_archive.clear()
         self.active_send_counts.clear()
@@ -3597,6 +3806,10 @@ class UDPDoneProtocol(asyncio.DatagramProtocol):
                 ckey = str(chat_key).strip()
                 if ckey:
                     silent = bool(obj.get("silent", False))
+                    covered = obj.get("covered_mids")
+                    if covered:
+                        # Before the release below drains the queue
+                        self.bridge.mark_covered(ckey, covered)
                     # woke_model / ambient are newer fields; an older wrapper omits them,
                     # which counts as "no model call" and never grows the back-off.
                     self.bridge.ambient_gate.on_turn_done(

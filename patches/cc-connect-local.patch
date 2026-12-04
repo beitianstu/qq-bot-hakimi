@@ -1,8 +1,18 @@
 diff --git a/cmd/cc-connect/main.go b/cmd/cc-connect/main.go
-index fc2589a..0bbfa26 100644
+index fc2589a..a0b50bd 100644
 --- a/cmd/cc-connect/main.go
 +++ b/cmd/cc-connect/main.go
-@@ -713,6 +713,7 @@ func main() {
+@@ -543,6 +543,9 @@ func main() {
+ 
+ 		// Wire admin allowlist for privileged commands
+ 		engine.SetAdminFrom(proj.AdminFrom)
++		// Local patch: only admin_from users may trigger any command
++		// (on unless CC_COMMANDS_ADMIN_ONLY=0).
++		engine.SetCommandsAdminOnly(os.Getenv("CC_COMMANDS_ADMIN_ONLY") != "0")
+ 
+ 		// Wire per-user role-based policies
+ 		if proj.Users != nil {
+@@ -713,6 +716,7 @@ func main() {
  				maxTokens = 12000
  			}
  			engine.SetAutoCompressConfigWithSource(true, maxTokens, minGap, proj.AutoCompress.AllowHeuristic)
@@ -10,7 +20,7 @@ index fc2589a..0bbfa26 100644
  		}
  		resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
  		engine.SetResetOnIdle(resetIdle)
-@@ -1847,8 +1848,10 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
+@@ -1847,8 +1851,10 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
  			maxTokens = 12000
  		}
  		engine.SetAutoCompressConfigWithSource(true, maxTokens, minGap, proj.AutoCompress.AllowHeuristic)
@@ -21,7 +31,7 @@ index fc2589a..0bbfa26 100644
  	}
  	resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
  	engine.SetResetOnIdle(resetIdle)
-@@ -2148,3 +2151,17 @@ func derefInt(v *int) int {
+@@ -2148,3 +2154,17 @@ func derefInt(v *int) int {
  	}
  	return *v
  }
@@ -452,11 +462,171 @@ index 0000000..a909d5f
 +		})
 +	}
 +}
+diff --git a/core/commands_admin_only_test.go b/core/commands_admin_only_test.go
+new file mode 100644
+index 0000000..db3f9d7
+--- /dev/null
++++ b/core/commands_admin_only_test.go
+@@ -0,0 +1,140 @@
++package core
++
++import (
++	"strings"
++	"testing"
++	"time"
++)
++
++// Local patch: CC_COMMANDS_ADMIN_ONLY. With the policy on, only admin_from
++// users can trigger cc-connect commands; a group member's "/xxx" or "!xxx" is
++// plain chat that reaches the agent with no cc-connect notice in the chat.
++
++func newAdminOnlyEnv(t *testing.T) *cujEnv {
++	t.Helper()
++	env := newCUJEnv(t)
++	env.engine.SetAdminFrom("admin1")
++	env.engine.SetCommandsAdminOnly(true)
++	t.Cleanup(func() { _ = env.engine.Stop() })
++	return env
++}
++
++// agentPrompts returns every prompt the agent has received so far.
++func (env *cujEnv) agentPrompts() []string {
++	env.agent.mu.Lock()
++	sessions := append([]*cujAgentSession(nil), env.agent.sessions...)
++	env.agent.mu.Unlock()
++	var out []string
++	for _, s := range sessions {
++		out = append(out, s.getSentPrompts()...)
++	}
++	return out
++}
++
++func (env *cujEnv) waitAgentPrompt(needle string) {
++	env.t.Helper()
++	env.waitFor("agent receives "+needle, 3*time.Second, func() bool {
++		for _, p := range env.agentPrompts() {
++			if strings.Contains(p, needle) {
++				return true
++			}
++		}
++		return false
++	})
++	// Let the turn finish (the stub agent answers "ok") so no session write
++	// is still in flight when the test's temp dir is removed.
++	env.waitFor("agent turn done", 3*time.Second, func() bool { return env.sentContains("ok") })
++	time.Sleep(50 * time.Millisecond)
++}
++
++// assertNoCCNotice fails if any cc-connect command notice reached the chat.
++func (env *cujEnv) assertNoCCNotice() {
++	env.t.Helper()
++	for _, s := range env.plat.getSent() {
++		low := strings.ToLower(s)
++		for _, bad := range []string{"cc-connect", "admin", "disabled", "🔒", "🚫"} {
++			if strings.Contains(low, bad) {
++				env.t.Fatalf("cc-connect notice leaked to chat: %q (all sent: %v)", s, env.plat.getSent())
++			}
++		}
++	}
++}
++
++func TestCommandsAdminOnly_NonAdminUnknownSlashIsPlainChat(t *testing.T) {
++	env := newAdminOnlyEnv(t)
++	env.userSends("member1", "/set 好感度100")
++	env.waitAgentPrompt("/set 好感度100")
++	env.assertNoCCNotice()
++}
++
++func TestCommandsAdminOnly_NonAdminBuiltinNotExecuted(t *testing.T) {
++	env := newAdminOnlyEnv(t)
++	key := env.userSends("member1", "/new hijack")
++	env.waitAgentPrompt("/new hijack")
++	env.assertNoCCNotice()
++	if name := env.engine.sessions.GetOrCreateActive(key).GetName(); name == "hijack" {
++		t.Fatalf("non-admin /new created a named session %q", name)
++	}
++}
++
++func TestCommandsAdminOnly_NonAdminShellShortcutIsPlainChat(t *testing.T) {
++	env := newAdminOnlyEnv(t)
++	env.userSends("member1", "!rm -rf /")
++	env.waitAgentPrompt("!rm -rf /")
++	env.assertNoCCNotice()
++}
++
++func TestCommandsAdminOnly_NonAdminSlashCannotDodgeBannedWords(t *testing.T) {
++	env := newAdminOnlyEnv(t)
++	env.engine.SetBannedWords([]string{"forbidden-keyword"})
++	env.userSends("member1", "/x forbidden-keyword")
++	env.userSends("member1", "!forbidden-keyword")
++	time.Sleep(150 * time.Millisecond)
++	if prompts := env.agentPrompts(); len(prompts) != 0 {
++		t.Fatalf("banned word reached the agent behind a command prefix: %v", prompts)
++	}
++}
++
++func TestCommandsAdminOnly_NonAdminAliasNotExpanded(t *testing.T) {
++	env := newAdminOnlyEnv(t)
++	env.engine.AddAlias("帮助", "/help")
++	env.userSends("member1", "帮助")
++	env.waitAgentPrompt("帮助")
++	for _, p := range env.agentPrompts() {
++		if strings.Contains(p, "/help") {
++			t.Fatalf("alias expanded for a non-admin: %q", p)
++		}
++	}
++	env.assertNoCCNotice()
++}
++
++func TestCommandsAdminOnly_AdminCommandStillRuns(t *testing.T) {
++	env := newAdminOnlyEnv(t)
++	key := env.userSends("admin1", "/new admin-made")
++	env.waitFor("admin /new handled", 3*time.Second, func() bool {
++		return env.engine.sessions.GetOrCreateActive(key).GetName() == "admin-made"
++	})
++	if prompts := env.agentPrompts(); len(prompts) != 0 {
++		t.Fatalf("admin /new should not reach the agent: %v", prompts)
++	}
++}
++
++func TestCommandsAdminOnly_AdminUnknownCommandHasNoNotice(t *testing.T) {
++	env := newAdminOnlyEnv(t)
++	env.userSends("admin1", "/set 好感度100")
++	env.waitAgentPrompt("/set 好感度100")
++	if env.sentContains("is not a cc-connect command") {
++		t.Fatalf("unknown-command notice sent under admin-only policy: %v", env.plat.getSent())
++	}
++}
++
++func TestCommandsAdminOnly_PolicyOffKeepsUpstreamBehavior(t *testing.T) {
++	env := newCUJEnv(t)
++	env.engine.SetAdminFrom("admin1")
++	t.Cleanup(func() { _ = env.engine.Stop() })
++	env.userSends("member1", "/set 好感度100")
++	env.waitFor("unknown-command notice", 3*time.Second, func() bool {
++		return env.sentContains("is not a cc-connect command")
++	})
++	env.waitAgentPrompt("/set 好感度100")
++}
 diff --git a/core/engine.go b/core/engine.go
-index f1aad67..c6a0c5d 100644
+index f1aad67..42f8618 100644
 --- a/core/engine.go
 +++ b/core/engine.go
-@@ -442,7 +442,17 @@ type Engine struct {
+@@ -404,7 +404,12 @@ type Engine struct {
+ 	disabledCmds map[string]bool
+ 	adminFrom    string           // comma-separated user IDs for privileged commands; "*" = all allowed users; "" = deny
+ 	userRoles    *UserRoleManager // nil = legacy mode (no per-user policies)
+-	userRolesMu  sync.RWMutex     // protects userRoles, disabledCmds, and adminFrom
++	userRolesMu  sync.RWMutex     // protects userRoles, disabledCmds, adminFrom, and commandsAdminOnly
++	// commandsAdminOnly (local patch, CC_COMMANDS_ADMIN_ONLY) limits every
++	// cc-connect command — "/" commands, the "!" shell shortcut and command
++	// aliases — to admin_from users. Anyone else's "/" or "!" text is plain
++	// chat for the agent: nothing runs and no cc-connect notice is sent.
++	commandsAdminOnly bool
+ 
+ 	rateLimiter         *RateLimiter
+ 	outgoingRL          *OutgoingRateLimiter
+@@ -442,7 +447,17 @@ type Engine struct {
  	// unaffected and always use the heuristic; see the gate in
  	// processInteractiveEvents.
  	autoCompressAllowHeuristic bool
@@ -475,7 +645,7 @@ index f1aad67..c6a0c5d 100644
  
  	// Reply footer composition flags. The footer renders up to two lines:
  	//   line 1 — model · [effort ·] out/in/cw/cr · ctx%   (gated by showContextIndicator)
-@@ -974,14 +984,99 @@ func (e *Engine) SetAutoCompressConfig(enabled bool, maxTokens int, minGap time.
+@@ -974,14 +989,99 @@ func (e *Engine) SetAutoCompressConfig(enabled bool, maxTokens int, minGap time.
  // legacy behavior of deciding from the text-length heuristic when no exact
  // API-reported usage exists; the default (false) makes such turns wait for
  // exact data instead of guessing.
@@ -578,7 +748,106 @@ index f1aad67..c6a0c5d 100644
  }
  
  // SetResetOnIdle configures automatic session rotation after prolonged inactivity.
-@@ -3360,6 +3455,11 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
+@@ -1339,6 +1439,33 @@ func (e *Engine) isAdmin(userID string) bool {
+ 	return false
+ }
+ 
++// SetCommandsAdminOnly turns the local admin-only command policy on or off
++// (see Engine.commandsAdminOnly). Off keeps upstream behavior.
++func (e *Engine) SetCommandsAdminOnly(on bool) {
++	e.userRolesMu.Lock()
++	e.commandsAdminOnly = on
++	e.userRolesMu.Unlock()
++}
++
++// canTriggerCommands reports whether msg's sender may trigger cc-connect
++// commands. Always true unless the admin-only policy is on.
++func (e *Engine) canTriggerCommands(msg *Message) bool {
++	e.userRolesMu.RLock()
++	on := e.commandsAdminOnly
++	e.userRolesMu.RUnlock()
++	if !on {
++		return true
++	}
++	return e.isAdmin(msg.UserID)
++}
++
++// commandsAreAdminOnly reports whether the admin-only policy is on.
++func (e *Engine) commandsAreAdminOnly() bool {
++	e.userRolesMu.RLock()
++	defer e.userRolesMu.RUnlock()
++	return e.commandsAdminOnly
++}
++
+ // SetBannedWords replaces the banned words list.
+ func (e *Engine) SetBannedWords(words []string) {
+ 	e.bannedMu.Lock()
+@@ -3039,9 +3166,16 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
+ 		return
+ 	}
+ 
++	// Local patch: under CC_COMMANDS_ADMIN_ONLY only admins reach the command
++	// paths below (aliases, "/" commands, "!" shell); for everyone else such
++	// text is ordinary chat and goes to the agent unchanged.
++	cmdAllowed := e.canTriggerCommands(msg)
++
+ 	// Resolve aliases on user text BEFORE merging ExtraContent, so reply
+ 	// quotes and platform context survive alias resolution (PR #420 fix).
+-	content = e.resolveAlias(content)
++	if cmdAllowed {
++		content = e.resolveAlias(content)
++	}
+ 	if msg.ExtraContent != "" {
+ 		if content == "" {
+ 			msg.Content = msg.ExtraContent
+@@ -3060,8 +3194,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
+ 		return
+ 	}
+ 
+-	// Banned words check (skip for slash commands and ! shell shortcut)
+-	if !strings.HasPrefix(content, "/") && !strings.HasPrefix(content, "!") {
++	// Banned words check (skip for slash commands and ! shell shortcut, but
++	// only when the sender may run them — otherwise "/" would dodge the filter)
++	if !cmdAllowed || (!strings.HasPrefix(content, "/") && !strings.HasPrefix(content, "!")) {
+ 		if word := e.matchBannedWord(content); word != "" {
+ 			slog.Info("message blocked by banned word", "word", word, "user", msg.UserName)
+ 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBannedWordBlocked))
+@@ -3109,7 +3244,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
+ 				e.initFlowsMu.Unlock()
+ 			}
+ 			// If init flow didn't consume, only workspace commands work
+-			if !strings.HasPrefix(content, "/") {
++			if !cmdAllowed || !strings.HasPrefix(content, "/") {
+ 				return
+ 			}
+ 		} else {
+@@ -3139,11 +3274,15 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
+ 		interactiveKey = resolvedWorkspace + ":" + msg.SessionKey
+ 	}
+ 
+-	if len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
++	if cmdAllowed && len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
+ 		if e.handleCommand(p, msg, content) {
+ 			return
+ 		}
+ 		// Unrecognized slash command — fall through to agent as normal message
++	} else if !cmdAllowed && (strings.HasPrefix(content, "/") || strings.HasPrefix(content, "!")) {
++		slog.Info("audit: command_ignored",
++			"user_id", msg.UserID, "platform", msg.Platform,
++			"project", e.name, "reason", "not_admin")
+ 	}
+ 
+ 	// Permission responses bypass the session lock.
+@@ -3163,7 +3302,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
+ 
+ 	// "!" prefix: treat as shell command (same as /shell)
+ 	// Placed after permission handling so "!yes" doesn't hijack permission responses.
+-	if len(msg.Images) == 0 && strings.HasPrefix(content, "!") {
++	if cmdAllowed && len(msg.Images) == 0 && strings.HasPrefix(content, "!") {
+ 		shellCmd := strings.TrimSpace(content[1:])
+ 		if shellCmd != "" {
+ 			// Check disabled / admin just like handleCommand does for "shell"
+@@ -3360,6 +3499,11 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
  		"threshold", e.resetOnIdle,
  	)
  
@@ -590,7 +859,7 @@ index f1aad67..c6a0c5d 100644
  	// Check if the old session has an agent process that needs graceful
  	// shutdown. If so, tell the user we're wrapping up before blocking.
  	e.interactiveMu.Lock()
-@@ -3367,7 +3467,7 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
+@@ -3367,7 +3511,7 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
  	hasAgent := hasState && state != nil && state.agentSession != nil && state.agentSession.Alive()
  	e.interactiveMu.Unlock()
  
@@ -599,7 +868,7 @@ index f1aad67..c6a0c5d 100644
  		// Notify the user before the potentially long close. The close
  		// returns as soon as the process exits (usually seconds), but
  		// Stop hooks can take up to 120s.
-@@ -3391,7 +3491,9 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
+@@ -3391,7 +3535,9 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
  	e.cleanupInteractiveState(interactiveKey)
  	session.UnlockWithoutUpdate(lockGen)
  
@@ -610,7 +879,7 @@ index f1aad67..c6a0c5d 100644
  	return newSession, newGen
  }
  
-@@ -3411,7 +3513,12 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
+@@ -3411,7 +3557,12 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
  	// queued message before adoptPendingFromPlaceholder sees it.
  	state.mu.Lock()
  	e.interactiveMu.Unlock()
@@ -624,7 +893,7 @@ index f1aad67..c6a0c5d 100644
  
  	// Allow queueing when agentSession is nil (session is starting up,
  	// issue #565). Only reject if the session was established and died.
-@@ -3429,10 +3536,21 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
+@@ -3429,10 +3580,21 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
  		e.logStaleUserMessageDropped("reject_before_queue", msg, interactiveKey, snap)
  		return true
  	}
@@ -648,7 +917,7 @@ index f1aad67..c6a0c5d 100644
  	}
  	state.pendingMessages = append(state.pendingMessages, queuedMessage{
  		messageID:         msg.MessageID,
-@@ -3462,6 +3580,8 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
+@@ -3462,6 +3624,8 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
  	}
  	runMessageAccepted(msg)
  	queueDepth := len(state.pendingMessages)
@@ -657,7 +926,7 @@ index f1aad67..c6a0c5d 100644
  
  	slog.Debug("user message accepted into queue",
  		"session", msg.SessionKey,
-@@ -3476,7 +3596,9 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
+@@ -3476,7 +3640,9 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
  		"user", msg.UserName,
  		"queue_depth", queueDepth,
  	)
@@ -668,7 +937,7 @@ index f1aad67..c6a0c5d 100644
  	return true
  }
  
-@@ -6271,7 +6393,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
+@@ -6271,7 +6437,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
  			// cache_read (the three are disjoint subsets that sum to the full prompt,
  			// per Anthropic's usage semantics), which already includes everything
  			// the model will see on the next inference call.
@@ -678,7 +947,7 @@ index f1aad67..c6a0c5d 100644
  				// Resolve the exact prompt size, and record WHY it was
  				// unavailable when it was. "The agent reported a small prompt"
  				// and "the agent reported nothing and we guessed from text"
-@@ -6315,17 +6438,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
+@@ -6315,17 +6482,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
  				// CAN report exact usage but has none for this turn yet. Wait for
  				// it rather than guess — a wrong guess either compacts early,
  				// dropping context still in use, or never compacts at all.
@@ -703,7 +972,7 @@ index f1aad67..c6a0c5d 100644
  					)
  					if triggered {
  						triggerAutoCompress = true
-@@ -6339,7 +6465,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
+@@ -6339,7 +6509,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
  					slog.Debug("auto-compress: skipped, waiting for exact usage",
  						"reason", estimateSource,
  						"heuristic_estimate", contextEstimate,
@@ -712,7 +981,7 @@ index f1aad67..c6a0c5d 100644
  						"session_key", sessionKey,
  					)
  				}
-@@ -6621,11 +6747,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
+@@ -6621,11 +6791,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
  					slog.Info("auto-compress: triggering", "session", sessionKey)
  
  					// Notify user before compressing so they know the context is about to change.
@@ -733,7 +1002,7 @@ index f1aad67..c6a0c5d 100644
  
  					// Run compress inline while the session is still locked.
  					e.runCompress(state, session, sessions, sessionKey, state.platform, state.replyCtx, true, lockGen)
-@@ -7024,6 +7155,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
+@@ -7024,6 +7199,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
  			return false
  		}
  
@@ -745,7 +1014,7 @@ index f1aad67..c6a0c5d 100644
  		drainEvents(as.Events())
  
  		session.AddHistory("user", queued.content)
-@@ -7044,6 +7180,17 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
+@@ -7044,6 +7224,17 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
  
  		slog.Info("processing queued message", "session", sessionKey)
  		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, time.Now(), stopTyping, sendDone, queued.replyCtx, lockGen)
@@ -763,6 +1032,25 @@ index f1aad67..c6a0c5d 100644
  	}
  }
  
+@@ -7383,8 +7574,16 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
+ 			e.executeSkill(p, msg, skill, args)
+ 			return true
+ 		}
+-		// Not a cc-connect command — notify user, then fall through to agent
+-		e.send(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgUnknownCommand), "/"+cmd))
++		// Not a cc-connect command — notify user, then fall through to agent.
++		// Local patch: under CC_COMMANDS_ADMIN_ONLY the notice is skipped, so
++		// an admin's unknown "/xxx" in a group doesn't put a cc-connect system
++		// line in front of everyone.
++		if e.commandsAreAdminOnly() {
++			slog.Info("unknown command forwarded to agent",
++				"user_id", msg.UserID, "project", e.name, "command", "/"+cmd)
++		} else {
++			e.send(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgUnknownCommand), "/"+cmd))
++		}
+ 		return false
+ 	}
+ 	return true
 diff --git a/core/idlereset_silent_test.go b/core/idlereset_silent_test.go
 new file mode 100644
 index 0000000..4cf40e3

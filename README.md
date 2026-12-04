@@ -175,7 +175,7 @@ QQ ⇄ NapCat（Docker 容器或 Windows 原生版，端口只绑 127.0.0.1：30
 
 ## 构建与升级 cc-connect
 
-本地补丁（`patches/cc-connect-local.patch`）基于上游 commit `8f442161`，包含：不往群里发“消息已排队”提示（`CC_SILENT_QUEUE_NOTICE`）、自动压缩上下文时不发提示（`CC_SILENT_AUTO_COMPRESS`）、冷场空闲自动开启新会话时不发提示（`CC_SILENT_IDLE_RESET`）、排队消息处理死锁修复、QQ 消息异步分发、管理 API 仅监听本机、以及自动压缩硬上限（`hard_max_tokens` / `hard_min_gap_mins`）。
+本地补丁（`patches/cc-connect-local.patch`）基于上游 commit `8f442161`，包含：不往群里发“消息已排队”提示（`CC_SILENT_QUEUE_NOTICE`）、自动压缩上下文时不发提示（`CC_SILENT_AUTO_COMPRESS`）、冷场空闲自动开启新会话时不发提示（`CC_SILENT_IDLE_RESET`）、只有管理员能触发 `/` 命令和 `!` 快捷命令，其他人的 `/xxx` 当普通聊天且不回系统提示（`CC_COMMANDS_ADMIN_ONLY`，默认开）、排队消息处理死锁修复、QQ 消息异步分发、管理 API 仅监听本机、以及自动压缩硬上限（`hard_max_tokens` / `hard_min_gap_mins`）。
 
 ```bash
 # 克隆上游 cc-connect 并应用本地补丁
