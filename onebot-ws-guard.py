@@ -51,6 +51,7 @@ if _SCRIPT_DIR not in sys.path:
 
 import bot_env  # noqa: E402,F401  (loads bot.env before any setting is read)
 import bot_permissions  # noqa: E402
+from bot_core import chat_scheduler, turn_envelope  # noqa: E402
 import chat_history  # noqa: E402
 import onebot_common  # noqa: E402
 import prompt_diet  # noqa: E402
@@ -500,6 +501,21 @@ JOIN_COOLDOWN_SECS = max(0.0, _float_env("GUARD_JOIN_COOLDOWN_SECS", 60.0))
 VISION_QUOTED_IMAGES = _env_flag("VISION_QUOTED_IMAGES", "1")
 FORWARD_MSG_READ_ENABLED = _env_flag("FORWARD_MSG_READ_ENABLED", "1")
 FORWARD_MSG_READ_IMAGES = _env_flag("FORWARD_MSG_READ_IMAGES", "1")
+# Micro-debounce & same-sender follow-up protection (hot-reloaded from bot.env; 0 = disabled)
+BARE_MENTION_DEBOUNCE_SECS = max(0.0, _float_env("GUARD_BARE_MENTION_DEBOUNCE_SECS", 2.0))
+DM_IMAGE_DEBOUNCE_SECS = max(0.0, _float_env("GUARD_DM_IMAGE_DEBOUNCE_SECS", 1.5))
+FOLLOWUP_WINDOW_SECS = max(
+    0.0, _float_env("GUARD_FOLLOWUP_WINDOW_SECS", chat_scheduler.ACTIVE_FOLLOWUP_WINDOW_SECS)
+)
+PRIORITY_QUEUE_MAXLEN = max(
+    4, _int_env("GUARD_PRIORITY_QUEUE_MAXLEN", chat_scheduler.PRIORITY_QUEUE_MAXLEN)
+)
+RECONNECT_PRESERVE_SECS = max(
+    0.0,
+    _float_env(
+        "GUARD_RECONNECT_PRESERVE_SECS", chat_scheduler.RECONNECT_PRESERVE_MAX_AGE_SECS
+    ),
+)
 
 _LIVE_ENV_LAST_CHECK = -10.0
 _LIVE_ENV_MTIME = None
@@ -514,6 +530,7 @@ def _maybe_reload_live_guard_flags(ambient_gate=None):
     global POKE_LISTEN_ENABLED, POKE_COOLDOWN_SECS
     global JOIN_LISTEN_ENABLED, JOIN_BATCH_SECS, JOIN_COOLDOWN_SECS
     global VISION_QUOTED_IMAGES, FORWARD_MSG_READ_ENABLED, FORWARD_MSG_READ_IMAGES
+    global BARE_MENTION_DEBOUNCE_SECS, DM_IMAGE_DEBOUNCE_SECS, FOLLOWUP_WINDOW_SECS
     global _LIVE_ENV_LAST_CHECK, _LIVE_ENV_MTIME
     now = time.monotonic()
     if now - _LIVE_ENV_LAST_CHECK < 1.0:
@@ -588,6 +605,11 @@ def _maybe_reload_live_guard_flags(ambient_gate=None):
     new_quoted_img = _to_flag("VISION_QUOTED_IMAGES", "1")
     new_fwd_read = _to_flag("FORWARD_MSG_READ_ENABLED", "1")
     new_fwd_imgs = _to_flag("FORWARD_MSG_READ_IMAGES", "1")
+    new_bare_db = _to_nonneg_float("GUARD_BARE_MENTION_DEBOUNCE_SECS", 2.0)
+    new_dm_img_db = _to_nonneg_float("GUARD_DM_IMAGE_DEBOUNCE_SECS", 1.5)
+    new_followup_win = _to_nonneg_float(
+        "GUARD_FOLLOWUP_WINDOW_SECS", chat_scheduler.ACTIVE_FOLLOWUP_WINDOW_SECS
+    )
     if (
         new_ambient != AMBIENT_LISTEN_ENABLED
         or new_amb_gap != AMBIENT_DISPATCH_MIN_GAP_SECS
@@ -612,6 +634,9 @@ def _maybe_reload_live_guard_flags(ambient_gate=None):
         or new_quoted_img != VISION_QUOTED_IMAGES
         or new_fwd_read != FORWARD_MSG_READ_ENABLED
         or new_fwd_imgs != FORWARD_MSG_READ_IMAGES
+        or new_bare_db != BARE_MENTION_DEBOUNCE_SECS
+        or new_dm_img_db != DM_IMAGE_DEBOUNCE_SECS
+        or new_followup_win != FOLLOWUP_WINDOW_SECS
     ):
         AMBIENT_LISTEN_ENABLED = new_ambient
         AMBIENT_DISPATCH_MIN_GAP_SECS = new_amb_gap
@@ -644,6 +669,9 @@ def _maybe_reload_live_guard_flags(ambient_gate=None):
         VISION_QUOTED_IMAGES = new_quoted_img
         FORWARD_MSG_READ_ENABLED = new_fwd_read
         FORWARD_MSG_READ_IMAGES = new_fwd_imgs
+        BARE_MENTION_DEBOUNCE_SECS = new_bare_db
+        DM_IMAGE_DEBOUNCE_SECS = new_dm_img_db
+        FOLLOWUP_WINDOW_SECS = new_followup_win
         log(
             f"Hot-reloaded live flags from bot.env: "
             f"ambient_listen={AMBIENT_LISTEN_ENABLED}, "
@@ -653,6 +681,8 @@ def _maybe_reload_live_guard_flags(ambient_gate=None):
             f"(min_gap={ACTIVE_CONV_MIN_GAP_SECS:g}s, unlimited={ACTIVE_CONV_UNLIMITED}), "
             f"poke_listen={POKE_LISTEN_ENABLED} (cd={POKE_COOLDOWN_SECS:g}s), "
             f"join_listen={JOIN_LISTEN_ENABLED} (batch={JOIN_BATCH_SECS:g}s, cd={JOIN_COOLDOWN_SECS:g}s), "
+            f"debounce=(bare={BARE_MENTION_DEBOUNCE_SECS:g}s, dm_img={DM_IMAGE_DEBOUNCE_SECS:g}s), "
+            f"followup_win={FOLLOWUP_WINDOW_SECS:g}s, "
             f"quoted_images={VISION_QUOTED_IMAGES}, "
             f"forward_read={FORWARD_MSG_READ_ENABLED} (images={FORWARD_MSG_READ_IMAGES}), "
             f"group_whitelist={GROUP_WHITELIST_ENABLED} ({len(GROUP_WHITELIST_IDS)} groups), "
@@ -1844,6 +1874,10 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
     res["plain_text"] = plain
     res["has_forward"] = has_forward
     res["has_reply"] = has_reply
+    res["has_image"] = has_image
+    res["has_media"] = has_media
+    res["mentioned_bot"] = mentioned_bot
+    res["replied_to_bot"] = replied_to_bot
     low = plain.lower()
 
     # cc-connect's parseMessage ignores messages with empty text and no image/file/record
@@ -1929,16 +1963,23 @@ class GuardBridge:
         # into a forward card; resent as-is if NapCat rejects the card
         self.forward_fallbacks = {}
 
-        # Per-chat busy state: chat_key -> started_ts
-        self.busy_chats = {}
-        # Active turn actor role per chat_key ("admin" | "member" | "autonomous")
-        self.active_turn_role = {}
-        # Whether the active turn was triggered by a true global ADMIN_QQ_IDS user
-        self.active_turn_is_global_admin = {}
-        # Priority queues: chat_key -> deque[(raw_json_str, actor_role)]
-        self.priority_queues = collections.defaultdict(lambda: collections.deque(maxlen=10))
-        # Latest coalesced ambient message per group: chat_key -> raw_json_str
-        self.latest_ambient = {}
+        # Pure per-chat turn scheduler (busy leases, Turn-IDs, dedup, causal anchor,
+        # priority queues, follow-up promotion, same-sender coalescing, micro-debounce)
+        self.scheduler = chat_scheduler.ChatScheduler(
+            priority_queue_maxlen=PRIORITY_QUEUE_MAXLEN,
+            followup_window_secs=FOLLOWUP_WINDOW_SECS,
+            reconnect_preserve_secs=RECONNECT_PRESERVE_SECS,
+            busy_ttl_secs=BUSY_TTL_SECS,
+            dm_busy_ttl_secs=DM_BUSY_TTL_SECS,
+        )
+        # Direct aliases to scheduler collections (preserves full API & test compatibility)
+        self.busy_chats = self.scheduler.busy_chats
+        self.active_turn_role = self.scheduler.active_turn_role
+        self.active_turn_is_global_admin = self.scheduler.active_turn_is_global_admin
+        self.priority_queues = self.scheduler.priority_queues
+        self.latest_ambient = self.scheduler.latest_ambient
+        # Micro-debounce asyncio timer tasks: chat_key -> asyncio.Task
+        self.debounce_tasks = {}
         # Ambient (lurking) pacing: gap + NO_REPLY back-off + hourly cap + image budget
         self.ambient_gate = AmbientGate(
             active_conv_secs=ACTIVE_CONV_WINDOW_SECS,
@@ -2238,12 +2279,39 @@ class GuardBridge:
             is_global_admin = bool(actor_id and actor_id in ADMIN_QQ_IDS)
             if is_group:
                 self.ambient_gate.on_addressed(chat_key)
+            ref_mid = self.scheduler.get_last_real_mid(chat_key) if is_group else ""
+            poke_meta = {
+                "uid": actor_id,
+                "mid": str(mid),
+                "ref_mid": ref_mid,
+                "ts": now_ts,
+                "addr": True,
+                "soft": False,
+                "is_poke": True,
+                "poke_description": poke["description"],
+                "is_global_admin": is_global_admin,
+                "plain_text": "",
+            }
             log(f"Inbound poke -> {chat_key} by {sender_name}({actor_id}): {poke['description']}")
+            if await self._handle_debounce_interaction(
+                chat_key,
+                uid=actor_id,
+                raw=synth_raw,
+                role=sender_role,
+                is_global_admin=is_global_admin,
+                meta=poke_meta,
+                is_priority_or_dm=True,
+            ):
+                return True
             if self.is_chat_busy(chat_key):
-                self.priority_queues[chat_key].append((synth_raw, sender_role))
+                self._enqueue_priority(chat_key, (synth_raw, sender_role), meta=poke_meta)
                 return True
             return await self._dispatch_to_client(
-                chat_key, synth_raw, actor_role=sender_role, is_global_admin=is_global_admin
+                chat_key,
+                synth_raw,
+                actor_role=sender_role,
+                is_global_admin=is_global_admin,
+                turn_meta=poke_meta,
             )
         except Exception as exc:
             log(f"Inbound poke handling error: {exc}")
@@ -2502,12 +2570,38 @@ class GuardBridge:
                     self.last_group_join_ts.pop(k, None)
 
             self.ambient_gate.on_addressed(chat_key)
+            ref_mid = self.scheduler.get_last_real_mid(chat_key)
+            join_meta = {
+                "uid": last_uid,
+                "mid": str(mid),
+                "ref_mid": ref_mid,
+                "ts": now_ts,
+                "addr": True,
+                "soft": False,
+                "is_join": True,
+                "is_global_admin": False,
+                "plain_text": "",
+            }
             log(f"Group join -> {chat_key}: {summary_str}")
+            if await self._handle_debounce_interaction(
+                chat_key,
+                uid=last_uid,
+                raw=synth_raw,
+                role="autonomous",
+                is_global_admin=False,
+                meta=join_meta,
+                is_priority_or_dm=True,
+            ):
+                return True
             if self.is_chat_busy(chat_key):
-                self.priority_queues[chat_key].append((synth_raw, "autonomous"))
+                self._enqueue_priority(chat_key, (synth_raw, "autonomous"), meta=join_meta)
                 return True
             sent_ok = await self._dispatch_to_client(
-                chat_key, synth_raw, actor_role="autonomous", is_global_admin=False
+                chat_key,
+                synth_raw,
+                actor_role="autonomous",
+                is_global_admin=False,
+                turn_meta=join_meta,
             )
             if not sent_ok:
                 if prev_ts is None:
@@ -2543,16 +2637,125 @@ class GuardBridge:
             self.pending_outbound_archive.pop(k, None)
 
     def is_chat_busy(self, chat_key: str) -> bool:
-        ts = self.busy_chats.get(chat_key)
-        if ts is None:
+        self.scheduler.busy_ttl_secs = BUSY_TTL_SECS
+        self.scheduler.dm_busy_ttl_secs = DM_BUSY_TTL_SECS
+        return self.scheduler.is_chat_busy(chat_key)
+
+    def should_accept_done(self, chat_key: str, tid=0) -> bool:
+        return self.scheduler.should_accept_done(chat_key, tid)
+
+    def _enqueue_priority(self, chat_key: str, item, meta=None):
+        self.scheduler.priority_queue_maxlen = PRIORITY_QUEUE_MAXLEN
+        evicted = self.scheduler.enqueue_priority(chat_key, item, meta=meta)
+        if evicted is not None:
+            log(
+                f"Priority queue full ({self.scheduler.priority_queue_maxlen}) in {chat_key}; "
+                f"dropped mid={evicted.get('mid') or '?'} (reason=queue_overflow)"
+            )
+            if isinstance(evicted.get("info"), dict):
+                self.record_skipped(evicted["info"])
+
+    def _cancel_debounce_task(self, chat_key: str):
+        prev = self.debounce_tasks.pop(chat_key, None)
+        if prev and not prev.done():
+            prev.cancel()
+
+    def _cancel_all_debounce_tasks(self):
+        for t in self.debounce_tasks.values():
+            if t and not t.done():
+                t.cancel()
+        self.debounce_tasks.clear()
+
+    def _schedule_debounce(self, chat_key: str, delay_secs: float):
+        self._cancel_debounce_task(chat_key)
+        task = asyncio.create_task(self._debounce_fire(chat_key, max(0.0, float(delay_secs))))
+        self.debounce_tasks[chat_key] = task
+
+    async def _debounce_fire(self, chat_key: str, delay_secs: float):
+        cur_task = asyncio.current_task()
+        try:
+            await asyncio.sleep(delay_secs)
+        except asyncio.CancelledError:
+            if self.debounce_tasks.get(chat_key) is cur_task:
+                self.debounce_tasks.pop(chat_key, None)
+            return
+        if self.debounce_tasks.get(chat_key) is cur_task:
+            self.debounce_tasks.pop(chat_key, None)
+        if not self.client_ws or self.client_ws.closed:
+            return
+        dispatched = self.scheduler.pop_debounce_dispatch(chat_key, bot_qq_id=BOT_QQ_ID)
+        if dispatched is None:
+            return
+        raw, role, is_gadmin, meta = dispatched
+        if self.is_chat_busy(chat_key):
+            self._enqueue_priority(chat_key, (raw, role), meta=meta)
+            return
+        await self._dispatch_to_client(
+            chat_key, raw, actor_role=role, is_global_admin=is_gadmin, turn_meta=meta
+        )
+
+    async def _handle_debounce_interaction(
+        self,
+        chat_key: str,
+        *,
+        uid: str,
+        raw: str,
+        role: str,
+        is_global_admin: bool,
+        meta: dict,
+        is_priority_or_dm: bool,
+        is_image_only_dm: bool = False,
+        ambient_info: dict = None,
+    ) -> bool:
+        """Interact with any active micro-debounce slot. Returns True if event was fully handled."""
+        action, payload = self.scheduler.inspect_debounce_on_incoming(
+            chat_key,
+            uid=uid,
+            raw=raw,
+            role=role,
+            is_global_admin=is_global_admin,
+            meta=meta,
+            is_priority_or_dm=is_priority_or_dm,
+            is_image_only_dm=is_image_only_dm,
+            bot_qq_id=BOT_QQ_ID,
+        )
+        if action == "none":
             return False
-        ttl = DM_BUSY_TTL_SECS if chat_key.startswith("dm:") else BUSY_TTL_SECS
-        if time.time() - ts > ttl:
-            self.busy_chats.pop(chat_key, None)
-            self.active_turn_role.pop(chat_key, None)
-            self.active_turn_is_global_admin.pop(chat_key, None)
+        if action == "extend":
+            self._schedule_debounce(chat_key, DM_IMAGE_DEBOUNCE_SECS)
+            return True
+        if action == "dispatch_merged" and payload is not None:
+            self._cancel_debounce_task(chat_key)
+            m_raw, m_role, m_gadmin, m_meta = payload
+            log(
+                f"Coalesced {m_meta.get('coalesced_count', 2)} debounced message(s) "
+                f"from u:{uid} in {chat_key}"
+            )
+            if self.is_chat_busy(chat_key):
+                self._enqueue_priority(chat_key, (m_raw, m_role), meta=m_meta)
+                return True
+            await self._dispatch_to_client(
+                chat_key, m_raw, actor_role=m_role, is_global_admin=m_gadmin, turn_meta=m_meta
+            )
+            return True
+        if action == "flush_then_continue" and payload is not None:
+            self._cancel_debounce_task(chat_key)
+            f_raw, f_role, f_gadmin, f_meta = payload
+            if self.is_chat_busy(chat_key):
+                self._enqueue_priority(chat_key, (f_raw, f_role), meta=f_meta)
+            else:
+                await self._dispatch_to_client(
+                    chat_key, f_raw, actor_role=f_role, is_global_admin=f_gadmin, turn_meta=f_meta
+                )
             return False
-        return True
+        if action == "defer_bystander":
+            if ambient_info is not None:
+                prev = self.latest_ambient.get(chat_key)
+                if prev:
+                    self.record_skipped(prev[3])
+                self.latest_ambient[chat_key] = (raw, False, time.time(), ambient_info)
+            return True
+        return False
 
     def _cleanup_send_echo(self, echo):
         if echo is None:
@@ -2566,18 +2769,79 @@ class GuardBridge:
         self.pending_outbound_archive.pop(ekey, None)
         return entry
 
-    def mark_chat_busy(self, chat_key: str, actor_role: str = "member", is_global_admin: bool = False):
+    def mark_chat_busy(
+        self,
+        chat_key: str,
+        actor_role: str = "member",
+        is_global_admin: bool = False,
+        tid: int = 0,
+        sender_uid: str = "",
+        was_priority: bool = False,
+        bare_mention: bool = False,
+    ):
         prev_rel = self.release_tasks.pop(chat_key, None)
         if prev_rel and not prev_rel.done():
             prev_rel.cancel()
         safe_role = str(actor_role or "member").strip().lower()
         if safe_role not in bot_permissions.VALID_ROLES:
             safe_role = "autonomous"
-        self.busy_chats[chat_key] = time.time()
-        self.active_turn_role[chat_key] = safe_role
-        self.active_turn_is_global_admin[chat_key] = bool(is_global_admin and safe_role == "admin")
+        self.scheduler.mark_busy(
+            chat_key,
+            actor_role=safe_role,
+            is_global_admin=is_global_admin,
+            tid=tid,
+            sender_uid=sender_uid,
+            was_priority=was_priority,
+            bare_mention=bare_mention,
+        )
         # A new turn starts: any prompt left from an earlier turn is stale
         self.awaiting_permission.pop(chat_key, None)
+
+    def _build_wire_raw_with_envelope(
+        self, chat_key: str, raw: str, tid: int, turn_meta: dict
+    ) -> str:
+        """Attach HMAC-signed `[QQ回合工单 ...]` turn envelope to non-command QQ events."""
+        if not NAPCAT_TOKEN:
+            return raw
+        if turn_meta.get("is_cmd"):
+            return raw
+        is_group = chat_key.startswith("g:")
+        if not is_group and not chat_key.startswith("dm:"):
+            return raw
+        chat_id = chat_key[2:] if is_group else chat_key[3:]
+        sender_id = str(turn_meta.get("uid") or "").strip()
+        if not sender_id:
+            if not is_group:
+                sender_id = chat_id
+            else:
+                try:
+                    sender_id = str((json.loads(raw) or {}).get("user_id") or "").strip()
+                except Exception:
+                    sender_id = ""
+        if not chat_id or not sender_id:
+            return raw
+        env = turn_envelope.build_turn_envelope(
+            secret=NAPCAT_TOKEN,
+            chat_type="group" if is_group else "private",
+            chat_id=chat_id,
+            sender_id=sender_id,
+            tid=tid,
+            mid=str(turn_meta.get("mid") or ""),
+            ref_mid=str(turn_meta.get("ref_mid") or ""),
+            addr=bool(turn_meta.get("addr")),
+            soft=bool(turn_meta.get("soft")),
+            mids=turn_meta.get("mids") or (),
+            reply_id=str(turn_meta.get("reply_id") or ""),
+            forward_ids=turn_meta.get("forward_ids") or (),
+            ts=turn_meta.get("ts"),
+        )
+        if not env:
+            return raw
+        return turn_envelope.attach_turn_envelope_to_onebot_raw(
+            raw,
+            env,
+            preserve_bare_mention_tail=bool(turn_meta.get("bare_mention")),
+        )
 
     async def _dispatch_to_client(
         self,
@@ -2585,14 +2849,41 @@ class GuardBridge:
         raw: str,
         actor_role: str = "member",
         is_global_admin: bool = False,
+        turn_meta: dict = None,
     ) -> bool:
-        """Mark chat busy and forward raw event to cc-connect; atomically roll back on failure."""
+        """Mark chat busy, attach Turn Envelope, and forward raw event to cc-connect; roll back on failure."""
+        meta = dict(turn_meta) if isinstance(turn_meta, dict) else {}
+        if not meta:
+            meta = chat_scheduler._infer_meta_from_raw(raw, role=actor_role)
+            if chat_key.startswith("g:") and not meta.get("ref_mid"):
+                meta["ref_mid"] = self.scheduler.get_last_real_mid(chat_key)
+
+        tid = self.scheduler.next_tid()
+        wire_raw = self._build_wire_raw_with_envelope(chat_key, raw, tid, meta)
+
         prev_busy = self.busy_chats.get(chat_key)
         prev_role = self.active_turn_role.get(chat_key)
         prev_gadmin = self.active_turn_is_global_admin.get(chat_key)
-        self.mark_chat_busy(chat_key, actor_role=actor_role, is_global_admin=is_global_admin)
+        prev_tid = self.scheduler.active_turn_tid.get(chat_key)
+        prev_sender = self.scheduler.active_turn_sender.get(chat_key)
+
+        was_priority = bool(
+            meta.get("addr")
+            and not meta.get("soft")
+            and not meta.get("is_join")
+            and not meta.get("is_repeat")
+        )
+        self.mark_chat_busy(
+            chat_key,
+            actor_role=actor_role,
+            is_global_admin=is_global_admin,
+            tid=tid,
+            sender_uid=str(meta.get("uid") or ""),
+            was_priority=was_priority,
+            bare_mention=bool(meta.get("bare_mention")),
+        )
         try:
-            await self.client_ws.send_text(raw)
+            await self.client_ws.send_text(wire_raw)
             return True
         except Exception:
             if prev_busy is None:
@@ -2607,6 +2898,14 @@ class GuardBridge:
                 self.active_turn_is_global_admin.pop(chat_key, None)
             else:
                 self.active_turn_is_global_admin[chat_key] = prev_gadmin
+            if prev_tid is None:
+                self.scheduler.active_turn_tid.pop(chat_key, None)
+            else:
+                self.scheduler.active_turn_tid[chat_key] = prev_tid
+            if prev_sender is None:
+                self.scheduler.active_turn_sender.pop(chat_key, None)
+            else:
+                self.scheduler.active_turn_sender[chat_key] = prev_sender
             return False
 
     def track_repeat(self, chat_key: str, obj: dict, info: dict) -> str:
@@ -2812,9 +3111,7 @@ class GuardBridge:
                     await asyncio.sleep(POST_SEND_SETTLE_SECS)
                     if self.active_send_counts.get(chat_key, 0) == 0:
                         break
-            self.busy_chats.pop(chat_key, None)
-            self.active_turn_role.pop(chat_key, None)
-            self.active_turn_is_global_admin.pop(chat_key, None)
+            self.scheduler.release_busy(chat_key)
             self.awaiting_permission.pop(chat_key, None)
             await self.drain_next(chat_key)
         except asyncio.CancelledError:
@@ -2831,50 +3128,50 @@ class GuardBridge:
             self.priority_queues.pop(chat_key, None)
             self.latest_ambient.pop(chat_key, None)
             self._cancel_trailing_task(chat_key)
+            self._cancel_debounce_task(chat_key)
+            self.scheduler.pending_debounce.pop(chat_key, None)
+            return
+
+        if self.scheduler.has_pending_debounce(chat_key):
             return
 
         soft_on = _group_soft_call_enabled(gid) if gid else _plugin_enabled("soft_call_wakeup")
         amb_on = _group_ambient_listen_enabled(gid) if gid else _ambient_listen_enabled()
         trailing_on = _group_trailing_enabled(gid) if gid else bool(AMBIENT_TRAILING_ENABLED)
 
-        # 1. Priority queue first (explicit @bot / reply / name call / DM)
-        pq = self.priority_queues.get(chat_key)
-        while pq:
-            item = pq.popleft()
-            is_soft_queued = False
-            soft_info = None
-            if isinstance(item, tuple):
-                if len(item) >= 4:
-                    raw, role, is_soft_queued, soft_info = (
-                        item[0],
-                        item[1],
-                        bool(item[2]),
-                        item[3],
-                    )
-                else:
-                    raw, role = item[0], item[1]
-            else:
-                raw, role = item, "member"
-            if is_soft_queued:
-                # Soft-call wakeups NEVER grant "admin" role (capped at autonomous)
-                role = "autonomous"
-                if not soft_on:
-                    _maybe_reload_live_guard_flags(self.ambient_gate)
-                    if not amb_on or not self.ambient_allow(chat_key, soft_info):
-                        self.record_skipped(soft_info)
-                        continue
-            queued_is_gadmin = False
-            if role == "admin":
-                if chat_key.startswith("dm:"):
-                    queued_is_gadmin = chat_key[3:] in ADMIN_QQ_IDS
-                else:
-                    try:
-                        q_uid = str((json.loads(raw) or {}).get("user_id") or "").strip()
-                        queued_is_gadmin = bool(q_uid and q_uid in ADMIN_QQ_IDS)
-                    except Exception:
-                        queued_is_gadmin = False
+        # 1. Priority queue first (explicit @bot / reply / name call / poke / follow-up / DM),
+        #    with automatic same-sender coalescing (NEVER cross-user).
+        def _ambient_allow_cb(ck, sinfo):
+            _maybe_reload_live_guard_flags(self.ambient_gate)
+            return self.ambient_allow(ck, sinfo)
+
+        def _is_gadmin_cb(ck, uid_s):
+            if ck.startswith("dm:"):
+                return ck[3:] in ADMIN_QQ_IDS
+            return bool(uid_s and uid_s in ADMIN_QQ_IDS)
+
+        batch = self.scheduler.pop_next_priority_batch(
+            chat_key,
+            soft_on=soft_on,
+            amb_on=amb_on,
+            ambient_allow_fn=_ambient_allow_cb,
+            record_skipped_fn=self.record_skipped,
+            is_global_admin_fn=_is_gadmin_cb,
+            bot_qq_id=BOT_QQ_ID,
+        )
+        if batch is not None:
+            raw, role, queued_is_gadmin, batch_meta = batch
+            if batch_meta.get("coalesced_count", 1) > 1:
+                log(
+                    f"Coalesced {batch_meta['coalesced_count']} queued message(s) "
+                    f"from u:{batch_meta.get('uid') or '?'} in {chat_key}"
+                )
             await self._dispatch_to_client(
-                chat_key, raw, actor_role=role, is_global_admin=queued_is_gadmin
+                chat_key,
+                raw,
+                actor_role=role,
+                is_global_admin=queued_is_gadmin,
+                turn_meta=batch_meta,
             )
             return
 
@@ -2912,9 +3209,21 @@ class GuardBridge:
                     self.record_skipped(info)
                     return
             self._cancel_trailing_task(chat_key)
+            amb_meta = chat_scheduler._infer_meta_from_raw(
+                raw, role="autonomous", is_soft=is_soft, soft_info=info
+            )
+            amb_meta["addr"] = False
+            amb_meta["soft"] = bool(is_soft)
+            amb_meta["is_repeat"] = False
+            if chat_key.startswith("g:") and not amb_meta.get("ref_mid"):
+                amb_meta["ref_mid"] = self.scheduler.get_last_real_mid(chat_key)
             # Soft-calling and ambient chatter NEVER grant "admin" (capped at "autonomous")
             await self._dispatch_to_client(
-                chat_key, raw, actor_role="autonomous", is_global_admin=False
+                chat_key,
+                raw,
+                actor_role="autonomous",
+                is_global_admin=False,
+                turn_meta=amb_meta,
             )
 
     async def handle_upstream_message(self, raw: str):
@@ -3012,6 +3321,19 @@ class GuardBridge:
                 if not uid or (BOT_QQ_ID and uid == BOT_QQ_ID) or uid in IGNORED_BOT_QQ_IDS:
                     return
             obj, raw = _sanitize_inbound_sender_fields(obj, raw)
+            chat_key = f"dm:{uid}"
+            dm_dup_sig = hashlib.sha1(
+                json.dumps(obj.get("message"), ensure_ascii=False, sort_keys=True).encode("utf-8", errors="ignore")
+            ).hexdigest()[:12]
+            if self.scheduler.is_duplicate_inbound(
+                chat_key, obj.get("message_id"), sender_id=uid, content_sig=dm_dup_sig
+            ):
+                log(
+                    f"Dropped duplicate inbound DM in {chat_key} "
+                    f"mid={obj.get('message_id')} (reason=inbound_dup)"
+                )
+                return
+            ref_mid = self.scheduler.note_real_message(chat_key, obj.get("message_id"))
             if _history_archive_enabled():
                 chat_history.record_onebot_event_async(
                     obj, bot_qq_id=BOT_QQ_ID, ignored_bot_ids=IGNORED_BOT_QQ_IDS
@@ -3023,31 +3345,68 @@ class GuardBridge:
             dm_reply_id, dm_fwd_ids = onebot_common.extract_reply_and_forward_ids(msg_segs)
             has_dm_forward = bool(dm_fwd_ids and _forward_read_enabled(is_group=False))
             has_dm_reply = bool(dm_reply_id)
-            has_media = isinstance(msg_segs, list) and any(
-                isinstance(s, dict)
-                and (
-                    s.get("type") in ("image", "record", "file")
-                    or (
-                        sticker_vision_on
-                        and s.get("type") == "mface"
-                        and (s.get("data") or {}).get("url")
-                    )
-                )
-                for s in msg_segs
-            )
+            has_dm_image = False
+            has_other_media = False
+            if isinstance(msg_segs, list):
+                for s in msg_segs:
+                    if not isinstance(s, dict):
+                        continue
+                    st = s.get("type")
+                    if st == "image" or (
+                        sticker_vision_on and st == "mface" and (s.get("data") or {}).get("url")
+                    ):
+                        has_dm_image = True
+                    elif st in ("record", "file"):
+                        has_other_media = True
+            elif isinstance(msg_segs, str):
+                if "[CQ:image," in msg_segs or "[CQ:image]" in msg_segs:
+                    has_dm_image = True
+                if "[CQ:record," in msg_segs or "[CQ:file," in msg_segs:
+                    has_other_media = True
+            has_media = has_dm_image or has_other_media
             if not plain and not has_media and not has_dm_forward and not has_dm_reply:
                 return
-            chat_key = f"dm:{uid}"
             is_global_admin = bool(uid and uid in ADMIN_QQ_IDS)
             dm_role = "admin" if is_global_admin else "member"
+            is_dm_cmd = bool(
+                plain[:1] in ("/", "!")
+                and (is_global_admin or not _env_flag("CC_COMMANDS_ADMIN_ONLY", "1"))
+            )
+            try:
+                dm_ts = int(obj.get("time") or 0) or int(time.time())
+            except (TypeError, ValueError):
+                dm_ts = int(time.time())
+            dm_meta = {
+                "uid": uid,
+                "mid": str(obj.get("message_id") or "").strip(),
+                "ref_mid": ref_mid,
+                "ts": dm_ts,
+                "addr": True,
+                "soft": False,
+                "is_cmd": is_dm_cmd,
+                "reply_id": dm_reply_id,
+                "forward_ids": dm_fwd_ids if has_dm_forward else [],
+                "plain_text": plain,
+                "has_image": has_dm_image,
+                "is_global_admin": is_global_admin,
+            }
             if is_global_admin and plain.startswith("/"):
                 cmd_word = plain.lower().split(None, 1)[0]
                 if cmd_word in ("/compact", "/compress"):
+                    await self._handle_debounce_interaction(
+                        chat_key,
+                        uid=uid,
+                        raw=raw,
+                        role="admin",
+                        is_global_admin=True,
+                        meta=dm_meta,
+                        is_priority_or_dm=True,
+                    )
                     if self.is_chat_busy(chat_key):
-                        self.priority_queues[chat_key].append((raw, "admin"))
+                        self._enqueue_priority(chat_key, (raw, "admin"), meta=dm_meta)
                         return
                     await self._dispatch_to_client(
-                        chat_key, raw, actor_role="admin", is_global_admin=True
+                        chat_key, raw, actor_role="admin", is_global_admin=True, turn_meta=dm_meta
                     )
                     return
             raw = annotate_inbound_reply_forward(
@@ -3062,16 +3421,51 @@ class GuardBridge:
                     log(f"Permission reply from {chat_key} passed through busy gate")
                     await self.client_ws.send_text(raw)
                     return
-                self.priority_queues[chat_key].append((raw, dm_role))
+                self._enqueue_priority(chat_key, (raw, dm_role), meta=dm_meta)
+                return
+            is_image_only_dm = bool(
+                has_dm_image
+                and not plain
+                and not has_other_media
+                and not has_dm_forward
+                and not has_dm_reply
+                and not is_dm_cmd
+            )
+            if await self._handle_debounce_interaction(
+                chat_key,
+                uid=uid,
+                raw=raw,
+                role=dm_role,
+                is_global_admin=is_global_admin,
+                meta=dm_meta,
+                is_priority_or_dm=True,
+                is_image_only_dm=is_image_only_dm,
+            ):
+                return
+            if (
+                is_image_only_dm
+                and DM_IMAGE_DEBOUNCE_SECS > 0
+                and not self.priority_queues.get(chat_key)
+            ):
+                self.scheduler.start_debounce(
+                    chat_key,
+                    kind="dm_image",
+                    raw=raw,
+                    role=dm_role,
+                    is_global_admin=is_global_admin,
+                    meta=dm_meta,
+                )
+                self._schedule_debounce(chat_key, DM_IMAGE_DEBOUNCE_SECS)
                 return
             await self._dispatch_to_client(
-                chat_key, raw, actor_role=dm_role, is_global_admin=is_global_admin
+                chat_key, raw, actor_role=dm_role, is_global_admin=is_global_admin, turn_meta=dm_meta
             )
             return
 
         # Group message: smart pre-filter + per-group in-flight gate
         if msg_type == "group":
             _maybe_reload_live_guard_flags(self.ambient_gate)
+            self.scheduler.followup_window_secs = FOLLOWUP_WINDOW_SECS
             raw_gid = str(obj.get("group_id", "")).strip()
             if GROUP_WHITELIST_ENABLED and raw_gid not in GROUP_WHITELIST_IDS:
                 return
@@ -3107,6 +3501,19 @@ class GuardBridge:
                     return
                 eff_admin = _is_effective_admin(raw_uid, raw_gid, is_group=True)
             obj, raw = _sanitize_inbound_sender_fields(obj, raw)
+            chat_key = f"g:{raw_gid}"
+            grp_dup_sig = hashlib.sha1(
+                json.dumps(obj.get("message"), ensure_ascii=False, sort_keys=True).encode("utf-8", errors="ignore")
+            ).hexdigest()[:12]
+            if self.scheduler.is_duplicate_inbound(
+                chat_key, obj.get("message_id"), sender_id=raw_uid, content_sig=grp_dup_sig
+            ):
+                log(
+                    f"Dropped duplicate inbound group message in {chat_key} "
+                    f"mid={obj.get('message_id')} (reason=inbound_dup)"
+                )
+                return
+            ref_mid = self.scheduler.note_real_message(chat_key, obj.get("message_id"))
             if _history_archive_enabled():
                 chat_history.record_onebot_event_async(
                     obj, bot_qq_id=BOT_QQ_ID, ignored_bot_ids=IGNORED_BOT_QQ_IDS
@@ -3121,14 +3528,53 @@ class GuardBridge:
             raw = normalize_inbound_mface(obj, raw)
 
             is_global_admin = bool(raw_uid and raw_uid in ADMIN_QQ_IDS)
+            grp_reply_id, grp_fwd_ids = onebot_common.extract_reply_and_forward_ids(
+                obj.get("message")
+            )
+            has_grp_fwd = bool(grp_fwd_ids and _forward_read_enabled(is_group=True))
+            try:
+                grp_ts = int(obj.get("time") or 0) or int(time.time())
+            except (TypeError, ValueError):
+                grp_ts = int(time.time())
+            is_grp_cmd = bool(
+                info["plain_text"][:1] in ("/", "!")
+                and (is_global_admin or not _env_flag("CC_COMMANDS_ADMIN_ONLY", "1"))
+            )
+            sender_role = "admin" if eff_admin else "member"
+            grp_meta = {
+                "uid": raw_uid,
+                "mid": str(obj.get("message_id") or "").strip(),
+                "ref_mid": ref_mid,
+                "ts": grp_ts,
+                "addr": bool(info["priority"]),
+                "soft": bool(info["soft_call"] and not info["priority"]),
+                "is_cmd": is_grp_cmd,
+                "bare_mention": bool(info.get("bare_mention")),
+                "reply_id": grp_reply_id,
+                "forward_ids": grp_fwd_ids if has_grp_fwd else [],
+                "plain_text": info.get("plain_text", ""),
+                "has_image": bool(info.get("has_image")),
+                "is_global_admin": is_global_admin,
+                "info": info,
+            }
+
             if is_global_admin and info["plain_text"].startswith("/"):
                 cmd_word = info["plain_text"].lower().split(None, 1)[0]
                 if cmd_word in ("/compact", "/compress"):
+                    await self._handle_debounce_interaction(
+                        chat_key,
+                        uid=raw_uid,
+                        raw=raw,
+                        role="admin",
+                        is_global_admin=True,
+                        meta=grp_meta,
+                        is_priority_or_dm=True,
+                    )
                     if self.is_chat_busy(chat_key):
-                        self.priority_queues[chat_key].append((raw, "admin"))
+                        self._enqueue_priority(chat_key, (raw, "admin"), meta=grp_meta)
                         return
                     await self._dispatch_to_client(
-                        chat_key, raw, actor_role="admin", is_global_admin=True
+                        chat_key, raw, actor_role="admin", is_global_admin=True, turn_meta=grp_meta
                     )
                     return
 
@@ -3171,12 +3617,22 @@ class GuardBridge:
                     self.latest_ambient.pop(chat_key, None)
                     self._cancel_trailing_task(chat_key)
                     self.record_skipped(prev[3])
+                rep_meta = dict(grp_meta, addr=False, soft=False, is_repeat=True, is_global_admin=False)
+                await self._handle_debounce_interaction(
+                    chat_key,
+                    uid=raw_uid,
+                    raw=raw,
+                    role="autonomous",
+                    is_global_admin=False,
+                    meta=rep_meta,
+                    is_priority_or_dm=True,
+                )
                 # Not paced like ambient chatter: a chain is over in seconds
                 if self.is_chat_busy(chat_key):
-                    self.priority_queues[chat_key].append((raw, "autonomous"))
+                    self._enqueue_priority(chat_key, (raw, "autonomous"), meta=rep_meta)
                     return
                 await self._dispatch_to_client(
-                    chat_key, raw, actor_role="autonomous", is_global_admin=False
+                    chat_key, raw, actor_role="autonomous", is_global_admin=False, turn_meta=rep_meta
                 )
                 return
 
@@ -3187,7 +3643,18 @@ class GuardBridge:
                     self.record_skipped(info)
                 return
 
-            sender_role = "admin" if eff_admin else "member"
+            if self.scheduler.has_pending_debounce(chat_key):
+                if await self._handle_debounce_interaction(
+                    chat_key,
+                    uid=raw_uid,
+                    raw=raw,
+                    role=sender_role if info["priority"] else ("autonomous" if info["soft_call"] else "member"),
+                    is_global_admin=is_global_admin if info["priority"] else False,
+                    meta=grp_meta,
+                    is_priority_or_dm=bool(info["priority"] or info["soft_call"]),
+                    ambient_info=None if (info["priority"] or info["soft_call"]) else info,
+                ):
+                    return
 
             if info["priority"] or info["soft_call"]:
                 # Someone is talking to the bot: lurking back-off no longer applies
@@ -3195,10 +3662,65 @@ class GuardBridge:
 
             if info["priority"]:
                 if self.is_chat_busy(chat_key):
-                    self.priority_queues[chat_key].append((raw, sender_role))
+                    self._enqueue_priority(chat_key, (raw, sender_role), meta=grp_meta)
+                    return
+                if (
+                    info.get("bare_mention")
+                    and not is_grp_cmd
+                    and BARE_MENTION_DEBOUNCE_SECS > 0
+                    and not self.priority_queues.get(chat_key)
+                ):
+                    self.scheduler.start_debounce(
+                        chat_key,
+                        kind="bare_mention",
+                        raw=raw,
+                        role=sender_role,
+                        is_global_admin=is_global_admin,
+                        meta=grp_meta,
+                    )
+                    self._schedule_debounce(chat_key, BARE_MENTION_DEBOUNCE_SECS)
                     return
                 await self._dispatch_to_client(
-                    chat_key, raw, actor_role=sender_role, is_global_admin=is_global_admin
+                    chat_key,
+                    raw,
+                    actor_role=sender_role,
+                    is_global_admin=is_global_admin,
+                    turn_meta=grp_meta,
+                )
+                return
+
+            # Same-sender follow-up protection: if the user who just addressed the bot
+            # sends a follow-up image/forward/text within FOLLOWUP_WINDOW_SECS, never let
+            # bystander ambient chatter overwrite it in single-slot latest_ambient!
+            is_followup = (not info["soft_call"]) and self.scheduler.is_active_sender_followup(
+                chat_key,
+                raw_uid,
+                has_image=bool(info.get("has_image")),
+                has_forward=bool(info.get("has_forward")),
+                plain_text=info.get("plain_text", ""),
+                mentioned_other_only=bool(info.get("mentioned_other_only")),
+                low_signal=signal_filter.is_low_signal_text(info.get("plain_text", "")),
+            )
+            if is_followup:
+                self.ambient_gate.on_addressed(chat_key)
+                followup_meta = dict(
+                    grp_meta,
+                    addr=True,
+                    soft=False,
+                    is_followup=True,
+                    is_global_admin=False,
+                )
+                # Standalone unaddressed follow-up caps role at "member" (never escalates to admin
+                # on its own, while coalescing with a queued admin @bot from the same user keeps admin)
+                if self.is_chat_busy(chat_key):
+                    self._enqueue_priority(chat_key, (raw, "member"), meta=followup_meta)
+                    return
+                await self._dispatch_to_client(
+                    chat_key,
+                    raw,
+                    actor_role="member",
+                    is_global_admin=False,
+                    turn_meta=followup_meta,
                 )
                 return
 
@@ -3210,7 +3732,10 @@ class GuardBridge:
             if self.is_chat_busy(chat_key):
                 if info["soft_call"]:
                     # Soft-calling NEVER grants "admin" role (capped at "autonomous")
-                    self.priority_queues[chat_key].append((raw, "autonomous", True, info))
+                    soft_meta = dict(grp_meta, addr=False, soft=True, is_global_admin=False)
+                    self._enqueue_priority(
+                        chat_key, (raw, "autonomous", True, info), meta=soft_meta
+                    )
                 else:
                     # Keep only the latest ambient message per busy group; the one
                     # it replaces will never be dispatched, so record that one now
@@ -3244,9 +3769,19 @@ class GuardBridge:
                     self.record_skipped(prev[3])
                 self._cancel_trailing_task(chat_key)
 
+            amb_turn_meta = dict(
+                grp_meta,
+                addr=False,
+                soft=bool(info["soft_call"]),
+                is_global_admin=False,
+            )
             # Soft-calling and ambient chatter NEVER grant "admin" (capped at "autonomous")
             await self._dispatch_to_client(
-                chat_key, raw, actor_role="autonomous", is_global_admin=False
+                chat_key,
+                raw,
+                actor_role="autonomous",
+                is_global_admin=False,
+                turn_meta=amb_turn_meta,
             )
             return
 
@@ -3476,11 +4011,12 @@ class GuardBridge:
             return
 
         log("cc-connect connected to ws-guard")
-        # Close any previous stale connection cleanly ONLY after both handshakes succeeded
+        # Close any previous stale connection & reset transient tasks BEFORE publishing
+        # the new sockets so old pump/background coroutines cannot race onto the new WS!
         old_cws = self.client_ws
         old_uws = self.upstream_ws
-        self.client_ws = cws
-        self.upstream_ws = uws
+        self.client_ws = None
+        self.upstream_ws = None
         if old_cws and not old_cws.closed:
             await old_cws.close()
         if old_uws and not old_uws.closed:
@@ -3495,20 +4031,22 @@ class GuardBridge:
                 t.cancel()
         self.trailing_tasks.clear()
         self._trailing_due.clear()
+        self._cancel_all_debounce_tasks()
         self._cancel_all_group_join_tasks()
-        self.busy_chats.clear()
-        self.active_turn_role.clear()
-        self.active_turn_is_global_admin.clear()
         self.awaiting_permission.clear()
-        self.priority_queues.clear()
-        for _amb in self.latest_ambient.values():
-            self.record_skipped(_amb[3])
-        self.latest_ambient.clear()
         self.pending_send_echoes.clear()
         self.pending_outbound_archive.clear()
         self.active_send_counts.clear()
         self.forward_fallbacks.clear()
+        self.scheduler.reconnect_preserve_secs = RECONNECT_PRESERVE_SECS
+        ready_chats = self.scheduler.on_ws_reconnect(record_skipped_fn=self.record_skipped)
+        self.client_ws = cws
+        self.upstream_ws = uws
         log(f"Connected upstream to NapCat WS ({UPSTREAM_WS_URL})")
+        if ready_chats:
+            log(f"Resuming {len(ready_chats)} chat(s) with fresh queued messages after reconnect")
+            for rck in ready_chats:
+                self._spawn_bg(self.drain_next(rck))
 
         async def pump_upstream():
             try:
@@ -3540,6 +4078,7 @@ class GuardBridge:
         await cws.close()
         await uws.close()
         if self.client_ws is cws:
+            self._cancel_all_debounce_tasks()
             self._cancel_all_group_join_tasks()
             self.client_ws = None
         if self.upstream_ws is uws:
@@ -3596,6 +4135,20 @@ class UDPDoneProtocol(asyncio.DatagramProtocol):
             if chat_key:
                 ckey = str(chat_key).strip()
                 if ckey:
+                    tid = obj.get("tid", 0)
+                    if hasattr(self.bridge, "should_accept_done") and not self.bridge.should_accept_done(
+                        ckey, tid
+                    ):
+                        active_tid = (
+                            self.bridge.scheduler.active_turn_tid.get(ckey)
+                            if hasattr(self.bridge, "scheduler")
+                            else None
+                        )
+                        log(
+                            f"Ignored stale UDP done in {ckey} "
+                            f"(tid={tid}, active={active_tid})"
+                        )
+                        return
                     silent = bool(obj.get("silent", False))
                     # woke_model / ambient are newer fields; an older wrapper omits them,
                     # which counts as "no model call" and never grows the back-off.
