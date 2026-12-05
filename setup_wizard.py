@@ -29,7 +29,6 @@ import secrets
 import shutil
 import subprocess
 import sys
-import urllib.parse
 
 
 def _configure_stdio_utf8():
@@ -78,23 +77,8 @@ _TOML_ARR_TABLE_RE = re.compile(r"^\[\[\s*([A-Za-z0-9_.-]+(?:\s*\.\s*[A-Za-z0-9_
 _TOML_TABLE_RE = re.compile(r"^\[\s*([A-Za-z0-9_.-]+(?:\s*\.\s*[A-Za-z0-9_.-]+)*)\s*\]$")
 
 
-def _parse_port_int(raw, default_port):
-    s = str(raw if raw is not None else "").strip()
-    if s and s.isascii() and s.isdigit():
-        val = int(s)
-        if 1 <= val <= 65535:
-            return val
-    return int(default_port)
-
-
-def _port_from_url(url, default_port):
-    try:
-        parsed = urllib.parse.urlsplit(str(url or "").strip())
-        if parsed.port and 1 <= int(parsed.port) <= 65535:
-            return int(parsed.port)
-    except Exception:
-        pass
-    return int(default_port)
+_parse_port_int = bot_env.parse_port_int
+_port_from_url = bot_env.port_from_url
 
 
 def _parse_toml_section_header(no_comment):
@@ -288,20 +272,6 @@ _atomic_write_text = bot_env.atomic_write_text
 _format_env_value = bot_env.format_env_value
 _parse_existing_bot_env = bot_env.parse_file
 _is_executable = bot_env._is_executable_file
-
-
-def _atomic_copy_bytes(src, dst):
-    with open(src, "rb") as f:
-        data = f.read()
-    if os.path.isfile(dst):
-        try:
-            with open(dst, "rb") as f:
-                if f.read() == data:
-                    return False
-        except OSError:
-            pass
-    bot_env.atomic_write_bytes(dst, data)
-    return True
 
 
 def _toml_str(value):

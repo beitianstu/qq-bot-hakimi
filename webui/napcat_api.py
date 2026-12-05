@@ -48,9 +48,7 @@ _LOCAL_HTTP_OPENER = urllib.request.build_opener(
 )
 
 
-def _is_ascii_digits(val: Any) -> bool:
-    s = str(val or "")
-    return bool(s) and s.isascii() and s.isdigit()
+_is_ascii_digits = stores._is_ascii_digits
 
 
 def _is_masked_secret_value(val: Any) -> bool:
@@ -252,51 +250,39 @@ def get_credential(force: bool = False, timeout: float = 2.5) -> Tuple[Optional[
                 "error": _auth_state["last_error"],
             }
 
-    url = f"http://127.0.0.1:{port}/api/auth/login"
-    ok, res, _ = _raw_http_json(url, method="POST", payload={"hash": thash}, timeout=timeout)
-
-    if not ok or not isinstance(res, dict):
-        err = str(res or "连接 NapCat WebUI 失败")
+    def _fail_auth(err_msg: str, require_2fa: bool = False) -> Tuple[Optional[str], Dict[str, Any]]:
         with _auth_lock:
             _auth_state.update({
                 "port": port,
                 "token_hash": thash,
                 "credential": "",
                 "acquired_at": 0.0,
-                "require_2fa": False,
-                "last_error": err,
+                "require_2fa": require_2fa,
+                "last_error": err_msg,
                 "last_fail_at": time.time(),
             })
         return None, {
             "ok": False,
             "authenticated": False,
-            "require_2fa": False,
+            "require_2fa": require_2fa,
             "disabled": False,
-            "error": err,
+            "error": err_msg,
         }
+
+    url = f"http://127.0.0.1:{port}/api/auth/login"
+    ok, res, _ = _raw_http_json(url, method="POST", payload={"hash": thash}, timeout=timeout)
+
+    if not ok or not isinstance(res, dict):
+        return _fail_auth(str(res or "连接 NapCat WebUI 失败"))
 
     code = res.get("code")
     data = res.get("data") if isinstance(res.get("data"), dict) else {}
 
     if code == 0 and data.get("require2FA"):
-        err = "NapCat WebUI 已开启两步验证 (2FA)，无法自动免登直连部分管理接口"
-        with _auth_lock:
-            _auth_state.update({
-                "port": port,
-                "token_hash": thash,
-                "credential": "",
-                "acquired_at": 0.0,
-                "require_2fa": True,
-                "last_error": err,
-                "last_fail_at": time.time(),
-            })
-        return None, {
-            "ok": False,
-            "authenticated": False,
-            "require_2fa": True,
-            "disabled": False,
-            "error": err,
-        }
+        return _fail_auth(
+            "NapCat WebUI 已开启两步验证 (2FA)，无法自动免登直连部分管理接口",
+            require_2fa=True,
+        )
 
     cred = str(data.get("Credential") or "")
     if code == 0 and cred:
@@ -318,24 +304,7 @@ def get_credential(force: bool = False, timeout: float = 2.5) -> Tuple[Optional[
             "error": "",
         }
 
-    err = str(res.get("message") or f"NapCat WebUI 登录失败 (code={code})")
-    with _auth_lock:
-        _auth_state.update({
-            "port": port,
-            "token_hash": thash,
-            "credential": "",
-            "acquired_at": 0.0,
-            "require_2fa": False,
-            "last_error": err,
-            "last_fail_at": time.time(),
-        })
-    return None, {
-        "ok": False,
-        "authenticated": False,
-        "require_2fa": False,
-        "disabled": False,
-        "error": err,
-    }
+    return _fail_auth(str(res.get("message") or f"NapCat WebUI 登录失败 (code={code})"))
 
 
 def api_request(
@@ -1207,7 +1176,7 @@ def get_dashboard_snapshot(bot_qq: str = "", include_sys: bool = False) -> Dict[
     try:
         futs = {k: pool.submit(fn) for k, fn in tasks.items()}
         remaining = max(0.0, deadline - time.monotonic())
-        done, not_done = concurrent.futures.wait(futs.values(), timeout=remaining)
+        done, _not_done = concurrent.futures.wait(futs.values(), timeout=remaining)
         for k, fut in futs.items():
             if fut in done:
                 try:

@@ -5,9 +5,11 @@ import {
   confirmModal,
   copyText as sharedCopyText,
   createIcon,
+  deepClone,
   escapeHtml,
   formatDuration,
   formatTime,
+  safeAvatarUrl,
   safeLocalHttpUrl,
   showToast,
 } from '../api.js';
@@ -130,15 +132,6 @@ function isNativeMode(info) {
   if (!info || typeof info !== 'object') return false;
   if (info.mode === 'native') return true;
   return info.container?.available === false && (info.webui?.reachable === true || info.online === true || info.status?.ok === true);
-}
-
-function safeAvatarUrl(rawUrl) {
-  const s = String(rawUrl || '').trim();
-  if (!s) return '';
-  if (/^https?:\/\//i.test(s) || /^data:image\/(png|jpe?g|gif|webp|avif);base64,/i.test(s)) {
-    return s;
-  }
-  return '';
 }
 
 function renderAvatar(src, label, sizeClass = '') {
@@ -1205,10 +1198,6 @@ export async function mount(container, ctx) {
   }
 
   // ---- TAB 2: Network Config + Core Config + Plugins ----
-
-  function deepClone(obj) {
-    return JSON.parse(JSON.stringify(obj || {}));
-  }
 
   function defaultAdapterForType(typeKey) {
     if (typeKey === 'httpServers') return { name: 'http-server', enable: true, host: '0.0.0.0', port: 3000, enableCors: true, enableWebsocket: false, messagePostFormat: 'array', token: '', debug: false };

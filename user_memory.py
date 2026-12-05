@@ -145,10 +145,6 @@ def _now_str(ts: int | None = None) -> str:
     return _db.now_str(ts)
 
 
-def _today_str(ts: int | None = None) -> str:
-    return _db.today_str(ts)
-
-
 def _sanitize_uid(user_id) -> str:
     return _db.sanitize_uid(user_id)
 
@@ -179,21 +175,6 @@ def _empty_record(user_id) -> dict:
         "last_consolidated_public_at": 0.0,
         "last_consolidated_dm_at": 0.0,
     }
-
-
-def _profile_has_content(profile) -> bool:
-    if not isinstance(profile, dict):
-        return False
-    return bool(
-        (profile.get("summary") or "").strip()
-        or profile.get("facts")
-        or profile.get("inside_jokes")
-        or (profile.get("relationship") or "").strip()
-    )
-
-
-def _is_sensitive_memory(text: str) -> bool:
-    return _quality_gate.is_sensitive(text)
 
 
 # ---------------------------------------------------------------------------

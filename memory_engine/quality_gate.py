@@ -581,12 +581,6 @@ def check_write_candidate(
 # ---------------------------------------------------------------------------
 # Synthetic Prompt Block Filter & Ingestion Hygiene (for ingest.py)
 # ---------------------------------------------------------------------------
-# Bounded group-context span: [群聊近期消息记录...] ... [以上为近期群聊上下文...]
-_GROUP_HISTORY_SPAN_RE = re.compile(
-    r"\[群聊近期消息记录[^\n]*\][\s\S]*?\[以上为近期群聊上下文[^\n]*\]\s*",
-    re.MULTILINE,
-)
-
 # Prompt fence markers that must never survive ingestion
 _UNTRUSTED_FENCE_STRIP_RE = re.compile(
     r"<<<\s*UNTRUSTED_CHAT_LOG(?:_[A-Z0-9_]+)?\s*(?:>>>)?",

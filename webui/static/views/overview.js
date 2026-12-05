@@ -8,6 +8,7 @@ import {
   formatTime,
   formatTokens,
   formatTokensExact,
+  qqAvatarUrl,
   showToast,
 } from '../api.js';
 
@@ -48,18 +49,8 @@ function getSvcState(svc) {
   return svc.running ? 'online' : 'offline';
 }
 
-function safeAvatarUrl(rawUrl) {
-  const s = String(rawUrl || '').trim();
-  if (!s) return '';
-  if (/^https?:\/\//i.test(s) || /^data:image\/(png|jpe?g|gif|webp|avif);base64,/i.test(s)) {
-    return s;
-  }
-  return '';
-}
-
 function avatarUrl(uin) {
-  const id = String(uin || '').replace(/\D/g, '');
-  return id ? safeAvatarUrl(`https://q1.qlogo.cn/g?b=qq&nk=${id}&s=140`) : '';
+  return qqAvatarUrl(uin, { size: 140 });
 }
 
 function render24hChart(hourly) {

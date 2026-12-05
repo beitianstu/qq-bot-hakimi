@@ -42,6 +42,22 @@ _MEMORY_MODEL_OPTIONS = ["gemini-4-neon", "gemini-3-flash", "gemini-2.5-pro", "g
 _CHAT_MODEL_OPTIONS = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]
 # bot.env keys the running wrapper re-reads on the next turn: saving them needs no restart.
 HOT_RELOAD_ENV_KEYS = frozenset({"AGY_CHAT_MODEL"})
+# Architecture/transport switches synced from disk & excluded from portable workbench presets.
+ARCH_SYNC_ENV_KEYS = (
+    "BOT_AGY_HOME",
+    "MEMORY_AGY_TRANSPORT",
+    "BOT_LEAN_AGENT",
+    "BOT_LEAN_AGENT_ONLY",
+    "BOT_PROMPT_MODE",
+    "BOT_ROLLOVER_TURNS",
+    "BOT_ROLLOVER_KEEP_RECENT",
+    "BOT_ROLLOVER_MAX_TOKENS",
+    "BOT_SILENCE_JUDGE_MODE",
+    "BOT_SILENCE_JUDGE_MODEL",
+    "BOT_ROUTER_URL",
+    "BOT_ROUTER_MODEL",
+    "BOT_ROUTER_API_KEY",
+)
 
 # ---------------------------------------------------------------------------
 # Config Schema (8 groups covering every bot.env key)

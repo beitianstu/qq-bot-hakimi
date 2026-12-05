@@ -610,9 +610,7 @@ def _whitelist_allows_group(gid):
     return bool(gid) and (gid in wl)
 
 
-def _is_ascii_digits(val):
-    s = str(val or "")
-    return bool(s) and s.isascii() and s.isdigit()
+_is_ascii_digits = bot_env.is_ascii_digits
 
 
 def process_model_output(

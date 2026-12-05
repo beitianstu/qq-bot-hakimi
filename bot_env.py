@@ -10,6 +10,7 @@ Import this module before reading any settings from os.environ.
 """
 
 import json
+import math
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import urllib.parse
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = _SCRIPT_DIR
@@ -183,9 +185,91 @@ _SANDBOX_FORBIDDEN_SUFFIXES = (
 )
 
 
-def _is_ascii_digits(value):
-    s = str(value or "")
+def is_ascii_digits(value, *, strip=False):
+    """Return True iff ``value`` is a non-empty ASCII decimal digit string."""
+    s = str(value if value is not None else "")
+    if strip:
+        s = s.strip()
     return bool(s) and s.isascii() and s.isdigit()
+
+
+_is_ascii_digits = is_ascii_digits
+
+
+def coerce_bool(val, default=False):
+    """Coerce bool / numeric / string flag values into a boolean."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in _TRUTHY_STRS:
+            return True
+        if low in _FALSY_STRS or low == "":
+            return False
+    return default
+
+
+def int_env(name, default, env=None):
+    """Read an integer (accepting numeric strings like '10' or '10.0') from env."""
+    source = os.environ if env is None else env
+    raw = source.get(name, "")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+        if not math.isfinite(val):
+            return default
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def float_env(name, default, env=None):
+    """Read a finite float from env with fallback to ``default``."""
+    source = os.environ if env is None else env
+    raw = source.get(name, "")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+        return val if math.isfinite(val) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_port_int(raw, default_port):
+    """Parse a valid TCP/UDP port integer (1..65535), else ``default_port``."""
+    s = str(raw if raw is not None else "").strip()
+    if is_ascii_digits(s):
+        v = int(s)
+        if 1 <= v <= 65535:
+            return v
+    return int(default_port)
+
+
+def port_from_url(url, default_port):
+    """Extract a valid port (1..65535) from a URL string, else ``default_port``."""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        if parsed.port and 1 <= int(parsed.port) <= 65535:
+            return int(parsed.port)
+    except Exception:
+        pass
+    return int(default_port)
+
+
+def mask_secret(val, empty_label="(空)"):
+    """Mask sensitive token/secret strings for safe display in logs and UI."""
+    s = str(val or "").strip()
+    if not s:
+        return empty_label
+    if len(s) <= 8:
+        return "*" * len(s)
+    return f"{s[:4]}****{s[-4:]}"
 
 
 def _has_unsafe_env_value(value):

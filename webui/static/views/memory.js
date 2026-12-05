@@ -6,40 +6,20 @@ import {
   confirmModal,
   copyText,
   createIcon,
+  deepClone,
   escapeHtml,
   formatRelativeTime,
+  qqAvatarUrl,
   saveShortcutLabel,
   showToast,
+  stableJson,
 } from '../api.js';
 
 const USER_FACT_CATS = ['喜好', '生活', '事件', '性格', '技术', '身份', '关系', '其他'];
 const GROUP_ITEM_CATS = ['事件', '共识', '群规', '梗', '活动', '喜好', '技术', '其他'];
 
-function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj ?? {}));
-}
-
-function stableJson(obj) {
-  if (Array.isArray(obj)) return `[${obj.map(stableJson).join(',')}]`;
-  if (obj && typeof obj === 'object') {
-    const keys = Object.keys(obj).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
-  }
-  return JSON.stringify(obj);
-}
-
-function safeAvatarUrl(rawUrl) {
-  const s = String(rawUrl || '').trim();
-  if (!s) return '';
-  if (/^https?:\/\//i.test(s) || /^data:image\/(png|jpe?g|gif|webp|avif);base64,/i.test(s)) {
-    return s;
-  }
-  return '';
-}
-
 function avatarUrl(uid) {
-  const clean = String(uid || '').replace(/\D/g, '');
-  return clean ? safeAvatarUrl(`https://q1.qlogo.cn/g?b=qq&nk=${clean}&s=100`) : '';
+  return qqAvatarUrl(uid);
 }
 
 function normalizeGroupDraft(det) {

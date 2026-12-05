@@ -12,7 +12,6 @@ Integrates with:
 import concurrent.futures
 import copy
 import datetime
-import glob
 import hashlib
 import json
 import os
@@ -146,9 +145,7 @@ _LOCAL_HTTP_OPENER = urllib.request.build_opener(
 )
 
 
-def _is_ascii_digits(val):
-    s = str(val or "")
-    return bool(s) and s.isascii() and s.isdigit()
+_is_ascii_digits = bot_env.is_ascii_digits
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _QR_BLOCK_RE = re.compile(r"[▄▀█░▓]{6,}")
@@ -280,14 +277,7 @@ def _pid_alive(pid):
     return file_lock.is_pid_alive(pid)
 
 
-def _extract_url_port(url, default_port):
-    try:
-        parsed = urllib.parse.urlsplit(str(url or "").strip())
-        if parsed.port:
-            return int(parsed.port)
-    except Exception:
-        pass
-    return int(default_port)
+_extract_url_port = bot_env.port_from_url
 
 
 def _invalidate_proc_cache():
@@ -3678,21 +3668,7 @@ def _run_bot_runner(subcommand, timeout=30.0):
     # Sync architecture/transport switches from disk so commenting/removing them
     # in bot.env never inherits stale values captured when WebUI first started.
     disk_env = stores.parse_bot_env()
-    for _sync_key in (
-        "BOT_AGY_HOME",
-        "MEMORY_AGY_TRANSPORT",
-        "BOT_LEAN_AGENT",
-        "BOT_LEAN_AGENT_ONLY",
-        "BOT_PROMPT_MODE",
-        "BOT_ROLLOVER_TURNS",
-        "BOT_ROLLOVER_KEEP_RECENT",
-        "BOT_ROLLOVER_MAX_TOKENS",
-        "BOT_SILENCE_JUDGE_MODE",
-        "BOT_SILENCE_JUDGE_MODEL",
-        "BOT_ROUTER_URL",
-        "BOT_ROUTER_MODEL",
-        "BOT_ROUTER_API_KEY",
-    ):
+    for _sync_key in stores.ARCH_SYNC_ENV_KEYS:
         if _sync_key in disk_env:
             runner_env[_sync_key] = str(disk_env.get(_sync_key) or "")
         else:
@@ -3919,8 +3895,9 @@ def get_session_archive(chat_key="", session_key="", is_group=None, target_id=""
         where = "chat_key = ?"
         params = [resolved_key]
         if q:
-            like = f"%{q}%"
-            where += " AND (text LIKE ? OR sender_name LIKE ? OR user_id LIKE ?)"
+            escaped_q = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{escaped_q}%"
+            where += " AND (text LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\' OR user_id LIKE ? ESCAPE '\\')"
             params.extend([like, like, like])
         total_row = conn.execute(f"SELECT COUNT(1) AS cnt FROM messages WHERE {where}", params).fetchone()
         total = int(total_row["cnt"] if total_row else 0)
@@ -4389,9 +4366,7 @@ def run_doctor_checks(force=False):
     # 7. Docker & NapCat
     docker_info = get_napcat_docker_status()
     http_url = (env_cfg.get("NAPCAT_HTTP_URL") or "http://127.0.0.1:3000").strip()
-    ws_url = (env_cfg.get("NAPCAT_WS_URL") or "ws://127.0.0.1:3001").strip()
     http_port = _extract_url_port(http_url, 3000)
-    ws_port = _extract_url_port(ws_url, 3001)
     webui_meta = stores.get_napcat_webui_meta()
     h_ok = _probe_http_reachable(http_url, timeout=0.6)
     u_ok = _probe_http_reachable(webui_meta["url"], timeout=0.6) if not webui_meta.get("disabled") else False

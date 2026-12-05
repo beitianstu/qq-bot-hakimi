@@ -14,7 +14,6 @@ import copy
 import datetime
 import difflib
 import hashlib
-import inspect
 import ipaddress
 import json
 import math
@@ -22,7 +21,6 @@ import os
 import re
 import shutil
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -35,7 +33,7 @@ if PROJECT_DIR not in sys.path:
 import bot_env  # noqa: E402,F401
 import bot_permissions  # noqa: E402
 import bot_plugins  # noqa: E402
-from file_lock import atomic_replace, file_lock  # noqa: E402
+from file_lock import file_lock  # noqa: E402
 import repeat_chain  # noqa: E402
 import user_memory  # noqa: E402
 
@@ -45,6 +43,7 @@ except Exception:
     sticker_library = None
 
 from .config_schema import (  # noqa: E402,F401
+    ARCH_SYNC_ENV_KEYS,
     BUILTIN_PRESETS,
     CONFIG_SCHEMA,
     ForbiddenError,
@@ -161,9 +160,7 @@ _METADATA_HOST_SET = frozenset({
 # General helpers
 # ---------------------------------------------------------------------------
 
-def _is_ascii_digits(value):
-    s = str(value or "")
-    return bool(s) and s.isascii() and s.isdigit()
+_is_ascii_digits = bot_env.is_ascii_digits
 
 
 def _ensure_dir_mode(path, mode=0o700):
@@ -456,45 +453,7 @@ def _is_confined(target_path, allowed_root):
 
 
 def _atomic_write_text(path, content, mode=None):
-    shared = getattr(bot_env, "atomic_write_text", None)
-    if callable(shared):
-        try:
-            sig = inspect.signature(shared)
-            if "mode" in sig.parameters:
-                return shared(path, content, mode=mode)
-            if mode is None:
-                return shared(path, content)
-        except (TypeError, ValueError):
-            pass
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".webui_", suffix=".tmp", dir=parent)
-    fd_owned = True
-    try:
-        if mode is not None and hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
-        f = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
-        fd_owned = False
-        with f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        if mode is not None and os.name != "nt":
-            os.chmod(tmp_path, mode)
-        atomic_replace(tmp_path, path)
-        if mode is not None and os.name != "nt":
-            os.chmod(path, mode)
-    except Exception:
-        if fd_owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    bot_env.atomic_write_text(path, content, mode=mode)
 
 
 def _norm_id_csv(raw):
@@ -546,133 +505,26 @@ def _env_with_defaults(env=None):
 # Config Store (bot.env & config.toml)
 # ---------------------------------------------------------------------------
 
-def _parse_env_line_strict(raw_line):
-    parser = getattr(bot_env, "parse_line", None) or getattr(bot_env, "_parse_line", None)
-    if callable(parser):
-        return parser(raw_line)
-    line = raw_line.strip()
-    if not line or line.startswith("#") or "=" not in line:
-        return None
-    if line.startswith("export "):
-        line = line[len("export "):].lstrip()
-    key, value = line.split("=", 1)
-    key = key.strip()
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        value = value[1:-1]
-    if not key or not key.replace("_", "").isalnum():
-        return None
-    return key, value
+_parse_env_line_strict = bot_env._parse_line
 
 
 def parse_bot_env(path=None):
     """Parse bot.env fresh from disk, preserving exact values without mutating os.environ."""
-    if path is None:
-        path = BOT_ENV_PATH
-    parser = getattr(bot_env, "parse_file", None) or getattr(bot_env, "parse_bot_env", None)
-    if callable(parser):
-        try:
-            res = parser(path)
-            if isinstance(res, dict):
-                return res
-        except Exception:
-            pass
-    data = {}
-    try:
-        with open(path, "r", encoding="utf-8-sig") as f:
-            for line in f:
-                parsed = _parse_env_line_strict(line)
-                if parsed:
-                    data[parsed[0]] = parsed[1]
-    except OSError:
-        pass
-    return data
+    return bot_env.parse_file(BOT_ENV_PATH if path is None else path)
 
 
 def _format_env_value(value):
     s = str(value if value is not None else "")
     if "\n" in s or "\r" in s:
         raise StoreError("配置值不能包含换行符")
-    formatter = getattr(bot_env, "format_env_value", None) or getattr(bot_env, "format_value", None)
-    if callable(formatter):
-        try:
-            return formatter(s)
-        except ValueError as exc:
-            raise StoreError(str(exc))
-    if s == "":
-        return ""
-    needs_quote = any(ch in s for ch in (" ", "\t", "#", '"', "'", "$", "`", ";", "&", "|", "(", ")", "<", ">"))
-    if not needs_quote:
-        return s
-    # Prefer double quotes when no ", $, ` are present; else single quotes if no '
-    if '"' not in s and "$" not in s and "`" not in s:
-        return f'"{s}"'
-    if "'" not in s:
-        return f"'{s}'"
-    escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
-    return f'"{escaped}"'
+    try:
+        return bot_env.format_env_value(s)
+    except ValueError as exc:
+        raise StoreError(str(exc))
 
 
-def _strip_toml_comment(line):
-    in_quote = None
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if in_quote == '"' and ch == "\\":
-            escaped = True
-            continue
-        if in_quote:
-            if ch == in_quote:
-                in_quote = None
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-        elif ch == "#":
-            return line[:idx]
-    return line
-
-
-def _parse_toml_scalar(raw):
-    s = _strip_toml_comment(raw).strip()
-    if not s:
-        return ""
-    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
-        if s.startswith('"'):
-            try:
-                return json.loads(s)
-            except Exception:
-                return s[1:-1]
-        return s[1:-1]
-    if s.startswith("[") and s.endswith("]"):
-        inner = s[1:-1].strip()
-        if not inner:
-            return []
-        try:
-            parsed = json.loads(s)
-            if isinstance(parsed, list):
-                return parsed
-        except Exception:
-            pass
-        parts = []
-        for tok in inner.split(","):
-            t = tok.strip()
-            if (t.startswith('"') and t.endswith('"')) or (t.startswith("'") and t.endswith("'")):
-                parts.append(t[1:-1])
-            elif t:
-                parts.append(t)
-        return parts
-    low = s.lower()
-    if low == "true":
-        return True
-    if low == "false":
-        return False
-    if re.fullmatch(r"-?\d+", s):
-        return int(s)
-    if re.fullmatch(r"-?\d+\.\d+", s):
-        return float(s)
-    return s
+_strip_toml_comment = bot_env._strip_toml_comment
+_parse_toml_scalar = bot_env._parse_toml_scalar
 
 
 def _extract_toml_section_header(line):
@@ -694,106 +546,14 @@ def _extract_toml_section_header(line):
 
 def _toml_bracket_delta(text):
     """Return net `[` minus `]` count outside TOML strings and comments."""
-    code = _strip_toml_comment(text)
-    in_quote = None
-    escaped = False
-    delta = 0
-    for ch in code:
-        if escaped:
-            escaped = False
-            continue
-        if in_quote == '"' and ch == "\\":
-            escaped = True
-            continue
-        if in_quote:
-            if ch == in_quote:
-                in_quote = None
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-        elif ch == "[":
-            delta += 1
-        elif ch == "]":
-            delta -= 1
-    return delta
-
-
-def _parse_config_toml_sections_local(path):
-    sections = {}
-    current_sec = ""
-    try:
-        with open(path, "r", encoding="utf-8-sig") as f:
-            lines = f.readlines()
-    except OSError:
-        return sections
-
-    i = 0
-    n = len(lines)
-    while i < n:
-        raw_line = lines[i]
-        stripped = _strip_toml_comment(raw_line).strip()
-        if not stripped:
-            i += 1
-            continue
-        sec_hdr = _extract_toml_section_header(raw_line)
-        if sec_hdr is not None:
-            current_sec = sec_hdr
-            sections.setdefault(current_sec, {})
-            i += 1
-            continue
-        if "=" in stripped:
-            key, val = stripped.split("=", 1)
-            key = key.strip()
-            depth = _toml_bracket_delta(val)
-            buf = [val.strip()]
-            while depth > 0 and i + 1 < n:
-                i += 1
-                part = _strip_toml_comment(lines[i]).strip()
-                if part:
-                    buf.append(part)
-                depth += _toml_bracket_delta(lines[i])
-            if key:
-                sections.setdefault(current_sec, {})[key] = _parse_toml_scalar(" ".join(buf))
-        i += 1
-    return sections
+    return bot_env._toml_bracket_balance(_strip_toml_comment(text))
 
 
 def parse_config_toml(path=None):
     """Parse key sections of config.toml fresh from disk (Python 3.9 stdlib)."""
     if path is None:
         path = CONFIG_TOML_PATH
-    sections = None
-    shared_sections = getattr(bot_env, "parse_toml_sections", None)
-    shared_toml = getattr(bot_env, "parse_config_toml", None)
-    if callable(shared_sections):
-        try:
-            res = shared_sections(path)
-            if isinstance(res, dict):
-                sections = res
-        except Exception:
-            pass
-    elif callable(shared_toml):
-        try:
-            res = shared_toml(path)
-            if isinstance(res, dict):
-                if all(
-                    k in res
-                    for k in (
-                        "management",
-                        "display",
-                        "auto_compress",
-                        "project",
-                        "admin_role_user_ids",
-                        "platform_options",
-                    )
-                ):
-                    return res
-                if any(str(k).startswith("[") for k in res.keys()):
-                    sections = res
-        except Exception:
-            pass
-    if sections is None:
-        sections = _parse_config_toml_sections_local(path)
+    sections = bot_env.parse_config_toml(path)
 
     mgmt = sections.get("[management]", {})
     proj = sections.get("[[projects]]", {})
@@ -1498,7 +1258,7 @@ def _write_bot_env_updates(changed_map, backup_dir=None):
 
     lines = []
     if os.path.isfile(BOT_ENV_PATH):
-        with open(BOT_ENV_PATH, "r", encoding="utf-8") as f:
+        with open(BOT_ENV_PATH, "r", encoding="utf-8-sig") as f:
             lines = f.readlines()
 
     remaining = dict(changed_map)
@@ -1613,21 +1373,7 @@ def sync_env_to_toml():
 # Workbench Presets & Unified Workbench State / Updater
 # ---------------------------------------------------------------------------
 
-_PRESET_EXCLUDED_ENV_KEYS = frozenset({
-    "BOT_AGY_HOME",
-    "MEMORY_AGY_TRANSPORT",
-    "BOT_LEAN_AGENT",
-    "BOT_LEAN_AGENT_ONLY",
-    "BOT_PROMPT_MODE",
-    "BOT_ROLLOVER_TURNS",
-    "BOT_ROLLOVER_KEEP_RECENT",
-    "BOT_ROLLOVER_MAX_TOKENS",
-    "BOT_SILENCE_JUDGE_MODE",
-    "BOT_SILENCE_JUDGE_MODEL",
-    "BOT_ROUTER_URL",
-    "BOT_ROUTER_MODEL",
-    "BOT_ROUTER_API_KEY",
-})
+_PRESET_EXCLUDED_ENV_KEYS = frozenset(ARCH_SYNC_ENV_KEYS)
 
 
 def _sanitize_custom_preset_record(item):
@@ -1682,17 +1428,14 @@ def _sanitize_custom_preset_record(item):
     }
 
 
-def list_custom_presets():
-    """Load custom workbench presets from data/webui_presets.json safely."""
-    with _file_tx_lock(_presets_lock, WEBUI_PRESETS_PATH + ".lock", exclusive=False):
-        if not os.path.isfile(WEBUI_PRESETS_PATH):
-            return []
-        try:
-            with open(WEBUI_PRESETS_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            return []
-
+def _read_custom_presets_unlocked():
+    if not os.path.isfile(WEBUI_PRESETS_PATH):
+        return []
+    try:
+        with open(WEBUI_PRESETS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
     raw_list = data.get("presets") if isinstance(data, dict) else (data if isinstance(data, list) else [])
     if not isinstance(raw_list, list):
         return []
@@ -1704,6 +1447,12 @@ def list_custom_presets():
             seen.add(clean["id"])
             out.append(clean)
     return out
+
+
+def list_custom_presets():
+    """Load custom workbench presets from data/webui_presets.json safely."""
+    with _file_tx_lock(_presets_lock, WEBUI_PRESETS_PATH + ".lock", exclusive=False):
+        return _read_custom_presets_unlocked()
 
 
 def _write_custom_presets_unlocked(items):
@@ -1773,18 +1522,7 @@ def save_custom_preset(payload):
     now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
     with _file_tx_lock(_presets_lock, WEBUI_PRESETS_PATH + ".lock", exclusive=True):
-        existing = []
-        if os.path.isfile(WEBUI_PRESETS_PATH):
-            try:
-                with open(WEBUI_PRESETS_PATH, "r", encoding="utf-8") as f:
-                    raw_file = json.load(f)
-                raw_items = raw_file.get("presets") if isinstance(raw_file, dict) else (raw_file if isinstance(raw_file, list) else [])
-                for it in raw_items or []:
-                    clean = _sanitize_custom_preset_record(it)
-                    if clean:
-                        existing.append(clean)
-            except Exception:
-                existing = []
+        existing = _read_custom_presets_unlocked()
 
         created_at = now_iso
         updated = False
@@ -1824,18 +1562,7 @@ def delete_custom_preset(preset_id):
         raise StoreError("内置场景预设不可删除")
 
     with _file_tx_lock(_presets_lock, WEBUI_PRESETS_PATH + ".lock", exclusive=True):
-        existing = []
-        if os.path.isfile(WEBUI_PRESETS_PATH):
-            try:
-                with open(WEBUI_PRESETS_PATH, "r", encoding="utf-8") as f:
-                    raw_file = json.load(f)
-                raw_items = raw_file.get("presets") if isinstance(raw_file, dict) else (raw_file if isinstance(raw_file, list) else [])
-                for it in raw_items or []:
-                    clean = _sanitize_custom_preset_record(it)
-                    if clean:
-                        existing.append(clean)
-            except Exception:
-                existing = []
+        existing = _read_custom_presets_unlocked()
 
         kept = [it for it in existing if it["id"] != pid]
         if len(kept) == len(existing):

@@ -677,7 +677,7 @@ def audit_staged_package(stage_root, platform_name):
     """Fail build immediately if any secret, personal artifact, or encoding bug is found."""
     errors = []
 
-    for root, dirs, files in os.walk(stage_root):
+    for root, _dirs, files in os.walk(stage_root):
         for name in files:
             fpath = os.path.join(root, name)
             rel = os.path.relpath(fpath, stage_root)

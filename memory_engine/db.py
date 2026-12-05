@@ -1076,8 +1076,24 @@ def _parse_keywords_list(keywords) -> list[str]:
     return [s] if s else []
 
 
-def _normalize_keywords_text(keywords) -> str:
-    return " ".join(_parse_keywords_list(keywords))
+def append_history(history_json: Any, entry: dict[str, Any], max_entries: int = 20) -> str:
+    """Append an audit entry to a JSON-encoded history list, capped at ``max_entries``."""
+    hist = json_loads_safe(history_json, [])
+    if not isinstance(hist, list):
+        hist = []
+    hist.append(entry)
+    if max_entries > 0 and len(hist) > max_entries:
+        hist = hist[-max_entries:]
+    return json_dumps_compact(hist)
+
+
+def profiles_has_profile_updated_at(conn: sqlite3.Connection) -> bool:
+    """Return True if the ``profiles`` table contains the ``profile_updated_at`` column."""
+    try:
+        cols = conn.execute("PRAGMA table_info(profiles)").fetchall()
+        return any(str(c[1]) == "profile_updated_at" for c in cols)
+    except sqlite3.Error:
+        return False
 
 
 def _tokenize_for_fts_fallback(raw_text: str, kw_text: str | list[str] = "") -> str:
@@ -1846,6 +1862,7 @@ __all__ = [
     "VALID_PROVENANCES",
     "acquire_lease",
     "allowed_scopes_for_chat",
+    "append_history",
     "chat_scope_for",
     "checkpoint_wal",
     "close_connections",
@@ -1874,6 +1891,7 @@ __all__ = [
     "now_ts",
     "parse_chat_key",
     "parse_ts",
+    "profiles_has_profile_updated_at",
     "promote_wiki_candidate",
     "read_conn",
     "rebuild_fts_index",
