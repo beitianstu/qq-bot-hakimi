@@ -311,6 +311,41 @@ export function safeLocalHttpUrl(rawUrl, fallbackPort = 6099, fallbackPath = '/w
   return fallback;
 }
 
+export function deepClone(obj) {
+  return JSON.parse(JSON.stringify(obj ?? {}));
+}
+
+export function stableJson(obj) {
+  if (obj === null || typeof obj !== 'object') return JSON.stringify(obj);
+  if (Array.isArray(obj)) return `[${obj.map(stableJson).join(',')}]`;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
+}
+
+export function safeAvatarUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  if (/^data:image\/(png|jpe?g|gif|webp|avif);base64,[A-Za-z0-9+/=\s]+$/i.test(s)) {
+    return s;
+  }
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'https:' || u.protocol === 'http:') return u.href;
+  } catch (_) {}
+  return '';
+}
+
+export function qqAvatarUrl(targetId, { isGroup = false, size = 100 } = {}) {
+  const id = String(targetId || '').replace(/\D/g, '');
+  if (!id) return '';
+  const s = Number(size) > 0 ? Number(size) : 100;
+  return safeAvatarUrl(
+    isGroup
+      ? `https://p.qlogo.cn/gh/${id}/${id}/${s}/`
+      : `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=${s}`,
+  );
+}
+
 // ---------- Inline Crisp SVG Icon Library ----------
 const ICONS = {
   dashboard: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',

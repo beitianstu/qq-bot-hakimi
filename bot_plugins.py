@@ -434,18 +434,7 @@ class BotPlugin:
 # Coercion & text helpers
 # ---------------------------------------------------------------------------
 
-def _coerce_bool(val: Any, default: bool = False) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        low = val.strip().lower()
-        if low in ("1", "true", "yes", "on", "y"):
-            return True
-        if low in ("0", "false", "no", "off", "n", ""):
-            return False
-    return default
+_coerce_bool = bot_env.coerce_bool
 
 
 def _coerce_int(
@@ -785,6 +774,33 @@ def _extract_plugin_instances(mod: Any, file_path: str) -> List[BotPlugin]:
     return found
 
 
+def _validate_plugin_id(
+    pid: str,
+    fname: str,
+    loaded: Dict[str, BotPlugin],
+    errors: List[Dict[str, str]],
+) -> bool:
+    if not _PLUGIN_ID_RE.match(pid):
+        errors.append(
+            {
+                "file": fname,
+                "error": "非法插件 ID {!r}（需为小写字母开头的字母/数字/下划线）".format(pid),
+            }
+        )
+        return False
+    if pid in loaded:
+        errors.append(
+            {
+                "file": fname,
+                "error": "重复插件 ID {!r}，已被 {} 注册".format(
+                    pid, os.path.basename(loaded[pid].source_file)
+                ),
+            }
+        )
+        return False
+    return True
+
+
 def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
     """Auto-discover plugins under ``plugins/*.py`` safely.
 
@@ -900,23 +916,7 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
                     any_enabled = False
                     for meta in static_metas:
                         pid = str(meta.get("id") or "").strip()
-                        if not _PLUGIN_ID_RE.match(pid):
-                            errors.append(
-                                {
-                                    "file": fname,
-                                    "error": "非法插件 ID {!r}（需为小写字母开头的字母/数字/下划线）".format(pid),
-                                }
-                            )
-                            continue
-                        if pid in loaded:
-                            errors.append(
-                                {
-                                    "file": fname,
-                                    "error": "重复插件 ID {!r}，已被 {} 注册".format(
-                                        pid, os.path.basename(loaded[pid].source_file)
-                                    ),
-                                }
-                            )
+                        if not _validate_plugin_id(pid, fname, loaded, errors):
                             continue
                         valid_metas.append(meta)
                         if cfg_read_ok:
@@ -967,23 +967,7 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
                         continue
                     for inst in instances:
                         pid = str(getattr(inst, "id", "") or "").strip()
-                        if not _PLUGIN_ID_RE.match(pid):
-                            errors.append(
-                                {
-                                    "file": fname,
-                                    "error": "非法插件 ID {!r}（需为小写字母开头的字母/数字/下划线）".format(pid),
-                                }
-                            )
-                            continue
-                        if pid in loaded:
-                            errors.append(
-                                {
-                                    "file": fname,
-                                    "error": "重复插件 ID {!r}，已被 {} 注册".format(
-                                        pid, os.path.basename(loaded[pid].source_file)
-                                    ),
-                                }
-                            )
+                        if not _validate_plugin_id(pid, fname, loaded, errors):
                             continue
                         if not is_verified_builtin:
                             inst.builtin = False
@@ -1745,7 +1729,7 @@ def render_sandbox_gemini_md(
 _LEAN_CHAT_AGENT_NAME = "hajimi-chat"
 _LEAN_CHAT_AGENT_FRONTMATTER = (
     "---\n"
-    "name: hajimi-chat\n"
+    f"name: {_LEAN_CHAT_AGENT_NAME}\n"
     "description: Lean QQ chat agent (persona + web search only)\n"
     "mainAgent: true\n"
     "subagent: false\n"

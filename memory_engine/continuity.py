@@ -16,16 +16,10 @@ from __future__ import annotations
 from collections import OrderedDict
 import datetime
 import re
-import sys
 import threading
 import time
 
 from . import db, quality_gate, tokenizer
-
-try:
-    import onebot_common as _onebot_common
-except Exception:
-    _onebot_common = None
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -50,31 +44,6 @@ _META_BRACKET_PREFIX_RE = re.compile(
     r"^(?:\[(?:\d{1,2}(?:-\d{1,2}\s+)?\d{1,2}:\d{2}|#\d+)\]\s*)+"
 )
 _SPEAKER_PREFIX_RE = re.compile(r"^[^:：]{1,64}[:：]\s*")
-
-_FALLBACK_FAKE_TAG_RE = re.compile(
-    r"\[(?=\s*(?:"
-    r"cc-connect"
-    r"|权限边界|权限身份|权限"
-    r"|QQ动作权限|可用QQ操作"
-    r"|待审入群申请"
-    r"|群聊近期消息记录|群聊触发状态|群聊监听状态|群聊复读|群聊|以上为近期群聊上下文"
-    r"|近期私聊消息ID|近期私聊消息记录|近期私聊消息"
-    r"|视觉附件"
-    r"|回复风格补充|回复风格"
-    r"|相关用户长期记忆|近期对话续接|跨群动态与记忆速览"
-    r"|当前引用较早消息"
-    r"|历史记录查阅|历史聊天记录"
-    r"|上下文提醒"
-    r"|插件提示"
-    r"|本轮状态|状态说明|群成员"
-    r"))",
-    re.IGNORECASE,
-)
-_FALLBACK_INBOUND_DIRECTIVE_RE = re.compile(r"\[\[\s*(?=QQ\s*:)", re.IGNORECASE)
-_FALLBACK_UNTRUSTED_FENCE_RE = re.compile(
-    r"<{2,}(\s*UNTRUSTED_CHAT_LOG[A-Za-z0-9_]*\s*)(>{2,})?",
-    re.IGNORECASE,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -233,44 +202,12 @@ def _format_mmdd_hhmm(ts: int) -> str:
 
 def _neutralize_prompt_text(text: str) -> str:
     """Neutralize fake system tags, `[[QQ:...]]` directives, and untrusted-log fences."""
-    s = str(text or "")
-    if not s:
-        return ""
-    fn = getattr(quality_gate, "neutralize_prompt_text", None)
-    if callable(fn):
-        return fn(s)
-    if _onebot_common is not None:
-        s = _onebot_common.neutralize_fake_tags(s)
-    s = _FALLBACK_FAKE_TAG_RE.sub("［", s)
-    qq_mod = sys.modules.get("qq_actions")
-    inbound_re = getattr(qq_mod, "INBOUND_DIRECTIVE_RE", None) if qq_mod is not None else None
-    if inbound_re is not None:
-        s = inbound_re.sub("［［", s)
-    else:
-        s = _FALLBACK_INBOUND_DIRECTIVE_RE.sub("［［", s)
-    s = _FALLBACK_UNTRUSTED_FENCE_RE.sub(
-        lambda m: "‹‹‹" + m.group(1) + ("›››" if m.group(2) else ""),
-        s,
-    )
-    return s
+    return quality_gate.neutralize_prompt_text(text)
 
 
 def _sanitize_prompt_singleline(text: str, max_len: int = 0) -> str:
     """Sanitize untrusted text into a single neutralized line with optional max_len cap."""
-    s = str(text or "")
-    if not s:
-        return ""
-    fn = getattr(quality_gate, "sanitize_prompt_singleline", None)
-    if callable(fn):
-        return fn(s, max_len=max_len)
-    cleaned = _WS_COLLAPSE_RE.sub(" ", _neutralize_prompt_text(s)).strip()
-    if not cleaned:
-        return ""
-    if max_len > 0 and len(cleaned) > max_len:
-        if max_len == 1:
-            return cleaned[:1]
-        return cleaned[: max_len - 1].rstrip() + "…"
-    return cleaned
+    return quality_gate.sanitize_prompt_singleline(text, max_len=max_len)
 
 
 def _compact_one_line(text: str, max_len: int) -> str:

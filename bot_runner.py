@@ -126,17 +126,10 @@ def _now_str():
 
 
 def _is_ascii_digits(val):
-    s = str(val if val is not None else "").strip()
-    return bool(s) and s.isascii() and s.isdigit()
+    return bot_env.is_ascii_digits(val, strip=True)
 
 
-def _parse_port_int(raw, default_port):
-    s = str(raw if raw is not None else "").strip()
-    if _is_ascii_digits(s):
-        v = int(s)
-        if 1 <= v <= 65535:
-            return v
-    return int(default_port)
+_parse_port_int = bot_env.parse_port_int
 
 
 _atomic_write_bytes = bot_env.atomic_write_bytes
@@ -593,13 +586,7 @@ def parse_config_toml(config_path):
     return bot_env.parse_config_toml(config_path)
 
 
-def _mask_secret(val):
-    s = str(val or "").strip()
-    if not s:
-        return "(空)"
-    if len(s) <= 8:
-        return "*" * len(s)
-    return f"{s[:4]}****{s[-4:]}"
+_mask_secret = bot_env.mask_secret
 
 
 def validate_config(project_dir, check_cc_bin=True):
@@ -1206,14 +1193,7 @@ def _tcp_port_open(host, port, timeout=0.5):
         return False
 
 
-def _port_from_url(url, default_port):
-    try:
-        parsed = urllib.parse.urlsplit(str(url or "").strip())
-        if parsed.port:
-            return int(parsed.port)
-    except Exception:
-        pass
-    return int(default_port)
+_port_from_url = bot_env.port_from_url
 
 
 def _spawn_detached(cmd, cwd, env, log_path=None):

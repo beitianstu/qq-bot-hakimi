@@ -90,9 +90,6 @@ _cached_path: Optional[str] = None
 _cached_from_disk: bool = False
 _last_stat_check: float = -10.0
 
-_DECISION_LOCKS_GUARD = threading.Lock()
-_DECISION_LOCKS: Dict[str, threading.Lock] = {}
-
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS group_requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,24 +178,8 @@ def _ts_to_iso(ts: Any) -> str:
         return ""
 
 
-def _to_bool(val: Any, default: bool = False) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        low = val.strip().lower()
-        if low in ("1", "true", "yes", "on"):
-            return True
-        if low in ("0", "false", "no", "off", ""):
-            return False
-    return default
-
-
-def _is_ascii_digits(val: Any) -> bool:
-    """Return True iff ``val`` is a non-empty ASCII decimal digit string."""
-    s = str(val or "")
-    return bool(s) and s.isascii() and s.isdigit()
+_to_bool = bot_env.coerce_bool
+_is_ascii_digits = bot_env.is_ascii_digits
 
 
 def _sanitize_inline_text(val: Any, max_len: int = 0) -> str:
@@ -267,21 +248,6 @@ def _parse_unix_ts(val: Any, fallback: int) -> int:
 
 def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-def _get_decision_lock(flag: str) -> threading.Lock:
-    key = str(flag or "")
-    with _DECISION_LOCKS_GUARD:
-        if len(_DECISION_LOCKS) > 512:
-            # Prune unlocked entries to keep memory bounded
-            stale = [k for k, lk in _DECISION_LOCKS.items() if not lk.locked()]
-            for k in stale[:256]:
-                _DECISION_LOCKS.pop(k, None)
-        lk = _DECISION_LOCKS.get(key)
-        if lk is None:
-            lk = threading.Lock()
-            _DECISION_LOCKS[key] = lk
-        return lk
 
 
 # ---------------------------------------------------------------------------

@@ -5,11 +5,13 @@ import {
   confirmModal,
   copyText,
   createIcon,
+  deepClone,
   escapeHtml,
   formatRelativeTime,
   formatTime,
   saveShortcutLabel,
   showToast,
+  stableJson,
 } from '../api.js';
 
 const STORAGE_SOUND_KEY = 'hajimi_req_sound';
@@ -354,19 +356,6 @@ function safeCssEscape(val) {
     return CSS.escape(s);
   }
   return s.replace(/([^\w-])/g, '\\$1');
-}
-
-function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj ?? {}));
-}
-
-function stableJson(obj) {
-  if (Array.isArray(obj)) return `[${obj.map(stableJson).join(',')}]`;
-  if (obj && typeof obj === 'object') {
-    const keys = Object.keys(obj).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
-  }
-  return JSON.stringify(obj);
 }
 
 function normalizeStringList(arr) {

@@ -8,6 +8,7 @@ import {
   formatTime,
   formatTokens,
   formatTokensExact,
+  qqAvatarUrl,
   showToast,
 } from '../api.js';
 
@@ -59,21 +60,9 @@ const COLOR_REPLY = 'var(--accent)';
 const COLOR_SILENT = 'var(--chart-muted)';
 const COLOR_MEMORY = 'var(--info)';
 
-function safeAvatarUrl(rawUrl) {
-  const s = String(rawUrl || '').trim();
-  if (!s) return '';
-  try {
-    const u = new URL(s);
-    if (u.protocol === 'https:' || u.protocol === 'http:') return u.href;
-  } catch (_) {}
-  return '';
-}
-
 function getAvatarUrl(chatType, targetId) {
-  const id = String(targetId || '').replace(/\D/g, '');
-  if (!id) return '';
-  if (chatType === 'group') return safeAvatarUrl(`https://p.qlogo.cn/gh/${id}/${id}/100/`);
-  if (chatType === 'dm') return safeAvatarUrl(`https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100`);
+  if (chatType === 'group') return qqAvatarUrl(targetId, { isGroup: true });
+  if (chatType === 'dm') return qqAvatarUrl(targetId, { isGroup: false });
   return '';
 }
 

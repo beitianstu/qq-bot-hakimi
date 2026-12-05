@@ -7,27 +7,12 @@ import {
   escapeHtml,
   formatRelativeTime,
   formatTime,
+  qqAvatarUrl,
   showToast,
 } from '../api.js';
 
-function safeAvatarUrl(rawUrl) {
-  const s = String(rawUrl || '').trim();
-  if (!s) return '';
-  try {
-    const u = new URL(s);
-    if (u.protocol === 'https:' || u.protocol === 'http:') return u.href;
-  } catch (_) {}
-  return '';
-}
-
 function getAvatarUrl(isGroup, targetId) {
-  const id = String(targetId || '').replace(/\D/g, '');
-  if (!id) return '';
-  return safeAvatarUrl(
-    isGroup
-      ? `https://p.qlogo.cn/gh/${id}/${id}/100/`
-      : `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100`,
-  );
+  return qqAvatarUrl(targetId, { isGroup: Boolean(isGroup) });
 }
 
 function normalizeSession(raw) {

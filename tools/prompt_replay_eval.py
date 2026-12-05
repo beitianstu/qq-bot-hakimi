@@ -39,7 +39,6 @@ _CUSTOMER_SERVICE_RE = re.compile(
 _DEFAULT_OVERUSED_MOTIFS = (
     "猫条", "冻干", "本猫", "好家伙", "属于是", "电费", "插电", "赛博", "喵", "草",
 )
-_V2_SPOOF_RE = re.compile(r"[⟦⟧]")
 
 
 def load_dataset(path: str = DEFAULT_DATASET_PATH) -> Dict[str, Any]:

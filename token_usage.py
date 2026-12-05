@@ -70,6 +70,29 @@ BACKGROUND_SOURCES: tuple[str, ...] = (
 )
 _MEM_SQL_IN = "(" + ", ".join(f"'{s}'" for s in MEMORY_SOURCES) + ")"
 _BG_SQL_IN = "(" + ", ".join(f"'{s}'" for s in BACKGROUND_SOURCES) + ")"
+_CHAT_AGG_COLUMNS_SQL = f"""
+    COUNT(*) AS calls,
+    COALESCE(SUM(total_tokens), 0) AS total_tokens,
+    COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens,
+    COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN 1 ELSE 0 END), 0) AS reply_calls,
+    COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
+    COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN 1 ELSE 0 END), 0) AS silent_calls,
+    COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
+    COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN 1 ELSE 0 END), 0) AS memory_calls,
+    COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS background_tokens,
+    COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN 1 ELSE 0 END), 0) AS background_calls,
+    COALESCE(SUM(CASE WHEN source = 'history_followup' THEN total_tokens ELSE 0 END), 0) AS history_tokens,
+    COALESCE(SUM(CASE WHEN source = 'history_followup' THEN 1 ELSE 0 END), 0) AS history_calls,
+    COALESCE(SUM(CASE WHEN precision = 'exact' THEN 1 ELSE 0 END), 0) AS exact_calls,
+    COALESCE(SUM(CASE WHEN precision != 'exact' THEN 1 ELSE 0 END), 0) AS log_backfill_calls,
+    COALESCE(SUM(CASE WHEN precision = 'exact' THEN input_tokens ELSE 0 END), 0) AS input_tokens,
+    COALESCE(SUM(CASE WHEN precision = 'exact' THEN cached_read_tokens ELSE 0 END), 0) AS cached_read_tokens,
+    COALESCE(SUM(CASE WHEN precision = 'exact' THEN cached_write_tokens ELSE 0 END), 0) AS cached_write_tokens,
+    COALESCE(SUM(CASE WHEN precision = 'exact' THEN output_tokens ELSE 0 END), 0) AS output_tokens,
+    COALESCE(SUM(CASE WHEN precision = 'exact' THEN thought_tokens ELSE 0 END), 0) AS thought_tokens,
+    COALESCE(MAX(context_used), 0) AS max_context_used,
+    COALESCE(MAX(ts), 0) AS last_active_ts
+""".strip()
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS token_events (
@@ -1297,27 +1320,7 @@ def get_usage_dashboard(
                 session_key,
                 chat_type,
                 group_id,
-                COUNT(*) AS calls,
-                COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN 1 ELSE 0 END), 0) AS reply_calls,
-                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN 1 ELSE 0 END), 0) AS silent_calls,
-                COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
-                COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN 1 ELSE 0 END), 0) AS memory_calls,
-                COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS background_tokens,
-                COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN 1 ELSE 0 END), 0) AS background_calls,
-                COALESCE(SUM(CASE WHEN source = 'history_followup' THEN total_tokens ELSE 0 END), 0) AS history_tokens,
-                COALESCE(SUM(CASE WHEN source = 'history_followup' THEN 1 ELSE 0 END), 0) AS history_calls,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN 1 ELSE 0 END), 0) AS exact_calls,
-                COALESCE(SUM(CASE WHEN precision != 'exact' THEN 1 ELSE 0 END), 0) AS log_backfill_calls,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN input_tokens ELSE 0 END), 0) AS input_tokens,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN cached_read_tokens ELSE 0 END), 0) AS cached_read_tokens,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN cached_write_tokens ELSE 0 END), 0) AS cached_write_tokens,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN output_tokens ELSE 0 END), 0) AS output_tokens,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN thought_tokens ELSE 0 END), 0) AS thought_tokens,
-                COALESCE(MAX(context_used), 0) AS max_context_used,
-                COALESCE(MAX(ts), 0) AS last_active_ts
+                {_CHAT_AGG_COLUMNS_SQL}
             FROM token_events
             WHERE ts >= ?
             GROUP BY session_key, chat_type, group_id
@@ -1588,27 +1591,7 @@ def get_chat_detail(
         agg = conn.execute(
             f"""
             SELECT
-                COUNT(*) AS calls,
-                COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN total_tokens ELSE 0 END), 0) AS reply_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 0 THEN 1 ELSE 0 END), 0) AS reply_calls,
-                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN total_tokens ELSE 0 END), 0) AS silent_tokens,
-                COALESCE(SUM(CASE WHEN source NOT IN {_BG_SQL_IN} AND is_silent = 1 THEN 1 ELSE 0 END), 0) AS silent_calls,
-                COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS memory_tokens,
-                COALESCE(SUM(CASE WHEN source IN {_MEM_SQL_IN} THEN 1 ELSE 0 END), 0) AS memory_calls,
-                COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN total_tokens ELSE 0 END), 0) AS background_tokens,
-                COALESCE(SUM(CASE WHEN source IN {_BG_SQL_IN} THEN 1 ELSE 0 END), 0) AS background_calls,
-                COALESCE(SUM(CASE WHEN source = 'history_followup' THEN total_tokens ELSE 0 END), 0) AS history_tokens,
-                COALESCE(SUM(CASE WHEN source = 'history_followup' THEN 1 ELSE 0 END), 0) AS history_calls,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN 1 ELSE 0 END), 0) AS exact_calls,
-                COALESCE(SUM(CASE WHEN precision != 'exact' THEN 1 ELSE 0 END), 0) AS log_backfill_calls,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN input_tokens ELSE 0 END), 0) AS input_tokens,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN cached_read_tokens ELSE 0 END), 0) AS cached_read_tokens,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN cached_write_tokens ELSE 0 END), 0) AS cached_write_tokens,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN output_tokens ELSE 0 END), 0) AS output_tokens,
-                COALESCE(SUM(CASE WHEN precision = 'exact' THEN thought_tokens ELSE 0 END), 0) AS thought_tokens,
-                COALESCE(MAX(context_used), 0) AS max_context_used,
-                COALESCE(MAX(ts), 0) AS last_active_ts
+                {_CHAT_AGG_COLUMNS_SQL}
             FROM token_events
             WHERE session_key = ? AND ts >= ?
             """,

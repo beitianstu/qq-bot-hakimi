@@ -187,22 +187,12 @@ def _acquire_sleep_lease(
     db_path: str | None,
     now_ts: int | None = None,
 ) -> tuple[bool, str]:
-    acquire_fn = getattr(db, "acquire_lease", None)
-    if not callable(acquire_fn):
-        return (True, "")
-    try:
-        return acquire_fn(
-            SLEEP_LEASE_KEY,
-            ttl_secs=SLEEP_LEASE_TTL_SECS,
-            db_path=db_path,
-            now_ts=now_ts,
-        )
-    except TypeError:
-        return acquire_fn(
-            SLEEP_LEASE_KEY,
-            ttl_secs=SLEEP_LEASE_TTL_SECS,
-            db_path=db_path,
-        )
+    return db.acquire_lease(
+        SLEEP_LEASE_KEY,
+        ttl_secs=SLEEP_LEASE_TTL_SECS,
+        db_path=db_path,
+        now_ts=now_ts,
+    )
 
 
 def _renew_sleep_lease(
@@ -212,12 +202,9 @@ def _renew_sleep_lease(
 ) -> bool:
     if not token:
         return True
-    renew_fn = getattr(db, "renew_lease", None)
-    if not callable(renew_fn):
-        return True
     try:
         return bool(
-            renew_fn(
+            db.renew_lease(
                 SLEEP_LEASE_KEY,
                 token,
                 ttl_secs=SLEEP_LEASE_TTL_SECS,
@@ -225,18 +212,6 @@ def _renew_sleep_lease(
                 now_ts=now_ts,
             )
         )
-    except TypeError:
-        try:
-            return bool(
-                renew_fn(
-                    SLEEP_LEASE_KEY,
-                    token,
-                    ttl_secs=SLEEP_LEASE_TTL_SECS,
-                    db_path=db_path,
-                )
-            )
-        except Exception:
-            return False
     except Exception:
         return False
 
@@ -244,48 +219,20 @@ def _renew_sleep_lease(
 def _release_sleep_lease(token: str, db_path: str | None) -> bool:
     if not token:
         return True
-    release_fn = getattr(db, "release_lease", None)
-    if not callable(release_fn):
-        return True
     try:
-        return bool(release_fn(SLEEP_LEASE_KEY, token, db_path=db_path))
+        return bool(db.release_lease(SLEEP_LEASE_KEY, token, db_path=db_path))
     except Exception:
         return False
 
 
 def _run_wal_checkpoint(db_path: str | None) -> dict[str, Any]:
-    ckpt_fn = getattr(db, "checkpoint_wal", None)
-    if callable(ckpt_fn):
-        try:
-            res = ckpt_fn(db_path, mode="TRUNCATE")
-            if isinstance(res, dict):
-                return res
-        except Exception as exc:
-            return {"ok": False, "mode": "TRUNCATE", "error": str(exc)}
     try:
-        with db.read_conn(db_path) as conn:
-            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
-        if row is not None:
-            return {
-                "ok": int(row[0]) == 0,
-                "mode": "TRUNCATE",
-                "busy": int(row[0]),
-                "log": int(row[1]),
-                "checkpointed": int(row[2]),
-                "log_frames": int(row[1]),
-                "checkpointed_frames": int(row[2]),
-            }
-        return {"ok": True, "mode": "TRUNCATE"}
-    except sqlite3.Error as exc:
+        return db.checkpoint_wal(db_path, mode="TRUNCATE")
+    except Exception as exc:
         return {"ok": False, "mode": "TRUNCATE", "error": str(exc)}
 
 
-def _profiles_has_profile_updated_at(conn: sqlite3.Connection) -> bool:
-    try:
-        cols = conn.execute("PRAGMA table_info(profiles)").fetchall()
-        return any(str(c[1]) == "profile_updated_at" for c in cols)
-    except sqlite3.Error:
-        return False
+_profiles_has_profile_updated_at = db.profiles_has_profile_updated_at
 
 
 def _conflict_pair_sig(mem_a: dict[str, Any], mem_b: dict[str, Any]) -> str:
@@ -346,17 +293,11 @@ def _pair_kept_both(mem_a: dict[str, Any], mem_b: dict[str, Any]) -> bool:
 
 def _precompute_sim_features(text: str) -> tuple[str, set[str], int]:
     """Precompute NFKC-normalized text, Dice token set, and negation count once per memory."""
-    norm_nfkc = getattr(tokenizer, "_normalize_nfkc", None)
-    s = norm_nfkc(str(text or "")) if callable(norm_nfkc) else str(text or "")
-    strip_fn = getattr(tokenizer, "_strip_non_content_chars", None)
-    tok_fn = getattr(tokenizer, "_similarity_token_set", None)
-    neg_re = getattr(tokenizer, "_NEGATION_RE", None)
-    if callable(strip_fn) and callable(tok_fn) and neg_re is not None:
-        norm = strip_fn(s).lower()
-        toks = tok_fn(norm) if norm else set()
-        neg_cnt = len(neg_re.findall(s))
-        return (norm, toks, neg_cnt)
-    return (s.strip().lower(), set(), 0)
+    s = tokenizer._normalize_nfkc(str(text or ""))
+    norm = tokenizer._strip_non_content_chars(s).lower()
+    toks = tokenizer._similarity_token_set(norm) if norm else set()
+    neg_cnt = len(tokenizer._NEGATION_RE.findall(s))
+    return (norm, toks, neg_cnt)
 
 
 def _fast_similarity(
@@ -384,13 +325,7 @@ def _fast_similarity(
 
 
 def _append_history(history_json: str, entry: dict[str, Any]) -> str:
-    hist = db.json_loads_safe(history_json, [])
-    if not isinstance(hist, list):
-        hist = []
-    hist.append(entry)
-    if len(hist) > MAX_HISTORY_ENTRIES:
-        hist = hist[-MAX_HISTORY_ENTRIES:]
-    return db.json_dumps_compact(hist)
+    return db.append_history(history_json, entry, max_entries=MAX_HISTORY_ENTRIES)
 
 
 def _merge_keywords(kw_a: list[str], kw_b: list[str], fallback_text: str = "") -> list[str]:
@@ -432,9 +367,8 @@ def _has_opposite_polarity(text_a: str, text_b: str) -> bool:
 
 
 def _has_differing_numbers(text_a: str, text_b: str) -> bool:
-    norm_nfkc = getattr(tokenizer, "_normalize_nfkc", None)
-    a = norm_nfkc(str(text_a or "")) if callable(norm_nfkc) else str(text_a or "")
-    b = norm_nfkc(str(text_b or "")) if callable(norm_nfkc) else str(text_b or "")
+    a = tokenizer._normalize_nfkc(str(text_a or ""))
+    b = tokenizer._normalize_nfkc(str(text_b or ""))
     nums_a = set(_NUMBER_RE.findall(a))
     nums_b = set(_NUMBER_RE.findall(b))
     return bool(nums_a and nums_b and nums_a != nums_b)

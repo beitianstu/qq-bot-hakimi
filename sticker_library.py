@@ -17,13 +17,10 @@ import io
 import json
 import math
 import os
-import queue
 import re
 import shutil
-import signal
 import stat
-import struct
-import subprocess
+import subprocess  # noqa: F401 - shared stdlib module (patched in tests)
 import sys
 import tempfile
 import threading
@@ -46,6 +43,7 @@ import bot_env  # noqa: E402
 from bot_core import proc_util as _proc_util  # noqa: E402
 from bot_core import usage_util as _usage_util  # noqa: E402
 from file_lock import atomic_replace, file_lock  # noqa: E402
+import onebot_common  # noqa: E402
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16_000_000
@@ -85,46 +83,6 @@ _SAFE_FILENAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SANDBOX_ENV_WHITELIST = frozenset(
-    {
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "LANG",
-        "TERM",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "TZ",
-        "NO_COLOR",
-        "COLORTERM",
-        "XDG_CONFIG_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_DATA_HOME",
-        "XDG_RUNTIME_DIR",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        # Windows runtime basics
-        "SYSTEMROOT",
-        "WINDIR",
-        "COMSPEC",
-        "PATHEXT",
-        "USERPROFILE",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PROGRAMDATA",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "OS",
-        "NUMBER_OF_PROCESSORS",
-        "PROCESSOR_ARCHITECTURE",
-        "PYTHONUTF8",
-        "PYTHONIOENCODING",
-    }
-)
 _SECRET_ENV_KEY_RE = re.compile(
     r"(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTH|(?:^|_)KEY(?:$|_))"
     r"|^(?:NAPCAT_|MEMORY_|ADMIN_|BOT_|WEBUI_|CC_|GUARD_|GROUP_REQUESTS_|STICKER_|CHAT_SANDBOX_|AGY_WORK_DIR)",
@@ -276,18 +234,7 @@ def _default_index() -> Dict[str, Any]:
     }
 
 
-def _coerce_bool(val: Any, default: bool = False) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        low = val.strip().lower()
-        if low in ("1", "true", "yes", "on", "y"):
-            return True
-        if low in ("0", "false", "no", "off", "n", ""):
-            return False
-    return default
+_coerce_bool = bot_env.coerce_bool
 
 
 def _coerce_int(val: Any, default: int = 0) -> int:
@@ -688,79 +635,7 @@ def _frames_similar(im_a: Any, im_b: Any) -> bool:
 
 def _sniff_image_dims_stdlib(raw: bytes, ext: str) -> Optional[Tuple[int, int]]:
     """Parse declared image (width, height) from header bytes purely with stdlib."""
-    n = len(raw)
-    try:
-        if ext == "png":
-            if n >= 24 and raw[12:16] == b"IHDR":
-                w, h = struct.unpack(">II", raw[16:24])
-                return int(w), int(h)
-            return None
-        if ext == "gif":
-            if n >= 10:
-                w, h = struct.unpack("<HH", raw[6:10])
-                return int(w), int(h)
-            return None
-        if ext == "bmp":
-            if n >= 26:
-                dib_sz = struct.unpack("<I", raw[14:18])[0]
-                if dib_sz == 12:
-                    w, h = struct.unpack("<HH", raw[18:22])
-                    return int(w), int(h)
-                if dib_sz >= 40:
-                    w, h = struct.unpack("<ii", raw[18:26])
-                    return int(w), abs(int(h))
-            return None
-        if ext == "webp":
-            if n >= 30 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-                chunk = raw[12:16]
-                if chunk == b"VP8X":
-                    w = 1 + int.from_bytes(raw[24:27], "little")
-                    h = 1 + int.from_bytes(raw[27:30], "little")
-                    return w, h
-                if chunk == b"VP8L" and raw[20] == 0x2F:
-                    bits = int.from_bytes(raw[21:25], "little")
-                    return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
-                if chunk == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
-                    w, h = struct.unpack("<HH", raw[26:30])
-                    return int(w & 0x3FFF), int(h & 0x3FFF)
-            return None
-        if ext == "jpg":
-            pos = 2
-            markers_seen = 0
-            sof_markers = {
-                0xC0, 0xC1, 0xC2, 0xC3,
-                0xC5, 0xC6, 0xC7,
-                0xC9, 0xCA, 0xCB,
-                0xCD, 0xCE, 0xCF,
-            }
-            while pos + 1 < n and markers_seen < 512:
-                if raw[pos] != 0xFF:
-                    pos += 1
-                    continue
-                while pos < n and raw[pos] == 0xFF:
-                    pos += 1
-                if pos >= n:
-                    break
-                marker = raw[pos]
-                pos += 1
-                markers_seen += 1
-                if marker in (0xD9, 0xDA):
-                    break
-                if marker == 0x01 or 0xD0 <= marker <= 0xD8:
-                    continue
-                if pos + 2 > n:
-                    break
-                seg_len = struct.unpack(">H", raw[pos : pos + 2])[0]
-                if seg_len < 2 or pos + seg_len > n:
-                    break
-                if marker in sof_markers and seg_len >= 7:
-                    h, w = struct.unpack(">HH", raw[pos + 3 : pos + 7])
-                    return int(w), int(h)
-                pos += seg_len
-            return None
-    except Exception:
-        return None
-    return None
+    return onebot_common.sniff_image_dims_stdlib(raw, ext=ext)
 
 
 def _validate_image_dims(w: int, h: int) -> None:
@@ -2642,47 +2517,20 @@ def _build_vision_subprocess_env(
 ) -> Dict[str, str]:
     """Build a stripped sandbox environment for ``agy acp`` vision subprocesses.
 
-    Uses ``bot_env.build_sandbox_subprocess_env`` when available, plus a matching
-    whitelist-first local fallback and defense-in-depth secret key scrubber so
-    NAPCAT_TOKEN, MEMORY_EMBED_API_KEY, ADMIN_QQ_IDS, *_TOKEN/*_KEY/*_SECRET/*_PASSWORD
-    never leak to vision subprocesses.
+    Delegates to ``bot_env.build_sandbox_subprocess_env`` plus a defense-in-depth
+    secret key scrubber so NAPCAT_TOKEN, MEMORY_EMBED_API_KEY, ADMIN_QQ_IDS,
+    and *_TOKEN/*_KEY/*_SECRET/*_PASSWORD never leak to vision subprocesses.
     """
-    sb_fn = getattr(bot_env, "build_sandbox_subprocess_env", None)
-    if callable(sb_fn):
-        try:
-            raw_env = sb_fn(extra=extra, isolated_home=isolated_home)
-        except TypeError:
-            raw_env = sb_fn(extra=extra)
-        env = {
-            k: v
-            for k, v in (raw_env or {}).items()
-            if not _SECRET_ENV_KEY_RE.search(str(k))
-        }
-        if isolated_home:
-            env["HOME"] = isolated_home
-            if os.name == "nt":
-                env["USERPROFILE"] = isolated_home
-        return env
-
-    full_env = bot_env.build_subprocess_env()
-    env: Dict[str, str] = {}
-    for k, v in full_env.items():
-        ku = k.upper()
-        if _SECRET_ENV_KEY_RE.search(k):
-            continue
-        if ku in _SANDBOX_ENV_WHITELIST or ku.startswith("LC_"):
-            env[k] = v
+    raw_env = bot_env.build_sandbox_subprocess_env(extra=extra, isolated_home=isolated_home)
+    env = {
+        k: v
+        for k, v in (raw_env or {}).items()
+        if not _SECRET_ENV_KEY_RE.search(str(k))
+    }
     if isolated_home:
         env["HOME"] = isolated_home
-        env["TMPDIR"] = isolated_home
-        env["TEMP"] = isolated_home
-        env["TMP"] = isolated_home
         if os.name == "nt":
             env["USERPROFILE"] = isolated_home
-    if extra:
-        for k, v in extra.items():
-            if not _SECRET_ENV_KEY_RE.search(str(k)):
-                env[str(k)] = str(v)
     return env
 
 
@@ -2692,22 +2540,24 @@ def _kill_process_tree(proc: Any) -> None:
 
 
 def _translate_oneshot_error(err: str) -> str:
-    if not err:
+    """Translate ``agy_oneshot`` error codes into user-facing Chinese messages."""
+    e = str(err or "").strip()
+    if not e:
         return ""
-    if err.startswith("spawn_failed") or err == "invalid_agy_bin":
+    if e.startswith("spawn_failed") or e == "invalid_agy_bin":
         return "未找到 agy 命令或启动失败"
-    if err == "timeout":
+    if e == "timeout":
         return "标注请求超时"
-    if err == "tool_call_aborted":
+    if e == "tool_call_aborted":
         return "标注模型试图调用工具，已中止"
-    if err == "permission_request_rejected":
+    if e == "permission_request_rejected":
         return "标注模型试图请求工具权限，已中止"
-    if err.startswith("acp_error:"):
-        return f"ACP 返回错误：{err.split(':', 1)[1].strip()}"
-    if err.startswith("process_exited"):
-        tail = err.split(":", 1)[1].strip() if ":" in err else ""
+    if e.startswith("acp_error:"):
+        return f"ACP 返回错误：{e.split(':', 1)[1].strip()}"
+    if e.startswith("process_exited"):
+        tail = e.split(":", 1)[1].strip() if ":" in e else ""
         return f"agy 进程提前退出{('：' + tail) if tail else ''}"
-    return err
+    return e
 
 
 def _acp_vision_call(
@@ -2726,7 +2576,7 @@ def _acp_vision_call(
 
     try:
         prompt_blocks: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
-        prompt_blocks.extend(image_blocks)
+        prompt_blocks.extend(image_blocks or ())
         text, usage, err = agy_oneshot.run_oneshot(
             prompt_blocks,
             cwd=cwd,

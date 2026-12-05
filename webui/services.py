@@ -12,7 +12,6 @@ Integrates with:
 import concurrent.futures
 import copy
 import datetime
-import glob
 import hashlib
 import json
 import os
@@ -148,9 +147,7 @@ _LOCAL_HTTP_OPENER = urllib.request.build_opener(
 )
 
 
-def _is_ascii_digits(val):
-    s = str(val or "")
-    return bool(s) and s.isascii() and s.isdigit()
+_is_ascii_digits = bot_env.is_ascii_digits
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _QR_BLOCK_RE = re.compile(r"[▄▀█░▓]{6,}")
@@ -282,14 +279,7 @@ def _pid_alive(pid):
     return file_lock.is_pid_alive(pid)
 
 
-def _extract_url_port(url, default_port):
-    try:
-        parsed = urllib.parse.urlsplit(str(url or "").strip())
-        if parsed.port:
-            return int(parsed.port)
-    except Exception:
-        pass
-    return int(default_port)
+_extract_url_port = bot_env.port_from_url
 
 
 def _invalidate_proc_cache():
@@ -3746,21 +3736,7 @@ def _run_bot_runner(subcommand, timeout=30.0):
     # in bot.env never inherits stale values captured when WebUI first started.
     disk_env = stores.parse_bot_env()
     managed_sync_keys = {item["key"] for item in getattr(stores, "ENV_SCHEMA", ()) if isinstance(item, dict) and item.get("key")}
-    managed_sync_keys.update({
-        "BOT_AGY_HOME",
-        "MEMORY_AGY_TRANSPORT",
-        "BOT_LEAN_AGENT",
-        "BOT_LEAN_AGENT_ONLY",
-        "BOT_PROMPT_MODE",
-        "BOT_ROLLOVER_TURNS",
-        "BOT_ROLLOVER_KEEP_RECENT",
-        "BOT_ROLLOVER_MAX_TOKENS",
-        "BOT_SILENCE_JUDGE_MODE",
-        "BOT_SILENCE_JUDGE_MODEL",
-        "BOT_ROUTER_URL",
-        "BOT_ROUTER_MODEL",
-        "BOT_ROUTER_API_KEY",
-    })
+    managed_sync_keys.update(getattr(stores, "ARCH_SYNC_ENV_KEYS", ()))
     for _sync_key in managed_sync_keys:
         if bot_env.is_dangerous_env_key(_sync_key):
             continue
@@ -4484,9 +4460,7 @@ def run_doctor_checks(force=False):
     # 7. Docker & NapCat
     docker_info = get_napcat_docker_status()
     http_url = (env_cfg.get("NAPCAT_HTTP_URL") or "http://127.0.0.1:3000").strip()
-    ws_url = (env_cfg.get("NAPCAT_WS_URL") or "ws://127.0.0.1:3001").strip()
     http_port = _extract_url_port(http_url, 3000)
-    ws_port = _extract_url_port(ws_url, 3001)
     webui_meta = stores.get_napcat_webui_meta()
     h_ok = _probe_http_reachable(http_url, timeout=0.6)
     u_ok = _probe_http_reachable(webui_meta["url"], timeout=0.6) if not webui_meta.get("disabled") else False

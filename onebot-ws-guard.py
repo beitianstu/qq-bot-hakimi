@@ -128,8 +128,7 @@ def _group_listen_ov(gid: str) -> dict:
 
 
 def _is_ascii_digits(val) -> bool:
-    s = str(val or "").strip()
-    return bool(s) and s.isascii() and s.isdigit()
+    return bot_env.is_ascii_digits(val, strip=True)
 
 
 _SENDER_FIELD_BAD_RE = re.compile(
@@ -237,14 +236,6 @@ def _sticker_vision_enabled() -> bool:
     )
 
 
-def _quoted_image_vision_enabled() -> bool:
-    return (
-        bool(VISION_QUOTED_IMAGES)
-        and _plugin_enabled("multimodal_vision")
-        and bool(_plugin_setting("multimodal_vision", "quoted_images", True))
-    )
-
-
 def _forward_read_enabled(is_group: bool = True) -> bool:
     if not FORWARD_MSG_READ_ENABLED or not _plugin_enabled("forward_msg_read"):
         return False
@@ -317,7 +308,6 @@ NAPCAT_HTTP_URL = os.environ.get("NAPCAT_HTTP_URL", "http://127.0.0.1:3000").rst
 NAPCAT_TOKEN = os.environ.get("NAPCAT_TOKEN", "")
 GUARD_WS_TOKEN = os.environ.get("GUARD_WS_TOKEN", "").strip()
 
-_UDP_HMAC_DOMAIN = b"hajimi-udp-v1:"
 _UDP_MAX_SKEW_SECS = 5.0
 _UDP_MAX_DATAGRAM_BYTES = 8192
 
@@ -330,14 +320,7 @@ def _udp_hmac_secret() -> str:
     return str(GUARD_WS_TOKEN or NAPCAT_TOKEN or "").strip()
 
 
-def _sign_udp_payload(payload: dict, secret: str) -> str:
-    body = {k: v for k, v in payload.items() if k != "sig"}
-    canonical = json.dumps(
-        body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
-    return hmac.new(
-        secret.encode("utf-8"), _UDP_HMAC_DOMAIN + canonical, hashlib.sha256
-    ).hexdigest()
+_sign_udp_payload = onebot_common.sign_udp_payload
 
 
 def _verify_udp_payload(obj: dict, secret: str, now_ts: float = None) -> bool:
@@ -443,24 +426,8 @@ AMBIENT_DISPATCH_MIN_GAP_SECS = float(os.environ.get("GUARD_AMBIENT_GAP_SECS", "
 # anyone @/replying/calling it, resets it. 0 keeps the fixed gap.
 AMBIENT_BACKOFF_ENABLED = _env_flag("GUARD_AMBIENT_BACKOFF", "1")
 AMBIENT_MAX_GAP_SECS = float(os.environ.get("GUARD_AMBIENT_MAX_GAP_SECS", "300"))
-def _int_env(name, default):
-    raw = os.environ.get(name, "")
-    if raw is None or not str(raw).strip():
-        return default
-    try:
-        return int(float(str(raw).strip()))
-    except ValueError:
-        return default
-
-
-def _float_env(name, default):
-    raw = os.environ.get(name, "")
-    if raw is None or not str(raw).strip():
-        return default
-    try:
-        return float(str(raw).strip())
-    except ValueError:
-        return default
+_int_env = bot_env.int_env
+_float_env = bot_env.float_env
 
 
 # Hard cap on ambient (unaddressed) model wake-ups per group per rolling hour (0 = no cap)
@@ -4310,7 +4277,7 @@ class GuardBridge:
 
         t1 = asyncio.create_task(pump_upstream())
         t2 = asyncio.create_task(pump_client())
-        done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+        _done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
         for t in pending:
             t.cancel()
         if pending:

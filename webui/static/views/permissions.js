@@ -6,12 +6,14 @@ import {
   confirmModal,
   copyText,
   createIcon,
+  deepClone,
   escapeHtml,
   formatBytes,
   formatTime,
   renderMarkdown,
   saveShortcutLabel,
   showToast,
+  stableJson,
 } from '../api.js';
 
 const RISK_META = {
@@ -45,19 +47,6 @@ const LISTENING_SECTIONS = [
     desc: '控制 wrapper 层在本群主动插话与刚发言后热聊追问的频率上限。',
   },
 ];
-
-function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj ?? {}));
-}
-
-function stableJson(obj) {
-  if (Array.isArray(obj)) return `[${obj.map(stableJson).join(',')}]`;
-  if (obj && typeof obj === 'object') {
-    const keys = Object.keys(obj).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
-  }
-  return JSON.stringify(obj);
-}
 
 function flattenFiles(items, out = []) {
   for (const it of items || []) {

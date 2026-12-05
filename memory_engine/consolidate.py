@@ -94,7 +94,6 @@ _ALLOWED_USER_KINDS = frozenset({"stable", "episodic", "joke"})
 _EXPLICIT_DATE_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$")
 _VALID_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _VALID_EFFORT_VALUES = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
-_VALID_TRANSPORTS = frozenset({"print", "acp"})
 _MEMORY_TRANSPORT_WARNED: set[str] = set()
 _MEMORY_AGENT_NAME = "hajimi-memory"
 _MEMORY_AGENT_MD = (
@@ -889,22 +888,7 @@ def call_agy_json(
     if _token_usage is not None and stdout_text:
         try:
             u_dict, u_dur_ms = extract_agy_usage(stdout_text)
-            if u_dict:
-                meta = usage_meta if isinstance(usage_meta, dict) else {}
-                _token_usage.record_usage(
-                    usage=u_dict,
-                    session_key=str(meta.get("session_key") or ""),
-                    chat_key=str(meta.get("chat_key") or ""),
-                    is_group=meta.get("is_group"),
-                    group_id=str(meta.get("group_id") or ""),
-                    dm_user_id=str(meta.get("dm_user_id") or ""),
-                    sender_id=str(meta.get("sender_id") or ""),
-                    sender_name=str(meta.get("sender_name") or ""),
-                    source=str(meta.get("source") or "memory_extract"),
-                    model=resolved_model,
-                    thought_level=resolved_effort,
-                    duration_ms=u_dur_ms,
-                )
+            _record_memory_token_usage(u_dict, u_dur_ms, usage_meta, resolved_model, resolved_effort)
         except Exception:
             pass
 
@@ -1296,21 +1280,10 @@ def _normalize_group_id(raw: Any) -> str:
 
 
 def _append_history(history_json: Any, entry: dict[str, Any]) -> str:
-    hist = db.json_loads_safe(history_json, [])
-    if not isinstance(hist, list):
-        hist = []
-    hist.append(entry)
-    if len(hist) > MAX_HISTORY_ENTRIES:
-        hist = hist[-MAX_HISTORY_ENTRIES:]
-    return db.json_dumps_compact(hist)
+    return db.append_history(history_json, entry, max_entries=MAX_HISTORY_ENTRIES)
 
 
-def _profiles_has_profile_updated_at(conn: sqlite3.Connection) -> bool:
-    try:
-        cols = conn.execute("PRAGMA table_info(profiles)").fetchall()
-        return any(str(c[1]) == "profile_updated_at" for c in cols)
-    except sqlite3.Error:
-        return False
+_profiles_has_profile_updated_at = db.profiles_has_profile_updated_at
 
 
 def _has_meta_or_synthetic(text: str) -> bool:
@@ -3757,10 +3730,6 @@ def _acquire_concurrency_slot(
     wait_timeout: float = 0.0,
 ) -> tuple[bool, str, str]:
     """Acquire one cross-process consolidation lease slot enforcing MEMORY_MAX_CONCURRENT_JOBS."""
-    acquire_fn = getattr(db, "acquire_lease", None)
-    if not callable(acquire_fn):
-        return (True, "", "")
-
     db_id = _slot_db_identity(db_path)
     held: set[str] = getattr(_slot_local, "held", set())
     if db_id in held:
@@ -3771,19 +3740,12 @@ def _acquire_concurrency_slot(
     while True:
         for slot_idx in range(cap):
             slot_key = f"consolidate_slot:{slot_idx}"
-            try:
-                ok, tok = acquire_fn(
-                    slot_key,
-                    ttl_secs=CONSOLIDATE_SLOT_TTL_SECS,
-                    db_path=db_path,
-                    now_ts=now_ts,
-                )
-            except TypeError:
-                ok, tok = acquire_fn(
-                    slot_key,
-                    ttl_secs=CONSOLIDATE_SLOT_TTL_SECS,
-                    db_path=db_path,
-                )
+            ok, tok = db.acquire_lease(
+                slot_key,
+                ttl_secs=CONSOLIDATE_SLOT_TTL_SECS,
+                db_path=db_path,
+                now_ts=now_ts,
+            )
             if ok:
                 new_held = set(held)
                 new_held.add(db_id)
@@ -3807,11 +3769,8 @@ def _release_concurrency_slot(
         new_held = set(held)
         new_held.discard(db_id)
         _slot_local.held = new_held
-    release_fn = getattr(db, "release_lease", None)
-    if not callable(release_fn):
-        return True
     try:
-        return bool(release_fn(slot_key, token, db_path=db_path))
+        return bool(db.release_lease(slot_key, token, db_path=db_path))
     except Exception:
         return False
 
@@ -3821,23 +3780,12 @@ def _acquire_consolidate_lease(
     db_path: str | None = None,
     now_ts: int | None = None,
 ) -> tuple[bool, str]:
-    acquire_fn = getattr(db, "acquire_lease", None)
-    if not callable(acquire_fn):
-        return (True, "")
-    lease_key = f"consolidate:{chat_key}"
-    try:
-        return acquire_fn(
-            lease_key,
-            ttl_secs=CONSOLIDATE_LEASE_TTL_SECS,
-            db_path=db_path,
-            now_ts=now_ts,
-        )
-    except TypeError:
-        return acquire_fn(
-            lease_key,
-            ttl_secs=CONSOLIDATE_LEASE_TTL_SECS,
-            db_path=db_path,
-        )
+    return db.acquire_lease(
+        f"consolidate:{chat_key}",
+        ttl_secs=CONSOLIDATE_LEASE_TTL_SECS,
+        db_path=db_path,
+        now_ts=now_ts,
+    )
 
 
 def _release_consolidate_lease(
@@ -3847,11 +3795,8 @@ def _release_consolidate_lease(
 ) -> bool:
     if not token:
         return True
-    release_fn = getattr(db, "release_lease", None)
-    if not callable(release_fn):
-        return True
     try:
-        return bool(release_fn(f"consolidate:{chat_key}", token, db_path=db_path))
+        return bool(db.release_lease(f"consolidate:{chat_key}", token, db_path=db_path))
     except Exception:
         return False
 
@@ -4274,45 +4219,24 @@ def _find_idle_chat_keys(
     idle_mins: float | None = None,
     max_windows: int = 10,
 ) -> list[str]:
+    from . import ingest as _ingest
+
     resolved_idle_mins = (
         float(idle_mins)
         if idle_mins is not None
         else db.get_env_float("MEMORY_IDLE_FLUSH_MINS", 10.0)
     )
     limit = max(1, int(max_windows))
-
-    # Prefer ingest.find_idle_windows when available
-    try:
-        from . import ingest as _ingest  # type: ignore[attr-defined]
-
-        find_fn = getattr(_ingest, "find_idle_windows", None)
-        if callable(find_fn):
-            raw = find_fn(db_path=db_path, idle_mins=resolved_idle_mins)
-            if isinstance(raw, list):
-                keys: list[str] = []
-                for item in raw:
-                    if isinstance(item, str) and item.strip():
-                        keys.append(item.strip())
-                    elif isinstance(item, dict) and str(item.get("chat_key") or "").strip():
-                        keys.append(str(item["chat_key"]).strip())
-                    if len(keys) >= limit:
-                        break
-                return keys
-    except Exception:
-        pass
-
-    cutoff_ts = db.now_ts() - int(max(0.0, resolved_idle_mins) * 60.0)
-    with db.read_conn(db_path) as conn:
-        rows = conn.execute(
-            "SELECT chat_key FROM raw_messages "
-            "WHERE distilled = 0 "
-            "GROUP BY chat_key "
-            "HAVING MAX(ts) <= ? "
-            "ORDER BY MIN(ts) ASC "
-            "LIMIT ?",
-            (cutoff_ts, limit),
-        ).fetchall()
-    return [str(r["chat_key"]) for r in rows if str(r["chat_key"]).strip()]
+    raw = _ingest.find_idle_windows(db_path=db_path, idle_mins=resolved_idle_mins)
+    keys: list[str] = []
+    for item in raw or ():
+        if isinstance(item, str) and item.strip():
+            keys.append(item.strip())
+        elif isinstance(item, dict) and str(item.get("chat_key") or "").strip():
+            keys.append(str(item["chat_key"]).strip())
+        if len(keys) >= limit:
+            break
+    return keys
 
 
 def run_idle_flush(

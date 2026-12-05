@@ -127,8 +127,7 @@ _NO_REPLY_RE = re.compile(
     r'^[\s`"\'\[\(\*（【]*(?:NO_REPLY|FOLLOW_REPEAT)[\s`"\'\]\)\*）】\.。!！~～]*$',
     re.IGNORECASE,
 )
-# Neutralize system tags and [[QQ:...]] inside untrusted historical chat text
-_FAKE_TAG_RE = onebot_common.FAKE_TAG_RE
+# Neutralize [[QQ:...]] inside untrusted historical chat text
 _INBOUND_DIRECTIVE_RE = re.compile(r"\[\[\s*(?=QQ\s*:)", re.IGNORECASE)
 
 _SCHEMA_SQL = """
@@ -2131,16 +2130,9 @@ def run_query(
     budget = max_chars or HISTORY_RESULT_MAX_CHARS
     image_urls = []
 
-    # ------------------------------------------------------------------
-    # Action 1: `msg` — Exact full-text lookup of a single message ID
-    # ------------------------------------------------------------------
-    if action == "msg":
-        mid = str(q.get("msg_id") or "").strip().lstrip("#")
-        if not mid:
-            return {"ok": False, "summary": "缺少 msg_id 参数，无法查询指定消息。", "count": 0, "image_urls": []}
-
-        target = _find_anchor_row_in_db(chat_key, mid, db_path=db_path)
-        if target is None and _MSG_ID_RE.match(mid):
+    def _resolve_anchor_row(mid):
+        row = _find_anchor_row_in_db(chat_key, mid, db_path=db_path)
+        if row is None and _MSG_ID_RE.match(mid):
             raw_msg = call("get_msg", {"message_id": int(mid)}, timeout=3.0)
             if isinstance(raw_msg, dict) and _verify_napcat_msg_ownership(
                 raw_msg, is_group, group_id, dm_user_id, bot_qq_id
@@ -2150,7 +2142,18 @@ def run_query(
                 )
                 if rec:
                     upsert_records([rec], db_path=db_path)
-                    target = _find_anchor_row_in_db(chat_key, mid, db_path=db_path) or rec
+                    row = _find_anchor_row_in_db(chat_key, mid, db_path=db_path) or rec
+        return row
+
+    # ------------------------------------------------------------------
+    # Action 1: `msg` — Exact full-text lookup of a single message ID
+    # ------------------------------------------------------------------
+    if action == "msg":
+        mid = str(q.get("msg_id") or "").strip().lstrip("#")
+        if not mid:
+            return {"ok": False, "summary": "缺少 msg_id 参数，无法查询指定消息。", "count": 0, "image_urls": []}
+
+        target = _resolve_anchor_row(mid)
 
         if target is None:
             return {
@@ -2206,18 +2209,7 @@ def run_query(
         if not mid:
             return {"ok": False, "summary": "缺少 msg_id 参数，无法查看前后上下文。", "count": 0, "image_urls": []}
 
-        target = _find_anchor_row_in_db(chat_key, mid, db_path=db_path)
-        if target is None and _MSG_ID_RE.match(mid):
-            raw_msg = call("get_msg", {"message_id": int(mid)}, timeout=3.0)
-            if isinstance(raw_msg, dict) and _verify_napcat_msg_ownership(
-                raw_msg, is_group, group_id, dm_user_id, bot_qq_id
-            ):
-                rec = onebot_msg_to_record(
-                    raw_msg, chat_key=chat_key, bot_qq_id=bot_qq_id, member_map=member_map, source="napcat"
-                )
-                if rec:
-                    upsert_records([rec], db_path=db_path)
-                    target = _find_anchor_row_in_db(chat_key, mid, db_path=db_path) or rec
+        target = _resolve_anchor_row(mid)
 
         if target is None:
             # Also try cc-connect session IDs (sess:s1:123)

@@ -19,7 +19,7 @@ import bot_env  # noqa: E402
 import bot_plugins  # noqa: E402
 import user_memory  # noqa: E402
 
-from .config_schema import NotFoundError, SensitiveMemoryError, StoreError
+from .config_schema import ARCH_SYNC_ENV_KEYS, NotFoundError, SensitiveMemoryError, StoreError
 
 BOT_ENV_PATH = os.path.join(PROJECT_DIR, "bot.env")
 
@@ -55,24 +55,7 @@ def _resolve_parse_bot_env():
     mod = _get_stores_mod()
     if mod is not None and hasattr(mod, "parse_bot_env"):
         return mod.parse_bot_env()
-    parser = getattr(bot_env, "parse_file", None) or getattr(bot_env, "parse_bot_env", None)
-    if callable(parser):
-        try:
-            res = parser(BOT_ENV_PATH)
-            if isinstance(res, dict):
-                return res
-        except Exception:
-            pass
-    data = {}
-    try:
-        with open(BOT_ENV_PATH, "r", encoding="utf-8-sig") as f:
-            for line in f:
-                parsed = bot_env._parse_line(line)
-                if parsed:
-                    data[parsed[0]] = parsed[1]
-    except OSError:
-        pass
-    return data
+    return bot_env.parse_file(BOT_ENV_PATH)
 
 
 def _resolve_memory_db_path(env=None):
@@ -239,21 +222,7 @@ def _sync_live_memory_runtime_config(env):
         ks = str(k or "").strip()
         if ks == "USER_MEMORY_ENABLED" or ks.startswith("MEMORY_"):
             os.environ[ks] = str(v if v is not None else "")
-    for _arch_key in (
-        "BOT_AGY_HOME",
-        "MEMORY_AGY_TRANSPORT",
-        "BOT_LEAN_AGENT",
-        "BOT_LEAN_AGENT_ONLY",
-        "BOT_PROMPT_MODE",
-        "BOT_ROLLOVER_TURNS",
-        "BOT_ROLLOVER_KEEP_RECENT",
-        "BOT_ROLLOVER_MAX_TOKENS",
-        "BOT_SILENCE_JUDGE_MODE",
-        "BOT_SILENCE_JUDGE_MODEL",
-        "BOT_ROUTER_URL",
-        "BOT_ROUTER_MODEL",
-        "BOT_ROUTER_API_KEY",
-    ):
+    for _arch_key in ARCH_SYNC_ENV_KEYS:
         if _arch_key in env:
             os.environ[_arch_key] = str(env.get(_arch_key) or "")
         else:

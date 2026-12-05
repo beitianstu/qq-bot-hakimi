@@ -18,6 +18,7 @@ import os
 import re
 import socket
 import ssl
+import struct
 import time
 import urllib.error
 import urllib.parse
@@ -146,6 +147,143 @@ def parse_directive_args(raw_args: str) -> dict[str, str]:
 def neutralize_fake_tags(text: str) -> str:
     """Replace leading `[` of fake system tags with full-width `［`."""
     return _text_sanitize.neutralize_fake_tags(text)
+
+
+# ---------------------------------------------------------------------------
+# Shared UDP Done-Signal HMAC & Stdlib Image Header Sniffing
+# ---------------------------------------------------------------------------
+
+UDP_HMAC_DOMAIN = b"hajimi-udp-v1:"
+
+
+def sign_udp_payload(payload: dict, secret: str) -> str:
+    """Compute domain-separated HMAC-SHA256 hex digest for ws-guard/wrapper UDP packets."""
+    body = {k: v for k, v in payload.items() if k != "sig"}
+    canonical = json.dumps(
+        body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hmac.new(
+        secret.encode("utf-8"), UDP_HMAC_DOMAIN + canonical, hashlib.sha256
+    ).hexdigest()
+
+
+def sniff_image_dims_stdlib(raw: bytes, ext: str | None = None) -> tuple[int, int] | None:
+    """Parse declared image ``(width, height)`` from header bytes purely with stdlib.
+
+    Supports PNG, GIF, BMP, WEBP (VP8X/VP8L/VP8), and JPEG. If ``ext`` is omitted,
+    detects format from magic bytes automatically.
+    """
+    if not raw:
+        return None
+    n = len(raw)
+    eff_ext = str(ext or "").strip().lower()
+    if not eff_ext:
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            eff_ext = "png"
+        elif raw.startswith((b"GIF87a", b"GIF89a")):
+            eff_ext = "gif"
+        elif raw[:2] == b"BM":
+            eff_ext = "bmp"
+        elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            eff_ext = "webp"
+        elif raw.startswith(b"\xff\xd8\xff"):
+            eff_ext = "jpg"
+        else:
+            return None
+    try:
+        if eff_ext == "png":
+            if n >= 24 and raw[12:16] == b"IHDR":
+                w, h = struct.unpack(">II", raw[16:24])
+                return int(w), int(h)
+            return None
+        if eff_ext == "gif":
+            if n >= 10:
+                w, h = struct.unpack("<HH", raw[6:10])
+                return int(w), int(h)
+            return None
+        if eff_ext == "bmp":
+            if n >= 26:
+                dib_sz = struct.unpack("<I", raw[14:18])[0]
+                if dib_sz == 12:
+                    w, h = struct.unpack("<HH", raw[18:22])
+                    return int(w), int(h)
+                if dib_sz >= 40:
+                    w, h = struct.unpack("<ii", raw[18:26])
+                    return int(w), abs(int(h))
+            return None
+        if eff_ext == "webp":
+            if n >= 30 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+                chunk = raw[12:16]
+                if chunk == b"VP8X":
+                    w = 1 + int.from_bytes(raw[24:27], "little")
+                    h = 1 + int.from_bytes(raw[27:30], "little")
+                    return w, h
+                if chunk == b"VP8L" and raw[20] == 0x2F:
+                    bits = int.from_bytes(raw[21:25], "little")
+                    return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+                if chunk == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
+                    w, h = struct.unpack("<HH", raw[26:30])
+                    return int(w & 0x3FFF), int(h & 0x3FFF)
+            return None
+        if eff_ext in ("jpg", "jpeg"):
+            pos = 2
+            markers_seen = 0
+            sof_markers = {
+                0xC0, 0xC1, 0xC2, 0xC3,
+                0xC5, 0xC6, 0xC7,
+                0xC9, 0xCA, 0xCB,
+                0xCD, 0xCE, 0xCF,
+            }
+            while pos + 1 < n and markers_seen < 512:
+                if raw[pos] != 0xFF:
+                    pos += 1
+                    continue
+                while pos < n and raw[pos] == 0xFF:
+                    pos += 1
+                if pos >= n:
+                    break
+                marker = raw[pos]
+                pos += 1
+                markers_seen += 1
+                if marker in (0xD9, 0xDA):
+                    break
+                if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+                    continue
+                if pos + 2 > n:
+                    break
+                seg_len = struct.unpack(">H", raw[pos : pos + 2])[0]
+                if seg_len < 2 or pos + seg_len > n:
+                    break
+                if marker in sof_markers and seg_len >= 7:
+                    h, w = struct.unpack(">HH", raw[pos + 3 : pos + 7])
+                    return int(w), int(h)
+                pos += seg_len
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def _parse_signed_marker_args(
+    raw_args: str,
+    max_age_secs: int = 600,
+    now_ts: float | None = None,
+) -> tuple[dict[str, str], str, int] | None:
+    """Parse common `ts` & 16-hex `sig` fields from a verified wire marker body."""
+    args = parse_directive_args(raw_args)
+    sig = str(args.get("sig") or "").strip().lower()
+    if len(sig) != 16:
+        return None
+    try:
+        ts_i = int(args.get("ts") or "0")
+    except ValueError:
+        return None
+    if ts_i <= 0:
+        return None
+    now = float(time.time() if now_ts is None else now_ts)
+    if max_age_secs > 0 and abs(now - ts_i) > max_age_secs:
+        return None
+    return args, sig, ts_i
 
 
 # ---------------------------------------------------------------------------
@@ -341,19 +479,10 @@ def parse_verified_poke_marker(
     m = _POKE_MARKER_RE.match(text)
     if not m:
         return None
-    args = parse_directive_args(m.group(1))
-    sig = str(args.get("sig") or "").strip().lower()
-    if len(sig) != 16:
+    parsed = _parse_signed_marker_args(m.group(1), max_age_secs=max_age_secs, now_ts=now_ts)
+    if parsed is None:
         return None
-    try:
-        ts_i = int(args.get("ts") or "0")
-    except ValueError:
-        return None
-    if ts_i <= 0:
-        return None
-    now = float(time.time() if now_ts is None else now_ts)
-    if max_age_secs > 0 and abs(now - ts_i) > max_age_secs:
-        return None
+    args, sig, ts_i = parsed
 
     act = _clean_poke_fragment(args.get("action"), max_len=24) or "戳了戳"
     suf = _clean_poke_fragment(args.get("suffix"), max_len=60)
@@ -542,19 +671,10 @@ def parse_verified_join_marker(
     m = _JOIN_MARKER_RE.match(text)
     if not m:
         return None
-    args = parse_directive_args(m.group(1))
-    sig = str(args.get("sig") or "").strip().lower()
-    if len(sig) != 16:
+    parsed = _parse_signed_marker_args(m.group(1), max_age_secs=max_age_secs, now_ts=now_ts)
+    if parsed is None:
         return None
-    try:
-        ts_i = int(args.get("ts") or "0")
-    except ValueError:
-        return None
-    if ts_i <= 0:
-        return None
-    now = float(time.time() if now_ts is None else now_ts)
-    if max_age_secs > 0 and abs(now - ts_i) > max_age_secs:
-        return None
+    args, sig, ts_i = parsed
 
     raw_uids_str = str(args.get("uids") or "").strip()
     raw_names_str = str(args.get("names") or "").strip()
@@ -873,9 +993,6 @@ def make_bare_mention_marker(
     return f"[只@了你 ts={ts_i} sig={sig}]"
 
 
-build_bare_mention_marker = make_bare_mention_marker
-
-
 def extract_verified_bare_mention_marker(
     text: str,
     secret: str,
@@ -899,19 +1016,10 @@ def extract_verified_bare_mention_marker(
     m = _SIGNED_BARE_MENTION_RE.search(text)
     if not m:
         return text, False
-    args = parse_directive_args(m.group(1))
-    sig = str(args.get("sig") or "").strip().lower()
-    if len(sig) != 16:
+    parsed = _parse_signed_marker_args(m.group(1), max_age_secs=max_age_secs, now_ts=now_ts)
+    if parsed is None:
         return text, False
-    try:
-        ts_i = int(args.get("ts") or "0")
-    except ValueError:
-        return text, False
-    if ts_i <= 0:
-        return text, False
-    now = float(time.time() if now_ts is None else now_ts)
-    if max_age_secs > 0 and abs(now - ts_i) > max_age_secs:
-        return text, False
+    _args, sig, ts_i = parsed
 
     ctype = "group" if str(chat_type).strip().lower() == "group" else "private"
     cid = str(chat_id or "").strip()
@@ -1260,24 +1368,6 @@ def _content_type_matches(
         elif ct == p:
             return True
     return False
-
-
-class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """HTTP redirect handler that validates redirect targets BEFORE issuing requests."""
-
-    max_redirections = 5
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        resolved = urllib.parse.urljoin(req.full_url, str(newurl or "").strip())
-        if not is_safe_public_url(resolved, resolve_dns=True):
-            raise urllib.error.URLError("unsafe redirect blocked")
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
-
-
-_SAFE_PUBLIC_OPENER = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}),
-    SafeRedirectHandler(),
-)
 
 
 def download_safe_public_bytes(

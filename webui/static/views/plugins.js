@@ -4,10 +4,12 @@ import {
   apiPut,
   confirmModal,
   createIcon,
+  deepClone,
   escapeHtml,
   formatTime,
   saveShortcutLabel,
   showToast,
+  stableJson,
 } from '../api.js';
 
 const VIEW_LINK_META = {
@@ -34,17 +36,6 @@ const PRESET_FALLBACK_LABELS = {
   full_featured: '全功能完整模式',
   custom: '自定义配置',
 };
-
-function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj ?? {}));
-}
-
-function stableJson(obj) {
-  if (obj === null || typeof obj !== 'object') return JSON.stringify(obj);
-  if (Array.isArray(obj)) return `[${obj.map(stableJson).join(',')}]`;
-  const keys = Object.keys(obj).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
-}
 
 function tokenLevelBadgeMeta(impact) {
   const rawLevel = String(impact?.level || '').trim().toLowerCase();
