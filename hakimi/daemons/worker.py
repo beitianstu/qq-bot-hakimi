@@ -180,6 +180,8 @@ class HakimiWorkerDaemon:
             gemini_dir=_env.resolve_bot_agy_home(env=disk_env),
             pool_size=max(1, min(2, _env.env_int("WORKER_ACP_POOL_SIZE", 1, env=disk_env))),
         )
+        if hasattr(self._warm_pool, "set_stop_event"):
+            self._warm_pool.set_stop_event(self._stop_event)
         self._last_idle_scan = 0.0
         self._last_sleep_check = 0.0
         self._last_maintenance = 0.0

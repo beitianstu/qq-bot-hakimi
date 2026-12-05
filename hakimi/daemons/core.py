@@ -689,9 +689,11 @@ class HakimiCoreDaemon:
             return True
 
         if cmd in ("/compact", "/compress"):
-            sess = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
-            gen = int(sess.get("session_generation") or 0)
+            # Reset FIRST so session_generation bumps before enqueuing rollover_summary (CAS match!)
             latest_id = await asyncio.to_thread(_store_msgs.get_latest_row_id, chat_key, db_path=self.runtime_db_path)
+            await self.acp_pool.reset_session(chat_key)
+            sess_after = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
+            new_gen = int(sess_after.get("session_generation") or 1)
             await asyncio.to_thread(
                 _store_jobs.enqueue,
                 "rollover_summary",
@@ -699,12 +701,11 @@ class HakimiCoreDaemon:
                     "chat_key": chat_key,
                     "cutoff_row_id": latest_id,
                     "cutoff_ts": int(time.time()),
-                    "session_generation": gen,
+                    "session_generation": new_gen,
                 },
                 dedup_key=f"rollover:{chat_key}",
                 db_path=self.runtime_db_path,
             )
-            await self.acp_pool.reset_session(chat_key)
             await _reply("已触发上下文压缩并轮换会话。")
             return True
 
@@ -791,6 +792,18 @@ class HakimiCoreDaemon:
                 return
             if not _perm.is_group_enabled(group_id):
                 return
+
+        # Optional third-party plugin ws_inbound hook (0 processes when no custom plugins enabled)
+        if self.plugin_host.active_paths():
+            event_mod, drop_ev = await self.plugin_host.run_hook(
+                "ws_inbound",
+                event,
+                {"chat_key": chat_key, "is_group": is_group, "group_id": group_id, "user_id": user_id},
+            )
+            if drop_ev:
+                return
+            if isinstance(event_mod, dict):
+                event = event_mod
 
         texts = _onebot.extract_message_texts(
             event,
@@ -958,21 +971,42 @@ class HakimiCoreDaemon:
         ntype = str(event.get("notice_type") or "").strip().lower()
         sub = str(event.get("sub_type") or "").strip().lower()
 
-        if ntype == "group_increase" and _group_requests is not None:
+        if ntype == "group_increase":
             gid = str(event.get("group_id") or "").strip()
             uid = str(event.get("user_id") or "").strip()
             op = str(event.get("operator_id") or "").strip()
             if gid and uid:
-                try:
-                    await asyncio.to_thread(
-                        _group_requests.mark_external_group_increase,
-                        gid,
-                        uid,
-                        operator_id=op,
-                        db_path=self.runtime_db_path,
-                    )
-                except Exception:
-                    pass
+                if _group_requests is not None:
+                    try:
+                        await asyncio.to_thread(
+                            _group_requests.mark_external_group_increase,
+                            gid,
+                            uid,
+                            operator_id=op,
+                            db_path=self.runtime_db_path,
+                        )
+                    except Exception:
+                        pass
+                # Trigger newcomer welcome turn when group_join_welcome plugin & join_listen are enabled
+                if uid != self.bot_qq_id and _plugins.is_enabled("group_join_welcome"):
+                    env_j = _env.parse_file(os.path.join(self.project_dir, "bot.env"))
+                    lcfg = _qq_sched.resolve_group_listening_config(gid, env=env_j)
+                    ck = f"g:{gid}"
+                    if lcfg.get("join_listen", True) and _perm.is_group_enabled(gid) and not self.coordinator.is_busy(ck):
+                        fake_ev = {
+                            "post_type": "message",
+                            "message_type": "group",
+                            "group_id": gid,
+                            "user_id": uid,
+                            "message": "[新成员入群]",
+                            "time": int(event.get("time") or time.time()),
+                        }
+                        texts = _onebot.extract_message_texts(fake_ev, bot_qq_id=self.bot_qq_id)
+                        task = asyncio.create_task(
+                            self._run_chat_loop(ck, fake_ev, texts, is_ambient=False, is_poke=False, is_join=True)
+                        )
+                        self._turn_tasks.add(task)
+                        task.add_done_callback(self._turn_tasks.discard)
             return
 
         if ntype == "notify" and sub == "poke":
@@ -989,7 +1023,8 @@ class HakimiCoreDaemon:
                 lcfg = _qq_sched.resolve_group_listening_config(gid, env=env_p)
                 if not lcfg.get("poke_listen", True):
                     return
-                cooldown = float(lcfg.get("poke_cooldown_secs", 15.0) or 15.0)
+                raw_cd = lcfg.get("poke_cooldown_secs")
+                cooldown = 15.0 if raw_cd is None else max(0.0, float(raw_cd))
             ok, _ = self.coordinator.record_poke(ck, user_id, cooldown_secs=cooldown)
             if not ok or self.coordinator.is_busy(ck):
                 return
@@ -1020,6 +1055,7 @@ class HakimiCoreDaemon:
         *,
         is_ambient: bool = False,
         is_poke: bool = False,
+        is_join: bool = False,
     ) -> None:
         lock = self.coordinator.get_lock(chat_key)
         async with lock:
@@ -1027,6 +1063,7 @@ class HakimiCoreDaemon:
             cur_texts: Optional[Dict[str, Any]] = first_texts
             cur_ambient = is_ambient
             cur_poke = is_poke
+            cur_join = is_join
             while cur_event is not None and not self._stopping:
                 task = asyncio.current_task()
                 self.coordinator.set_active_task(chat_key, task)
@@ -1037,6 +1074,7 @@ class HakimiCoreDaemon:
                         cur_texts or _onebot.extract_message_texts(cur_event, bot_qq_id=self.bot_qq_id, bot_msg_ids=self.bot_msg_ids),
                         is_ambient=cur_ambient,
                         is_poke=cur_poke,
+                        is_join=cur_join,
                     )
                 except asyncio.CancelledError:
                     _log(f"turn cancelled for {chat_key}")
@@ -1053,6 +1091,7 @@ class HakimiCoreDaemon:
                 cur_texts = None
                 cur_ambient = bool(meta.get("is_ambient", False))
                 cur_poke = bool(meta.get("is_poke", False))
+                cur_join = bool(meta.get("is_join", False))
 
     async def _execute_single_turn(
         self,
@@ -1062,6 +1101,7 @@ class HakimiCoreDaemon:
         *,
         is_ambient: bool = False,
         is_poke: bool = False,
+        is_join: bool = False,
     ) -> None:
         trace_id = _san.new_trace_id()
         e2e_timer = _san.StageTimer()
@@ -1073,7 +1113,7 @@ class HakimiCoreDaemon:
         is_admin_dm = (not is_group) and is_global_admin
 
         # Resolve canonical actor_role in ("admin", "member", "autonomous") per bot_permissions.py
-        if is_ambient:
+        if is_ambient or is_join:
             actor_role = "autonomous"
         elif is_global_admin:
             actor_role = "admin"
@@ -1106,6 +1146,7 @@ class HakimiCoreDaemon:
             is_admin_dm=is_admin_dm,
             is_ambient=is_ambient,
             is_poke=is_poke,
+            is_join=is_join,
             session_id=str(sess_row.get("active_agy_sid") or ""),
             env=env,
             runtime_db_path=self.runtime_db_path,
@@ -1113,6 +1154,19 @@ class HakimiCoreDaemon:
             normalize_image_fn=self.media_helper.normalize_image,
             trace_id=trace_id,
         )
+
+        # Optional third-party plugin before_prompt hook
+        blocks = list(prepared.blocks)
+        if self.plugin_host.active_paths() and blocks and blocks[0].get("type") == "text":
+            mod_txt, drop_turn = await self.plugin_host.run_hook(
+                "before_prompt",
+                blocks[0]["text"],
+                {"chat_key": chat_key, "is_group": is_group, "actor_role": actor_role},
+            )
+            if drop_turn:
+                return
+            if isinstance(mod_txt, str) and mod_txt:
+                blocks[0] = {"type": "text", "text": mod_txt}
 
         # Persist untrusted_taint before invoking ACP (off event loop, fail-closed across restarts)
         if prepared.tainted:
@@ -1133,7 +1187,7 @@ class HakimiCoreDaemon:
         t_llm = time.perf_counter()
         reply_text, usage, err = await acp_cli.prompt(
             sid,
-            prepared.blocks,
+            blocks,
             timeout=turn_timeout,
             allow_web_search=prepared.allow_web_search,
         )
@@ -1144,6 +1198,18 @@ class HakimiCoreDaemon:
             if err in ("tool_call_aborted", "permission_request_rejected"):
                 await self.acp_pool.mark_tainted_and_recycle(chat_key)
             return
+
+        # Optional third-party plugin after_reply hook
+        if self.plugin_host.active_paths():
+            mod_reply, drop_reply = await self.plugin_host.run_hook(
+                "after_reply",
+                reply_text,
+                {"chat_key": chat_key, "is_group": is_group, "actor_role": actor_role},
+            )
+            if drop_reply:
+                return
+            if isinstance(mod_reply, str):
+                reply_text = mod_reply
 
         # Record exact token usage in runtime.db:token_events (off event loop)
         if usage:

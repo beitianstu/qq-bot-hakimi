@@ -240,6 +240,7 @@ async def build_turn_prompt(
     is_admin_dm: bool = False,
     is_ambient: bool = False,
     is_poke: bool = False,
+    is_join: bool = False,
     session_id: str = "",
     env: Optional[Dict[str, Any]] = None,
     runtime_db_path: Optional[str] = None,
@@ -384,13 +385,17 @@ async def build_turn_prompt(
         pass
 
     # Assemble V4 sections
-    mode_label = "群聊·潜水插话" if (is_group and is_ambient) else ("群聊·直呼" if is_group else "私聊")
+    mode_label = (
+        "群聊·新成员入群" if (is_group and is_join)
+        else ("群聊·潜水插话" if (is_group and is_ambient) else ("群聊·直呼" if is_group else "私聊"))
+    )
     status_header = _prompt_spec.render_v4_status_header(
         is_group=is_group,
         mode_label=mode_label,
         sender_name=sender_name,
         sender_id=user_id,
         is_admin=eff_is_global_admin,
+        is_join=is_join,
         allow_local_tools=bool(is_admin_dm),
         web_search_denied=not allow_web,
     )
@@ -456,7 +461,9 @@ async def build_turn_prompt(
         parts.append("<data src=forward>\n" + forward_text + "\n</data>")
 
     cur_msg_body = plain_text
-    if is_poke:
+    if is_join:
+        cur_msg_body = f"新群友 {sender_name}({user_id}) 刚刚加入了本群"
+    elif is_poke:
         cur_msg_body = f"{sender_name} 戳了戳你"
     elif texts.get("is_bare_at"):
         cur_msg_body = "[只@了你]"

@@ -840,11 +840,13 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         if getattr(self, "_invalidate_overview_before_ok", False):
             services.invalidate_overview_cache()
             self._invalidate_overview_before_ok = False
-            try:
-                if services.control_client.is_native_engine(stores.parse_bot_env()):
-                    services.control_client.reload_core()
-            except Exception:
-                pass
+            req_path = urllib.parse.urlparse(getattr(self, "path", "") or "").path.rstrip("/")
+            if not req_path.startswith("/api/services/"):
+                try:
+                    if services.control_client.is_native_engine(stores.parse_bot_env()):
+                        services.control_client.reload_core()
+                except Exception:
+                    pass
         self._send_json(status_code, {"ok": True, "data": data})
 
     def _send_error_json(self, message, status_code=HTTPStatus.BAD_REQUEST, extra=None):

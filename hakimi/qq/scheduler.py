@@ -286,11 +286,12 @@ class ChatTurnCoordinator:
         if (now - self._ambient_last_ts.get(group_id, 0.0)) < cooldown:
             return "drop", "ambient_cooldown"
 
-        # Rolling 10-minute window budget (AMBIENT_MAX_PER_WINDOW)
+        # Rolling window budget (AMBIENT_WINDOW_SECS / AMBIENT_MAX_PER_WINDOW)
         max_per_win = max(0, int(cfg.get("ambient_max_per_window", 4) or 4))
+        win_secs = max(60.0, float(cfg.get("ambient_window_secs", 600.0) or 600.0))
         if max_per_win > 0:
             w_dq = self._ambient_window_ts.setdefault(group_id, collections.deque(maxlen=32))
-            while w_dq and (now - w_dq[0]) > 600.0:
+            while w_dq and (now - w_dq[0]) > win_secs:
                 w_dq.popleft()
             if len(w_dq) >= max_per_win:
                 return "drop", "ambient_window_limit"
@@ -347,13 +348,15 @@ def resolve_group_listening_config(
     defaults: Dict[str, Any] = {
         "ambient_listen": _env.coerce_bool(e.get("GUARD_AMBIENT_LISTEN", "1"), True),
         "ambient_min_gap_secs": _env.safe_float(e.get("AMBIENT_MIN_GAP_SECS"), 45.0, min_val=5.0),
+        "ambient_window_secs": _env.safe_float(e.get("AMBIENT_WINDOW_SECS"), 600.0, min_val=60.0),
         "ambient_max_per_window": _env.safe_int(e.get("AMBIENT_MAX_PER_WINDOW"), 4, min_val=0),
         "ambient_min_gap_msgs": _env.safe_int(e.get("GUARD_AMBIENT_MIN_MSGS"), 3, min_val=1),
         "ambient_prob": _env.safe_float(e.get("GUARD_AMBIENT_PROB"), 0.35, min_val=0.0, max_val=1.0),
         "ambient_daily_limit": _env.safe_int(e.get("GUARD_AMBIENT_DAILY_LIMIT"), 60, min_val=0),
-        "name_wakeup": _env.coerce_bool(e.get("GROUP_NAME_WAKEUP", "1"), True),
+        "name_wakeup": True,
         "poke_listen": _env.coerce_bool(e.get("GUARD_POKE_LISTEN", "1"), True),
         "poke_cooldown_secs": _env.safe_float(e.get("GUARD_POKE_COOLDOWN_SECS"), 15.0, min_val=3.0),
+        "join_listen": _env.coerce_bool(e.get("GUARD_JOIN_LISTEN", "1"), True),
         "repeat_enabled": _env.coerce_bool(e.get("REPEAT_ENABLED", "1"), True),
         "repeat_min_count": _env.safe_int(e.get("REPEAT_MIN_COUNT"), 2, min_val=2),
         "repeat_window_secs": _env.safe_float(e.get("REPEAT_WINDOW_SECS"), 60.0, min_val=5.0),
@@ -366,8 +369,18 @@ def resolve_group_listening_config(
             for k, v in vals.items():
                 if v is not None:
                     defaults[k] = v
-            if "ambient_gap_secs" in vals and vals["ambient_gap_secs"] is not None:
-                defaults["ambient_min_gap_secs"] = float(vals["ambient_gap_secs"])
+            if vals.get("ambient_min_gap_secs") is not None or vals.get("guard_ambient_gap_secs") is not None:
+                a_gap = float(vals.get("ambient_min_gap_secs") if vals.get("ambient_min_gap_secs") is not None else defaults["ambient_min_gap_secs"])
+                g_gap = float(vals.get("guard_ambient_gap_secs") if vals.get("guard_ambient_gap_secs") is not None else 0.0)
+                defaults["ambient_min_gap_secs"] = max(a_gap, g_gap)
+            if vals.get("poke_wakeup_cooldown_secs") is not None:
+                defaults["poke_cooldown_secs"] = float(vals["poke_wakeup_cooldown_secs"])
+            if vals.get("ambient_window_secs") is not None:
+                defaults["ambient_window_secs"] = float(vals["ambient_window_secs"])
+            if vals.get("join_welcome") is not None:
+                defaults["join_listen"] = bool(vals["join_welcome"])
+            if vals.get("soft_call_wakeup") is not None:
+                defaults["name_wakeup"] = bool(vals["soft_call_wakeup"])
     except Exception:
         pass
     return defaults

@@ -12,6 +12,7 @@ Locked by empirical antigravity-1.5.14 P1-P9 probes:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import os
 import threading
 import time
@@ -135,7 +136,7 @@ class ACPSessionPool:
             if not sid:
                 # Try resuming persisted active_agy_sid from runtime.db:sessions
                 if not force_new:
-                    persisted = _sessions.get_session(chat_key, db_path=self.runtime_db_path)
+                    persisted = await asyncio.to_thread(_sessions.get_session, chat_key, db_path=self.runtime_db_path)
                     prev_sid = str((persisted or {}).get("active_agy_sid") or "").strip()
                     if prev_sid and await slot.cli.load_session(prev_sid):
                         sid = prev_sid
@@ -144,14 +145,16 @@ class ACPSessionPool:
                     is_new = True
                 slot.chat_sids[chat_key] = sid
                 slot.chat_configured.pop(chat_key, None)
-                _sessions.upsert_session(
+                # Never clear pending_summary before prompt() succeeds (caller clears on success)
+                await asyncio.to_thread(
+                    _sessions.upsert_session,
                     chat_key,
                     active_agy_sid=sid,
                     agent_name="default" if privileged else (self.chat_agent or "default"),
                     model=model or None,
                     thought_level=thought_level or None,
                     bump_generation=force_new,
-                    clear_pending_summary=force_new,
+                    clear_pending_summary=False,
                     clear_taint=force_new,
                     turns_since_rollover=0 if force_new else None,
                     rollover_due=False if force_new else None,
@@ -193,7 +196,8 @@ class ACPSessionPool:
                     closed_ok = await slot.cli.close_session(old_sid)
                     if closed_ok and self.gemini_dir:
                         _sandbox.cleanup_session_artifacts(self.gemini_dir, old_sid, slot.cli.owned_sids)
-        _sessions.upsert_session(
+        await asyncio.to_thread(
+            _sessions.upsert_session,
             chat_key,
             active_agy_sid="",
             turns_since_rollover=0,
@@ -283,6 +287,10 @@ class WarmWorkerACPPool:
         self._clients_lock: Optional[asyncio.Lock] = None
         self._bg_thread: Optional[threading.Thread] = None
         self._sync_ready = threading.Event()
+        self._stop_event: Optional[threading.Event] = None
+
+    def set_stop_event(self, ev: Optional[threading.Event]) -> None:
+        self._stop_event = ev
 
     async def _ensure_init_async(self) -> None:
         if self._sem is None:
@@ -444,8 +452,21 @@ class WarmWorkerACPPool:
             ),
             self._loop,
         )
+        deadline = time.monotonic() + max(5.0, float(timeout) + 10.0)
+        stop_ev = self._stop_event
         try:
-            return fut.result(timeout=max(5.0, float(timeout) + 10.0))
+            while True:
+                if stop_ev is not None and stop_ev.is_set():
+                    fut.cancel()
+                    return "", None, "worker_stopping"
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    fut.cancel()
+                    return "", None, "timeout"
+                try:
+                    return fut.result(timeout=min(0.4, rem))
+                except (concurrent.futures.TimeoutError, TimeoutError):
+                    continue
         except Exception as exc:
             fut.cancel()
             return "", None, _san.sanitize_error_text(str(exc) or type(exc).__name__, 120)

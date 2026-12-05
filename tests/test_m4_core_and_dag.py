@@ -569,6 +569,190 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
                 sleeper.kill()
                 sleeper.wait(timeout=2.0)
 
+    def test_round2_audit_regressions(self):
+        from unittest import mock
+        from hakimi.acp import pool as acp_pool
+        from hakimi.daemons import worker as hakimi_worker
+        from hakimi.qq import actions as qq_actions_mod
+        from hakimi.qq import scheduler as qq_sched
+        from hakimi.store import jobs as store_jobs
+        from hakimi.store import messages as store_msgs
+        from hakimi.store import sessions as store_sess
+
+        # 1. P0: /compact bumps session_generation BEFORE enqueuing rollover_summary -> worker CAS stages summary!
+        async def _test_compact_and_turn21_failure():
+            daemon = hakimi_core.HakimiCoreDaemon(
+                project_dir=self.proj_dir,
+                runtime_db_path=self.rt_db,
+                mem_db_path=self.mem_db,
+                agy_bin=self.mock_bin,
+                gemini_dir=self.home_dir,
+                enable_ws=False,
+                enable_control_api=False,
+            )
+            try:
+                store_sess.upsert_session("g:50002", active_agy_sid="sid_old", db_path=self.rt_db)
+                store_msgs.upsert_messages(
+                    [{
+                        "chat_key": "g:50002",
+                        "message_id": "m_50002_1",
+                        "ts": int(time.time()),
+                        "user_id": "880001",
+                        "sender_name": "管理员",
+                        "text": "讨论周末去爬山",
+                    }],
+                    db_path=self.rt_db,
+                )
+                handled = await daemon._try_handle_admin_command(
+                    plain="/compact",
+                    chat_key="g:50002",
+                    is_group=True,
+                    group_id="50002",
+                    user_id="880001",
+                    is_global_admin=True,
+                )
+                self.assertTrue(handled)
+                sess_after = store_sess.get_session("g:50002", db_path=self.rt_db) or {}
+                self.assertEqual(sess_after.get("session_generation"), 2)
+
+                # Run worker rollover_summary job -> CAS MUST match generation 2 and stage pending_summary!
+                class _StubWarmPool:
+                    def set_stop_event(self, _ev):
+                        pass
+
+                    def run_oneshot_sync(self, *_a, **_kw):
+                        return "大家约定周末去爬山", {"total_tokens": 50}, ""
+
+                w = hakimi_worker.HakimiWorkerDaemon(
+                    project_dir=self.proj_dir,
+                    runtime_db_path=self.rt_db,
+                    mem_db_path=self.mem_db,
+                    warm_pool=_StubWarmPool(),
+                )
+                self.assertTrue(w.run_once())
+                sess_staged = store_sess.get_session("g:50002", db_path=self.rt_db) or {}
+                self.assertIn("爬山", sess_staged.get("pending_summary") or "")
+
+                # 2. P1-1: Turn-21 failed prompt MUST NOT wipe pending_summary; only successful prompt clears it!
+                ev = {
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": 50002,
+                    "user_id": 880001,
+                    "message_id": 9501,
+                    "time": int(time.time()),
+                    "sender": {"nickname": "管理员"},
+                    "message": "小咪 接着说",
+                }
+                from hakimi.qq import onebot as qq_onebot
+                texts = qq_onebot.extract_message_texts(ev, bot_qq_id="990001")
+                with mock.patch("hakimi.acp.client.ACPClient.prompt", new=mock.AsyncMock(return_value=("", None, "timeout"))):
+                    await daemon._execute_single_turn("g:50002", ev, texts)
+                sess_after_fail = store_sess.get_session("g:50002", db_path=self.rt_db) or {}
+                self.assertIn("爬山", sess_after_fail.get("pending_summary") or "")
+
+                # Now let prompt succeed -> pending_summary IS cleared!
+                await daemon._execute_single_turn("g:50002", ev, texts)
+                sess_after_ok = store_sess.get_session("g:50002", db_path=self.rt_db) or {}
+                self.assertEqual(sess_after_ok.get("pending_summary"), "")
+            finally:
+                await daemon.acp_pool.stop_all()
+                await daemon.media_helper.stop()
+                await daemon.plugin_host.stop()
+                daemon.napcat_http.close()
+
+        asyncio.run(_test_compact_and_turn21_failure())
+
+        # 3. P1-2: WarmWorkerACPPool.run_oneshot_sync survives >0.4s waits on Py3.9 AND cancels fast on stop_event
+        wp = acp_pool.WarmWorkerACPPool(
+            worker_cwd=self.proj_dir,
+            agy_bin=self.mock_bin,
+            gemini_dir=self.home_dir,
+            pool_size=1,
+        )
+        stop_ev = threading.Event()
+        wp.set_stop_event(stop_ev)
+        try:
+            async def _slow_ok(*_a, **_kw):
+                await asyncio.sleep(0.65)
+                return "warm_ok", {"total_tokens": 10}, ""
+
+            with mock.patch.object(wp, "run_oneshot_async", side_effect=_slow_ok):
+                txt, usage, err = wp.run_oneshot_sync("ping", timeout=10.0)
+            self.assertEqual(err, "")
+            self.assertEqual(txt, "warm_ok")
+
+            async def _hang(*_a, **_kw):
+                await asyncio.sleep(30.0)
+                return "never", None, ""
+
+            def _trigger_stop():
+                time.sleep(0.25)
+                stop_ev.set()
+
+            t = threading.Thread(target=_trigger_stop, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            with mock.patch.object(wp, "run_oneshot_async", side_effect=_hang):
+                txt2, _u2, err2 = wp.run_oneshot_sync("hang", timeout=60.0)
+            elapsed = time.monotonic() - t0
+            t.join(timeout=2.0)
+            self.assertEqual(err2, "worker_stopping")
+            self.assertEqual(txt2, "")
+            self.assertLess(elapsed, 2.0)
+        finally:
+            wp.stop_sync_bridge()
+
+        # 4. P1-4: Real bot_permissions.resolve_group_listening per-group overrides propagate end-to-end
+        real_policy = {
+            "version": 1,
+            "groups": {
+                "50002": {
+                    "enabled": True,
+                    "listening": {
+                        "ambient_listen": True,
+                        "ambient_min_gap_secs": 30,
+                        "guard_ambient_gap_secs": 90,
+                        "ambient_window_secs": 180,
+                        "ambient_max_per_window": 3,
+                        "poke_listen": True,
+                        "poke_wakeup_cooldown_secs": 0,
+                        "join_welcome": False,
+                        "soft_call_wakeup": False,
+                    },
+                }
+            },
+        }
+        cfg = qq_sched.resolve_group_listening_config("50002", env={}, policy=real_policy)
+        self.assertEqual(cfg["ambient_min_gap_secs"], 90.0)
+        self.assertEqual(cfg["ambient_window_secs"], 180.0)
+        self.assertEqual(cfg["ambient_max_per_window"], 3)
+        self.assertEqual(cfg["poke_cooldown_secs"], 0.0)
+        self.assertFalse(cfg["join_listen"])
+        self.assertFalse(cfg["name_wakeup"])
+
+        # 5. P2-2: Long merged forward strips raw [CQ:...] codes before building nodes
+        eng = qq_actions_mod.OutboundActionEngine(
+            napcat=mock.MagicMock(),
+            bot_qq_id="990001",
+            runtime_db_path=self.rt_db,
+        )
+        captured = []
+        long_msg = ("这是一段很长的回复" * 25) + "[CQ:face,id=178]包含原始CQ标签需要清理干净"
+        with mock.patch("hakimi.infra.env.parse_file", return_value={"FORWARD_MIN_CHARS": "150", "FORWARD_MIN_LINES": "99", "FORWARD_LONG_MSG_GROUP": "1"}), \
+             mock.patch.object(eng, "_send_merged_forward", side_effect=lambda txt, **kw: captured.append(txt) or {"status": "ok", "retcode": 0, "data": {"message_id": 1}}):
+            out = eng.send_filtered_message(
+                message=long_msg,
+                chat_key="g:50002",
+                is_group=True,
+                group_id="50002",
+                user_id="880001",
+            )
+        self.assertTrue(out.get("forwarded"))
+        self.assertEqual(len(captured), 1)
+        self.assertNotIn("[CQ:", captured[0])
+        self.assertIn("这是一段很长的回复", captured[0])
+
 
 if __name__ == "__main__":
     unittest.main()

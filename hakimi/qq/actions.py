@@ -153,8 +153,9 @@ class OutboundActionEngine:
             if (len(message) >= min_chars or line_cnt >= min_lines) and (
                 (is_group and fwd_group) or ((not is_group) and fwd_dm)
             ):
+                fwd_clean = _qq_actions._strip_raw_cq_codes(message).strip() or message
                 res = self._send_merged_forward(
-                    message,
+                    fwd_clean,
                     is_group=is_group,
                     group_id=group_id,
                     user_id=user_id,
@@ -163,7 +164,7 @@ class OutboundActionEngine:
                 )
                 if res.get("status") == "ok" or res.get("retcode") == 0:
                     mid = str((res.get("data") or {}).get("message_id") or "")
-                    self._record_bot_msg(chat_key, mid, message)
+                    self._record_bot_msg(chat_key, mid, fwd_clean)
                     _store_tokens.increment_counter("forward_sends", 1, db_path=self.runtime_db_path)
                     _store_tokens.increment_counter(counter_metric, 1, db_path=self.runtime_db_path)
                     return {"sent": True, "forwarded": True, "message_id": mid, "raw": res}
