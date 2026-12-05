@@ -135,13 +135,26 @@ CREATE TABLE IF NOT EXISTS request_events (
 """
 
 
+_ORIG_DEFAULT_DB_PATH = DEFAULT_DB_PATH
+
+
 def get_db_path(db_path: Optional[str] = None) -> str:
-    """Resolve SQLite DB path: explicit arg > GROUP_REQUESTS_DB env > DEFAULT_DB_PATH."""
+    """Resolve SQLite DB path: explicit arg > GROUP_REQUESTS_DB > monkeypatched > runtime.db > DEFAULT_DB_PATH."""
     raw = str(db_path or "").strip()
     if raw:
         return raw
     env_p = os.environ.get("GROUP_REQUESTS_DB", "").strip()
-    return env_p or DEFAULT_DB_PATH
+    if env_p:
+        return env_p
+    if DEFAULT_DB_PATH != _ORIG_DEFAULT_DB_PATH:
+        return DEFAULT_DB_PATH
+    rt_env = os.environ.get("RUNTIME_DB_PATH", "").strip()
+    if rt_env:
+        return os.path.abspath(os.path.expanduser(rt_env))
+    rt_default = os.path.join(_SCRIPT_DIR, "data", "runtime.db")
+    if os.path.isfile(rt_default):
+        return rt_default
+    return DEFAULT_DB_PATH
 
 
 def get_policy_path(path: Optional[str] = None) -> str:
@@ -279,6 +292,7 @@ def ensure_db(db_path: Optional[str] = None) -> str:
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA secure_delete=ON")
             conn.executescript(_SCHEMA_SQL)
             conn.commit()
         finally:
@@ -294,6 +308,7 @@ def _open_conn(db_path: Optional[str] = None) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA secure_delete=ON")
     conn.execute("PRAGMA temp_store=MEMORY")
     return conn
 

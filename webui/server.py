@@ -1893,6 +1893,30 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                         )
                     )
 
+                if parts == ["dlq"] and method == "GET":
+                    limit = _parse_int_param(qs.get("limit", ["100"])[0], 100, min_val=1, max_val=500)
+                    ck = qs.get("chat_key", [""])[0]
+                    return self._send_ok(stores.list_dlq_messages(limit=limit, chat_key=ck))
+
+                if len(parts) == 3 and parts[0] == "dlq" and parts[2] == "replay" and method == "POST":
+                    self._read_json_body(allow_empty=True)
+                    return self._send_ok(stores.replay_dlq_message(parts[1]))
+
+                if len(parts) == 3 and parts[0] == "dlq" and parts[2] == "discard" and method == "POST":
+                    self._read_json_body(allow_empty=True)
+                    return self._send_ok(stores.discard_dlq_message(parts[1]))
+
+                if parts == ["tombstones"] and method == "GET":
+                    limit = _parse_int_param(qs.get("limit", ["200"])[0], 200, min_val=1, max_val=500)
+                    scope = qs.get("scope", [""])[0]
+                    owner_uid = qs.get("owner_uid", [""])[0]
+                    return self._send_ok(
+                        stores.list_memory_tombstones(limit=limit, scope=scope, owner_uid=owner_uid)
+                    )
+
+                if len(parts) == 2 and parts[0] == "tombstones" and method == "DELETE":
+                    return self._send_ok(stores.delete_memory_tombstone(parts[1]))
+
                 if len(parts) == 3 and parts[0] == "items" and parts[2] == "restore" and method == "POST":
                     mem_id = parts[1]
                     self._read_json_body(allow_empty=True)
@@ -1909,7 +1933,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                     scope = body.get("scope", "public") if isinstance(body, dict) else "public"
                     return self._send_ok(stores.trigger_consolidation(uid, scope=scope))
 
-                if len(parts) == 1 and parts[0] not in ("groups", "conflicts", "maintenance", "items"):
+                if len(parts) == 1 and parts[0] not in ("groups", "conflicts", "maintenance", "items", "dlq", "tombstones"):
                     uid = parts[0]
                     if method == "GET":
                         gmap = services.napcat_get_group_list().get("group_map", {})

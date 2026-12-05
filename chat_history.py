@@ -85,9 +85,10 @@ def _archive_allowed():
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
 
 HISTORY_ENABLED = onebot_common.env_bool("CHAT_HISTORY_ENABLED", True)
+_DEFAULT_HISTORY_DB_PATH = os.path.join(_SCRIPT_DIR, "data", "chat_history.db")
 HISTORY_DB_PATH = (
     os.environ.get("CHAT_HISTORY_DB", "").strip()
-    or os.path.join(_SCRIPT_DIR, "data", "chat_history.db")
+    or _DEFAULT_HISTORY_DB_PATH
 )
 SESSIONS_DIR = (
     os.environ.get("CC_SESSIONS_DIR", "").strip()
@@ -215,8 +216,26 @@ def _is_ascii_digits(val, allow_negative=False):
     return bool(s) and s.isascii() and s.isdigit()
 
 
+def _resolve_history_db_path(db_path=None):
+    raw = str(db_path or "").strip()
+    if raw:
+        return raw
+    env_p = os.environ.get("CHAT_HISTORY_DB", "").strip()
+    if env_p:
+        return env_p
+    if HISTORY_DB_PATH != _DEFAULT_HISTORY_DB_PATH:
+        return HISTORY_DB_PATH
+    rt_env = os.environ.get("RUNTIME_DB_PATH", "").strip()
+    if rt_env:
+        return os.path.abspath(os.path.expanduser(rt_env))
+    rt_default = os.path.join(_SCRIPT_DIR, "data", "runtime.db")
+    if os.path.isfile(rt_default):
+        return rt_default
+    return HISTORY_DB_PATH
+
+
 def _connect(db_path=None):
-    path = db_path or HISTORY_DB_PATH
+    path = _resolve_history_db_path(db_path)
     norm_path = os.path.abspath(path)
     parent = os.path.dirname(norm_path)
     if parent:

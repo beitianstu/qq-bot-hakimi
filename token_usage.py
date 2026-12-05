@@ -150,7 +150,17 @@ def _resolve_db_path(db_path: str | None = None) -> str:
     if raw:
         return raw
     env_p = os.environ.get("TOKEN_USAGE_DB", "").strip()
-    return env_p or TOKEN_USAGE_DB_PATH
+    if env_p:
+        return env_p
+    if TOKEN_USAGE_DB_PATH != DEFAULT_DB_PATH:
+        return TOKEN_USAGE_DB_PATH
+    rt_env = os.environ.get("RUNTIME_DB_PATH", "").strip()
+    if rt_env:
+        return os.path.abspath(os.path.expanduser(rt_env))
+    rt_default = os.path.join(_SCRIPT_DIR, "data", "runtime.db")
+    if os.path.isfile(rt_default):
+        return rt_default
+    return TOKEN_USAGE_DB_PATH
 
 
 def _safe_int(val: Any, default: int = 0) -> int:

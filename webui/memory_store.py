@@ -17,6 +17,7 @@ if PROJECT_DIR not in sys.path:
 
 import bot_env  # noqa: E402
 import bot_plugins  # noqa: E402
+from hakimi.infra.sanitize import redact_sensitive_text  # noqa: E402
 import user_memory  # noqa: E402
 
 from .config_schema import ARCH_SYNC_ENV_KEYS, NotFoundError, SensitiveMemoryError, StoreError
@@ -24,6 +25,7 @@ from .config_schema import ARCH_SYNC_ENV_KEYS, NotFoundError, SensitiveMemoryErr
 BOT_ENV_PATH = os.path.join(PROJECT_DIR, "bot.env")
 
 _USER_MEMORY_KINDS = frozenset({"stable", "episodic", "joke"})
+_VALID_DISCLOSURE_POLICIES = frozenset({"normal", "implicit_only", "on_request_only", "never"})
 _DATE_YMD_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$")
 
 _sleep_running_lock = threading.Lock()
@@ -93,12 +95,28 @@ def _scope_active_memories(conn, scope, uid=""):
     ).fetchall()
 
 
+def _row_col(row, key, default=""):
+    try:
+        if hasattr(row, "keys") and key not in row.keys():
+            return default
+        val = row[key]
+        return default if val is None else val
+    except Exception:
+        return default
+
+
 def _memory_revision(profile, memories):
     profile_fields = ("nicknames_json", "summary", "relationship")
     memory_fields = ("id", "text", "kind", "category", "fact_key", "importance",
-                     "occurred_at", "keywords_json")
+                     "occurred_at", "keywords_json", "disclosure_policy")
     profile_data = [profile[field] for field in profile_fields] if profile else ["[]", "", ""]
-    memory_data = sorted(tuple(row[field] for field in memory_fields) for row in memories)
+    memory_data = sorted(
+        tuple(
+            _row_col(row, field, "normal" if field == "disclosure_policy" else "")
+            for field in memory_fields
+        )
+        for row in memories
+    )
     encoded = user_memory.db.json_dumps_compact([profile_data, memory_data]).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -296,6 +314,8 @@ def _format_memory_item(row):
         "occurred_at": occ,
         "status": str(row["status"] or "active"),
         "keywords": kws,
+        "disclosure_policy": str(_row_col(row, "disclosure_policy", "normal") or "normal"),
+        "evidence_origin": str(_row_col(row, "evidence_origin", "") or ""),
         "updated_at": upd,
     }
 
@@ -333,6 +353,8 @@ def _format_archived_item(row):
         "ended_at": db.ts_to_date(row["ended_at"]),
         "superseded_by": str(row["superseded_by"] or ""),
         "keywords": kws,
+        "disclosure_policy": str(_row_col(row, "disclosure_policy", "normal") or "normal"),
+        "evidence_origin": str(_row_col(row, "evidence_origin", "") or ""),
         "updated_at": db.now_str(upd_ts) or occ,
     }
 
@@ -421,6 +443,8 @@ def _clean_v2_item_input(item, is_joke=False, is_group=False):
             "has_occurred_at": False,
             "keywords": [],
             "has_keywords": False,
+            "disclosure_policy": "normal",
+            "has_disclosure_policy": False,
             "is_joke": bool(is_joke),
         }
 
@@ -467,6 +491,14 @@ def _clean_v2_item_input(item, is_joke=False, is_group=False):
     has_keywords = "keywords" in item and item.get("keywords") is not None
     raw_keywords = item.get("keywords") if has_keywords else []
 
+    has_disclosure_policy = False
+    disclosure_policy = "normal"
+    if "disclosure_policy" in item and item.get("disclosure_policy") is not None:
+        cand_dp = str(item.get("disclosure_policy") or "").strip().lower()
+        if cand_dp in _VALID_DISCLOSURE_POLICIES:
+            disclosure_policy = cand_dp
+            has_disclosure_policy = True
+
     return {
         "id": mem_id,
         "text": text,
@@ -482,8 +514,47 @@ def _clean_v2_item_input(item, is_joke=False, is_group=False):
         "has_occurred_at": has_occurred_at,
         "keywords": raw_keywords,
         "has_keywords": has_keywords,
+        "disclosure_policy": disclosure_policy,
+        "has_disclosure_policy": has_disclosure_policy,
         "is_joke": bool(is_joke),
     }
+
+
+def _redact_v2_item(item):
+    """Apply Pre-L0 credential/secret redaction in-place on a cleaned v2 item dict."""
+    if not isinstance(item, dict):
+        return item
+    out = dict(item)
+    out["text"] = redact_sensitive_text(out.get("text") or "").strip()[:160]
+    if out.get("category"):
+        out["category"] = redact_sensitive_text(out["category"]).strip()[:16] or out["category"]
+    if out.get("fact_key"):
+        out["fact_key"] = redact_sensitive_text(out["fact_key"]).strip()
+    kws = out.get("keywords")
+    if isinstance(kws, str):
+        out["keywords"] = redact_sensitive_text(kws)
+    elif isinstance(kws, (list, tuple)):
+        out["keywords"] = [redact_sensitive_text(str(k)) for k in kws]
+    return out
+
+
+def _redact_profile_input(profile):
+    """Force Pre-L0 redaction on all profile fields (covers DM redaction bypass)."""
+    if not isinstance(profile, dict):
+        return profile
+    out = dict(profile)
+    out["summary"] = redact_sensitive_text(out.get("summary") or "").strip()[:300]
+    out["relationship"] = redact_sensitive_text(out.get("relationship") or "").strip()[:80]
+    out["facts"] = [_redact_v2_item(it) for it in (out.get("facts") or [])]
+    out["inside_jokes"] = [_redact_v2_item(it) for it in (out.get("inside_jokes") or [])]
+    return out
+
+
+def _redact_nicknames(names):
+    if names is None:
+        return None
+    cleaned = [redact_sensitive_text(str(n)).strip() for n in names if str(n or "").strip()]
+    return list(dict.fromkeys(n for n in cleaned if n))[-10:]
 
 
 def _clean_profile_input(raw_profile):
@@ -543,9 +614,11 @@ def _diff_and_sync_scope_memories(
     default_kind="stable",
     is_group=False,
     loaded_at=0,
+    retract_false_claim=False,
 ):
     """Metadata-preserving diff for active memories in one scope, syncing FTS5 & audit logs."""
     db = user_memory.db
+    has_dp_col = _table_has_column(conn, "memories", "disclosure_policy")
     if is_group:
         existing_rows = conn.execute(
             "SELECT * FROM memories WHERE scope = ? AND status = 'active'",
@@ -612,6 +685,7 @@ def _diff_and_sync_scope_memories(
             old_occ = str(old["occurred_at"] or "")
             old_kws = db.json_loads_safe(old["keywords_json"], [])
             old_kws_json = db.json_dumps_compact(old_kws)
+            old_dp = str(_row_col(old, "disclosure_policy", "normal") or "normal")
             text_changed = new_text != old_text
 
             if sub["has_category"]:
@@ -637,6 +711,7 @@ def _diff_and_sync_scope_memories(
 
             new_imp = sub["importance"] if sub["has_importance"] else old_imp
             new_occ = sub["occurred_at"] if sub["has_occurred_at"] else old_occ
+            new_dp = sub["disclosure_policy"] if sub.get("has_disclosure_policy") else old_dp
 
             if sub["has_keywords"]:
                 new_kws = _normalize_keywords_input(sub["keywords"], fallback_text=new_text)
@@ -657,16 +732,19 @@ def _diff_and_sync_scope_memories(
                 and new_imp == old_imp
                 and new_occ == old_occ
                 and new_kws_json == old_kws_json
+                and (not has_dp_col or new_dp == old_dp)
             ):
                 continue
 
             # Preserve proof_count, created_at, history_json, source_window_id,
             # last_mentioned_ts, last_recalled_ts; invalidate stale embedding only if text changed.
+            dp_clause = ", disclosure_policy = ?" if has_dp_col else ""
+            dp_params = (new_dp,) if has_dp_col else ()
             if text_changed:
                 conn.execute(
-                    "UPDATE memories SET kind = ?, category = ?, fact_key = ?, text = ?, "
-                    "keywords_json = ?, importance = ?, occurred_at = ?, embedding = NULL, "
-                    "updated_at = ? WHERE id = ?",
+                    f"UPDATE memories SET kind = ?, category = ?, fact_key = ?, text = ?, "
+                    f"keywords_json = ?, importance = ?, occurred_at = ?, embedding = NULL"
+                    f"{dp_clause}, updated_at = ? WHERE id = ?",
                     (
                         new_kind,
                         new_category,
@@ -675,15 +753,15 @@ def _diff_and_sync_scope_memories(
                         new_kws_json,
                         new_imp,
                         new_occ,
-                        now,
-                        old_id,
-                    ),
+                    )
+                    + dp_params
+                    + (now, old_id),
                 )
             else:
                 conn.execute(
-                    "UPDATE memories SET kind = ?, category = ?, fact_key = ?, text = ?, "
-                    "keywords_json = ?, importance = ?, occurred_at = ?, updated_at = ? "
-                    "WHERE id = ?",
+                    f"UPDATE memories SET kind = ?, category = ?, fact_key = ?, text = ?, "
+                    f"keywords_json = ?, importance = ?, occurred_at = ?"
+                    f"{dp_clause}, updated_at = ? WHERE id = ?",
                     (
                         new_kind,
                         new_category,
@@ -692,9 +770,9 @@ def _diff_and_sync_scope_memories(
                         new_kws_json,
                         new_imp,
                         new_occ,
-                        now,
-                        old_id,
-                    ),
+                    )
+                    + dp_params
+                    + (now, old_id),
                 )
 
             db.sync_memory_fts(
@@ -734,34 +812,66 @@ def _diff_and_sync_scope_memories(
             hist_json = db.json_dumps_compact([{"action": "webui_create", "ts": now}])
 
             active_wiki_ver = db.get_active_wiki_version(conn)
-            conn.execute(
-                "INSERT INTO memories("
-                "id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-                "keywords_json, importance, proof_count, occurred_at, "
-                "last_mentioned_ts, last_recalled_ts, status, superseded_by, "
-                "history_json, source_window_id, embedding, created_at, updated_at, "
-                "root_lineage_id, wiki_version"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, 'active', '', ?, '', NULL, ?, ?, ?, ?)",
-                (
-                    new_id,
-                    scope,
-                    owner_uid,
-                    group_id,
-                    new_kind,
-                    new_category,
-                    new_fk,
-                    new_text,
-                    new_kws_json,
-                    new_imp,
-                    new_occ,
-                    now,
-                    hist_json,
-                    now,
-                    now,
-                    new_id,
-                    active_wiki_ver,
-                ),
-            )
+            new_dp = sub["disclosure_policy"] if sub.get("has_disclosure_policy") else "normal"
+            if has_dp_col:
+                conn.execute(
+                    "INSERT INTO memories("
+                    "id, scope, owner_uid, group_id, kind, category, fact_key, text, "
+                    "keywords_json, importance, proof_count, occurred_at, "
+                    "last_mentioned_ts, last_recalled_ts, status, superseded_by, "
+                    "history_json, source_window_id, embedding, created_at, updated_at, "
+                    "root_lineage_id, wiki_version, disclosure_policy"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, 'active', '', ?, '', NULL, ?, ?, ?, ?, ?)",
+                    (
+                        new_id,
+                        scope,
+                        owner_uid,
+                        group_id,
+                        new_kind,
+                        new_category,
+                        new_fk,
+                        new_text,
+                        new_kws_json,
+                        new_imp,
+                        new_occ,
+                        now,
+                        hist_json,
+                        now,
+                        now,
+                        new_id,
+                        active_wiki_ver,
+                        new_dp,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO memories("
+                    "id, scope, owner_uid, group_id, kind, category, fact_key, text, "
+                    "keywords_json, importance, proof_count, occurred_at, "
+                    "last_mentioned_ts, last_recalled_ts, status, superseded_by, "
+                    "history_json, source_window_id, embedding, created_at, updated_at, "
+                    "root_lineage_id, wiki_version"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, 'active', '', ?, '', NULL, ?, ?, ?, ?)",
+                    (
+                        new_id,
+                        scope,
+                        owner_uid,
+                        group_id,
+                        new_kind,
+                        new_category,
+                        new_fk,
+                        new_text,
+                        new_kws_json,
+                        new_imp,
+                        new_occ,
+                        now,
+                        hist_json,
+                        now,
+                        now,
+                        new_id,
+                        active_wiki_ver,
+                    ),
+                )
             db.sync_memory_fts(
                 conn,
                 mem_id=new_id,
@@ -795,6 +905,23 @@ def _diff_and_sync_scope_memories(
             conn, old_id, scope, str(old_row["owner_uid"] or ""),
             str(old_row["group_id"] or ""), old_row["text"], old_row["keywords_json"],
         )
+        tombstone_id = 0
+        if retract_false_claim:
+            try:
+                from memory_engine import anti_feedback as _af
+                tombstone_id = _af.record_false_claim_tombstone(
+                    conn,
+                    scope=scope,
+                    owner_uid=str(old_row["owner_uid"] or owner_uid),
+                    group_id=str(old_row["group_id"] or group_id),
+                    fact_key=str(old_row["fact_key"] or ""),
+                    text=str(old_row["text"] or ""),
+                    retracted_at_ts=now,
+                    reason="webui_retract_false_claim",
+                    now=now,
+                )
+            except Exception:
+                tombstone_id = 0
         db.log_audit(
             conn,
             run_type="webui",
@@ -806,6 +933,8 @@ def _diff_and_sync_scope_memories(
                 "owner_uid": owner_uid,
                 "group_id": group_id,
                 "text": str(old_row["text"] or "")[:120],
+                "retract_false_claim": bool(retract_false_claim),
+                "tombstone_id": tombstone_id,
             },
             created_at=now,
         )
@@ -849,6 +978,8 @@ def get_memory_summary_stats():
         "groups_count": 0,
         "conflicts_count": 0,
         "raw_messages_count": 0,
+        "dlq_count": 0,
+        "tombstones_count": 0,
     }
 
     with db.read_conn(db_path) as conn:
@@ -927,6 +1058,15 @@ def get_memory_summary_stats():
             ):
                 stats[k] = int(row[k] or 0)
         stats["conflicts_count"] = _count_conflict_pairs(conn)
+        dlq_row = conn.execute(
+            "SELECT COUNT(*) FROM raw_messages WHERE distilled = 3"
+        ).fetchone()
+        stats["dlq_count"] = int(dlq_row[0] or 0) if dlq_row else 0
+        try:
+            tomb_row = conn.execute("SELECT COUNT(*) FROM memory_tombstones").fetchone()
+            stats["tombstones_count"] = int(tomb_row[0] or 0) if tomb_row else 0
+        except Exception:
+            stats["tombstones_count"] = 0
 
     plugin_cfg = bot_plugins.load_config(force=False)
     plugin_flags = {
@@ -961,6 +1101,8 @@ def list_memories(q="", filter_mode="all", group_id="", sort_by="last_seen", gro
         "group_memories_count": 0,
         "conflicts_count": 0,
         "raw_messages_count": 0,
+        "dlq_count": 0,
+        "tombstones_count": 0,
     }
     all_groups = set()
     items = []
@@ -1138,6 +1280,15 @@ def list_memories(q="", filter_mode="all", group_id="", sort_by="last_seen", gro
         stats["raw_messages_count"] = int(raw_cnt_row[0] or 0) if raw_cnt_row else 0
 
         stats["conflicts_count"] = _count_conflict_pairs(conn)
+        dlq_row = conn.execute(
+            "SELECT COUNT(*) FROM raw_messages WHERE distilled = 3"
+        ).fetchone()
+        stats["dlq_count"] = int(dlq_row[0] or 0) if dlq_row else 0
+        try:
+            tomb_row = conn.execute("SELECT COUNT(*) FROM memory_tombstones").fetchone()
+            stats["tombstones_count"] = int(tomb_row[0] or 0) if tomb_row else 0
+        except Exception:
+            stats["tombstones_count"] = 0
 
         grp_prof_rows = conn.execute(
             "SELECT entity_id FROM profiles WHERE scope LIKE 'group:%'"
@@ -1531,14 +1682,20 @@ def update_memory(user_id, payload, group_map=None):
         matches = _scan_sensitive_profile(pub_clean)
         if matches:
             raise SensitiveMemoryError(matches)
+        pub_clean = _redact_profile_input(pub_clean)
     else:
         pub_clean = None
 
-    dm_clean = _clean_profile_input(payload["dm_profile"]) if "dm_profile" in payload else None
+    dm_clean = (
+        _redact_profile_input(_clean_profile_input(payload["dm_profile"]))
+        if "dm_profile" in payload
+        else None
+    )
 
     public_nicknames = _clean_nicknames(payload.get("public_nicknames"))
-    dm_nicknames = _clean_nicknames(payload.get("dm_nicknames"))
+    dm_nicknames = _redact_nicknames(_clean_nicknames(payload.get("dm_nicknames")))
     legacy_nicknames = _clean_nicknames(payload.get("nicknames"))
+    retract_false_claim = bool(payload.get("retract_false_claim", False))
     revisions = payload.get("revisions", {})
     if not isinstance(revisions, dict):
         raise StoreError("无效的记忆档案版本")
@@ -1581,6 +1738,8 @@ def update_memory(user_id, payload, group_map=None):
         matches = _scan_sensitive_texts(("public_nicknames", name) for name in public_nicknames or [])
         if matches:
             raise SensitiveMemoryError(matches)
+        if public_nicknames is not None:
+            public_nicknames = _redact_nicknames(public_nicknames)
 
         has_prof_upd_col = _table_has_column(conn, "profiles", "profile_updated_at")
         pub_exists = (
@@ -1658,6 +1817,7 @@ def update_memory(user_id, payload, group_map=None):
                 default_kind="stable",
                 is_group=False,
                 loaded_at=loaded_at,
+                retract_false_claim=retract_false_claim,
             )
 
         if dm_clean is not None:
@@ -1728,6 +1888,7 @@ def update_memory(user_id, payload, group_map=None):
                 default_kind="stable",
                 is_group=False,
                 loaded_at=loaded_at,
+                retract_false_claim=retract_false_claim,
             )
 
         for pkey, scope, names in (
@@ -1756,15 +1917,19 @@ def update_memory(user_id, payload, group_map=None):
         if payload.get("clear_pending_public"):
             cur = conn.execute(
                 "UPDATE raw_messages SET distilled = 2 "
-                "WHERE sender_uid = ? AND chat_key LIKE 'g:%' AND distilled = 0",
+                "WHERE sender_uid = ? AND chat_key LIKE 'g:%' AND distilled IN (0, 3)",
                 (uid,),
             )
             audit_detail["cleared_pending_public"] = int(cur.rowcount or 0)
 
         if payload.get("clear_pending_dm"):
             cur = conn.execute(
-                "UPDATE raw_messages SET distilled = 2 WHERE chat_key = ? AND distilled = 0",
+                "UPDATE raw_messages SET distilled = 2 WHERE chat_key = ? AND distilled IN (0, 3)",
                 (dm_scope,),
+            )
+            conn.execute(
+                "DELETE FROM meta_kv WHERE key = ?",
+                (f"consolidate_fail:{dm_scope}",),
             )
             audit_detail["cleared_pending_dm"] = int(cur.rowcount or 0)
 
@@ -1825,8 +1990,12 @@ def delete_memory(user_id):
         )
         conn.execute(
             "DELETE FROM raw_messages "
-            "WHERE sender_uid = ? AND chat_key LIKE 'g:%' AND role = 'user' AND distilled = 0",
+            "WHERE sender_uid = ? AND chat_key LIKE 'g:%' AND role = 'user' AND distilled IN (0, 3)",
             (uid,),
+        )
+        conn.execute(
+            "DELETE FROM meta_kv WHERE key = ?",
+            (f"consolidate_fail:{dm_scope}",),
         )
         conn.execute(
             "DELETE FROM session_handoffs WHERE chat_key = ?",
@@ -1857,6 +2026,35 @@ def delete_memory(user_id):
         )
 
     return {"deleted": True, "user_id": uid}
+
+
+def _is_native_core_engine(env=None):
+    raw = ""
+    if isinstance(env, dict):
+        raw = str(env.get("CORE_ENGINE") or "").strip().lower()
+    if not raw:
+        raw = str(os.environ.get("CORE_ENGINE") or "").strip().lower()
+    return raw == "native"
+
+
+def _resolve_runtime_db_path(env=None):
+    if isinstance(env, dict) and str(env.get("RUNTIME_DB_PATH") or "").strip():
+        return os.path.abspath(os.path.expanduser(str(env["RUNTIME_DB_PATH"]).strip()))
+    env_val = str(os.environ.get("RUNTIME_DB_PATH") or "").strip()
+    if env_val:
+        return os.path.abspath(os.path.expanduser(env_val))
+    return os.path.join(PROJECT_DIR, "data", "runtime.db")
+
+
+def _enqueue_worker_job(job_type, payload, *, dedup_key="", env=None, run_after=0):
+    from hakimi.store import jobs as _jobs
+    return _jobs.enqueue(
+        job_type,
+        payload,
+        dedup_key=dedup_key,
+        run_after=run_after,
+        db_path=_resolve_runtime_db_path(env),
+    )
 
 
 def trigger_consolidation(user_id, scope="public"):
@@ -1907,14 +2105,36 @@ def trigger_consolidation(user_id, scope="public"):
         }
 
     _sync_live_memory_runtime_config(env)
-    res = user_memory.consolidate.consolidate_user_pending(
-        uid,
-        scope=scope,
-        db_path=db_path,
-        async_run=True,
-    )
-    chat_keys = list(res.get("chat_keys") or [])
-    triggered_ok = bool(res.get("triggered"))
+    if _is_native_core_engine(env):
+        chat_keys = []
+        with db.read_conn(db_path) as conn:
+            if "public" in runnable:
+                rows = conn.execute(
+                    "SELECT DISTINCT chat_key FROM raw_messages "
+                    "WHERE sender_uid = ? AND role = 'user' AND distilled = 0 AND chat_key LIKE 'g:%'",
+                    (uid,),
+                ).fetchall()
+                chat_keys.extend(str(r["chat_key"]) for r in rows if r["chat_key"])
+            if "dm" in runnable:
+                chat_keys.append(dm_scope)
+        chat_keys = list(dict.fromkeys(chat_keys))
+        for ck in chat_keys:
+            _enqueue_worker_job(
+                "memory_consolidate",
+                {"chat_key": ck, "source": "webui_user_trigger"},
+                dedup_key=f"mem_cons:{ck}",
+                env=env,
+            )
+        triggered_ok = bool(chat_keys)
+    else:
+        res = user_memory.consolidate.consolidate_user_pending(
+            uid,
+            scope=scope,
+            db_path=db_path,
+            async_run=True,
+        )
+        chat_keys = list(res.get("chat_keys") or [])
+        triggered_ok = bool(res.get("triggered"))
     if triggered_ok:
         msg = f"已提交后台记忆整理任务（范围：{', '.join(runnable)}，窗口：{len(chat_keys)} 个），完成后刷新档案即可看到结果。"
     else:
@@ -2143,6 +2363,10 @@ def update_group_memory(group_id, payload, group_map=None):
             matches,
             message="群共享记忆命中敏感词或隐私规则，禁止写入群聊可见档案",
         )
+    if has_summary:
+        summary_val = redact_sensitive_text(summary_val).strip()[:300]
+    cleaned_items = [_redact_v2_item(it) for it in cleaned_items]
+    retract_false_claim = bool(payload.get("retract_false_claim", False))
 
     env = _resolve_parse_bot_env()
     db_path = _resolve_memory_db_path(env)
@@ -2205,6 +2429,7 @@ def update_group_memory(group_id, payload, group_map=None):
                 default_kind="group_event",
                 is_group=True,
                 loaded_at=loaded_at,
+                retract_false_claim=retract_false_claim,
             )
 
         db.log_audit(
@@ -2629,9 +2854,19 @@ def run_memory_maintenance_flush(async_run=True, idle_mins=0.0):
                 "message": "当前没有包含有效待整理消息的会话窗口。",
             }
         scheduled = []
-        for ck in windows:
-            if user_memory.consolidate.schedule_window_consolidation(ck, delay=0.1, db_path=db_path):
+        if _is_native_core_engine(env):
+            for ck in windows:
+                _enqueue_worker_job(
+                    "memory_consolidate",
+                    {"chat_key": ck, "source": "webui_flush"},
+                    dedup_key=f"mem_cons:{ck}",
+                    env=env,
+                )
                 scheduled.append(ck)
+        else:
+            for ck in windows:
+                if user_memory.consolidate.schedule_window_consolidation(ck, delay=0.1, db_path=db_path):
+                    scheduled.append(ck)
         count = len(scheduled)
         return {
             "triggered": bool(count),
@@ -2663,6 +2898,27 @@ def run_memory_maintenance_sleep(async_run=True, force=True, skip_llm=False):
     db_path = _resolve_memory_db_path(env)
     _sync_live_memory_runtime_config(env)
     llm_arg = False if skip_llm else None
+
+    if async_run and _is_native_core_engine(env):
+        job_res = _enqueue_worker_job(
+            "memory_sleep",
+            {"force": bool(force), "skip_llm": bool(skip_llm), "source": "webui"},
+            dedup_key="mem_sleep:manual",
+            env=env,
+        )
+        dedup = bool(job_res.get("deduplicated"))
+        return {
+            "started": not dedup,
+            "triggered": not dedup,
+            "async": True,
+            "job_id": int(job_res.get("id") or 0),
+            "reason": "already_running" if dedup else "",
+            "message": (
+                "Sleep 深度整理任务已在后台队列中，请稍后刷新查看结果。"
+                if dedup
+                else "已向后台守护进程提交 Sleep 深度整理任务，片刻后刷新即可查看结果。"
+            ),
+        }
 
     with _sleep_running_lock:
         if _sleep_in_progress:
@@ -2782,3 +3038,291 @@ def restore_memory_item(mem_id):
     item["owner_uid"] = str(updated_row["owner_uid"] or "")
     item["group_id"] = str(updated_row["group_id"] or "")
     return {"restored": True, "item": item}
+
+
+# ---------------------------------------------------------------------------
+# Memory v2.1 DLQ (distilled=3) & False-Claim Tombstones Control Plane
+# ---------------------------------------------------------------------------
+
+def list_dlq_messages(limit=100, chat_key=""):
+    """List dead-lettered (distilled=3) raw_messages along with failure state metadata."""
+    try:
+        lim = max(1, min(500, int(limit)))
+    except (TypeError, ValueError):
+        lim = 100
+    ck_filter = str(chat_key or "").strip()
+
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+
+    with db.read_conn(db_path) as conn:
+        if ck_filter:
+            rows = conn.execute(
+                "SELECT id, chat_key, group_id, sender_uid, sender_name, role, text, ts, window_id "
+                "FROM raw_messages WHERE distilled = 3 AND chat_key = ? "
+                "ORDER BY ts DESC, id DESC LIMIT ?",
+                (ck_filter, lim),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, chat_key, group_id, sender_uid, sender_name, role, text, ts, window_id "
+                "FROM raw_messages WHERE distilled = 3 "
+                "ORDER BY ts DESC, id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+
+        total_row = conn.execute(
+            "SELECT COUNT(*) FROM raw_messages WHERE distilled = 3"
+        ).fetchone()
+        total = int(total_row[0] or 0) if total_row else 0
+
+        fail_meta = {}
+        chat_keys = {str(r["chat_key"] or "") for r in rows if r["chat_key"]}
+        for ck in chat_keys:
+            raw_state = db.get_meta(conn, f"consolidate_fail:{ck}", "")
+            if raw_state:
+                fail_meta[ck] = db.json_loads_safe(raw_state, {})
+
+    items = []
+    for r in rows:
+        ck = str(r["chat_key"] or "")
+        st = fail_meta.get(ck) or {}
+        ts_val = int(r["ts"] or 0)
+        items.append({
+            "id": int(r["id"]),
+            "chat_key": ck,
+            "group_id": str(r["group_id"] or ""),
+            "sender_uid": str(r["sender_uid"] or ""),
+            "sender_name": str(r["sender_name"] or ""),
+            "role": str(r["role"] or "user"),
+            "text": str(r["text"] or ""),
+            "ts": ts_val,
+            "time_str": db.now_str(ts_val),
+            "window_id": str(r["window_id"] or ""),
+            "last_error": str(st.get("last_error") or st.get("reason") or ""),
+            "fail_count": int(st.get("fail_count") or st.get("count") or 0),
+            "next_retry_ts": int(st.get("next_retry_ts") or 0),
+        })
+
+    return {"total": total, "items": items}
+
+
+def replay_dlq_message(msg_id):
+    """Atomically replay a quarantined DLQ message (3->0) and clear consolidate_fail:<ck>.
+
+    Invariant (Plan §4.2): resetting ``distilled=0, window_id=''`` and deleting
+    ``meta_kv['consolidate_fail:<chat_key>']`` MUST happen in the same ``write_tx``
+    so stale ``next_retry_ts`` or ``single_fail_count`` can never block replay or
+    trigger false second quarantine.
+    """
+    try:
+        mid = int(msg_id)
+    except (TypeError, ValueError):
+        raise StoreError("无效的消息 ID")
+    if mid <= 0:
+        raise StoreError("无效的消息 ID")
+
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    now = db.now_ts()
+
+    with db.write_tx(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, chat_key, distilled, text FROM raw_messages WHERE id = ?",
+            (mid,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"找不到消息：{mid}")
+        if int(row["distilled"] or 0) != 3:
+            raise StoreError(
+                f"消息 {mid} 当前不是 DLQ 隔离状态（distilled={row['distilled']}）",
+                status_code=409,
+            )
+        chat_key = str(row["chat_key"] or "")
+        cur = conn.execute(
+            "UPDATE raw_messages SET distilled = 0, window_id = '' "
+            "WHERE id = ? AND distilled = 3",
+            (mid,),
+        )
+        if int(cur.rowcount or 0) <= 0:
+            raise StoreError(f"消息 {mid} 重放竞争失败，请刷新后重试", status_code=409)
+        if chat_key:
+            conn.execute(
+                "DELETE FROM meta_kv WHERE key = ?",
+                (f"consolidate_fail:{chat_key}",),
+            )
+        db.log_audit(
+            conn,
+            run_type="webui",
+            chat_key=chat_key,
+            action="replay_dlq",
+            target_id=str(mid),
+            detail={"msg_id": mid, "chat_key": chat_key, "text": str(row["text"] or "")[:120]},
+            created_at=now,
+        )
+
+    enqueued_job_id = 0
+    if chat_key:
+        try:
+            job_res = _enqueue_worker_job(
+                "memory_consolidate",
+                {"chat_key": chat_key, "source": "webui_dlq_replay", "msg_id": mid},
+                dedup_key=f"mem_cons:{chat_key}",
+                env=env,
+            )
+            enqueued_job_id = int(job_res.get("id") or 0)
+        except Exception:
+            enqueued_job_id = 0
+        if not _is_native_core_engine(env):
+            try:
+                _sync_live_memory_runtime_config(env)
+                user_memory.consolidate.schedule_window_consolidation(chat_key, delay=0.1, db_path=db_path)
+            except Exception:
+                pass
+
+    return {
+        "replayed": True,
+        "id": mid,
+        "chat_key": chat_key,
+        "job_id": enqueued_job_id,
+    }
+
+
+def discard_dlq_message(msg_id):
+    """Permanently discard a quarantined DLQ message (distilled=3 -> 2)."""
+    try:
+        mid = int(msg_id)
+    except (TypeError, ValueError):
+        raise StoreError("无效的消息 ID")
+    if mid <= 0:
+        raise StoreError("无效的消息 ID")
+
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    now = db.now_ts()
+
+    with db.write_tx(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, chat_key, distilled, text FROM raw_messages WHERE id = ?",
+            (mid,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"找不到消息：{mid}")
+        if int(row["distilled"] or 0) != 3:
+            raise StoreError(
+                f"消息 {mid} 当前不是 DLQ 隔离状态（distilled={row['distilled']}）",
+                status_code=409,
+            )
+        chat_key = str(row["chat_key"] or "")
+        conn.execute(
+            "UPDATE raw_messages SET distilled = 2, window_id = '' WHERE id = ? AND distilled = 3",
+            (mid,),
+        )
+        db.log_audit(
+            conn,
+            run_type="webui",
+            chat_key=chat_key,
+            action="discard_dlq",
+            target_id=str(mid),
+            detail={"msg_id": mid, "chat_key": chat_key, "text": str(row["text"] or "")[:120]},
+            created_at=now,
+        )
+
+    return {"discarded": True, "id": mid, "chat_key": chat_key}
+
+
+def list_memory_tombstones(limit=200, scope="", owner_uid=""):
+    """List false-claim tombstones stored in ``memory.db:memory_tombstones``."""
+    try:
+        lim = max(1, min(500, int(limit)))
+    except (TypeError, ValueError):
+        lim = 200
+    sc = str(scope or "").strip()
+    uid = user_memory._sanitize_uid(owner_uid) if owner_uid else ""
+
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+
+    clauses = []
+    params = []
+    if sc:
+        clauses.append("scope = ?")
+        params.append(sc)
+    if uid:
+        clauses.append("owner_uid = ?")
+        params.append(uid)
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+
+    with db.read_conn(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT id, scope, owner_uid, group_id, fact_key, normalized_text, "
+            f"retracted_at_ts, cause_event_uid, reason, created_at "
+            f"FROM memory_tombstones {where}"
+            f"ORDER BY retracted_at_ts DESC, id DESC LIMIT ?",
+            tuple(params) + (lim,),
+        ).fetchall()
+        total_row = conn.execute("SELECT COUNT(*) FROM memory_tombstones").fetchone()
+        total = int(total_row[0] or 0) if total_row else 0
+
+    items = []
+    for r in rows:
+        rts = int(r["retracted_at_ts"] or 0)
+        cts = int(r["created_at"] or 0)
+        items.append({
+            "id": int(r["id"]),
+            "scope": str(r["scope"] or ""),
+            "owner_uid": str(r["owner_uid"] or ""),
+            "group_id": str(r["group_id"] or ""),
+            "fact_key": str(r["fact_key"] or ""),
+            "normalized_text": str(r["normalized_text"] or ""),
+            "retracted_at_ts": rts,
+            "retracted_at": db.now_str(rts),
+            "cause_event_uid": str(r["cause_event_uid"] or ""),
+            "reason": str(r["reason"] or ""),
+            "created_at": db.now_str(cts),
+        })
+    return {"total": total, "items": items}
+
+
+def delete_memory_tombstone(tombstone_id):
+    """Remove a false-claim tombstone so a fact can be re-learned if appropriate."""
+    try:
+        tid = int(tombstone_id)
+    except (TypeError, ValueError):
+        raise StoreError("无效的墓碑 ID")
+    if tid <= 0:
+        raise StoreError("无效的墓碑 ID")
+
+    env = _resolve_parse_bot_env()
+    db_path = _resolve_memory_db_path(env)
+    db = user_memory.db
+    now = db.now_ts()
+
+    with db.write_tx(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, scope, owner_uid, fact_key, normalized_text FROM memory_tombstones WHERE id = ?",
+            (tid,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"找不到墓碑记录：{tid}")
+        conn.execute("DELETE FROM memory_tombstones WHERE id = ?", (tid,))
+        db.log_audit(
+            conn,
+            run_type="webui",
+            chat_key="",
+            action="delete_tombstone",
+            target_id=str(tid),
+            detail={
+                "scope": str(row["scope"] or ""),
+                "owner_uid": str(row["owner_uid"] or ""),
+                "fact_key": str(row["fact_key"] or ""),
+                "normalized_text": str(row["normalized_text"] or "")[:120],
+            },
+            created_at=now,
+        )
+
+    return {"deleted": True, "id": tid}

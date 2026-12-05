@@ -949,7 +949,10 @@ def _open_configured_connection(resolved: str) -> tuple[sqlite3.Connection, tupl
                         gm_row = conn.execute(
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_members'"
                         ).fetchone()
-                        if gm_row is not None:
+                        mig_row = conn.execute(
+                            "SELECT value FROM meta_kv WHERE key = 'mig:index_archived_memories'"
+                        ).fetchone()
+                        if gm_row is not None and mig_row is not None and str(mig_row[0] or "") == "1":
                             need_init = False
                             with _INIT_LOCK:
                                 _INIT_PATHS.add((resolved, file_id))
