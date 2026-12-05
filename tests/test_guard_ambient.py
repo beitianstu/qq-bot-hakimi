@@ -812,6 +812,8 @@ class TestTrailingDispatch(_IsolatedGuardTestCase):
     def test_bare_mention_forwarded_with_marker_and_not_skipped(self):
         async def _run():
             bridge, ws, skipped = self._make_bridge(base_gap=60.0, backoff=False)
+            prev_db = guard.BARE_MENTION_DEBOUNCE_SECS
+            guard.BARE_MENTION_DEBOUNCE_SECS = 0.0
             try:
                 ev = _group_event([{"type": "at", "data": {"qq": "10000009"}}], gid=self.GID)
                 await bridge.handle_upstream_message(json.dumps(ev, ensure_ascii=False))
@@ -854,6 +856,7 @@ class TestTrailingDispatch(_IsolatedGuardTestCase):
                     (onebot_common.BARE_MENTION_MARKER, False),
                 )
             finally:
+                guard.BARE_MENTION_DEBOUNCE_SECS = prev_db
                 await self._cleanup(bridge)
 
         asyncio.run(_run())

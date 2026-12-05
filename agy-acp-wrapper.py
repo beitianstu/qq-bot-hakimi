@@ -81,6 +81,7 @@ import bot_permissions  # noqa: E402
 import bot_plugins  # noqa: E402
 import chat_history  # noqa: E402
 from file_lock import atomic_replace  # noqa: E402
+from bot_core import turn_envelope  # noqa: E402
 import onebot_common  # noqa: E402
 import prompt_diet  # noqa: E402
 import prompt_spec  # noqa: E402
@@ -2155,6 +2156,7 @@ def inspect_dm_message_context(
 
     if wire_mid and not meta["current_mid"]:
         meta["current_mid"] = wire_mid
+        meta["current_mid_certain"] = True
     if wire_reply_id and not meta["reply_id"]:
         meta["reply_id"] = wire_reply_id
 
@@ -2472,6 +2474,8 @@ def _scan_recent_images(messages, end_idx, now, sender_id="", max_age=60.0, max_
         p_imgs = extract_segment_images(prev.get("message"))
         if not p_imgs:
             continue
+        p_mid = str(prev.get("message_id", "") or "").strip()
+        p_imgs = [dict(im, source_mid=p_mid) for im in p_imgs]
         if not owner:
             owner = p_uid
         if owner_msg is None:
@@ -2763,6 +2767,41 @@ def build_dm_recent_ids_block(
     return "[近期私聊消息ID]\n" + "\n".join(lines)
 
 
+def _resolve_messages_watermark_end(messages, watermark_mid="", watermark_ref_mid="", watermark_ts=0):
+    """Exclusive upper index into `messages` at the causal watermark of this turn.
+
+    Resolution order:
+    1. Exact `message_id == watermark_mid` (includes that message).
+    2. Exact `message_id == watermark_ref_mid` (causal anchor before synthetic notice / lagging msg).
+    3. Timestamp cutoff (`m["time"] <= watermark_ts`) when `watermark_ts > 0`.
+    4. `len(messages)` when no watermark is specified.
+    """
+    if not isinstance(messages, list) or not messages:
+        return 0
+    wmid = str(watermark_mid or "").strip()
+    wref = str(watermark_ref_mid or "").strip()
+    try:
+        wts = int(watermark_ts or 0)
+    except (TypeError, ValueError):
+        wts = 0
+    if wmid:
+        for idx in range(len(messages) - 1, -1, -1):
+            if str(messages[idx].get("message_id", "") or "").strip() == wmid:
+                return idx + 1
+    if wref:
+        for idx in range(len(messages) - 1, -1, -1):
+            if str(messages[idx].get("message_id", "") or "").strip() == wref:
+                return idx + 1
+    if wts > 0:
+        end_idx = 0
+        for idx, m in enumerate(messages):
+            mts = m.get("time")
+            if not isinstance(mts, (int, float)) or mts <= 0 or int(mts) <= wts:
+                end_idx = idx + 1
+        return end_idx
+    return len(messages)
+
+
 def build_group_context_block(
     group_id_str,
     sender_id="",
@@ -2777,6 +2816,9 @@ def build_group_context_block(
     allowed_forward_ids=None,
     forward_api_budget=None,
     notice_sender_id="",
+    watermark_mid="",
+    watermark_ref_mid="",
+    watermark_ts=0,
 ):
     """notice_sender_id: for a poke (no message of its own), the poker's QQ id, so the
     pictures posted just before it can still be attached."""
@@ -2860,6 +2902,19 @@ def build_group_context_block(
         member_map=member_map,
     )
 
+    wm_active = bool(watermark_mid or watermark_ref_mid or watermark_ts)
+    wm_end_idx = (
+        _resolve_messages_watermark_end(
+            messages,
+            watermark_mid=watermark_mid,
+            watermark_ref_mid=watermark_ref_mid,
+            watermark_ts=watermark_ts,
+        )
+        if wm_active
+        else len(messages)
+    )
+    wm_messages = messages[:wm_end_idx] if wm_active else messages
+
     local_chat_key = f"g:{group_id_str}"
     msg_index = {}
     messages_by_id = {}
@@ -2871,8 +2926,8 @@ def build_group_context_block(
     # Expand compact inline previews for up to 3 most-recent forward cards in the window
     fwd_expand_indices = set()
     if expand_forwards:
-        for idx in range(len(messages) - 1, -1, -1):
-            frefs = _extract_forward_refs(messages[idx].get("message"), max_refs=1)
+        for idx in range(len(wm_messages) - 1, -1, -1):
+            frefs = _extract_forward_refs(wm_messages[idx].get("message"), max_refs=1)
             if frefs:
                 fids_in_msg = [r["id"] for r in frefs if r.get("id")]
                 if allowed_forward_ids is not None:
@@ -2882,7 +2937,7 @@ def build_group_context_block(
                 if len(fwd_expand_indices) >= 3:
                     break
 
-    for idx, m in enumerate(messages):
+    for idx, m in enumerate(wm_messages):
         mid = str(m.get("message_id", ""))
         if mid:
             messages_by_id[mid] = m
@@ -2936,11 +2991,12 @@ def build_group_context_block(
                 time_str=time_str,
                 tag="self" if is_self else ("admin" if uid in effective_admins else ""),
                 mid_prefix=f"[#{mid}] " if (include_msg_ids and mid) else "",
+                ts=int(ts) if isinstance(ts, (int, float)) and ts > 0 else 0,
             )
         )
 
     # Collect most recent distinct non-bot speakers for group memory recall
-    for m in reversed(messages):
+    for m in reversed(wm_messages):
         uid = str(m.get("user_id", ""))
         if not uid or uid == BOT_QQ_ID or uid in seen_peer_ids:
             continue
@@ -2955,7 +3011,7 @@ def build_group_context_block(
             break
 
     meta = inspect_latest_sender_message(
-        messages,
+        wm_messages,
         sender_id,
         msg_index,
         messages_by_id=messages_by_id,
@@ -2970,8 +3026,8 @@ def build_group_context_block(
     if notice_sender_id:
         _fill_recent_image_meta(
             meta,
-            messages,
-            len(messages),
+            wm_messages,
+            len(wm_messages),
             time.time(),
             sender_id=str(notice_sender_id),
             member_map=member_map,
@@ -2980,7 +3036,7 @@ def build_group_context_block(
     meta["recent_lines"] = list(lines)
     meta["own_recent_texts"] = own_texts
     meta["repeat_run"] = (
-        repeat_chain.run_in_history(messages, sender_id, BOT_QQ_ID)
+        repeat_chain.run_in_history(wm_messages, sender_id, BOT_QQ_ID)
         if repeat_on
         else None
     )
@@ -3070,7 +3126,14 @@ def notify_guard_busy(is_group, chat_id, sender_id):
 
 
 def notify_guard_done(
-    is_group, chat_id, sender_id, silent=False, woke_model=False, ambient=False, covered_mids=None
+    is_group,
+    chat_id,
+    sender_id,
+    silent=False,
+    woke_model=False,
+    ambient=False,
+    covered_mids=None,
+    tid=0,
 ):
     """Fire-and-forget HMAC-signed UDP signal to onebot-ws-guard.py that this chat turn finished.
 
@@ -3079,6 +3142,8 @@ def notify_guard_done(
     ws-guard backs off its lurking dispatch gap on woke_model+ambient+silent.
     covered_mids: group messages that came in during this turn, were shown in it
     and got answered with it; ws-guard drops their queued copies.
+    tid: optional monotonic Turn-ID from ws-guard's Turn Envelope so stale
+    delayed done packets can never prematurely unlock a newer turn.
     """
     if GUARD_UDP_PORT <= 0:
         return
@@ -3098,6 +3163,12 @@ def notify_guard_done(
             mids = [str(m) for m in (covered_mids or ()) if re.fullmatch(r"-?\d{1,20}", str(m))]
             if is_group and mids:
                 body["covered_mids"] = mids[-50:]
+            try:
+                tid_i = int(tid or 0)
+            except (TypeError, ValueError):
+                tid_i = 0
+            if tid_i > 0:
+                body["tid"] = tid_i
             sec = _udp_hmac_secret()
             if sec:
                 body["sig"] = _sign_udp_payload(body, sec)
@@ -5484,10 +5555,25 @@ def main():
         if had_img_ref:
             maybe_cleanup_attachments()
 
+        # Verify & strip HMAC-signed Turn Envelope synthesized by onebot-ws-guard.py
+        # (carried atomically across cc-connect: tid, mid, ref_mid, addr, soft, mids, reply, fwd, ts)
+        turn_env = None
+        if platform == "qq":
+            clean_body, turn_env = turn_envelope.extract_verified_turn_envelope(
+                clean_body,
+                secret=NAPCAT_TOKEN,
+                chat_type="group" if is_qq_group else "private",
+                chat_id=chat_id if is_qq_group else sender_id,
+                sender_id=sender_id,
+            )
+            if had_img_ref and clean_body == "User sent image(s).":
+                clean_body = ""
+        turn_tid = int((turn_env or {}).get("tid") or 0)
+
         # Hot-load bot_permissions policy on every turn
         perm_policy = bot_permissions.load_policy()
         if is_qq_group and not bot_permissions.is_group_enabled(chat_id, policy=perm_policy):
-            notify_guard_done(True, chat_id, sender_id, silent=True)
+            notify_guard_done(True, chat_id, sender_id, silent=True, tid=turn_tid)
             return True, msg, None, None
 
         grp_listen = (
@@ -5526,7 +5612,7 @@ def main():
                     bot_plugins.get_setting("poke_wakeup", "allow_dm", True)
                 )
             if not poke_plugin_on:
-                notify_guard_done(is_qq_group, chat_id, sender_id, silent=True)
+                notify_guard_done(is_qq_group, chat_id, sender_id, silent=True, tid=turn_tid)
                 return True, msg, None, None
             clean_body = f"（对方刚刚在{'群里' if is_qq_group else '私聊里'}{poke_event['description']}）"
 
@@ -5567,7 +5653,7 @@ def main():
         if is_join_event:
             join_plugin_on = bool(grp_listen["join_welcome"])
             if not join_plugin_on:
-                notify_guard_done(True, chat_id, sender_id, silent=True)
+                notify_guard_done(True, chat_id, sender_id, silent=True, tid=turn_tid)
                 return True, msg, None, None
             clean_body = _format_join_event_body(join_event)
 
@@ -5604,9 +5690,59 @@ def main():
             )
             if had_bare_marker:
                 clean_body = stripped_bm
+                # When preserve_bare_mention_tail=True, `[QQ回合工单 ...]` sits right before `[只@了你 ...]`
+                if turn_env is None:
+                    clean_body, turn_env = turn_envelope.extract_verified_turn_envelope(
+                        clean_body,
+                        secret=NAPCAT_TOKEN,
+                        chat_type="group" if is_qq_group else "private",
+                        chat_id=chat_id if is_qq_group else sender_id,
+                        sender_id=sender_id,
+                    )
+                    if turn_env is not None:
+                        turn_tid = int(turn_env.get("tid") or 0)
+                if wire_ctx is None:
+                    clean_body, wire_ctx = onebot_common.extract_verified_context_wire_marker(
+                        clean_body,
+                        secret=NAPCAT_TOKEN,
+                        chat_type="group" if is_qq_group else "private",
+                        chat_id=chat_id if is_qq_group else sender_id,
+                        sender_id=sender_id,
+                    )
                 if not clean_body:
                     is_bare_mention = True
                     clean_body = onebot_common.BARE_MENTION_PROMPT
+
+        # Merge verified Turn Envelope causal/context metadata with legacy wire_ctx
+        env_mid = str((turn_env or {}).get("mid") or "").strip()
+        env_ref_mid = str((turn_env or {}).get("ref_mid") or "").strip()
+        env_ts = int((turn_env or {}).get("ts") or 0)
+        env_addr = bool((turn_env or {}).get("addr"))
+        env_soft = bool((turn_env or {}).get("soft"))
+        env_mids = list((turn_env or {}).get("mids") or [])
+        env_reply_id = str((turn_env or {}).get("reply_id") or "").strip()
+        env_forward_ids = list((turn_env or {}).get("forward_ids") or [])
+
+        if wire_ctx is not None:
+            if not wire_mid and wire_ctx.get("mid"):
+                wire_mid = wire_ctx["mid"]
+            if not wire_reply_id and wire_ctx.get("reply_id"):
+                wire_reply_id = wire_ctx["reply_id"]
+            for _fid in wire_ctx.get("forward_ids") or []:
+                if _fid and _fid not in wire_forward_ids:
+                    wire_forward_ids.append(_fid)
+        if not wire_mid and env_mid:
+            wire_mid = env_mid
+        if not wire_reply_id and env_reply_id:
+            wire_reply_id = env_reply_id
+        for _fid in env_forward_ids:
+            if _fid and _fid not in wire_forward_ids:
+                wire_forward_ids.append(_fid)
+        if wire_forward_ids:
+            new_fids = {fid for fid in wire_forward_ids if fid and fid not in turn_allowed_fwd_ids}
+            if new_fids:
+                turn_allowed_fwd_ids.update(new_fids)
+                _register_allowed_forward_ids(new_fids)
 
         # Live hot-reloaded feature toggles for quoted images & forwarded chat records
         vision_on = bot_plugins.is_enabled("multimodal_vision")
@@ -5688,6 +5824,12 @@ def main():
         ctx_block = ""
         meta = _empty_group_meta()
         dm_prefetched_messages = None
+        turn_watermark_ts = (
+            env_ts
+            or (int(poke_event["ts"]) if is_poke_event else 0)
+            or (int(join_event["ts"]) if is_join_event else 0)
+        )
+        turn_watermark_mid = "" if is_synthetic_notice else wire_mid
         if is_qq_group:
             ctx_block, meta = build_group_context_block(
                 chat_id,
@@ -5703,6 +5845,9 @@ def main():
                 allowed_forward_ids=turn_allowed_fwd_ids,
                 forward_api_budget=turn_fwd_api_budget,
                 notice_sender_id=sender_id if (is_poke_event and vision_context) else "",
+                watermark_mid=turn_watermark_mid,
+                watermark_ref_mid=env_ref_mid,
+                watermark_ts=turn_watermark_ts,
             )
             if is_join_event and join_event.get("operator_id") and meta.get("member_map"):
                 clean_body = _format_join_event_body(join_event, member_map=meta.get("member_map"))
@@ -5751,13 +5896,14 @@ def main():
             (not is_synthetic_notice)
             and soft_call_on
             and (not called_by_name)
-            and body_soft_calls_bot(combined_body)
+            and (body_soft_calls_bot(combined_body) or env_soft)
         )
 
         directly_addressed = (
             is_poke_event
             or is_join_event
             or is_bare_mention
+            or env_addr
             or (not is_qq_group)
             or meta["mentioned_bot"]
             or meta["replied_to_bot"]
@@ -5878,10 +6024,10 @@ def main():
         # Ambient group chat fast silent filters (zero latency, zero token waste)
         if is_qq_group and not directly_addressed and not repeat_offer:
             if not ambient_on and not soft_calling:
-                notify_guard_done(True, chat_id, sender_id, silent=True)
+                notify_guard_done(True, chat_id, sender_id, silent=True, tid=turn_tid)
                 return True, msg, None, None
             if meta["mentioned_other_only"]:
-                notify_guard_done(True, chat_id, sender_id, silent=True)
+                notify_guard_done(True, chat_id, sender_id, silent=True, tid=turn_tid)
                 return True, msg, None, None
             if (
                 not soft_calling
@@ -5889,12 +6035,12 @@ def main():
                 and not has_current_forward
                 and is_low_signal_ambient_body(clean_body)
             ):
-                notify_guard_done(True, chat_id, sender_id, silent=True)
+                notify_guard_done(True, chat_id, sender_id, silent=True, tid=turn_tid)
                 return True, msg, None, None
             if not soft_calling and not can_ambient_bubble(
                 chat_id, in_convo=in_recent_convo, listen_cfg=grp_listen
             ):
-                notify_guard_done(True, chat_id, sender_id, silent=True)
+                notify_guard_done(True, chat_id, sender_id, silent=True, tid=turn_tid)
                 return True, msg, None, None
 
         # Choose thought_level (evaluated on clean_body BEFORE appending image blocks).
@@ -5976,6 +6122,7 @@ def main():
                         silent=True,
                         woke_model=False,
                         ambient=bool(not soft_calling and not repeat_offer),
+                        tid=turn_tid,
                     )
                     return True, msg, None, None
                 if (
@@ -6012,6 +6159,7 @@ def main():
                         silent=False,
                         woke_model=False,
                         ambient=False,
+                        tid=turn_tid,
                     )
                     return repeat_chain.FOLLOW_TOKEN, msg, None, None
                 done_ev = threading.Event()
@@ -6230,7 +6378,7 @@ def main():
                 sliced_long_images += 1
             return True
 
-        def _load_remote_image_items(items):
+        def _load_remote_image_items(items, loaded_mids=None):
             usable = [
                 item
                 for item in (items or ())
@@ -6245,9 +6393,37 @@ def main():
                     continue
                 if _append_encoded_image(raw_bytes, pictures_left_after=len(usable) - idx - 1):
                     loaded += 1
+                    if loaded_mids is not None and isinstance(item, dict):
+                        smid = str(item.get("source_mid") or "").strip()
+                        if smid and smid != "0" and smid not in loaded_mids:
+                            loaded_mids.append(smid)
             if usable and loaded < min(len(usable), max_images):
                 _log_image_issue(f"loaded {loaded}/{len(usable)} referenced pictures")
             return loaded
+
+        turn_seen_image_mids = []
+        img_diet = diet_for(session_id) if session_id else None
+
+        def _record_seen_image_mid(mid_val):
+            ms = str(mid_val or "").strip()
+            if ms and ms != "0" and ms not in turn_seen_image_mids:
+                turn_seen_image_mids.append(ms)
+
+        def _filter_unseen_context_images(items):
+            if not items or img_diet is None:
+                return list(items or ())
+            out = []
+            with state_lock:
+                for it in items:
+                    smid = (
+                        str(it.get("source_mid") or "").strip()
+                        if isinstance(it, dict)
+                        else ""
+                    )
+                    if smid and img_diet.is_image_seen(smid):
+                        continue
+                    out.append(it)
+            return out
 
         if vision_on and max_images > 0:
             # 1) Current message's own images/stickers (downloaded by cc-connect)
@@ -6270,6 +6446,9 @@ def main():
                     else:
                         _log_image_issue(f"could not encode attached picture {os.path.basename(fp)}")
                 if own_loaded > 0:
+                    _record_seen_image_mid(meta.get("current_mid") or wire_mid)
+                    for _em in env_mids:
+                        _record_seen_image_mid(_em)
                     kinds = meta.get("own_image_kinds") or []
                     label = "表情包" if (kinds and all("表情" in k for k in kinds)) else "图片/表情包"
                     image_notes.append(f"当前消息附带了 {own_loaded} 张{label}")
@@ -6291,6 +6470,7 @@ def main():
                     if fresh_imgs:
                         ref_loaded = _load_remote_image_items(fresh_imgs)
                 if ref_loaded > 0:
+                    _record_seen_image_mid(meta.get("reply_id"))
                     who = meta.get("replied_sender") or ("群友" if is_qq_group else "对方")
                     image_notes.append(f"引用了 {who} 之前发送的 {ref_loaded} 张图片/表情包")
 
@@ -6305,26 +6485,31 @@ def main():
                     image_notes.append(f"转发聊天记录中包含的 {fwd_img_loaded} 张图片/表情包")
 
             # 4) Follow-up reference to immediately preceding unquoted images/stickers
-            # (several pictures sent one by one, or a poke right after posting one)
+            # (several pictures sent one by one, or a poke right after posting one;
+            # skip message_ids already delivered to this session's visual context)
             if vision_context and not image_blocks:
                 cand_imgs = []
                 cand_desc = ""
                 own_cap = max(1, max_images)
                 wants_context = is_poke_event or bool(IMAGE_CUE_RE.search(clean_body or ""))
+                unseen_sender_imgs = _filter_unseen_context_images(meta.get("recent_sender_images"))
+                unseen_group_imgs = _filter_unseen_context_images(meta.get("recent_group_images"))
                 if is_qq_group and (directly_addressed or soft_calling):
-                    if meta.get("recent_sender_images"):
-                        cand_imgs = meta["recent_sender_images"][-own_cap:]
+                    if unseen_sender_imgs:
+                        cand_imgs = unseen_sender_imgs[-own_cap:]
                         cand_desc = "戳你的人刚发送的" if is_poke_event else "当前发言者刚发送的"
-                    elif wants_context and meta.get("recent_group_images"):
-                        cand_imgs = meta["recent_group_images"][-2:]
+                    elif wants_context and unseen_group_imgs:
+                        cand_imgs = unseen_group_imgs[-2:]
                         who = meta.get("recent_group_image_sender") or "群友"
                         cand_desc = f"群内 {who} 刚发送的"
                 elif (not is_qq_group) and platform == "qq":
-                    if wants_context and meta.get("recent_sender_images"):
-                        cand_imgs = meta["recent_sender_images"][-own_cap:]
+                    if wants_context and unseen_sender_imgs:
+                        cand_imgs = unseen_sender_imgs[-own_cap:]
                         cand_desc = "对方刚发送的" if is_poke_event else "上一条消息中的"
                 if cand_imgs:
-                    rec_loaded = _load_remote_image_items(cand_imgs)
+                    rec_loaded = _load_remote_image_items(
+                        cand_imgs, loaded_mids=turn_seen_image_mids
+                    )
                     if rec_loaded > 0:
                         image_notes.append(f"附上了{cand_desc} {rec_loaded} 张图片/表情包")
 
@@ -6940,16 +7125,26 @@ def main():
                 if (v4_mode and v4_rollover_limit_used > 0)
                 else (meta.get("history_full_limit") or GROUP_HISTORY_COUNT)
             )
+            eff_wm_mid = "" if is_synthetic_notice else wire_mid
+            eff_cur_keys = []
+            for _ck in ([meta.get("current_mid") or wire_mid] + list(env_mids)):
+                _cks = str(_ck or "").strip()
+                if _cks and _cks not in eff_cur_keys:
+                    eff_cur_keys.append(_cks)
             with state_lock:
                 ctx_block, history_pending = prompt_diet.render_group_history(
                     meta["history_entries"],
                     diet.history,
                     title=meta.get("group_title") or f"群({chat_id})",
-                    current_key=meta.get("current_mid") or "",
+                    current_key=meta.get("current_mid") or wire_mid or "",
+                    current_keys=eff_cur_keys,
                     full_limit=eff_full_limit,
                     v2=compact_mode,
                     last_main_reply=(last_main_reply if v4_mode else ""),
                     track_later=bool(meta.get("current_mid_certain")),
+                    watermark_mid=eff_wm_mid,
+                    watermark_ref_mid=env_ref_mid,
+                    watermark_ts=turn_watermark_ts,
                 )
         if compact_mode and ctx_block:
             ctx_block = prompt_spec.neutralize_v2_delimiters(ctx_block)
@@ -7105,12 +7300,14 @@ def main():
                 "static": static_pending,
                 "memory": memory_pending,
                 "skills": skills_pending,
+                "seen_image_mids": list(turn_seen_image_mids),
             }
             if (
                 history_pending is not None
                 or static_pending is not None
                 or memory_pending
                 or skills_pending
+                or turn_seen_image_mids
             )
             else None
         )
@@ -7146,6 +7343,7 @@ def main():
                 first["text"] = header + "\n" + "\n".join(extra_sections)
         elif (
             had_img_ref
+            or turn_env is not None
             or wire_ctx is not None
             or had_bare_marker
             or is_synthetic_notice
@@ -7160,6 +7358,7 @@ def main():
             "msg_id": msg.get("id"),
             "client_msg_id": msg.get("id"),
             "current_rpc_id": msg.get("id"),
+            "tid": turn_tid,
             "session_id": session_id,
             "group_id": chat_id if is_qq_group else "",
             "sender_id": sender_id,
@@ -7792,7 +7991,7 @@ def main():
                 with state_lock:
                     if v4_rollover_history_limit.get(sid) == used_v4_limit:
                         v4_rollover_history_limit.pop(sid, None)
-            # Track exact genuine main-session reply for V4 safe self-echo suppression
+            # Track exact genuine main-session reply for safe self-echo suppression
             # (never record FOLLOW_REPEAT or silent/error/blocked turns!)
             if (
                 not is_silent
@@ -7800,8 +7999,10 @@ def main():
                 and text
                 and text != UPSTREAM_ERROR_REPLY
             ):
+                d_self = diet_for(sid)
                 with state_lock:
                     _bounded_put(last_main_session_reply_by_sid, sid, text)
+                    d_self.history.record_self_reply(text)
             else:
                 with state_lock:
                     last_main_session_reply_by_sid.pop(sid, None)
@@ -7817,7 +8018,8 @@ def main():
                 )
                 if due_now and not st_after.get("rollover_due"):
                     _update_v4_rollover_state(sid, rollover_due=True)
-        if turn.get("tainted_child") or child_tainted[0]:
+        was_tainted_exit = bool(turn.get("tainted_child") or child_tainted[0])
+        if was_tainted_exit:
             _terminate_child_process("sandbox violation tainted session")
         send_to_client(resp_obj)
         notify_guard_done(
@@ -7828,7 +8030,27 @@ def main():
             woke_model=True,
             ambient=bool(turn.get("lurk_turn")),
             covered_mids=covered_mids,
+            tid=int(turn.get("tid") or 0),
         )
+        if was_tainted_exit:
+            if sb_profile_path:
+                try:
+                    os.unlink(sb_profile_path)
+                except OSError:
+                    pass
+            if sandbox_iso_home:
+                try:
+                    shutil.rmtree(sandbox_iso_home, ignore_errors=True)
+                except Exception:
+                    pass
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            # Exit immediately after closing this turn so cc-connect detects EOF
+            # and spawns a clean wrapper BEFORE Turn N+1 arrives (prevents EOF drop).
+            os._exit(0)
         sj = turn.get("shadow_judge")
         if isinstance(sj, dict):
             main_dec = (
@@ -7876,7 +8098,11 @@ def main():
                     except Exception:
                         pass
                     notify_guard_done(
-                        t_arg["is_group"], t_arg["group_id"], t_arg["sender_id"], silent=True
+                        t_arg["is_group"],
+                        t_arg["group_id"],
+                        t_arg["sender_id"],
+                        silent=True,
+                        tid=int(t_arg.get("tid") or 0),
                     )
             finally:
                 _finalize_queue.task_done()
@@ -8381,7 +8607,11 @@ def main():
                     compress_rpc_ids.clear()
             for dangling in dangling_turns:
                 notify_guard_done(
-                    dangling["is_group"], dangling["group_id"], dangling["sender_id"], silent=True
+                    dangling["is_group"],
+                    dangling["group_id"],
+                    dangling["sender_id"],
+                    silent=True,
+                    tid=int(dangling.get("tid") or 0),
                 )
             for cmeta in dangling_comp:
                 notify_guard_done(cmeta[0], cmeta[1], cmeta[2], silent=True)
@@ -8389,6 +8619,27 @@ def main():
                 sys.stdout.flush()
             except Exception:
                 pass
+            if child_tainted[0] and dangling_turns:
+                try:
+                    _finalize_queue.join()
+                except Exception:
+                    pass
+                if sb_profile_path:
+                    try:
+                        os.unlink(sb_profile_path)
+                    except OSError:
+                        pass
+                if sandbox_iso_home:
+                    try:
+                        shutil.rmtree(sandbox_iso_home, ignore_errors=True)
+                    except Exception:
+                        pass
+                try:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                os._exit(0)
 
     t_out = threading.Thread(target=handle_child_stdout, daemon=True)
     t_out.start()

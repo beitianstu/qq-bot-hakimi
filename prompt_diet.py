@@ -109,18 +109,23 @@ def digest(text):
 # Group history
 # ---------------------------------------------------------------------------
 
-def make_entry(key, uid, name, text, time_str="", tag="", mid_prefix=""):
+def make_entry(key, uid, name, text, time_str="", tag="", mid_prefix="", ts=0):
     """One rendered group message.
 
     key: stable id (OneBot message_id, or a synthetic one); tag: "self" for the
     bot's own lines, "admin" for administrators, "" otherwise; mid_prefix:
-    "[#123] " when message ids are shown to the model, else "".
+    "[#123] " when message ids are shown to the model, else ""; ts: unix
+    seconds timestamp for causal watermark fallback (0 if unknown).
     """
     clean_uid = _CTRL_BIDI_RE.sub("", str(uid or "")).strip()
     clean_tag = str(tag or "").strip()
     clean_name = sanitize_nickname(name or clean_uid, fallback=clean_uid or "?")
     if clean_tag != "self" and clean_name == "你":
         clean_name = f"用户_{clean_uid[-4:]}" if clean_uid else "群友"
+    try:
+        ts_i = int(ts or 0)
+    except (TypeError, ValueError):
+        ts_i = 0
     return {
         "key": str(key),
         "uid": clean_uid,
@@ -129,12 +134,58 @@ def make_entry(key, uid, name, text, time_str="", tag="", mid_prefix=""):
         "time": _CTRL_BIDI_RE.sub("", str(time_str or "")).strip(),
         "tag": clean_tag,
         "mid_prefix": _CTRL_BIDI_RE.sub("", str(mid_prefix or "")),
+        "ts": max(0, ts_i),
     }
+
+
+def slice_entries_to_watermark(entries, *, current_key="", ref_key="", event_ts=0):
+    """Strictly truncate group history entries at the causal watermark of this turn.
+
+    Prevents future/queued messages that arrived after this turn's event from
+    leaking into the prompt (which otherwise causes duplicate replies when the
+    later message is dispatched as its own turn).
+
+    Resolution order:
+    1. Exact match on `current_key` (includes entries up through `current_key`).
+    2. Exact match on `ref_key` (causal anchor: previous real group message before
+       a synthetic poke/join, or before a lagging real message).
+    3. Timestamp cutoff (`entry["ts"] <= event_ts`) when `event_ts > 0`.
+    4. Unchanged copy of `entries` when no watermark is specified.
+    """
+    if not entries:
+        return []
+    ck = str(current_key or "").strip()
+    rk = str(ref_key or "").strip()
+    try:
+        ets = int(event_ts or 0)
+    except (TypeError, ValueError):
+        ets = 0
+
+    if ck:
+        for idx in range(len(entries) - 1, -1, -1):
+            if str(entries[idx].get("key") or "") == ck:
+                return list(entries[: idx + 1])
+
+    if rk:
+        for idx in range(len(entries) - 1, -1, -1):
+            if str(entries[idx].get("key") or "") == rk:
+                return list(entries[: idx + 1])
+
+    if ets > 0:
+        out = []
+        for e in entries:
+            e_ts = int(e.get("ts") or 0)
+            if e_ts <= 0 or e_ts <= ets:
+                out.append(e)
+        return out
+
+    return list(entries)
 
 
 class GroupHistoryCursor:
     MAX_SEEN = 600
     MAX_COVERED = 200
+    MAX_SELF_REPLIES = 6
 
     def __init__(self):
         self.seen = collections.OrderedDict()
@@ -146,6 +197,8 @@ class GroupHistoryCursor:
         # so their own queued turn is not offered again. Survives reset():
         # the reply is already in the chat even when the model's context is not.
         self.covered = collections.OrderedDict()
+        # Recent genuine main-session bot replies (suppresses out-of-order self-echoes)
+        self.recent_self_replies = collections.deque(maxlen=self.MAX_SELF_REPLIES)
 
     def is_covered(self, key):
         return bool(key) and str(key) in self.covered
@@ -155,6 +208,17 @@ class GroupHistoryCursor:
         self.roster.clear()
         self.last_time = ""
         self.needs_full = True
+        self.recent_self_replies.clear()
+
+    def record_self_reply(self, text):
+        norm = str(text or "").strip()
+        if not norm:
+            return
+        try:
+            self.recent_self_replies.remove(norm)
+        except ValueError:
+            pass
+        self.recent_self_replies.append(norm)
 
     def commit(self, pending):
         if not pending:
@@ -220,14 +284,39 @@ def render_group_history(
     v2=False,
     last_main_reply="",
     track_later=True,
+    current_keys=None,
+    watermark_mid="",
+    watermark_ref_mid="",
+    watermark_ts=0,
 ):
     """Render the group-history section for one turn.
 
     Returns (text, pending). text may be "" (nothing new); pending must be
     passed to cursor.commit() once the model has processed the turn.
+
+    When any of `watermark_mid`, `watermark_ref_mid`, or `watermark_ts` is
+    provided, `entries` is strictly sliced to that causal watermark BEFORE
+    delta rendering AND before building `pending["keys"]`, so future queued
+    messages neither leak into this turn nor get marked seen prematurely.
     """
+    if watermark_mid or watermark_ref_mid or watermark_ts:
+        entries = slice_entries_to_watermark(
+            entries,
+            current_key=watermark_mid,
+            ref_key=watermark_ref_mid,
+            event_ts=watermark_ts,
+        )
+
     full_limit = max(1, int(full_limit or 1))
-    visible = [e for e in entries if e["key"] != current_key]
+    exclude_keys = set()
+    if current_key:
+        exclude_keys.add(str(current_key))
+    if current_keys:
+        for ck in current_keys:
+            s = str(ck or "").strip()
+            if s:
+                exclude_keys.add(s)
+    visible = [e for e in entries if e["key"] not in exclude_keys]
     full_mode = (not delta) or cursor.needs_full or not cursor.seen
     gap = False
     if full_mode:
@@ -249,16 +338,18 @@ def render_group_history(
         if full_mode or cursor.roster.get(e["uid"]) != label:
             roster_add[e["uid"]] = label
 
-    skip_idx = -1
-    if (not full_mode) and last_main_reply:
-        norm_last = str(last_main_reply).strip()
+    skip_indices = set()
+    if not full_mode:
+        known_self = set(getattr(cursor, "recent_self_replies", ()) or ())
+        norm_last = str(last_main_reply or "").strip()
         if norm_last:
+            known_self.add(norm_last)
+        if known_self:
             for idx in range(len(show) - 1, -1, -1):
                 ent = show[idx]
                 if ent.get("tag") == "self":
-                    if str(ent.get("text") or "").strip() == norm_last:
-                        skip_idx = idx
-                    break
+                    if str(ent.get("text") or "").strip() in known_self:
+                        skip_indices.add(idx)
 
     # Entries after the current message arrived while it waited in the queue.
     # They are shown (so the model can answer them together) under a marker;
@@ -276,7 +367,7 @@ def render_group_history(
     later_keys = []
     later_at = None
     for idx, e in enumerate(show):
-        if idx == skip_idx:
+        if idx in skip_indices:
             continue
         if e["key"] in after_current:
             if later_at is None:
@@ -595,17 +686,36 @@ class SkillCardCursor:
 class SessionDiet:
     """Everything the model of one ACP session has already been told."""
 
+    MAX_SEEN_IMAGES = 200
+
     def __init__(self):
         self.history = GroupHistoryCursor()
         self.static = StaticBlockDedup()
         self.memory = MemoryCursor()
         self.skills = SkillCardCursor()
+        # Message IDs whose image(s) were already passed into this session's visual context
+        self.seen_image_mids = collections.OrderedDict()
+
+    def is_image_seen(self, mid):
+        s = str(mid or "").strip()
+        return bool(s) and s in self.seen_image_mids
+
+    def mark_images_seen(self, mids):
+        for mid in mids or ():
+            s = str(mid or "").strip()
+            if not s or s == "0":
+                continue
+            self.seen_image_mids.pop(s, None)
+            self.seen_image_mids[s] = True
+        while len(self.seen_image_mids) > self.MAX_SEEN_IMAGES:
+            self.seen_image_mids.popitem(last=False)
 
     def reset(self):
         self.history.reset()
         self.static.reset()
         self.memory.reset()
         self.skills.reset()
+        self.seen_image_mids.clear()
 
     def commit(self, pending):
         if not pending:
@@ -614,3 +724,5 @@ class SessionDiet:
         self.static.commit(pending.get("static"))
         self.memory.commit(pending.get("memory"))
         self.skills.commit(pending.get("skills"))
+        if pending.get("seen_image_mids"):
+            self.mark_images_seen(pending.get("seen_image_mids"))

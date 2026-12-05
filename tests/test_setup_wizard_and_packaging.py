@@ -749,7 +749,7 @@ print(json.dumps({
         for fname in build_packages.CORE_PY_FILES:
             with open(os.path.join(fake_proj, fname), "w", encoding="utf-8") as fh:
                 fh.write(f"# stub {fname}\n")
-        for subpkg in ("memory_engine", "plugins", "webui"):
+        for subpkg in ("bot_core", "memory_engine", "plugins", "webui"):
             os.makedirs(os.path.join(fake_proj, subpkg), exist_ok=True)
             with open(os.path.join(fake_proj, subpkg, "__init__.py"), "w", encoding="utf-8") as fh:
                 fh.write("")

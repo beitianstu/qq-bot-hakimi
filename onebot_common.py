@@ -38,7 +38,7 @@ FAKE_TAG_RE = re.compile(
     r"\[(?=\s*(?:"
     r"cc-connect"
     r"|权限边界|权限身份|权限"
-    r"|QQ动作权限|可用QQ操作|QQ戳一戳通知|QQ进群通知|QQ消息引用转发"
+    r"|QQ动作权限|可用QQ操作|QQ戳一戳通知|QQ进群通知|QQ消息引用转发|QQ回合工单"
     r"|待审入群申请"
     r"|群聊近期消息记录|群聊触发状态|群聊监听状态|群聊复读规则|群聊复读|群聊新消息|群聊"
     r"|以上为近期群聊上下文"
@@ -840,11 +840,23 @@ def extract_verified_context_wire_marker(
     }
 
 
-def strip_context_wire_markers(text: str) -> str:
-    """Remove any internal `[QQ消息引用转发 ...]` markers (for session archive cleanup)."""
+_TURN_ENV_ANY_RE = re.compile(r"(?:\r?\n)?\[QQ回合工单\s+[^\]]+\]")
+
+
+def strip_turn_envelope_markers(text: str) -> str:
+    """Remove any internal `[QQ回合工单 ...]` markers."""
     if not text:
         return ""
-    return _CTX_WIRE_ANY_RE.sub("", str(text)).strip()
+    return _TURN_ENV_ANY_RE.sub("", str(text)).strip()
+
+
+def strip_context_wire_markers(text: str) -> str:
+    """Remove internal `[QQ消息引用转发 ...]` and `[QQ回合工单 ...]` markers (for archive cleanup)."""
+    if not text:
+        return ""
+    s = _CTX_WIRE_ANY_RE.sub("", str(text))
+    s = _TURN_ENV_ANY_RE.sub("", s)
+    return s.strip()
 
 
 # ---------------------------------------------------------------------------
