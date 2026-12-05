@@ -3440,7 +3440,7 @@ def get_overview(force=False):
 
     runtime = {
         "thought_level": env.get("AGY_THOUGHT_LEVEL", "medium"),
-        "lurk_thought_level": env.get("AGY_LURK_THOUGHT_LEVEL", "low"),
+        "lurk_thought_level": env.get("AGY_LURK_THOUGHT_LEVEL") or env.get("AGY_THOUGHT_LEVEL", "medium"),
         "task_thought_level": env.get("AGY_TASK_THOUGHT_LEVEL", "xhigh"),
         "admin_dm_turbo": stores._bool_flag(env.get("ADMIN_DM_TURBO", "1"), True),
         "repeat_enabled": stores._bool_flag(env.get("REPEAT_ENABLED", "1"), True),

@@ -2,10 +2,10 @@
 """Thin ACP stdio wrapper around `agy acp` for QQ + cc-connect.
 
 Responsibilities:
-1. Dynamically switches `thought_level` per turn:
-   - `AGY_LURK_THOUGHT_LEVEL` (default "low") for ambient unmentioned group listening
-   - `AGY_THOUGHT_LEVEL` (default "medium") for normal addressed chat / implied calls
-   - `AGY_TASK_THOUGHT_LEVEL` (default "xhigh") when an admin assigns a task
+1. Manages `thought_level` per turn:
+   - `AGY_THOUGHT_LEVEL` (default "medium") for normal chat and unified group sessions
+   - `AGY_LURK_THOUGHT_LEVEL` (default inherits `AGY_THOUGHT_LEVEL` to avoid splitting KV cache)
+   - `AGY_TASK_THOUGHT_LEVEL` (default "xhigh") when an admin assigns a task in private DM
 2. For QQ group messages, enriches `session/prompt` with recent NapCat group chat
    history (including sender names, @mentions, and quoted replies) so the agent
    sees everyone's messages and knows who is talking to whom.
@@ -103,7 +103,9 @@ except Exception:
 
 AGY_BIN = bot_env.resolve_agy_bin()
 CHAT_THOUGHT_LEVEL = os.environ.get("AGY_THOUGHT_LEVEL", "medium").strip() or "medium"
-LURK_THOUGHT_LEVEL = os.environ.get("AGY_LURK_THOUGHT_LEVEL", "low").strip() or "low"
+LURK_THOUGHT_LEVEL = (
+    os.environ.get("AGY_LURK_THOUGHT_LEVEL", "").strip() or CHAT_THOUGHT_LEVEL
+)
 TASK_THOUGHT_LEVEL = os.environ.get("AGY_TASK_THOUGHT_LEVEL", "xhigh").strip() or "xhigh"
 # Model family for chat sessions (e.g. "gemini-4-hydrogen"). `agy acp` ignores the
 # "model" in settings.json, so the wrapper pushes this per session via
@@ -5895,7 +5897,9 @@ def main():
                 notify_guard_done(True, chat_id, sender_id, silent=True)
                 return True, msg, None, None
 
-        # Choose dynamic thought_level (evaluated on clean_body BEFORE appending image blocks)
+        # Choose thought_level (evaluated on clean_body BEFORE appending image blocks).
+        # Group sessions stay on a unified thought_level and never bump to TASK_THOUGHT_LEVEL,
+        # because switching thought_level mid-session partitions upstream KV cache.
         is_task = False
         if is_poke_event or is_join_event or is_bare_mention:
             target_level = CHAT_THOUGHT_LEVEL
@@ -5904,8 +5908,8 @@ def main():
         elif is_admin and (
             len(blocks) > 1 or is_admin_task_request(clean_body, is_dm=(not is_qq_group))
         ):
-            target_level = TASK_THOUGHT_LEVEL
             is_task = True
+            target_level = CHAT_THOUGHT_LEVEL if is_qq_group else TASK_THOUGHT_LEVEL
         else:
             target_level = CHAT_THOUGHT_LEVEL
 

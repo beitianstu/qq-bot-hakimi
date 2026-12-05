@@ -911,8 +911,8 @@ export async function mount(container, ctx) {
     const repeatOn = toBool(draftEnv.REPEAT_ENABLED);
     const presetMaxBubble = numOr(draftEnv.AMBIENT_MAX_PER_WINDOW, 4);
     const presetWinMin = Math.max(1, Math.round(numOr(draftEnv.AMBIENT_WINDOW_SECS, 600) / 60));
-    const lurk = THOUGHT_LABELS[draftEnv.AGY_LURK_THOUGHT_LEVEL] || draftEnv.AGY_LURK_THOUGHT_LEVEL || '轻度';
     const chat = THOUGHT_LABELS[draftEnv.AGY_THOUGHT_LEVEL] || draftEnv.AGY_THOUGHT_LEVEL || '均衡';
+    const lurk = THOUGHT_LABELS[draftEnv.AGY_LURK_THOUGHT_LEVEL] || draftEnv.AGY_LURK_THOUGHT_LEVEL || chat;
     const task = THOUGHT_LABELS[draftEnv.AGY_TASK_THOUGHT_LEVEL] || draftEnv.AGY_TASK_THOUGHT_LEVEL || '深度';
 
     return `

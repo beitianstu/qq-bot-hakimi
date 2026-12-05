@@ -580,7 +580,7 @@ def render_bot_env(
         "# ---- Antigravity / wrapper ----",
         f"AGY_BIN={_format_env_value(agy_bin)}",
         f"AGY_THOUGHT_LEVEL={_format_env_value(_get('AGY_THOUGHT_LEVEL', 'medium'))}",
-        f"AGY_LURK_THOUGHT_LEVEL={_format_env_value(_get('AGY_LURK_THOUGHT_LEVEL', 'low'))}",
+        f"AGY_LURK_THOUGHT_LEVEL={_format_env_value(_get('AGY_LURK_THOUGHT_LEVEL', 'medium'))}",
         f"AGY_TASK_THOUGHT_LEVEL={_format_env_value(_get('AGY_TASK_THOUGHT_LEVEL', 'xhigh'))}",
         "# 聊天模型系列（如 gemini-4-neon / gemini-4-hydrogen），留空 = agy 默认；改完下一条消息即生效",
         f"AGY_CHAT_MODEL={_format_env_value(_get('AGY_CHAT_MODEL', ''))}",
