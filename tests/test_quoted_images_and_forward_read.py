@@ -771,6 +771,7 @@ class _WrapperHarness:
                     "MEMORY_DB_PATH": os.path.join(tmp_dir, "memory.db"),
                     "USER_MEMORY_DIR": os.path.join(tmp_dir, "mem"),
                     "USER_MEMORY_ENABLED": "0",
+                    "BOT_PROMPT_MODE": "lean",
                     "TOKEN_USAGE_DB": os.path.join(tmp_dir, "tokens.db"),
                     "VISION_QUOTED_IMAGES": "1",
                     "FORWARD_MSG_READ_ENABLED": "1",

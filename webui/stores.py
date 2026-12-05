@@ -2235,19 +2235,19 @@ def _scan_sandbox_extra_files(sandbox_dir=None):
 
 def _resolve_prompt_mode(env=None) -> str:
     src = env if isinstance(env, dict) else parse_bot_env()
-    raw = str(src.get("BOT_PROMPT_MODE") or os.environ.get("BOT_PROMPT_MODE") or "lean").strip().lower()
-    return raw if raw in ("lean", "full", "v2", "v4") else "lean"
+    raw = str(src.get("BOT_PROMPT_MODE") or os.environ.get("BOT_PROMPT_MODE") or "v4").strip().lower()
+    return raw if raw in ("lean", "full", "v2", "v4") else "v4"
 
 
 def _sandbox_lean_agent_path() -> str:
     return os.path.join(SANDBOX_DIR, ".agents", "agents", _SANDBOX_ALLOWED_AGENT_FILE)
 
 
-def _write_sandbox_compiled(compiled_text: str) -> str:
+def _write_sandbox_compiled(compiled_text: str, *, plugin_config=None) -> str:
     """Atomically write chat-sandbox/GEMINI.md and chat-sandbox/.agents/agents/hajimi-chat.md."""
     os.makedirs(SANDBOX_DIR, exist_ok=True)
     _atomic_write_text(SANDBOX_GEMINI_PATH, compiled_text)
-    lean_md = bot_plugins.render_lean_chat_agent_md(compiled_text)
+    lean_md = bot_plugins.render_lean_chat_agent_md(compiled_text, config=plugin_config)
     agent_path = _sandbox_lean_agent_path()
     os.makedirs(os.path.dirname(agent_path), exist_ok=True)
     _atomic_write_text(agent_path, lean_md)
@@ -2273,7 +2273,11 @@ def get_persona_sync_status(plugin_config=None):
     in_sync = bool(gem_exists and sb_exists and sb_text == compiled_text)
     agent_path = _sandbox_lean_agent_path()
     agent_text, agent_exists = _read_text_optional(agent_path)
-    expected_agent_text = bot_plugins.render_lean_chat_agent_md(compiled_text) if gem_exists else ""
+    expected_agent_text = (
+        bot_plugins.render_lean_chat_agent_md(compiled_text, config=plugin_config)
+        if gem_exists
+        else ""
+    )
     lean_agent_in_sync = bool(gem_exists and agent_exists and agent_text == expected_agent_text)
     saved_tokens = (
         max(0, bot_plugins.estimate_tokens(gem_text) - bot_plugins.estimate_tokens(compiled_text))
@@ -2311,7 +2315,11 @@ def get_persona():
     in_sync = bool(gem_exists and sb_exists and sb_text == compiled_text)
     agent_path = _sandbox_lean_agent_path()
     agent_text, agent_exists = _read_text_optional(agent_path)
-    expected_agent_text = bot_plugins.render_lean_chat_agent_md(compiled_text) if gem_exists else ""
+    expected_agent_text = (
+        bot_plugins.render_lean_chat_agent_md(compiled_text, config=plugin_cfg)
+        if gem_exists
+        else ""
+    )
     lean_agent_in_sync = bool(gem_exists and agent_exists and agent_text == expected_agent_text)
     agent_mtime = _mtime_iso(agent_path)
 
@@ -2415,7 +2423,7 @@ def _sync_sandbox_with_plugins() -> Tuple[bool, str]:
             cfg = bot_plugins.load_config(force=True)
             prompt_mode = _resolve_prompt_mode()
             compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg, prompt_mode=prompt_mode)
-            _write_sandbox_compiled(compiled)
+            _write_sandbox_compiled(compiled, plugin_config=cfg)
             return True, ""
     except Exception as exc:
         return False, str(exc)
@@ -2430,7 +2438,7 @@ def sync_sandbox():
         cfg = bot_plugins.load_config(force=True)
         prompt_mode = _resolve_prompt_mode()
         compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg, prompt_mode=prompt_mode)
-        _write_sandbox_compiled(compiled)
+        _write_sandbox_compiled(compiled, plugin_config=cfg)
         return {
             "in_sync": True,
             "lean_agent_in_sync": True,
@@ -2466,7 +2474,7 @@ def save_gemini(content, create_backup=True, sync_to_sandbox=True):
             cfg = bot_plugins.load_config(force=True)
             prompt_mode = _resolve_prompt_mode()
             compiled = bot_plugins.render_sandbox_gemini_md(content, config=cfg, prompt_mode=prompt_mode)
-            _write_sandbox_compiled(compiled)
+            _write_sandbox_compiled(compiled, plugin_config=cfg)
             synced = True
 
         data = get_persona()

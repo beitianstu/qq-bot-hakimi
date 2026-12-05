@@ -1284,10 +1284,11 @@ def _spawn_detached(cmd, cwd, env, log_path=None):
 # Sandbox sync
 # ---------------------------------------------------------------------------
 
-def _compile_sandbox_gemini_bytes(project_dir, src_path):
-    """Compile effective chat-sandbox/GEMINI.md bytes from workspace/GEMINI.md via bot_plugins."""
+def _compile_sandbox_artifacts(project_dir, src_path):
+    """Compile effective (chat-sandbox/GEMINI.md bytes, hajimi-chat.md bytes) from workspace/GEMINI.md."""
     with open(src_path, "r", encoding="utf-8-sig") as f:
         src_text = f.read()
+    cfg_override = None
     try:
         import bot_plugins
         proj_root = os.path.abspath(project_dir)
@@ -1316,13 +1317,21 @@ def _compile_sandbox_gemini_bytes(project_dir, src_path):
             config=cfg_override,
             prompt_mode=(env_mode or None),
         )
+        lean_md = bot_plugins.render_lean_chat_agent_md(compiled, config=cfg_override)
     except Exception:
         compiled = src_text
-    return compiled.encode("utf-8")
+        lean_md = ""
+    return compiled.encode("utf-8"), (lean_md.encode("utf-8") if lean_md else b"")
+
+
+def _compile_sandbox_gemini_bytes(project_dir, src_path):
+    """Compile effective chat-sandbox/GEMINI.md bytes from workspace/GEMINI.md via bot_plugins."""
+    gemini_bytes, _lean_bytes = _compile_sandbox_artifacts(project_dir, src_path)
+    return gemini_bytes
 
 
 def sync_sandbox(project_dir, quiet=False):
-    """Atomically compile and sync workspace/GEMINI.md -> chat-sandbox/GEMINI.md."""
+    """Atomically compile and sync workspace/GEMINI.md -> chat-sandbox/GEMINI.md & hajimi-chat.md."""
     p = _paths(project_dir)
     src = p["workspace_gemini"]
     dst = p["sandbox_gemini"]
@@ -1333,21 +1342,39 @@ def sync_sandbox(project_dir, quiet=False):
         return False
 
     os.makedirs(p["sandbox_dir"], exist_ok=True)
-    want_bytes = _compile_sandbox_gemini_bytes(p["root"], src)
+    want_bytes, want_agent_bytes = _compile_sandbox_artifacts(p["root"], src)
 
+    gemini_same = False
     if os.path.isfile(dst):
         try:
             with open(dst, "rb") as f:
-                if f.read() == want_bytes:
-                    if not quiet:
-                        print("chat-sandbox/GEMINI.md 已与当前人设及插件配置一致，无需更新。")
-                    return True
+                gemini_same = f.read() == want_bytes
         except OSError:
-            pass
+            gemini_same = False
+    if not gemini_same:
+        _atomic_write_bytes(dst, want_bytes)
 
-    _atomic_write_bytes(dst, want_bytes)
+    agent_dst = os.path.join(p["sandbox_dir"], ".agents", "agents", "hajimi-chat.md")
+    agent_same = True
+    if want_agent_bytes:
+        agent_same = False
+        if os.path.isfile(agent_dst):
+            try:
+                with open(agent_dst, "rb") as f:
+                    agent_same = f.read() == want_agent_bytes
+            except OSError:
+                agent_same = False
+        if not agent_same:
+            os.makedirs(os.path.dirname(agent_dst), exist_ok=True)
+            _atomic_write_bytes(agent_dst, want_agent_bytes)
+
+    if gemini_same and agent_same:
+        if not quiet:
+            print("chat-sandbox/GEMINI.md 与精简 Agent 已与当前人设及插件配置一致，无需更新。")
+        return True
+
     if not quiet:
-        print("已将 workspace/GEMINI.md 按当前插件配置同步到 chat-sandbox/GEMINI.md")
+        print("已将 workspace/GEMINI.md 按当前插件配置同步到 chat-sandbox/GEMINI.md 与精简 Agent（hajimi-chat.md）")
     return True
 
 
@@ -3212,11 +3239,21 @@ def cmd_doctor(project_dir):
         next_steps.append("同步人设到沙箱目录：python bot_runner.py sync-sandbox")
     else:
         try:
-            want_bytes = _compile_sandbox_gemini_bytes(p["root"], ws_md)
+            want_bytes, want_agent_bytes = _compile_sandbox_artifacts(p["root"], ws_md)
             with open(sb_md, "rb") as f2:
                 synced = want_bytes == f2.read()
+            agent_md = os.path.join(p["sandbox_dir"], ".agents", "agents", "hajimi-chat.md")
+            if want_agent_bytes:
+                if os.path.isfile(agent_md):
+                    with open(agent_md, "rb") as fa:
+                        agent_synced = want_agent_bytes == fa.read()
+                else:
+                    agent_synced = False
+            else:
+                agent_synced = True
         except OSError:
             synced = False
+            agent_synced = False
         extra_files = []
         try:
             extra_files = [
@@ -3225,13 +3262,17 @@ def cmd_doctor(project_dir):
             ]
         except OSError:
             pass
-        if synced and not extra_files:
-            _line("OK", "6. 人设与沙箱同步", "chat-sandbox/GEMINI.md 已与人设原稿及当前插件配置同步，沙箱洁净")
+        if synced and agent_synced and not extra_files:
+            _line("OK", "6. 人设与沙箱同步", "chat-sandbox/GEMINI.md 与精简 Agent（hajimi-chat.md）已与人设原稿及当前插件配置同步，沙箱洁净")
         else:
             msgs = []
             if not synced:
-                msgs.append("内容不一致")
+                msgs.append("GEMINI.md 内容不一致")
                 next_steps.append("同步人设到沙箱目录：python bot_runner.py sync-sandbox")
+            if not agent_synced:
+                msgs.append("hajimi-chat.md 未同步")
+                if "同步人设到沙箱目录：python bot_runner.py sync-sandbox" not in next_steps:
+                    next_steps.append("同步人设到沙箱目录：python bot_runner.py sync-sandbox")
             if extra_files:
                 msgs.append(f"沙箱存在多余文件：{', '.join(extra_files[:5])}")
             _line("WARN", "6. 人设与沙箱同步", "；".join(msgs))

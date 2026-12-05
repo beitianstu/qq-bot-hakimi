@@ -1565,25 +1565,12 @@ def render_sandbox_gemini_md(
     effective_mode = (
         str(prompt_mode).strip().lower()
         if prompt_mode is not None
-        else os.environ.get("BOT_PROMPT_MODE", "lean").strip().lower()
+        else os.environ.get("BOT_PROMPT_MODE", "v4").strip().lower()
     )
     cfg = config if isinstance(config, dict) else load_config()
     plugins = list_plugins()
 
     if effective_mode == "v4":
-        try:
-            import prompt_spec as _prompt_spec
-            enabled_map = {inst.id: is_enabled(inst.id, config=cfg) for inst in plugins}
-            settings_map = {inst.id: get_settings(inst.id, config=cfg) for inst in plugins}
-            compiled_v4 = _prompt_spec.render_v4_constitution(
-                workspace_text,
-                enabled_plugins=enabled_map,
-                plugin_settings=settings_map,
-            )
-        except Exception as exc:
-            _log_hook_error("prompt_spec", "render_v4_constitution", exc)
-            compiled_v4 = workspace_text
-
         fragments_v4: List[Tuple[str, str]] = []
         for inst in plugins:
             if not is_enabled(inst.id, config=cfg):
@@ -1595,20 +1582,50 @@ def render_sandbox_gemini_md(
                     fragments_v4.append((inst.name, frag))
             except Exception:
                 pass
-        if not fragments_v4:
+
+        plugin_tail = ""
+        if fragments_v4:
+            parts_v4 = [
+                "",
+                _PLUGIN_PROMPT_BEGIN,
+                "## 扩展插件指令",
+                "",
+            ]
+            for pname, frag in fragments_v4:
+                parts_v4.append("### {}".format(pname))
+                parts_v4.append(frag)
+                parts_v4.append("")
+            parts_v4.append(_PLUGIN_PROMPT_END)
+            plugin_tail = "\n" + "\n".join(parts_v4) + "\n"
+
+        try:
+            import prompt_spec as _prompt_spec
+            enabled_map = {inst.id: is_enabled(inst.id, config=cfg) for inst in plugins}
+            settings_map = {inst.id: get_settings(inst.id, config=cfg) for inst in plugins}
+            max_v4 = getattr(_prompt_spec, "V4_GEMINI_MAX_CHARS", 3500)
+            core_budget = max(200, max_v4 - len(plugin_tail)) if plugin_tail else max_v4
+            compiled_v4 = _prompt_spec.render_v4_constitution(
+                workspace_text,
+                enabled_plugins=enabled_map,
+                plugin_settings=settings_map,
+                max_chars=core_budget,
+            )
+        except Exception as exc:
+            _log_hook_error("prompt_spec", "render_v4_constitution", exc)
+            compiled_v4 = workspace_text
+            max_v4 = 3500
+
+        if not plugin_tail:
             return compiled_v4
-        parts_v4 = [
-            "",
-            _PLUGIN_PROMPT_BEGIN,
-            "## 扩展插件指令",
-            "",
-        ]
-        for pname, frag in fragments_v4:
-            parts_v4.append("### {}".format(pname))
-            parts_v4.append(frag)
-            parts_v4.append("")
-        parts_v4.append(_PLUGIN_PROMPT_END)
-        return compiled_v4.rstrip("\n") + "\n" + "\n".join(parts_v4) + "\n"
+        combined_v4 = compiled_v4.rstrip("\n") + plugin_tail
+        if len(combined_v4) > max_v4:
+            # Keep the plugin section intact when possible; only hard-cap if plugin fragments alone overflow
+            avail_tail = max(0, max_v4 - len(compiled_v4.rstrip("\n")) - 1)
+            if avail_tail > 0:
+                combined_v4 = compiled_v4.rstrip("\n") + plugin_tail[:avail_tail].rstrip() + "\n"
+            else:
+                combined_v4 = compiled_v4[: max_v4 - 1].rstrip() + "\n"
+        return combined_v4
 
     if effective_mode == "v2":
         try:
@@ -1696,14 +1713,42 @@ _LEAN_CHAT_AGENT_FRONTMATTER = (
     "agents: []\n"
     "---\n"
 )
+_LEAN_CHAT_AGENT_FRONTMATTER_NO_TOOLS = (
+    "---\n"
+    "name: hajimi-chat\n"
+    "description: Lean QQ chat agent (persona only, no tools)\n"
+    "mainAgent: true\n"
+    "subagent: false\n"
+    "hidden: true\n"
+    "excludeDefaultComponents: true\n"
+    "inheritMcp: false\n"
+    "tools: []\n"
+    "skills: []\n"
+    "agents: []\n"
+    "---\n"
+)
 
 
-def render_lean_chat_agent_md(compiled_gemini_text: str) -> str:
-    """Render ``chat-sandbox/.agents/agents/hajimi-chat.md`` from compiled GEMINI.md text."""
+def render_lean_chat_agent_md(
+    compiled_gemini_text: str,
+    *,
+    allow_web_search: Optional[bool] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Render ``chat-sandbox/.agents/agents/hajimi-chat.md`` from compiled GEMINI.md text.
+
+    Dynamically drops ``search_web`` from ``tools`` when the ``web_search`` plugin is
+    disabled so the CLI never ships unused tool schemas or invites blocked tool calls.
+    """
+    if allow_web_search is None:
+        web_on = is_enabled("web_search", config=config)
+    else:
+        web_on = bool(allow_web_search)
+    frontmatter = _LEAN_CHAT_AGENT_FRONTMATTER if web_on else _LEAN_CHAT_AGENT_FRONTMATTER_NO_TOOLS
     body = str(compiled_gemini_text or "").lstrip("\ufeff")
     if body and not body.endswith("\n"):
         body += "\n"
-    return _LEAN_CHAT_AGENT_FRONTMATTER + "\n" + body
+    return frontmatter + "\n" + body
 
 
 # ---------------------------------------------------------------------------
