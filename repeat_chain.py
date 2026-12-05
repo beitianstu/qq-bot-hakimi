@@ -12,10 +12,14 @@ import os
 import re
 
 import bot_env  # noqa: F401  (loads bot.env before any setting is read)
+from bot_core import safe_primitives as _safe_primitives
 
 
 def _flag(name, default):
-    return os.environ.get(name, default).strip().lower() not in ("", "0", "false", "no", "off")
+    raw = os.environ.get(name)
+    if raw is None:
+        raw = str(default)
+    return raw.strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def _words(name, default=""):
@@ -24,13 +28,13 @@ def _words(name, default=""):
 
 ENABLED = _flag("REPEAT_ENABLED", "1")
 # Offer the chain to the model once this many identical messages are in a row
-MIN_COUNT = max(2, int(os.environ.get("REPEAT_MIN_COUNT", "2")))
+MIN_COUNT = _safe_primitives.env_int("REPEAT_MIN_COUNT", 2, min_val=2)
 # Two identical messages further apart than this don't continue a chain
-WINDOW_SECS = float(os.environ.get("REPEAT_WINDOW_SECS", "180"))
+WINDOW_SECS = _safe_primitives.env_float("REPEAT_WINDOW_SECS", 180.0, min_val=1.0)
 # At most one offer per group in this many seconds
-COOLDOWN_SECS = float(os.environ.get("REPEAT_COOLDOWN_SECS", "60"))
+COOLDOWN_SECS = _safe_primitives.env_float("REPEAT_COOLDOWN_SECS", 60.0, min_val=0.0)
 # Only text up to this many characters
-MAX_CHARS = int(os.environ.get("REPEAT_MAX_CHARS", "60"))
+MAX_CHARS = _safe_primitives.env_int("REPEAT_MAX_CHARS", 60, min_val=1)
 # Ordinary photos (not stickers) can be repeated too
 PHOTOS = _flag("REPEAT_PHOTOS", "1")
 # Never offer text containing any of these words

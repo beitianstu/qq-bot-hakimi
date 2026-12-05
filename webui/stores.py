@@ -33,6 +33,7 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 import bot_env  # noqa: E402,F401
+from bot_core import sandbox_sync as _sandbox_sync  # noqa: E402
 import bot_permissions  # noqa: E402
 import bot_plugins  # noqa: E402
 from file_lock import atomic_replace, file_lock  # noqa: E402
@@ -109,7 +110,7 @@ _SECRET_FIELD_NAME_PAT = (
     r"(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|auth[_-]?key|credential)"
 )
 _REDACT_ENV_RE = re.compile(
-    r"^(\s*(?:export\s+|\$env:)?[A-Za-z0-9_]*(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)(?:_[A-Za-z0-9_]*)?\s*=\s*)(.+)$",
+    r"^(\s*(?:export\s+|\$env:)?(?:[A-Za-z0-9_]*_)?(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)(?:_[A-Za-z0-9_]*)?\s*=\s*)(.+)$",
     re.IGNORECASE,
 )
 _REDACT_TOML_DQ_RE = re.compile(
@@ -613,66 +614,10 @@ def _format_env_value(value):
     return f'"{escaped}"'
 
 
-def _strip_toml_comment(line):
-    in_quote = None
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if in_quote == '"' and ch == "\\":
-            escaped = True
-            continue
-        if in_quote:
-            if ch == in_quote:
-                in_quote = None
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-        elif ch == "#":
-            return line[:idx]
-    return line
-
-
-def _parse_toml_scalar(raw):
-    s = _strip_toml_comment(raw).strip()
-    if not s:
-        return ""
-    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
-        if s.startswith('"'):
-            try:
-                return json.loads(s)
-            except Exception:
-                return s[1:-1]
-        return s[1:-1]
-    if s.startswith("[") and s.endswith("]"):
-        inner = s[1:-1].strip()
-        if not inner:
-            return []
-        try:
-            parsed = json.loads(s)
-            if isinstance(parsed, list):
-                return parsed
-        except Exception:
-            pass
-        parts = []
-        for tok in inner.split(","):
-            t = tok.strip()
-            if (t.startswith('"') and t.endswith('"')) or (t.startswith("'") and t.endswith("'")):
-                parts.append(t[1:-1])
-            elif t:
-                parts.append(t)
-        return parts
-    low = s.lower()
-    if low == "true":
-        return True
-    if low == "false":
-        return False
-    if re.fullmatch(r"-?\d+", s):
-        return int(s)
-    if re.fullmatch(r"-?\d+\.\d+", s):
-        return float(s)
-    return s
+# Delegate TOML scalar/comment/bracket parsing to shared bot_env implementation
+_strip_toml_comment = bot_env._strip_toml_comment
+_parse_toml_scalar = bot_env._parse_toml_scalar
+_toml_bracket_delta = bot_env._toml_bracket_balance
 
 
 def _extract_toml_section_header(line):
@@ -692,108 +637,13 @@ def _extract_toml_section_header(line):
     return None
 
 
-def _toml_bracket_delta(text):
-    """Return net `[` minus `]` count outside TOML strings and comments."""
-    code = _strip_toml_comment(text)
-    in_quote = None
-    escaped = False
-    delta = 0
-    for ch in code:
-        if escaped:
-            escaped = False
-            continue
-        if in_quote == '"' and ch == "\\":
-            escaped = True
-            continue
-        if in_quote:
-            if ch == in_quote:
-                in_quote = None
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-        elif ch == "[":
-            delta += 1
-        elif ch == "]":
-            delta -= 1
-    return delta
-
-
-def _parse_config_toml_sections_local(path):
-    sections = {}
-    current_sec = ""
-    try:
-        with open(path, "r", encoding="utf-8-sig") as f:
-            lines = f.readlines()
-    except OSError:
-        return sections
-
-    i = 0
-    n = len(lines)
-    while i < n:
-        raw_line = lines[i]
-        stripped = _strip_toml_comment(raw_line).strip()
-        if not stripped:
-            i += 1
-            continue
-        sec_hdr = _extract_toml_section_header(raw_line)
-        if sec_hdr is not None:
-            current_sec = sec_hdr
-            sections.setdefault(current_sec, {})
-            i += 1
-            continue
-        if "=" in stripped:
-            key, val = stripped.split("=", 1)
-            key = key.strip()
-            depth = _toml_bracket_delta(val)
-            buf = [val.strip()]
-            while depth > 0 and i + 1 < n:
-                i += 1
-                part = _strip_toml_comment(lines[i]).strip()
-                if part:
-                    buf.append(part)
-                depth += _toml_bracket_delta(lines[i])
-            if key:
-                sections.setdefault(current_sec, {})[key] = _parse_toml_scalar(" ".join(buf))
-        i += 1
-    return sections
-
-
 def parse_config_toml(path=None):
-    """Parse key sections of config.toml fresh from disk (Python 3.9 stdlib)."""
+    """Parse key sections of config.toml fresh from disk via shared bot_env parser."""
     if path is None:
         path = CONFIG_TOML_PATH
-    sections = None
-    shared_sections = getattr(bot_env, "parse_toml_sections", None)
-    shared_toml = getattr(bot_env, "parse_config_toml", None)
-    if callable(shared_sections):
-        try:
-            res = shared_sections(path)
-            if isinstance(res, dict):
-                sections = res
-        except Exception:
-            pass
-    elif callable(shared_toml):
-        try:
-            res = shared_toml(path)
-            if isinstance(res, dict):
-                if all(
-                    k in res
-                    for k in (
-                        "management",
-                        "display",
-                        "auto_compress",
-                        "project",
-                        "admin_role_user_ids",
-                        "platform_options",
-                    )
-                ):
-                    return res
-                if any(str(k).startswith("[") for k in res.keys()):
-                    sections = res
-        except Exception:
-            pass
-    if sections is None:
-        sections = _parse_config_toml_sections_local(path)
+    sections = bot_env.parse_config_toml(path)
+    if not isinstance(sections, dict):
+        sections = {}
 
     mgmt = sections.get("[management]", {})
     proj = sections.get("[[projects]]", {})
@@ -1570,6 +1420,9 @@ def update_bot_env(updates, sync_toml=True):
             )
             synced_toml = bool(sync_admins_token or any(updated_map.values()))
 
+        if any(k in changed_keys for k in ("BOT_PROMPT_MODE", "BOT_LEAN_AGENT")):
+            _sync_sandbox_with_plugins()
+
         return {
             "changed_keys": changed_keys,
             "restart_scope": _compute_restart_scope(changed_keys),
@@ -1778,13 +1631,19 @@ def save_custom_preset(payload):
             try:
                 with open(WEBUI_PRESETS_PATH, "r", encoding="utf-8") as f:
                     raw_file = json.load(f)
-                raw_items = raw_file.get("presets") if isinstance(raw_file, dict) else (raw_file if isinstance(raw_file, list) else [])
-                for it in raw_items or []:
+                if not isinstance(raw_file, (dict, list)):
+                    raise StoreError("自定义预设文件格式损坏，拒绝覆盖，请先检查 data/webui_presets.json", status_code=409)
+                raw_items = raw_file.get("presets") if isinstance(raw_file, dict) else raw_file
+                if not isinstance(raw_items, list):
+                    raise StoreError("自定义预设文件结构损坏，拒绝覆盖，请先检查 data/webui_presets.json", status_code=409)
+                for it in raw_items:
                     clean = _sanitize_custom_preset_record(it)
                     if clean:
                         existing.append(clean)
-            except Exception:
-                existing = []
+            except StoreError:
+                raise
+            except Exception as exc:
+                raise StoreError(f"读取自定义预设文件失败，拒绝覆盖：{exc}", status_code=409) from exc
 
         created_at = now_iso
         updated = False
@@ -1829,13 +1688,19 @@ def delete_custom_preset(preset_id):
             try:
                 with open(WEBUI_PRESETS_PATH, "r", encoding="utf-8") as f:
                     raw_file = json.load(f)
-                raw_items = raw_file.get("presets") if isinstance(raw_file, dict) else (raw_file if isinstance(raw_file, list) else [])
-                for it in raw_items or []:
+                if not isinstance(raw_file, (dict, list)):
+                    raise StoreError("自定义预设文件格式损坏，拒绝覆盖，请先检查 data/webui_presets.json", status_code=409)
+                raw_items = raw_file.get("presets") if isinstance(raw_file, dict) else raw_file
+                if not isinstance(raw_items, list):
+                    raise StoreError("自定义预设文件结构损坏，拒绝覆盖，请先检查 data/webui_presets.json", status_code=409)
+                for it in raw_items:
                     clean = _sanitize_custom_preset_record(it)
                     if clean:
                         existing.append(clean)
-            except Exception:
-                existing = []
+            except StoreError:
+                raise
+            except Exception as exc:
+                raise StoreError(f"读取自定义预设文件失败，拒绝覆盖：{exc}", status_code=409) from exc
 
         kept = [it for it in existing if it["id"] != pid]
         if len(kept) == len(existing):
@@ -1982,6 +1847,9 @@ def update_workbench(env_updates=None, toml_updates=None):
                 {k: norm_toml[k] for k in changed_toml_keys},
                 backup_dir=backup_path,
             )
+
+        if any(k in changed_env_keys for k in ("BOT_PROMPT_MODE", "BOT_LEAN_AGENT")):
+            _sync_sandbox_with_plugins()
 
         return {
             "changed_env_keys": changed_env_keys,
@@ -2414,35 +2282,50 @@ def _persona_lock_path():
 
 
 def _sync_sandbox_with_plugins() -> Tuple[bool, str]:
-    """Compile workspace/GEMINI.md via active plugins and write atomically to chat-sandbox/GEMINI.md & hajimi-chat.md."""
+    """Compile workspace/GEMINI.md via active plugins and write atomically via bot_core.sandbox_sync."""
     try:
-        with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
-            gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
-            if not gem_exists:
-                return False, "找不到 workspace/GEMINI.md"
+        with _persona_tx_lock:
             cfg = bot_plugins.load_config(force=True)
             prompt_mode = _resolve_prompt_mode()
-            compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg, prompt_mode=prompt_mode)
-            _write_sandbox_compiled(compiled, plugin_config=cfg)
-            return True, ""
+            res = _sandbox_sync.sync_chat_sandbox(
+                PROJECT_DIR,
+                workspace_gemini_path=GEMINI_PATH,
+                sandbox_dir=SANDBOX_DIR,
+                prompt_mode=prompt_mode,
+                plugin_config=cfg,
+                lock_path=_persona_lock_path(),
+            )
+            if res.get("missing_source"):
+                return False, "找不到 workspace/GEMINI.md"
+            return bool(res.get("ok")), ""
     except Exception as exc:
         return False, str(exc)
 
 
 def sync_sandbox():
     """Immediately compile workspace/GEMINI.md (with active plugins & prompt mode) -> chat-sandbox/ atomically."""
-    with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
-        gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
-        if not gem_exists:
-            raise NotFoundError("找不到 workspace/GEMINI.md")
+    with _persona_tx_lock:
         cfg = bot_plugins.load_config(force=True)
         prompt_mode = _resolve_prompt_mode()
-        compiled = bot_plugins.render_sandbox_gemini_md(gem_text, config=cfg, prompt_mode=prompt_mode)
-        _write_sandbox_compiled(compiled, plugin_config=cfg)
+        try:
+            res = _sandbox_sync.sync_chat_sandbox(
+                PROJECT_DIR,
+                workspace_gemini_path=GEMINI_PATH,
+                sandbox_dir=SANDBOX_DIR,
+                prompt_mode=prompt_mode,
+                plugin_config=cfg,
+                lock_path=_persona_lock_path(),
+            )
+        except TimeoutError as exc:
+            raise StoreError("并发写锁超时，请稍后重试", status_code=409) from exc
+        if res.get("missing_source"):
+            raise NotFoundError("找不到 workspace/GEMINI.md")
+        gem_text = str(res.get("workspace_text") or "")
+        compiled = str(res.get("compiled_text") or "")
         return {
             "in_sync": True,
             "lean_agent_in_sync": True,
-            "prompt_mode": prompt_mode,
+            "prompt_mode": str(res.get("prompt_mode") or prompt_mode),
             "bytes": len(compiled.encode("utf-8")),
             "sha256": _sha256_text(compiled)[:12],
             "mtime": _mtime_iso(SANDBOX_GEMINI_PATH),
@@ -3135,6 +3018,8 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
             "effective_limits": bot_permissions.get_limits(pol, group_id=gid),
             "listening": listening_ov,
             "effective_listening": listening_res["values"],
+            "effective_listening_values": listening_res.get("effective_values") or listening_res["values"],
+            "plugin_master": listening_res.get("plugin_master") or {},
         })
 
     glob = pol.get("global") or {}
@@ -3171,6 +3056,8 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
         "listening_specs": bot_permissions.GROUP_LISTENING_SPECS,
         "listening_presets": bot_permissions.GROUP_LISTENING_PRESETS,
         "global_listening": global_listening_res["values"],
+        "global_listening_effective": global_listening_res.get("effective_values") or global_listening_res["values"],
+        "global_plugin_master": global_listening_res.get("plugin_master") or {},
         "templates": bot_permissions.PERMISSION_TEMPLATES,
         "groups": groups_out,
         "whitelist": {
@@ -3216,8 +3103,19 @@ def update_permissions(payload):
     def _mutate(cur):
         merged = dict(cur)
         if "global" in payload:
-            new_glob = dict(cur.get("global") or {})
-            new_glob.update(payload["global"])
+            new_glob = copy.deepcopy(cur.get("global") or {})
+            for cid, patch_entry in payload["global"].items():
+                if isinstance(patch_entry, dict) and isinstance(new_glob.get(cid), dict):
+                    merged_cap = copy.deepcopy(new_glob[cid])
+                    if "enabled" in patch_entry and patch_entry["enabled"] is not None:
+                        merged_cap["enabled"] = patch_entry["enabled"]
+                    if isinstance(patch_entry.get("roles"), dict):
+                        roles_cur = dict(merged_cap.get("roles") or {})
+                        roles_cur.update(patch_entry["roles"])
+                        merged_cap["roles"] = roles_cur
+                    new_glob[cid] = merged_cap
+                else:
+                    new_glob[cid] = patch_entry
             merged["global"] = new_glob
         if "limits" in payload:
             new_lim = dict(cur.get("limits") or {})
@@ -3384,12 +3282,13 @@ def get_plugins_state(force: bool = False) -> Dict[str, Any]:
     gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
     sb_text, sb_exists = _read_text_optional(SANDBOX_GEMINI_PATH)
 
+    prompt_mode = _resolve_prompt_mode(raw_env)
     state = bot_plugins.build_ui_state(
         env_map=env_map,
         workspace_gemini_text=gem_text,
         force=bool(force),
+        prompt_mode=prompt_mode,
     )
-    prompt_mode = _resolve_prompt_mode(raw_env)
     compiled = (
         bot_plugins.render_sandbox_gemini_md(gem_text, config=state.get("config"), prompt_mode=prompt_mode)
         if gem_exists

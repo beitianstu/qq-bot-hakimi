@@ -41,8 +41,10 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-import agy_home  # noqa: E402
+import agy_oneshot  # noqa: E402
 import bot_env  # noqa: E402
+from bot_core import proc_util as _proc_util  # noqa: E402
+from bot_core import usage_util as _usage_util  # noqa: E402
 from file_lock import atomic_replace, file_lock  # noqa: E402
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
@@ -132,6 +134,12 @@ _SECRET_ENV_KEY_RE = re.compile(
 _cache_lock = threading.Lock()
 _cache_key: Optional[Tuple[str, int, int]] = None
 _cache_data: Optional[Dict[str, Any]] = None
+
+_emb_cache_lock = threading.Lock()
+_emb_cache_key: Optional[Tuple[str, int, int]] = None
+_emb_cache_data: Optional[Dict[str, Any]] = None
+_emb_backfill_lock = threading.Lock()
+_emb_backfill_running = False
 
 _worker_lock = threading.Lock()
 _worker_running = False
@@ -452,7 +460,11 @@ def _normalize_index(raw: Any) -> Dict[str, Any]:
     }
 
 
-def _read_index_unlocked(abs_index_path: str) -> Tuple[Dict[str, Any], Optional[Tuple[str, int, int]]]:
+def _read_index_unlocked(
+    abs_index_path: str,
+    *,
+    raise_on_io_error: bool = False,
+) -> Tuple[Dict[str, Any], Optional[Tuple[str, int, int]]]:
     try:
         with open(abs_index_path, "r", encoding="utf-8-sig") as f:
             st = os.fstat(f.fileno())
@@ -460,6 +472,12 @@ def _read_index_unlocked(abs_index_path: str) -> Tuple[Dict[str, Any], Optional[
         sig = (abs_index_path, st.st_mtime_ns, st.st_size)
         return _normalize_index(raw), sig
     except FileNotFoundError:
+        return _default_index(), None
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return _default_index(), None
+    except OSError:
+        if raise_on_io_error:
+            raise
         return _default_index(), None
     except Exception:
         return _default_index(), None
@@ -526,15 +544,14 @@ def _load_index() -> Dict[str, Any]:
             return _cache_data
 
     with file_lock(_lock_path(abs_path), exclusive=False):
-        idx, real_sig = _read_index_unlocked(abs_path)
-
-    with _cache_lock:
-        if real_sig is not None:
-            _cache_key = real_sig
-            _cache_data = idx
-        elif _cache_key is not None and _cache_key[0] == abs_path:
-            _cache_key = None
-            _cache_data = None
+        idx, real_sig = _read_index_unlocked(abs_path, raise_on_io_error=False)
+        with _cache_lock:
+            if real_sig is not None:
+                _cache_key = real_sig
+                _cache_data = idx
+            elif _cache_key is not None and _cache_key[0] == abs_path:
+                _cache_key = None
+                _cache_data = None
     return idx
 
 
@@ -553,7 +570,7 @@ def _mutate(fn: Callable[[Dict[str, Any], List[str]], Tuple[bool, Any]]) -> Any:
     rollback_files: List[str] = []
 
     with file_lock(_lock_path(abs_path), exclusive=True):
-        idx, existing_sig = _read_index_unlocked(abs_path)
+        idx, existing_sig = _read_index_unlocked(abs_path, raise_on_io_error=True)
         if existing_sig is None and os.path.exists(abs_path):
             # index.json exists but could not be parsed (e.g. hand-edited): keep a copy
             # before the next write replaces it, so the library is never silently wiped.
@@ -1802,6 +1819,61 @@ def _write_embeddings_cache_unlocked(cache_path: str, payload_obj: Dict[str, Any
         raise
 
 
+def _load_embeddings_cache_cached(cache_path: str) -> Tuple[Dict[str, Any], bool]:
+    """Read embeddings_cache.json with an in-memory (abs_path, mtime_ns, size) cache."""
+    global _emb_cache_key, _emb_cache_data
+    abs_path = os.path.abspath(cache_path)
+    try:
+        st = os.stat(abs_path)
+        sig: Optional[Tuple[str, int, int]] = (abs_path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+
+    if sig is None:
+        with _emb_cache_lock:
+            if _emb_cache_key is not None and _emb_cache_key[0] == abs_path:
+                _emb_cache_key = None
+                _emb_cache_data = None
+        return {"version": 1, "fingerprint": "", "dim": 0, "vectors": {}}, False
+
+    with _emb_cache_lock:
+        if _emb_cache_data is not None and _emb_cache_key == sig:
+            return _emb_cache_data, True
+
+    with file_lock(_lock_path(abs_path), exclusive=False):
+        data = _read_embeddings_cache_unlocked(abs_path)
+        try:
+            st2 = os.stat(abs_path)
+            real_sig: Optional[Tuple[str, int, int]] = (abs_path, st2.st_mtime_ns, st2.st_size)
+        except OSError:
+            real_sig = None
+        with _emb_cache_lock:
+            if real_sig is not None:
+                _emb_cache_key = real_sig
+                _emb_cache_data = data
+            elif _emb_cache_key is not None and _emb_cache_key[0] == abs_path:
+                _emb_cache_key = None
+                _emb_cache_data = None
+    return data, True
+
+
+def _update_embeddings_mem_cache(cache_path: str, payload_obj: Dict[str, Any]) -> None:
+    global _emb_cache_key, _emb_cache_data
+    abs_path = os.path.abspath(cache_path)
+    try:
+        st = os.stat(abs_path)
+        sig: Optional[Tuple[str, int, int]] = (abs_path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    with _emb_cache_lock:
+        if sig is not None:
+            _emb_cache_key = sig
+            _emb_cache_data = copy.deepcopy(payload_obj)
+        elif _emb_cache_key is not None and _emb_cache_key[0] == abs_path:
+            _emb_cache_key = None
+            _emb_cache_data = None
+
+
 def _invalidate_embedding_cache(ids: Optional[Any] = None) -> None:
     """Remove specified sticker IDs (or clear all if ids is None) from embeddings_cache.json."""
     try:
@@ -1820,15 +1892,14 @@ def _invalidate_embedding_cache(ids: Optional[Any] = None) -> None:
                 return
             data = _read_embeddings_cache_unlocked(cache_path)
             if target_keys is None:
-                _write_embeddings_cache_unlocked(
-                    cache_path,
-                    {
-                        "version": 1,
-                        "fingerprint": data.get("fingerprint", ""),
-                        "dim": 0,
-                        "vectors": {},
-                    },
-                )
+                cleared = {
+                    "version": 1,
+                    "fingerprint": data.get("fingerprint", ""),
+                    "dim": 0,
+                    "vectors": {},
+                }
+                _write_embeddings_cache_unlocked(cache_path, cleared)
+                _update_embeddings_mem_cache(cache_path, cleared)
                 return
             vectors = data.get("vectors") or {}
             removed = False
@@ -1841,15 +1912,53 @@ def _invalidate_embedding_cache(ids: Optional[Any] = None) -> None:
                     data["dim"] = 0
                 data["vectors"] = vectors
                 _write_embeddings_cache_unlocked(cache_path, data)
+                _update_embeddings_mem_cache(cache_path, data)
     except Exception:
         pass
+
+
+def _schedule_embedding_backfill(
+    eligible_items: List[Dict[str, Any]],
+) -> None:
+    """Single-flight background daemon thread to backfill missing sticker embeddings off hot path."""
+    global _emb_backfill_running
+    with _emb_backfill_lock:
+        if _emb_backfill_running:
+            return
+        _emb_backfill_running = True
+
+    items_copy = copy.deepcopy(eligible_items)
+
+    def _run() -> None:
+        global _emb_backfill_running
+        try:
+            _get_sticker_vectors(items_copy, embed_fn=None, sync_backfill=True)
+        except Exception:
+            pass
+        finally:
+            with _emb_backfill_lock:
+                _emb_backfill_running = False
+
+    t = threading.Thread(target=_run, name="sticker-emb-backfill", daemon=True)
+    try:
+        t.start()
+    except Exception:
+        with _emb_backfill_lock:
+            _emb_backfill_running = False
 
 
 def _get_sticker_vectors(
     eligible_items: List[Dict[str, Any]],
     embed_fn: Optional[Callable[[List[str]], Any]] = None,
+    *,
+    sync_backfill: Optional[bool] = None,
 ) -> Dict[int, List[float]]:
-    """Return cached/fresh embedding vectors for eligible stickers; fails open to {}."""
+    """Return cached/fresh embedding vectors for eligible stickers; fails open to {}.
+
+    On the chat hot path (`embed_fn is None` and `sync_backfill` unset/False),
+    missing vectors are backfilled asynchronously in a single-flight background
+    thread so prompt assembly never stalls on sequential HTTP embedding bursts.
+    """
     if not eligible_items:
         return {}
     try:
@@ -1872,11 +1981,7 @@ def _get_sticker_vectors(
             cur_fp = "custom"
 
         cache_path = _embeddings_cache_path()
-        cache_exists = os.path.exists(cache_path)
-        cache_data: Dict[str, Any] = {"version": 1, "fingerprint": "", "dim": 0, "vectors": {}}
-        if cache_exists:
-            with file_lock(_lock_path(cache_path), exclusive=False):
-                cache_data = _read_embeddings_cache_unlocked(cache_path)
+        cache_data, cache_exists = _load_embeddings_cache_cached(cache_path)
 
         cached_fp = str(cache_data.get("fingerprint") or "")
         cached_dim = max(0, _coerce_int(cache_data.get("dim"), 0))
@@ -1914,8 +2019,12 @@ def _get_sticker_vectors(
                 if embed_txt:
                     missing.append((sid, sid_key, digest, embed_txt))
 
+        do_sync = (embed_fn is not None) if sync_backfill is None else bool(sync_backfill)
         new_valid: Dict[str, Tuple[int, str, List[float]]] = {}
         if missing:
+            if not do_sync:
+                _schedule_embedding_backfill(eligible_items)
+                return result
             texts = [m[3] for m in missing]
             if embed_fn is not None:
                 raw_vecs = embed_fn(texts)
@@ -1967,15 +2076,14 @@ def _get_sticker_vectors(
                     merged_vectors[sid_key] = {"digest": digest, "vec": v}
 
                 final_dim = cached_dim if merged_vectors else 0
-                _write_embeddings_cache_unlocked(
-                    cache_path,
-                    {
-                        "version": 1,
-                        "fingerprint": cur_fp,
-                        "dim": final_dim,
-                        "vectors": merged_vectors,
-                    },
-                )
+                final_payload = {
+                    "version": 1,
+                    "fingerprint": cur_fp,
+                    "dim": final_dim,
+                    "vectors": merged_vectors,
+                }
+                _write_embeddings_cache_unlocked(cache_path, final_payload)
+                _update_embeddings_mem_cache(cache_path, final_payload)
 
         return result
     except Exception:
@@ -2192,6 +2300,7 @@ def search_top_k(
     query_embedding: Optional[List[float]] = None,
     fallback_if_empty: bool = False,
     embed_fn: Optional[Callable[[List[str]], Any]] = None,
+    sync_backfill: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """Search top-k eligible stickers using dual-layer semantic + local hybrid scoring."""
     try:
@@ -2247,7 +2356,11 @@ def search_top_k(
 
     vec_map: Dict[int, List[float]] = {}
     if q_vec is not None:
-        vec_map = _get_sticker_vectors(eligible, embed_fn=embed_fn)
+        vec_map = _get_sticker_vectors(
+            eligible,
+            embed_fn=embed_fn,
+            sync_backfill=sync_backfill,
+        )
 
     scored: List[Tuple[Tuple[float, int, int], Dict[str, Any]]] = []
     for it in eligible:
@@ -2513,57 +2626,14 @@ def _parse_annotation_json(text: str) -> Optional[List[Dict[str, Any]]]:
 
 
 def _normalize_usage(raw_usage: Any) -> Optional[Dict[str, int]]:
-    if not isinstance(raw_usage, dict):
+    norm = _usage_util.normalize_usage(raw_usage)
+    if norm is None:
         return None
-    inp = max(0, _coerce_int(raw_usage.get("inputTokens", raw_usage.get("input_tokens")), 0))
-    cached_read = max(
-        0,
-        _coerce_int(
-            raw_usage.get(
-                "cachedReadTokens",
-                raw_usage.get(
-                    "cached_read_tokens",
-                    raw_usage.get("cache_read_tokens", raw_usage.get("cachedContentTokenCount")),
-                ),
-            ),
-            0,
-        ),
-    )
-    cached_write = max(
-        0,
-        _coerce_int(
-            raw_usage.get(
-                "cachedWriteTokens",
-                raw_usage.get("cached_write_tokens", raw_usage.get("cache_write_tokens")),
-            ),
-            0,
-        ),
-    )
-    out = max(0, _coerce_int(raw_usage.get("outputTokens", raw_usage.get("output_tokens")), 0))
-    thk = max(
-        0,
-        _coerce_int(
-            raw_usage.get(
-                "thoughtTokens",
-                raw_usage.get("thinking_tokens", raw_usage.get("thought_tokens")),
-            ),
-            0,
-        ),
-    )
-    tot = max(0, _coerce_int(raw_usage.get("totalTokens", raw_usage.get("total_tokens")), 0))
-    if tot <= 0:
-        tot = inp + cached_read + cached_write + out + thk
-    if tot <= 0 and not any((inp, cached_read, cached_write, out, thk)):
+    if not any(norm.values()):
         return None
-    return {
-        "input_tokens": inp,
-        "cached_read_tokens": cached_read,
-        "cached_write_tokens": cached_write,
-        "output_tokens": out,
-        "thinking_tokens": thk,
-        "thought_tokens": thk,
-        "total_tokens": tot,
-    }
+    out = dict(norm)
+    out["thinking_tokens"] = norm["thought_tokens"]
+    return out
 
 
 def _build_vision_subprocess_env(
@@ -2618,57 +2688,26 @@ def _build_vision_subprocess_env(
 
 def _kill_process_tree(proc: Any) -> None:
     """Terminate/kill the entire subprocess group (POSIX) or process tree (Windows)."""
-    pid = getattr(proc, "pid", None)
-    if not pid:
-        return
-    if os.name != "nt":
-        if proc.poll() is None:
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except OSError:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-            try:
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-                except OSError:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
-        else:
-            # Reap any lingering child processes in the session group safely
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except OSError:
-                pass
-    else:
-        if proc.poll() is None:
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5.0,
-                    creationflags=bot_env.subprocess_creationflags(),
-                )
-            except Exception:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-            try:
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
+    _proc_util.kill_process_tree(proc, graceful_timeout=1.5, kill_timeout=2.0)
+
+
+def _translate_oneshot_error(err: str) -> str:
+    if not err:
+        return ""
+    if err.startswith("spawn_failed") or err == "invalid_agy_bin":
+        return "未找到 agy 命令或启动失败"
+    if err == "timeout":
+        return "标注请求超时"
+    if err == "tool_call_aborted":
+        return "标注模型试图调用工具，已中止"
+    if err == "permission_request_rejected":
+        return "标注模型试图请求工具权限，已中止"
+    if err.startswith("acp_error:"):
+        return f"ACP 返回错误：{err.split(':', 1)[1].strip()}"
+    if err.startswith("process_exited"):
+        tail = err.split(":", 1)[1].strip() if ":" in err else ""
+        return f"agy 进程提前退出{('：' + tail) if tail else ''}"
+    return err
 
 
 def _acp_vision_call(
@@ -2677,7 +2716,7 @@ def _acp_vision_call(
     settings: Dict[str, Any],
     timeout: float = 150.0,
 ) -> Tuple[str, Optional[Dict[str, int]], str]:
-    """Run a one-shot isolated ``agy acp`` vision session with tool-call abort guard."""
+    """Run a one-shot isolated ``agy acp`` vision session via ``agy_oneshot.run_oneshot``."""
     agy = bot_env.resolve_agy_bin()
     try:
         cwd = tempfile.mkdtemp(prefix="hajimi_sticker_vision_")
@@ -2685,293 +2724,25 @@ def _acp_vision_call(
     except OSError as exc:
         return "", None, f"创建隔离标注临时目录失败：{exc}"
 
-    popen_kwargs: Dict[str, Any] = {
-        "cwd": cwd,
-        "env": _build_vision_subprocess_env(),
-        "stdin": subprocess.PIPE,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "bufsize": 1,
-    }
-    if os.name == "nt":
-        flags = bot_env.subprocess_creationflags()
-        new_grp = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        popen_kwargs["creationflags"] = flags | new_grp
-    else:
-        popen_kwargs["start_new_session"] = True
-
-    home_args = bot_env.agy_home_args()
-    if home_args:
-        # This call may be the first to start agy in a fresh bot root: seed settings.json
-        # (the default model lives there) before agy can create its own.
-        prep = agy_home.ensure_home(home_args[-1])
-        if not prep.get("ok"):
-            try:
-                sys.stderr.write(f"[sticker-library] agy home setup failed: {prep.get('error')}\n")
-            except Exception:
-                pass
-
     try:
-        proc = subprocess.Popen(
-            [agy, "acp"] + home_args + ["--agent", _ANNOTATOR_AGENT_NAME],
-            **popen_kwargs,
-        )
-    except Exception:
-        shutil.rmtree(cwd, ignore_errors=True)
-        return "", None, "未找到 agy 命令或启动失败"
-
-    msg_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
-    stderr_buf: List[str] = [""]
-
-    def _read_stdout() -> None:
-        try:
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(obj, dict):
-                    msg_q.put(("msg", obj))
-        except Exception:
-            pass
-        finally:
-            msg_q.put(("eof", None))
-
-    def _read_stderr() -> None:
-        try:
-            assert proc.stderr is not None
-            while True:
-                chunk = proc.stderr.read(1024)
-                if not chunk:
-                    break
-                stderr_buf[0] = (stderr_buf[0] + chunk)[-2000:]
-        except Exception:
-            pass
-
-    t_out = threading.Thread(target=_read_stdout, name="sticker-acp-stdout", daemon=True)
-    t_err = threading.Thread(target=_read_stderr, name="sticker-acp-stderr", daemon=True)
-    t_out.start()
-    t_err.start()
-
-    def _send(obj: Dict[str, Any]) -> bool:
-        try:
-            assert proc.stdin is not None
-            proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
-            proc.stdin.flush()
-            return True
-        except Exception:
-            return False
-
-    def _cleanup() -> None:
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except Exception:
-            pass
-        _kill_process_tree(proc)
-        for stream in (proc.stdout, proc.stderr):
-            try:
-                if stream:
-                    stream.close()
-            except Exception:
-                pass
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        shutil.rmtree(cwd, ignore_errors=True)
-
-    total_deadline = time.monotonic() + max(5.0, float(timeout))
-    chunks: List[str] = []
-    usage_from_updates: List[Optional[Dict[str, int]]] = [None]
-
-    def _wait_rpc(
-        req_id: int, step_timeout: float, collect_text: bool = False
-    ) -> Tuple[Optional[Dict[str, Any]], str, bool]:
-        """Wait for response matching ``req_id``.
-
-        Returns ``(result_dict_or_None, error_msg, fatal_flag)``.
-        ``fatal_flag`` is True when the process died, timed out, or tried a tool call.
-        """
-        deadline = min(total_deadline, time.monotonic() + max(0.5, float(step_timeout)))
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                return None, "标注请求超时", True
-            try:
-                kind, obj = msg_q.get(timeout=min(0.5, rem))
-            except queue.Empty:
-                if proc.poll() is not None and msg_q.empty():
-                    tail = _clean_text(stderr_buf[0][-200:], 80)
-                    return None, f"agy 进程提前退出{('：' + tail) if tail else ''}", True
-                continue
-
-            if kind == "eof":
-                tail = _clean_text(stderr_buf[0][-200:], 80)
-                return None, f"agy 进程提前退出{('：' + tail) if tail else ''}", True
-
-            if obj.get("id") == req_id and "method" not in obj:
-                err_obj = obj.get("error")
-                if err_obj:
-                    emsg = (
-                        err_obj.get("message")
-                        if isinstance(err_obj, dict)
-                        else str(err_obj)
-                    )
-                    return None, f"ACP 返回错误：{emsg}", False
-                res = obj.get("result")
-                return (res if isinstance(res, dict) else {}), "", False
-
-            method = obj.get("method")
-            srv_id = obj.get("id")
-
-            if method == "session/update":
-                params = obj.get("params") or {}
-                upd = params.get("update") or {}
-                ukind = upd.get("sessionUpdate")
-                if ukind in ("tool_call", "tool_call_update"):
-                    return None, "标注模型试图调用工具，已中止", True
-                if ukind == "usage_update":
-                    upd_u = _normalize_usage(
-                        upd.get("usage") if isinstance(upd.get("usage"), dict) else upd
-                    )
-                    if upd_u:
-                        usage_from_updates[0] = upd_u
-                if collect_text and ukind == "agent_message_chunk":
-                    content = upd.get("content") or {}
-                    if isinstance(content, dict) and "text" in content:
-                        chunks.append(str(content.get("text") or ""))
-            elif method == "session/request_permission" and srv_id is not None:
-                params = obj.get("params") or {}
-                options = params.get("options") or []
-                reject_id = None
-                if isinstance(options, list):
-                    for opt in options:
-                        if not isinstance(opt, dict):
-                            continue
-                        okind = str(opt.get("kind") or "").strip().lower()
-                        oid = opt.get("optionId")
-                        if okind.startswith("reject") and oid:
-                            reject_id = oid
-                            break
-                if reject_id is not None:
-                    outcome: Dict[str, Any] = {
-                        "outcome": "selected",
-                        "optionId": reject_id,
-                    }
-                else:
-                    outcome = {"outcome": "cancelled"}
-                _send({"jsonrpc": "2.0", "id": srv_id, "result": {"outcome": outcome}})
-                return None, "标注模型试图请求工具权限，已中止", True
-            elif method and srv_id is not None:
-                _send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": srv_id,
-                        "error": {"code": -32601, "message": "not supported"},
-                    }
-                )
-
-    try:
-        # 1. initialize
-        if not _send(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "fs": {"readTextFile": False, "writeTextFile": False},
-                        "terminal": False,
-                    },
-                },
-            }
-        ):
-            return "", None, "无法向 agy 进程发送初始化请求"
-        res_init, err, _fatal = _wait_rpc(1, 30.0)
-        if res_init is None:
-            return "", None, err or "ACP 初始化失败"
-
-        # 2. session/new
-        if not _send(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "session/new",
-                "params": {"cwd": cwd, "mcpServers": []},
-            }
-        ):
-            return "", None, "无法创建 ACP 会话"
-        res_new, err, _fatal = _wait_rpc(2, 30.0)
-        if res_new is None:
-            return "", None, err or "创建 ACP 会话失败"
-        sid = str(res_new.get("sessionId") or "").strip()
-        if not sid:
-            return "", None, "ACP 未返回有效 sessionId"
-
-        # 3. session/set_config_option (model) — ignore non-fatal errors
-        model_val = str(settings.get("annotate_model") or "").strip()
-        if model_val:
-            if not _send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "session/set_config_option",
-                    "params": {"sessionId": sid, "configId": "model", "value": model_val},
-                }
-            ):
-                return "", None, "设置标注模型时连接中断"
-            _res_m, err_m, fatal_m = _wait_rpc(3, 30.0)
-            if fatal_m:
-                return "", None, err_m
-
-        # 4. session/set_config_option (thought_level) — ignore non-fatal errors
-        effort_val = str(settings.get("annotate_effort") or "").strip()
-        if effort_val:
-            if not _send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "session/set_config_option",
-                    "params": {
-                        "sessionId": sid,
-                        "configId": "thought_level",
-                        "value": effort_val,
-                    },
-                }
-            ):
-                return "", None, "设置思考等级时连接中断"
-            _res_e, err_e, fatal_e = _wait_rpc(4, 30.0)
-            if fatal_e:
-                return "", None, err_e
-
-        # 5. session/prompt
         prompt_blocks: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
         prompt_blocks.extend(image_blocks)
-        if not _send(
-            {
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "session/prompt",
-                "params": {"sessionId": sid, "prompt": prompt_blocks},
-            }
-        ):
-            return "", None, "发送标注提示词失败"
-        rem_timeout = max(1.0, total_deadline - time.monotonic())
-        res_prompt, err_p, _fatal_p = _wait_rpc(5, rem_timeout, collect_text=True)
-        if res_prompt is None:
-            return "", None, err_p or "标注提示词执行失败"
-
-        usage = _normalize_usage(res_prompt.get("usage")) or usage_from_updates[0]
-        return "".join(chunks), usage, ""
+        text, usage, err = agy_oneshot.run_oneshot(
+            prompt_blocks,
+            cwd=cwd,
+            agy_bin=agy,
+            agent=_ANNOTATOR_AGENT_NAME,
+            model=str(settings.get("annotate_model") or "").strip(),
+            thought_level=str(settings.get("annotate_effort") or "").strip(),
+            timeout=max(5.0, float(timeout)),
+            env=_build_vision_subprocess_env(),
+        )
+        norm_usage = _normalize_usage(usage) if usage else None
+        if err:
+            return "", norm_usage, _translate_oneshot_error(err)
+        return text, norm_usage, ""
     finally:
-        _cleanup()
+        shutil.rmtree(cwd, ignore_errors=True)
 
 
 def _extract_single_annotation(resp_text: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -3030,6 +2801,19 @@ def annotate_pending_once(
 
             _mutate(_clear_lease)
             continue
+
+        # Renew per-item lease right before starting vision call so long multi-item batches
+        # never let a peer worker steal items later in the same batch.
+        def _renew_lease(idx: Dict[str, Any], _rb: List[str], _sid: int = sid) -> Tuple[bool, None]:
+            now = int(time.time())
+            for it in idx["items"]:
+                if it["id"] == _sid and it.get("status") == "annotating":
+                    it["lease_until"] = now + _LEASE_SECS
+                    it["updated_at"] = now
+                    return True, None
+            return False, None
+
+        _mutate(_renew_lease)
 
         item_tokens = 0
         ann_dict: Optional[Dict[str, Any]] = None

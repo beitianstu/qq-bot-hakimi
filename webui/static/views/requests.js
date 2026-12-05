@@ -57,13 +57,13 @@ const MODE_OPTIONS = [
     desc: '验证消息命中放行词即自动同意；黑名单拒绝词优先级更高。',
   },
   {
-    id: 'approve_all',
+    id: 'auto_all',
     label: '自动全部通过',
     short: '全部通过',
     desc: '自动同意所有加群申请（仍会执行黑名单拒绝词与等级门槛）。',
   },
   {
-    id: 'reject_all',
+    id: 'auto_reject',
     label: '自动全部拒绝',
     short: '全部拒绝',
     desc: '自动拒绝所有新的加群申请，并附带默认拒绝理由。',
@@ -73,8 +73,8 @@ const MODE_MAP = Object.fromEntries(MODE_OPTIONS.map((m) => [m.id, m]));
 
 const INVITE_OPTIONS = [
   { id: 'manual', label: '手动审批' },
-  { id: 'approve', label: '自动同意' },
-  { id: 'reject', label: '自动拒绝' },
+  { id: 'auto_all', label: '自动同意' },
+  { id: 'auto_reject', label: '自动拒绝' },
 ];
 
 const DECISION_SOURCE_LABELS = {
@@ -87,6 +87,7 @@ const DECISION_SOURCE_LABELS = {
   auto_invite_reject: '自动·拒绝邀请',
   auto_reject_keyword: '自动·拒绝关键词',
   auto_reject_unmatched: '自动·未命中关键词',
+  auto_level_reject: '自动·等级不足',
   auto_reject_level: '自动·等级不足',
   auto_reject_all: '自动·全部拒绝',
   auto_reject: '自动拒绝',
@@ -387,13 +388,32 @@ function clampNumber(val, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
+function _canonMode(val) {
+  const m = String(val || '').trim().toLowerCase();
+  if (m === 'approve_all') return 'auto_all';
+  if (m === 'reject_all') return 'auto_reject';
+  return m;
+}
+
+function _canonInviteMode(val) {
+  const m = String(val || '').trim().toLowerCase();
+  if (m === 'approve' || m === 'approve_all') return 'auto_all';
+  if (m === 'reject' || m === 'reject_all') return 'auto_reject';
+  return m;
+}
+
 function normalizeRule(raw, fallback = DEFAULT_RULE) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const fb = fallback || DEFAULT_RULE;
-  const mode = MODE_MAP[src.mode] ? src.mode : (MODE_MAP[fb.mode] ? fb.mode : 'manual');
-  const handleInvite = ['manual', 'approve', 'reject'].includes(src.handle_invite)
-    ? src.handle_invite
-    : (['manual', 'approve', 'reject'].includes(fb.handle_invite) ? fb.handle_invite : 'manual');
+  const srcMode = _canonMode(src.mode);
+  const fbMode = _canonMode(fb.mode);
+  const mode = MODE_MAP[srcMode] ? srcMode : (MODE_MAP[fbMode] ? fbMode : 'manual');
+  const srcInv = _canonInviteMode(src.handle_invite);
+  const fbInv = _canonInviteMode(fb.handle_invite);
+  const validInvite = ['manual', 'auto_all', 'auto_reject'];
+  const handleInvite = validInvite.includes(srcInv)
+    ? srcInv
+    : (validInvite.includes(fbInv) ? fbInv : 'manual');
   return {
     mode,
     approve_keywords: normalizeStringList(src.approve_keywords ?? fb.approve_keywords),
@@ -1870,6 +1890,8 @@ export async function mount(container, ctx = {}) {
     let statusBadgeHtml = '';
     if (item.status === 'pending') {
       statusBadgeHtml = '<span class="badge badge-sm badge-amber">待处理</span>';
+    } else if (item.status === 'processing') {
+      statusBadgeHtml = '<span class="badge badge-sm badge-accent">处理中</span>';
     } else if (item.status === 'approved') {
       statusBadgeHtml = '<span class="badge badge-sm badge-success">已同意</span>';
     } else if (item.status === 'rejected') {

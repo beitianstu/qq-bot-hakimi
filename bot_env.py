@@ -53,6 +53,8 @@ _DANGEROUS_ENV_KEYS = frozenset({
     "WEBUI_PORT",
     "WEBUI_AUTH_TOKEN",
     "WEBUI_ALLOW_REMOTE",
+    "WEBUI_NO_AUTH",
+    "CC_MANAGEMENT_HOST",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE",
@@ -536,17 +538,49 @@ def _parse_toml_scalar(raw):
         return True
     if low == "false":
         return False
-    if re.fullmatch(r"-?[0-9]+", s):
-        return int(s)
-    if re.fullmatch(r"-?[0-9]+\.[0-9]+", s):
-        return float(s)
+    if re.fullmatch(r"[+-]?[0-9]+(?:_[0-9]+)*", s):
+        return int(s.replace("_", ""))
+    if re.fullmatch(r"[+-]?[0-9]+(?:_[0-9]+)*\.[0-9]+(?:_[0-9]+)*", s):
+        return float(s.replace("_", ""))
     return s
+
+
+def _normalize_toml_section_inner(inner):
+    inner = inner.strip()
+    if '"' not in inner and "'" not in inner:
+        inner = re.sub(r"\s*\.\s*", ".", inner)
+    return inner
+
+
+def _decode_toml_multiline(raw_body, quote_seq):
+    # Per TOML 1.0, a newline immediately following the opening delimiter is trimmed.
+    if raw_body.startswith("\r\n"):
+        raw_body = raw_body[2:]
+    elif raw_body.startswith("\n"):
+        raw_body = raw_body[1:]
+    if quote_seq == '"""':
+        # Handle line-ending backslash (trim whitespace/newlines) and basic escapes
+        raw_body = re.sub(r"\\[ \t]*\r?\n[ \t\r\n]*", "", raw_body)
+
+        def _esc(m):
+            tok = m.group(0)
+            if tok.startswith("\\"):
+                return tok
+            return {'"': '\\"', "\r": "\\r", "\n": "\\n", "\t": "\\t"}[tok]
+
+        try:
+            return json.loads('"' + re.sub(r'\\.|["\r\n\t]', _esc, raw_body) + '"')
+        except Exception:
+            return raw_body
+    return raw_body
 
 
 def parse_config_toml(path):
     """Parse sections and key/value pairs from config.toml (stdlib only, Python 3.9+).
 
-    Supports multiline arrays and trailing comments on ``[section]`` headers.
+    Supports multiline arrays, triple-quoted multiline strings, whitespace in
+    ``[ section ]`` headers, underscored numeric literals, and trailing comments
+    on ``[section]`` headers.
     Returns a dict mapping section headers (e.g. '', '[management]', '[[projects]]',
     '[projects.users.roles.admin]', '[projects.platforms.options]') to key->value dicts.
     """
@@ -556,9 +590,23 @@ def parse_config_toml(path):
     current_sec = ""
     pending_key = None
     pending_val = ""
+    pending_quote = None
     try:
         with open(path, "r", encoding="utf-8-sig") as f:
             for raw_line in f:
+                if pending_quote is not None:
+                    end_idx = raw_line.find(pending_quote)
+                    if end_idx >= 0:
+                        pending_val += raw_line[:end_idx]
+                        sections.setdefault(current_sec, {})[pending_key] = _decode_toml_multiline(
+                            pending_val, pending_quote
+                        )
+                        pending_key = None
+                        pending_val = ""
+                        pending_quote = None
+                    else:
+                        pending_val += raw_line
+                    continue
                 no_comment = _strip_toml_comment(raw_line).strip()
                 if pending_key is not None:
                     if no_comment:
@@ -571,19 +619,35 @@ def parse_config_toml(path):
                 if not no_comment:
                     continue
                 if no_comment.startswith("[[") and no_comment.endswith("]]"):
-                    current_sec = no_comment
+                    current_sec = "[[" + _normalize_toml_section_inner(no_comment[2:-2]) + "]]"
                     sections.setdefault(current_sec, {})
                     continue
                 if no_comment.startswith("[") and no_comment.endswith("]"):
-                    current_sec = no_comment
+                    current_sec = "[" + _normalize_toml_section_inner(no_comment[1:-1]) + "]"
                     sections.setdefault(current_sec, {})
                     continue
                 if "=" in no_comment:
-                    key, val = no_comment.split("=", 1)
-                    key = key.strip()
-                    val_s = val.strip()
+                    # Inspect raw line before comment stripping in case value is triple-quoted
+                    raw_key, raw_rhs = raw_line.split("=", 1)
+                    key = raw_key.strip()
+                    raw_rhs_lstrip = raw_rhs.lstrip()
                     if not key:
                         continue
+                    if raw_rhs_lstrip.startswith('"""') or raw_rhs_lstrip.startswith("'''"):
+                        qseq = raw_rhs_lstrip[:3]
+                        rest = raw_rhs_lstrip[3:]
+                        end_idx = rest.find(qseq)
+                        if end_idx >= 0:
+                            sections.setdefault(current_sec, {})[key] = _decode_toml_multiline(
+                                rest[:end_idx], qseq
+                            )
+                        else:
+                            pending_key = key
+                            pending_val = rest
+                            pending_quote = qseq
+                        continue
+                    _, val = no_comment.split("=", 1)
+                    val_s = val.strip()
                     if val_s.startswith("[") and _toml_bracket_balance(val_s) > 0:
                         pending_key = key
                         pending_val = val_s

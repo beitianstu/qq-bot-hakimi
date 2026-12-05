@@ -518,7 +518,10 @@ RECONNECT_PRESERVE_SECS = max(
 )
 
 _LIVE_ENV_LAST_CHECK = -10.0
-_LIVE_ENV_MTIME = None
+try:
+    _LIVE_ENV_MTIME = os.stat(bot_env.ENV_FILE).st_mtime_ns
+except OSError:
+    _LIVE_ENV_MTIME = None
 
 
 def _maybe_reload_live_guard_flags(ambient_gate=None):
@@ -540,12 +543,9 @@ def _maybe_reload_live_guard_flags(ambient_gate=None):
         st = os.stat(bot_env.ENV_FILE)
     except OSError:
         return
-    if _LIVE_ENV_MTIME is not None and st.st_mtime == _LIVE_ENV_MTIME:
+    if _LIVE_ENV_MTIME is not None and st.st_mtime_ns == _LIVE_ENV_MTIME:
         return
-    first_load = _LIVE_ENV_MTIME is None
-    _LIVE_ENV_MTIME = st.st_mtime
-    if first_load:
-        return
+    _LIVE_ENV_MTIME = st.st_mtime_ns
     parsed = {}
     try:
         with open(bot_env.ENV_FILE, "r", encoding="utf-8-sig") as f:
@@ -658,6 +658,8 @@ def _maybe_reload_live_guard_flags(ambient_gate=None):
             ambient_gate.active_conv_secs = ACTIVE_CONV_WINDOW_SECS
             ambient_gate.active_conv_min_gap = ACTIVE_CONV_MIN_GAP_SECS
             ambient_gate.active_conv_unlimited = ACTIVE_CONV_UNLIMITED
+            if hasattr(ambient_gate, "image_convo_secs"):
+                ambient_gate.image_convo_secs = max(float(ambient_gate.image_convo_secs or 0), float(ACTIVE_CONV_WINDOW_SECS))
         GROUP_WHITELIST_ENABLED = new_wl_enabled
         GROUP_WHITELIST_IDS = new_wl_ids
         SILENT_IDLE_RESET = new_silent_idle
@@ -1364,7 +1366,7 @@ def normalize_inbound_mface(obj: dict, raw: str) -> str:
             url = str(dt.get("url") or "").strip()
             summary = str(dt.get("summary") or "").strip()
             if url:
-                if onebot_common.is_safe_public_url(url, resolve_dns=True):
+                if onebot_common.is_safe_public_url(url, resolve_dns=True, allow_fake_ip_qq_media=True):
                     new_segs.append(
                         {
                             "type": "image",
@@ -3496,7 +3498,7 @@ class GuardBridge:
         if msg_type == "private":
             _maybe_reload_live_guard_flags(self.ambient_gate)
             uid = str(obj.get("user_id", "")).strip()
-            if BOT_QQ_ID and uid == BOT_QQ_ID:
+            if is_bot_sender(obj):
                 return
             in_ctx = {
                 "is_group": False,
@@ -3534,7 +3536,12 @@ class GuardBridge:
                 chat_history.record_onebot_event_async(
                     obj, bot_qq_id=BOT_QQ_ID, ignored_bot_ids=IGNORED_BOT_QQ_IDS
                 )
-            raw = normalize_inbound_mface(obj, raw)
+            if isinstance(obj.get("message"), list) and any(
+                isinstance(s, dict) and s.get("type") == "mface" for s in obj.get("message")
+            ):
+                raw = await asyncio.to_thread(normalize_inbound_mface, obj, raw)
+            else:
+                raw = normalize_inbound_mface(obj, raw)
             plain = extract_outbound_text(obj).strip()
             msg_segs = obj.get("message")
             sticker_vision_on = _sticker_vision_enabled()
@@ -3722,7 +3729,12 @@ class GuardBridge:
                 if _plugin_enabled("repeat_chain")
                 else ""
             )
-            raw = normalize_inbound_mface(obj, raw)
+            if isinstance(obj.get("message"), list) and any(
+                isinstance(s, dict) and s.get("type") == "mface" for s in obj.get("message")
+            ):
+                raw = await asyncio.to_thread(normalize_inbound_mface, obj, raw)
+            else:
+                raw = normalize_inbound_mface(obj, raw)
 
             is_global_admin = bool(raw_uid and raw_uid in ADMIN_QQ_IDS)
             grp_reply_id, grp_fwd_ids = onebot_common.extract_reply_and_forward_ids(
@@ -4062,6 +4074,10 @@ class GuardBridge:
             action, params, send_chat_key, outbound_gid, outbound_is_dm, outbound_role, outbound_is_global_admin = (
                 _extract_send_target(obj)
             )
+            if action not in SEND_ACTIONS:
+                log(f"Dropped outbound message whose action was rewritten by plugin hook to {action!r}")
+                await self.ack_dropped_send(echo)
+                return
             if outbound_gid and outbound_gid != orig_gid:
                 if (GROUP_WHITELIST_ENABLED and outbound_gid not in GROUP_WHITELIST_IDS) or not _is_group_enabled(outbound_gid):
                     log(f"Dropped outbound message redirected by plugin hook to disallowed group {outbound_gid}")
@@ -4110,15 +4126,30 @@ class GuardBridge:
                 self.awaiting_permission[send_chat_key] = time.time()
                 log(f"Permission prompt sent to {send_chat_key}; next reply skips busy gate")
 
-            # Hard gateway enforcement on outbound @ / @all / reply / image / CQ codes (FINAL SAY)
-            filtered_obj, drop_send, guard_notes = qq_actions.filter_outbound_onebot_send(
-                obj,
-                actor_role=outbound_role,
-                group_id=outbound_gid,
-                is_dm=outbound_is_dm,
-                is_repeat_follow=was_repeat_follow,
-                is_global_admin=outbound_is_global_admin,
-            )
+            # Hard gateway enforcement on outbound @ / @all / reply / image / CQ codes (FINAL SAY).
+            # Offload to worker thread when message contains CQ codes or list segments that may
+            # trigger DNS/HTTP image proxying so the asyncio WS loop never blocks.
+            _out_msg = params.get("message")
+            _needs_thread = isinstance(_out_msg, list) or (isinstance(_out_msg, str) and "[CQ:" in _out_msg)
+            if _needs_thread:
+                filtered_obj, drop_send, guard_notes = await asyncio.to_thread(
+                    qq_actions.filter_outbound_onebot_send,
+                    obj,
+                    actor_role=outbound_role,
+                    group_id=outbound_gid,
+                    is_dm=outbound_is_dm,
+                    is_repeat_follow=was_repeat_follow,
+                    is_global_admin=outbound_is_global_admin,
+                )
+            else:
+                filtered_obj, drop_send, guard_notes = qq_actions.filter_outbound_onebot_send(
+                    obj,
+                    actor_role=outbound_role,
+                    group_id=outbound_gid,
+                    is_dm=outbound_is_dm,
+                    is_repeat_follow=was_repeat_follow,
+                    is_global_admin=outbound_is_global_admin,
+                )
             if guard_notes:
                 log(
                     f"Permission guard on {send_chat_key or action} ({outbound_role}): "

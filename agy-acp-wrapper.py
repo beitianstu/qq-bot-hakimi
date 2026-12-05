@@ -77,6 +77,10 @@ import bot_env  # noqa: E402,F401  (loads bot.env before any setting is read)
 import agy_home  # noqa: E402
 import agy_oneshot  # noqa: E402
 import agy_session_alias  # noqa: E402
+from bot_core import proc_util as _proc_util  # noqa: E402
+from bot_core import safe_primitives as _safe_primitives  # noqa: E402
+from bot_core import sandbox_sync as _sandbox_sync  # noqa: E402
+from bot_core import text_sanitize as _text_sanitize  # noqa: E402
 import bot_permissions  # noqa: E402
 import bot_plugins  # noqa: E402
 import chat_history  # noqa: E402
@@ -131,15 +135,14 @@ IGNORED_BOT_QQ_IDS = {
 
 
 def _is_ascii_digits(val):
-    s = str(val or "")
-    return bool(s) and s.isascii() and s.isdigit()
+    return _safe_primitives.is_ascii_digits(val)
 
 
 def _is_ascii_signed_int(val):
     s = str(val or "")
     if s.startswith("-"):
         s = s[1:]
-    return bool(s) and s.isascii() and s.isdigit()
+    return _safe_primitives.is_ascii_digits(s)
 
 
 def _udp_hmac_secret():
@@ -154,24 +157,14 @@ def _sign_udp_payload(payload, secret):
     return hmac.new(
         secret.encode("utf-8"), _UDP_HMAC_DOMAIN + canonical, hashlib.sha256
     ).hexdigest()
+
+
 def _int_env(name, default):
-    raw = os.environ.get(name, "")
-    if raw is None or not str(raw).strip():
-        return default
-    try:
-        return int(float(str(raw).strip()))
-    except ValueError:
-        return default
+    return _safe_primitives.env_int(name, default)
 
 
 def _float_env(name, default):
-    raw = os.environ.get(name, "")
-    if raw is None or not str(raw).strip():
-        return default
-    try:
-        return float(str(raw).strip())
-    except ValueError:
-        return default
+    return _safe_primitives.env_float(name, default)
 
 
 GUARD_UDP_PORT = _int_env("GUARD_UDP_PORT", 3003)
@@ -409,9 +402,10 @@ QUOTA_ERROR_RE = re.compile(
     r"|RESOURCE_EXHAUSTED"
     r"|rate[\s_-]?limit(?:ed|\s+(?:reached|exceeded|hit))"
     r"|too\s+many\s+requests"
-    r"|\b429\b"
+    r"|(?:http(?:\s+status)?|status|error|code)\s*[:=]?\s*429\b"
+    r"|\b429\b(?:\s*[:\-]\s*|\s+)(?:too\s+many|rate|quota|resource)"
     r"|usage\s+limit"
-    r"|resets?\s+in\s+\d",
+    r"|resets?\s+in\s+\d+\s*[hms]\b",
     re.IGNORECASE,
 )
 # A quota notice is one short line; a long English answer that merely talks
@@ -494,7 +488,10 @@ FORWARD_MSG_READ_IMAGES = onebot_common.env_bool("FORWARD_MSG_READ_IMAGES", True
 
 _LIVE_WRAPPER_ENV_LOCK = threading.Lock()
 _LIVE_WRAPPER_ENV_LAST_CHECK = -10.0
-_LIVE_WRAPPER_ENV_MTIME = None
+try:
+    _LIVE_WRAPPER_ENV_MTIME = os.stat(bot_env.ENV_FILE).st_mtime_ns
+except OSError:
+    _LIVE_WRAPPER_ENV_MTIME = None
 
 _NAPCAT_QQ_DIR = os.path.realpath(os.path.join(_SCRIPT_DIR, "napcat", "QQ"))
 _NAPCAT_IMAGE_CACHE_DIR = os.environ.get("NAPCAT_IMAGE_CACHE_DIR", "").strip()
@@ -556,10 +553,7 @@ def _maybe_reload_live_wrapper_flags():
             return
         if _LIVE_WRAPPER_ENV_MTIME is not None and st.st_mtime_ns == _LIVE_WRAPPER_ENV_MTIME:
             return
-        first_load = _LIVE_WRAPPER_ENV_MTIME is None
         _LIVE_WRAPPER_ENV_MTIME = st.st_mtime_ns
-        if first_load:
-            return
         parsed = {}
         try:
             with open(bot_env.ENV_FILE, "r", encoding="utf-8-sig") as f:
@@ -3100,6 +3094,25 @@ def is_low_signal_ambient_body(body):
     return signal_filter.is_low_signal_text(body)
 
 
+def _send_guard_udp_json(body):
+    if GUARD_UDP_PORT <= 0:
+        return
+    try:
+        host = _safe_primitives.resolve_guard_notify_host()
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_DGRAM)
+        try:
+            sec = _udp_hmac_secret()
+            if sec:
+                body["sig"] = _sign_udp_payload(body, sec)
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            sock.sendto(payload, (host, GUARD_UDP_PORT))
+        finally:
+            sock.close()
+    except Exception:
+        pass
+
+
 def notify_guard_busy(is_group, chat_id, sender_id):
     """Fire-and-forget HMAC-signed UDP signal to onebot-ws-guard.py that this chat became busy."""
     if GUARD_UDP_PORT <= 0:
@@ -3107,22 +3120,12 @@ def notify_guard_busy(is_group, chat_id, sender_id):
     chat_key = f"g:{chat_id}" if is_group else f"dm:{sender_id}"
     if not chat_key or chat_key in ("g:", "dm:"):
         return
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            body = {
-                "busy_chat_key": chat_key,
-                "ts": round(time.time(), 3),
-            }
-            sec = _udp_hmac_secret()
-            if sec:
-                body["sig"] = _sign_udp_payload(body, sec)
-            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
-            sock.sendto(payload, ("127.0.0.1", GUARD_UDP_PORT))
-        finally:
-            sock.close()
-    except Exception:
-        pass
+    _send_guard_udp_json(
+        {
+            "busy_chat_key": chat_key,
+            "ts": round(time.time(), 3),
+        }
+    )
 
 
 def notify_guard_done(
@@ -3150,34 +3153,23 @@ def notify_guard_done(
     chat_key = f"g:{chat_id}" if is_group else f"dm:{sender_id}"
     if not chat_key or chat_key in ("g:", "dm:"):
         return
+    body = {
+        "done_chat_key": chat_key,
+        "silent": bool(silent),
+        "woke_model": bool(woke_model),
+        "ambient": bool(ambient),
+        "ts": round(time.time(), 3),
+    }
+    mids = [str(m) for m in (covered_mids or ()) if re.fullmatch(r"-?\d{1,20}", str(m))]
+    if is_group and mids:
+        body["covered_mids"] = mids[-50:]
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            body = {
-                "done_chat_key": chat_key,
-                "silent": bool(silent),
-                "woke_model": bool(woke_model),
-                "ambient": bool(ambient),
-                "ts": round(time.time(), 3),
-            }
-            mids = [str(m) for m in (covered_mids or ()) if re.fullmatch(r"-?\d{1,20}", str(m))]
-            if is_group and mids:
-                body["covered_mids"] = mids[-50:]
-            try:
-                tid_i = int(tid or 0)
-            except (TypeError, ValueError):
-                tid_i = 0
-            if tid_i > 0:
-                body["tid"] = tid_i
-            sec = _udp_hmac_secret()
-            if sec:
-                body["sig"] = _sign_udp_payload(body, sec)
-            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
-            sock.sendto(payload, ("127.0.0.1", GUARD_UDP_PORT))
-        finally:
-            sock.close()
-    except Exception:
-        pass
+        tid_i = int(tid or 0)
+    except (TypeError, ValueError):
+        tid_i = 0
+    if tid_i > 0:
+        body["tid"] = tid_i
+    _send_guard_udp_json(body)
 
 
 def sanitize_casual_reply(text):
@@ -3208,7 +3200,7 @@ def sanitize_casual_reply(text):
     return "\n".join(out).strip()
 
 
-_CQ_PLACEHOLDER_RE = re.compile(r"\x00QQCQ\d+\x00")
+_CQ_PLACEHOLDER_RE = re.compile(r"\x00QQCQ(?:_[0-9a-fA-F]+_)?\d+\x00")
 
 
 def casualize_short_reply(text):
@@ -3299,72 +3291,21 @@ def _sanitize_injected_memory_block(block):
 
 
 def prepare_chat_sandbox():
-    """Create the chat sandbox and keep its GEMINI.md compiled from workspace/GEMINI.md."""
+    """Create the chat sandbox and keep GEMINI.md + hajimi-chat.md compiled via shared sandbox_sync."""
     try:
-        os.makedirs(CHAT_SANDBOX_DIR, exist_ok=True)
-        src = os.path.join(WORK_DIR, "GEMINI.md")
-        dst = os.path.join(CHAT_SANDBOX_DIR, "GEMINI.md")
-        with open(src, "r", encoding="utf-8-sig") as f:
-            src_text = f.read()
-        try:
-            compiled_text = bot_plugins.render_sandbox_gemini_md(src_text)
-        except Exception as exc:
-            sys.stderr.write(f"[agy-wrapper] plugin GEMINI.md compile fallback: {exc}\n")
-            compiled_text = src_text
-        want = compiled_text.encode("utf-8")
-        try:
-            with open(dst, "rb") as f:
-                have = f.read()
-        except OSError:
-            have = None
-        if have != want:
-            fd, tmp = tempfile.mkstemp(
-                prefix=".GEMINI_", suffix=".tmp", dir=CHAT_SANDBOX_DIR
-            )
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(want)
-                atomic_replace(tmp, dst)
-            except Exception:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
-
-        try:
-            agents_dir = os.path.join(CHAT_SANDBOX_DIR, ".agents", "agents")
-            agent_dst = os.path.join(agents_dir, "hajimi-chat.md")
-            agent_want = bot_plugins.render_lean_chat_agent_md(
-                compiled_text,
-                allow_web_search=bot_plugins.is_enabled("web_search"),
-            ).encode("utf-8")
-            try:
-                with open(agent_dst, "rb") as f:
-                    agent_have = f.read()
-            except OSError:
-                agent_have = None
-            if agent_have != agent_want:
-                os.makedirs(agents_dir, exist_ok=True)
-                fd_a, tmp_a = tempfile.mkstemp(
-                    prefix=".hajimi_chat_", suffix=".tmp", dir=agents_dir
-                )
-                try:
-                    with os.fdopen(fd_a, "wb") as f:
-                        f.write(agent_want)
-                    atomic_replace(tmp_a, agent_dst)
-                except Exception:
-                    try:
-                        os.unlink(tmp_a)
-                    except OSError:
-                        pass
-                    raise
-        except Exception as exc:
-            sys.stderr.write(
-                f"[agy-wrapper] lean chat agent file sync failed ({type(exc).__name__})\n"
-            )
+        res = _sandbox_sync.sync_chat_sandbox(
+            _SCRIPT_DIR,
+            workspace_gemini_path=os.path.join(WORK_DIR, "GEMINI.md"),
+            sandbox_dir=CHAT_SANDBOX_DIR,
+            prompt_mode=prompt_diet.PROMPT_MODE,
+            prefer_disk_env=False,
+        )
+        if not res.get("ok") and not res.get("missing_source"):
+            sys.stderr.write("[agy-wrapper] chat sandbox setup returned not-ok\n")
     except OSError as e:
         sys.stderr.write(f"[agy-wrapper] chat sandbox setup failed: {e}\n")
+    except Exception as exc:
+        sys.stderr.write(f"[agy-wrapper] chat sandbox setup failed ({type(exc).__name__})\n")
 
 
 def _sbpl_escape(path_str):
@@ -3861,6 +3802,7 @@ def main():
         f"cwd={SESSION_CWD} sandbox_exec={bool(sb_profile_path)}\n"
     )
 
+    _child_popen_kwargs = _proc_util.isolated_popen_kwargs()
     child = subprocess.Popen(
         child_cmd,
         cwd=SESSION_CWD,
@@ -3872,7 +3814,7 @@ def main():
         encoding="utf-8",
         errors="replace",
         bufsize=1,
-        creationflags=bot_env.subprocess_creationflags(),
+        **_child_popen_kwargs,
     )
     if child.stdin and hasattr(child.stdin, "reconfigure"):
         try:
@@ -3883,6 +3825,7 @@ def main():
     child_write_lock = threading.Lock()
     client_write_lock = threading.Lock()
     state_lock = threading.Lock()
+    child_term_lock = threading.Lock()
 
     def _bounded_put(cache, key, value, cap=MAX_SESSION_CACHE_ENTRIES):
         if key in cache:
@@ -3899,8 +3842,14 @@ def main():
 
     # Bounded per-session caches (OrderedDict LRU capped at MAX_SESSION_CACHE_ENTRIES)
     session_thought_levels = collections.OrderedDict()
-    # AGY_CHAT_MODEL value last pushed to each session (see ensure_session_chat_model)
+    # AGY_CHAT_MODEL value last ACCEPTED by agy for each session
     session_chat_models = collections.OrderedDict()
+    # AGY_CHAT_MODEL value rejected by agy for each session (avoids retrying invalid names every turn)
+    session_rejected_chat_models = collections.OrderedDict()
+    # Sticky per-session untrusted taint for ADMIN_DM_TURBO_STRICT (cleared on /new, /compact, rollover)
+    session_untrusted_taint = collections.OrderedDict()
+    # V4 rollover backoff timestamps on session/new failure (prevents 75s stall loop per turn)
+    v4_rollover_fail_until = collections.OrderedDict()
     session_models = collections.OrderedDict()
     session_ctx_usage = collections.OrderedDict()
     session_lifecycle = collections.OrderedDict()
@@ -4010,45 +3959,37 @@ def main():
             active_turns_by_rpc[new_rpc_id] = turn
             current_turn_rpc_id[0] = new_rpc_id
 
+    def _cleanup_sandbox_artifacts():
+        if sb_profile_path:
+            try:
+                os.unlink(sb_profile_path)
+            except OSError:
+                pass
+        if sandbox_iso_home:
+            try:
+                shutil.rmtree(sandbox_iso_home, ignore_errors=True)
+            except Exception:
+                pass
+
     def _terminate_child_process(reason=""):
-        if reason:
-            sys.stderr.write(f"[agy-wrapper] terminating child process ({reason})\n")
-            sys.stderr.flush()
-        try:
-            if child.stdin and not child.stdin.closed:
-                child.stdin.close()
-        except Exception:
-            pass
-        if os.name == "nt" and AGY_BIN.lower().endswith((".cmd", ".bat")):
+        with child_term_lock:
+            if reason:
+                sys.stderr.write(f"[agy-wrapper] terminating child process ({reason})\n")
+                sys.stderr.flush()
             try:
-                if child.poll() is None:
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(child.pid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=bot_env.subprocess_creationflags(),
-                        timeout=5,
-                    )
+                if child.stdin and not child.stdin.closed:
+                    child.stdin.close()
             except Exception:
                 pass
-        try:
-            if child.poll() is None:
-                child.terminate()
-            child.wait(timeout=3)
-        except Exception:
-            try:
-                if child.poll() is None:
-                    child.kill()
-            except Exception:
-                pass
-        with state_lock:
-            live_judges = list(active_judge_procs)
-            active_judge_procs.clear()
-        for jp in live_judges:
-            try:
-                agy_oneshot._kill_process_tree(jp)
-            except Exception:
-                pass
+            _proc_util.kill_process_tree(child, graceful_timeout=2.0, kill_timeout=2.0)
+            with state_lock:
+                live_judges = list(active_judge_procs)
+                active_judge_procs.clear()
+            for jp in live_judges:
+                try:
+                    _proc_util.kill_process_tree(jp, graceful_timeout=0.5, kill_timeout=1.5)
+                except Exception:
+                    pass
 
     # Session ID translation caches (cc-connect sid <-> active agy sid)
     cc_to_agy = {}
@@ -4278,6 +4219,8 @@ def main():
                 sys.stderr.write(
                     "[agy-wrapper] rollover compaction session/new failed; keeping existing session\n"
                 )
+                with state_lock:
+                    draining_summary_sids.discard(old_agy_sid)
                 send_to_client(
                     {
                         "jsonrpc": "2.0",
@@ -4293,6 +4236,8 @@ def main():
                 sys.stderr.write(
                     "[agy-wrapper] rollover compaction alias persist failed; keeping existing session\n"
                 )
+                with state_lock:
+                    draining_summary_sids.discard(old_agy_sid)
                 _close_old_session_async(new_sid)
                 send_to_client(
                     {
@@ -4307,6 +4252,8 @@ def main():
             with state_lock:
                 session_thought_levels.pop(cc_sid, None)
                 session_chat_models.pop(cc_sid, None)
+                session_rejected_chat_models.pop(cc_sid, None)
+                session_untrusted_taint.pop(cc_sid, None)
                 session_ctx_usage.pop(cc_sid, None)
             if CHAT_THOUGHT_LEVEL:
                 try:
@@ -4680,7 +4627,8 @@ def main():
                 fallback="成员",
             )
         body = _neutralize_memory_line(str(msg_item.get("text") or "").strip())
-        body = prompt_diet._neutralize_v2_data_line(body)
+        body = _text_sanitize.neutralize_untrusted_delimiters(body, fence_tags=("data", "transcript"))
+        who = _text_sanitize.neutralize_untrusted_delimiters(who, fence_tags=("data", "transcript"))
         if len(body) > 240:
             body = body[:240].rstrip() + "…"
         if not body:
@@ -4810,14 +4758,40 @@ def main():
             gid = str(cmeta[1] or "") if cmeta else ""
             dm_uid = str(cmeta[2] or "") if cmeta else ""
 
-            # 1. Read pure verbatim ledger messages since last summarized watermark (3-tier fallback)
+            # Flush any buffered async chat_history writes before reading clean ledger
+            try:
+                chat_history.flush_writer(timeout=2.0)
+            except Exception:
+                pass
+            # 1. Read pure verbatim ledger messages since last summarized watermark (3-tier fallback).
+            # Query from max(0, ledger_since_ts - 1) and filter by last_rollover_msg_id so messages
+            # sharing the exact same Unix timestamp second as older_msgs[-1] are never dropped.
+            last_r_mid = str(prev_st.get("last_rollover_msg_id") or "").strip()
+            read_since = max(0, ledger_since_ts - 1) if ledger_since_ts > 0 else 0
             msgs = (
                 _read_v4_clean_ledger_messages(
-                    is_grp, gid, dm_uid, since_ts=ledger_since_ts, limit=60
+                    is_grp, gid, dm_uid, since_ts=read_since, limit=60
                 )
                 if cmeta
                 else []
             )
+            if ledger_since_ts > 0 and msgs:
+                filtered_msgs = []
+                seen_boundary = False
+                for m_item in msgs:
+                    m_ts = int(m_item.get("ts") or 0)
+                    m_id = str(m_item.get("message_id") or m_item.get("id") or "")
+                    if m_ts < ledger_since_ts:
+                        continue
+                    if m_ts == ledger_since_ts:
+                        if last_r_mid and m_id == last_r_mid:
+                            seen_boundary = True
+                            continue
+                        if last_r_mid and not seen_boundary:
+                            # Older message in same second before boundary
+                            continue
+                    filtered_msgs.append(m_item)
+                msgs = filtered_msgs
             # In DM pre-dispatch rollover, avoid duplicating the incoming turn that triggered rollover
             # if ws-guard already archived it into chat_history.db before cc-connect forwarded it.
             cur_body_norm = str(current_body or "").strip()
@@ -4837,15 +4811,6 @@ def main():
             else:
                 older_msgs = []
                 recent_msgs = list(msgs)
-            newest_msg_id = str(msgs[-1].get("message_id") or msgs[-1].get("id") or "") if msgs else ""
-            # Advance ledger watermark ONLY to the newest message actually summarized into older_msgs
-            # (never wall-clock time.time() after summary!), so the triggering turn and any messages
-            # arriving during summarization are NEVER dropped on the next rollover cycle.
-            if older_msgs:
-                new_ledger_ts = max(ledger_since_ts, int(older_msgs[-1].get("ts") or 0))
-            else:
-                new_ledger_ts = ledger_since_ts
-
             # 2. Summarize ONLY older_msgs via independent tool-free summarizer (never old session, never old summary)
             clean_summary = ""
             if older_msgs:
@@ -4856,6 +4821,14 @@ def main():
                     sender_id=dm_uid,
                     cc_sid=cc_sid,
                 )
+            # Advance ledger watermark ONLY if older_msgs were actually summarized (or none existed),
+            # never dropping unsummarized history when the summarizer failed or timed out!
+            if older_msgs and clean_summary:
+                new_ledger_ts = max(ledger_since_ts, int(older_msgs[-1].get("ts") or 0))
+                newest_msg_id = str(older_msgs[-1].get("message_id") or older_msgs[-1].get("id") or "")
+            else:
+                new_ledger_ts = ledger_since_ts
+                newest_msg_id = last_r_mid
 
             # 3. Open fresh agy session on current child process
             prepare_chat_sandbox()
@@ -4894,8 +4867,10 @@ def main():
                 or new_sid == old_agy_sid
             ):
                 sys.stderr.write(
-                    "[agy-wrapper] v4 clean rollover session/new failed; keeping existing session\n"
+                    "[agy-wrapper] v4 clean rollover session/new failed; keeping existing session (backoff 60s)\n"
                 )
+                with state_lock:
+                    _bounded_put(v4_rollover_fail_until, cc_sid, time.monotonic() + 60.0)
                 if client_req_id is not None:
                     send_to_client(
                         {
@@ -4911,8 +4886,10 @@ def main():
             if agy_session_alias.is_session_id(cc_sid):
                 if not agy_session_alias.record_rollover(cc_sid, new_sid, new_agent_name):
                     sys.stderr.write(
-                        "[agy-wrapper] v4 clean rollover alias persist failed; keeping existing session\n"
+                        "[agy-wrapper] v4 clean rollover alias persist failed; keeping existing session (backoff 60s)\n"
                     )
+                    with state_lock:
+                        _bounded_put(v4_rollover_fail_until, cc_sid, time.monotonic() + 60.0)
                     _close_old_session_async(new_sid)
                     if client_req_id is not None:
                         send_to_client(
@@ -4935,8 +4912,11 @@ def main():
             )
             _register_alias_mapping(cc_sid, new_sid, retired_old_sid=old_agy_sid)
             with state_lock:
+                v4_rollover_fail_until.pop(cc_sid, None)
                 session_thought_levels.pop(cc_sid, None)
                 session_chat_models.pop(cc_sid, None)
+                session_rejected_chat_models.pop(cc_sid, None)
+                session_untrusted_taint.pop(cc_sid, None)
                 session_ctx_usage.pop(cc_sid, None)
                 last_main_session_reply_by_sid.pop(cc_sid, None)
             if CHAT_THOUGHT_LEVEL:
@@ -5284,7 +5264,10 @@ def main():
         if not target or not session_id:
             return False
         with state_lock:
-            if session_chat_models.get(session_id) == target:
+            if (
+                session_chat_models.get(session_id) == target
+                or session_rejected_chat_models.get(session_id) == target
+            ):
                 return False
             internal_seq[0] += 1
             req_id = f"__agy_wrapper_model_{internal_seq[0]}"
@@ -5306,18 +5289,20 @@ def main():
             )
             if ev.wait(timeout=timeout) and isinstance(holder["resp"], dict):
                 resp = holder["resp"]
-                with state_lock:
-                    _bounded_put(session_chat_models, session_id, target)
                 if "result" in resp:
                     res = resp.get("result")
                     new_model = _extract_model_from_config_options(
                         res.get("configOptions") if isinstance(res, dict) else None
                     )
                     with state_lock:
+                        _bounded_put(session_chat_models, session_id, target)
+                        session_rejected_chat_models.pop(session_id, None)
                         session_thought_levels.pop(session_id, None)
                         if new_model:
                             _bounded_put(session_models, session_id, new_model)
                     return True
+                with state_lock:
+                    _bounded_put(session_rejected_chat_models, session_id, target)
                 sys.stderr.write(
                     f"[agy-wrapper] AGY_CHAT_MODEL={target!r} rejected by agy: "
                     f"{str(resp.get('error'))[:200]}\n"
@@ -5378,7 +5363,8 @@ def main():
                     cur = str(models.get("currentModelId", ""))
                     for suffix in ("-low", "-medium", "-high", "-xhigh", "-max"):
                         if cur.endswith(suffix):
-                            family = session_chat_models.get(session_id) or cur[: -len(suffix)]
+                            with state_lock:
+                                family = session_chat_models.get(session_id) or cur[: -len(suffix)]
                             candidate = family + "-" + CHAT_THOUGHT_LEVEL
                             avail = {
                                 m.get("modelId")
@@ -6814,8 +6800,8 @@ def main():
             r_id = meta["reply_id"]
             r_txt = neutralize_fake_tags(meta["replied_older_text"])
             if compact_mode:
-                r_who = prompt_spec.neutralize_v2_delimiters(r_who)
-                r_txt = prompt_spec.neutralize_v2_delimiters(r_txt)
+                r_who = _text_sanitize.neutralize_untrusted_delimiters(r_who)
+                r_txt = _text_sanitize.neutralize_untrusted_delimiters(r_txt)
             replied_uid = str(meta.get("replied_sender_uid") or "").strip()
             if (
                 is_qq_group
@@ -7061,6 +7047,17 @@ def main():
         safe_memory_block = _sanitize_injected_memory_block(mem_blocks.get("memory_block"))
         if ("跨群动态" in (safe_continuity_block or "")) or ("跨群动态" in (safe_memory_block or "")):
             _mark_untrusted("cross_group_memory")
+        elif PRIVILEGED_SESSION and (
+            any(
+                isinstance(m_it, dict) and str(m_it.get("scope") or "").startswith("group:")
+                for m_it in (mem_blocks.get("selected") or ())
+            )
+            or any(
+                isinstance(r_it, dict) and str(r_it.get("scope") or "").startswith("group:")
+                for r_it in (mem_blocks.get("relations") or ())
+            )
+        ):
+            _mark_untrusted("group_memory")
         # In V4, when a fresh clean rollover just happened, suppress redundant continuity_block
         # (while NEVER suppressing the Layer-3 wiki directory index!).
         if not (v4_mode and (rollover_summary_used or v4_rollover_limit_used > 0)):
@@ -7128,6 +7125,8 @@ def main():
                     allowed_forward_ids=turn_allowed_fwd_ids,
                     forward_api_budget=turn_fwd_api_budget,
                 )
+            if ctx_block and ("[转发" in ctx_block or "合并转发" in ctx_block):
+                _mark_untrusted("forwarded_chat")
 
         history_pending = None
         if (
@@ -7354,7 +7353,20 @@ def main():
             meta["body_with_mentions"] if mentions_restored else clean_body
         )
         if compact_mode:
-            display_body = prompt_spec.neutralize_v2_delimiters(display_body)
+            display_body = _text_sanitize.neutralize_untrusted_delimiters(display_body)
+        if PRIVILEGED_SESSION and image_blocks:
+            _mark_untrusted("inline_image")
+        # Sticky per-session taint: untrusted content from an earlier turn remains in
+        # the stateful ACP conversation history until /new, /compact, or rollover.
+        # Keep current-turn reasons FIRST so logs preserve specific trigger tags.
+        if session_id:
+            with state_lock:
+                if has_untrusted_context:
+                    _bounded_put(session_untrusted_taint, session_id, list(untrusted_reasons))
+                elif session_id in session_untrusted_taint:
+                    has_untrusted_context = True
+                    if "prior_turn_taint" not in untrusted_reasons:
+                        untrusted_reasons.append("prior_turn_taint")
         if not display_body:
             if has_current_images:
                 display_body = "[发送了图片/表情包]"
@@ -7407,6 +7419,7 @@ def main():
             "allow_history_lookup": allow_history_lookup,
             "has_untrusted_context": has_untrusted_context,
             "untrusted_reasons": untrusted_reasons,
+            "was_first_turn_bootstrap": is_first_turn,
             "allowed_tool_call_ids": set(),
             "tainted_child": False,
             "target_thought_level": target_level,
@@ -7468,6 +7481,33 @@ def main():
         from the same model response into ONE follow-up round (zero concurrent race),
         and never leaks internal directives or unauthorized card syntax to QQ.
         """
+        try:
+            _run_internal_followup_round_impl(
+                turn,
+                hist_directives=hist_directives,
+                skill_directives=skill_directives,
+                wiki_directives=wiki_directives,
+            )
+        except Exception as exc:
+            sys.stderr.write(f"[agy-wrapper] internal follow-up unexpected error: {type(exc).__name__}: {exc}\n")
+            sys.stderr.flush()
+            with state_lock:
+                _remove_turn_locked(turn)
+                turn["chunks"] = []
+                turn["in_history_fetch"] = False
+            fallback_resp = dict(
+                turn.get("last_resp_obj")
+                or {"jsonrpc": "2.0", "result": {"stopReason": "end_turn"}}
+            )
+            fallback_resp["id"] = turn["client_msg_id"]
+            enqueue_finalize_turn(turn, fallback_resp, skip_usage_record=True)
+
+    def _run_internal_followup_round_impl(
+        turn,
+        hist_directives=(),
+        skill_directives=(),
+        wiki_directives=(),
+    ):
         sid = turn["session_id"]
         round_no = turn["history_rounds"] + 1
         max_rounds = turn["max_history_rounds"]
@@ -7479,6 +7519,7 @@ def main():
         all_sections = []
         collected_image_urls = []
         seen_urls = set()
+        pending_skill_commits = {}
 
         # 1. [[QQ:skill ...]] on-demand skill card fetch (strictly permission-checked!)
         if skill_directives:
@@ -7500,13 +7541,8 @@ def main():
                 enabled_plugins=enabled_plugins,
             )
             if loaded_pairs:
-                diet_obj = diet_for(sid) if sid else None
-                if diet_obj is not None:
-                    with state_lock:
-                        diet_obj.skills.commit(
-                            {cid: prompt_diet.digest(body) for cid, body in loaded_pairs}
-                        )
                 for _cid, body in loaded_pairs:
+                    pending_skill_commits[_cid] = prompt_diet.digest(body)
                     all_sections.append(body)
             if denied_ids:
                 all_sections.append(
@@ -7522,8 +7558,9 @@ def main():
                 lim_n = int(wq.get("limit") or 5)
                 wfp = f"{q_str.lower()}|{who_str.lower()}|{lim_n}"
                 if wfp in wiki_seen:
+                    safe_q_disp = _text_sanitize.sanitize_untrusted_text(q_str, single_line=True, max_len=60)
                     all_sections.append(
-                        f"<data src=wiki>\n[知识页]\n（跳过重复查询 q={q_str!r}，请换关键词或直接作答）\n</data>"
+                        f"<data src=wiki>\n[知识页]\n（跳过重复查询 q={safe_q_disp!r}，请换关键词或直接作答）\n</data>"
                     )
                     continue
                 wiki_seen.add(wfp)
@@ -7545,6 +7582,13 @@ def main():
                     if compact_turn:
                         wblock = prompt_spec.neutralize_v2_delimiters(wblock)
                     all_sections.append(wblock)
+                    if PRIVILEGED_SESSION:
+                        with state_lock:
+                            turn["has_untrusted_context"] = True
+                            if "wiki_lookup" not in turn["untrusted_reasons"]:
+                                turn["untrusted_reasons"].append("wiki_lookup")
+                            if sid:
+                                _bounded_put(session_untrusted_taint, sid, list(turn["untrusted_reasons"]))
 
         # 3. [[QQ:history ...]] verbatim current-chat history lookup
         if hist_directives:
@@ -7676,6 +7720,22 @@ def main():
             enqueue_finalize_turn(turn, resp_obj, skip_usage_record=True)
             return
 
+        if pending_skill_commits:
+            dp = turn.get("diet_pending")
+            if isinstance(dp, dict):
+                sk = dict(dp.get("skills") or {})
+                sk.update(pending_skill_commits)
+                dp["skills"] = sk
+            else:
+                turn["diet_pending"] = {"skills": dict(pending_skill_commits)}
+        if hist_directives and PRIVILEGED_SESSION:
+            with state_lock:
+                turn["has_untrusted_context"] = True
+                if "history_lookup" not in turn["untrusted_reasons"]:
+                    turn["untrusted_reasons"].append("history_lookup")
+                if sid:
+                    _bounded_put(session_untrusted_taint, sid, list(turn["untrusted_reasons"]))
+
         followup_blocks = [{"type": "text", "text": followup_text}]
         if followup_image_blocks:
             followup_blocks.extend(followup_image_blocks)
@@ -7780,6 +7840,8 @@ def main():
     def finalize_turn(turn, resp_obj, skip_usage_record=False):
         sid = turn["session_id"]
         quota_err = "" if PRIVILEGED_SESSION else quota_rpc_error_text(resp_obj)
+        rpc_has_error = isinstance(resp_obj, dict) and ("error" in resp_obj and resp_obj.get("error") is not None)
+        quota_suppressed = bool(quota_err)
         if quota_err:
             # cc-connect would post this into the chat as "❌ 错误: ...": end the turn
             # quietly instead (upstream_error keeps the prompt diet uncommitted so
@@ -7795,6 +7857,13 @@ def main():
                 "id": resp_obj.get("id"),
                 "result": {"stopReason": "end_turn"},
             }
+        elif rpc_has_error:
+            turn["upstream_error"] = True
+            if not PRIVILEGED_SESSION:
+                resp_obj = _sanitize_rpc_error_obj(
+                    resp_obj,
+                    extra_paths=(SESSION_CWD, WORK_DIR, CHAT_SANDBOX_DIR, _SCRIPT_DIR, bot_agy_home),
+                )
         any_action_executed = False
         had_residual_history = False
         had_residual_internal_lookup = False
@@ -7805,6 +7874,9 @@ def main():
             # lurking or welcoming newcomers, otherwise give one short refusal.
             text = "" if silent_on_error else BLOCKED_TOOL_REPLY
         elif turn.get("cancelled"):
+            text = ""
+        elif quota_suppressed or rpc_has_error:
+            # Never emit partial buffered chunks or execute [[QQ:...]] side effects on RPC/quota errors!
             text = ""
         else:
             with state_lock:
@@ -7847,6 +7919,8 @@ def main():
                             # the admin's own DM still sees them for debugging.
                             # Out of quota: no stand-in reply either, just stay quiet.
                             quota_hit = is_quota_error_text(text)
+                            if quota_hit:
+                                quota_suppressed = True
                             sys.stderr.write(
                                 "[agy-wrapper] suppressed upstream "
                                 + ("quota" if quota_hit else "error")
@@ -7945,7 +8019,8 @@ def main():
                             synthetic_fallback_reply = True
 
         # Streamed turns already sent their chunks; buffered ones send now
-        if (turn["buffered"] or turn.get("blocked")) and not turn.get("cancelled"):
+        # Never emit a stray NO_REPLY chunk when forwarding a raw JSON-RPC error frame.
+        if (turn["buffered"] or turn.get("blocked")) and not turn.get("cancelled") and not (rpc_has_error and not quota_suppressed):
             emit_text_chunk(sid, text or "NO_REPLY")
 
         is_silent = (not text) or bool(NO_REPLY_ONLY_RE.match(text))
@@ -8049,6 +8124,19 @@ def main():
                 )
                 if due_now and not st_after.get("rollover_due"):
                     _update_v4_rollover_state(sid, rollover_due=True)
+        else:
+            # Roll back premature Turn-1 bootstrap & turn counters on failed/errored/cancelled turns
+            # so continuity_block and V4 [记忆目录] are not permanently lost on retry!
+            if sid:
+                with state_lock:
+                    if turn.get("was_first_turn_bootstrap"):
+                        bootstrapped_sessions.pop(sid, None)
+                    st_lc = session_lifecycle.get(sid)
+                    if isinstance(st_lc, dict):
+                        if int(st_lc.get("user_turns") or 0) > 0:
+                            st_lc["user_turns"] = int(st_lc["user_turns"]) - 1
+                        if int(st_lc.get("turns_since_compress") or 0) > 0:
+                            st_lc["turns_since_compress"] = int(st_lc["turns_since_compress"]) - 1
         was_tainted_exit = bool(turn.get("tainted_child") or child_tainted[0])
         if was_tainted_exit:
             _terminate_child_process("sandbox violation tainted session")
@@ -8058,29 +8146,20 @@ def main():
             turn["group_id"],
             turn["sender_id"],
             silent=is_silent,
-            woke_model=True,
+            woke_model=(not quota_suppressed),
             ambient=bool(turn.get("lurk_turn")),
             covered_mids=covered_mids,
             tid=int(turn.get("tid") or 0),
         )
         if was_tainted_exit:
-            if sb_profile_path:
-                try:
-                    os.unlink(sb_profile_path)
-                except OSError:
-                    pass
-            if sandbox_iso_home:
-                try:
-                    shutil.rmtree(sandbox_iso_home, ignore_errors=True)
-                except Exception:
-                    pass
+            # Exit wrapper cleanly right after sending refusal & releasing ws-guard so
+            # cc-connect immediately respawns a fresh session instead of dropping Turn 2.
+            _cleanup_sandbox_artifacts()
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()
             except Exception:
                 pass
-            # Exit immediately after closing this turn so cc-connect detects EOF
-            # and spawns a clean wrapper BEFORE Turn N+1 arrives (prevents EOF drop).
             os._exit(0)
         sj = turn.get("shadow_judge")
         if isinstance(sj, dict):
@@ -8256,30 +8335,36 @@ def main():
                             and "error" not in obj
                             and matched_turn["history_rounds"] < matched_turn["max_history_rounds"]
                         )
-                        hist_directives = (
-                            chat_history.extract_history_directives(raw_turn_text)
-                            if (
-                                can_internal
-                                and matched_turn.get("allow_history_lookup")
-                                and bot_plugins.is_enabled("chat_history_lookup")
+                        try:
+                            hist_directives = (
+                                chat_history.extract_history_directives(raw_turn_text)
+                                if (
+                                    can_internal
+                                    and matched_turn.get("allow_history_lookup")
+                                    and bot_plugins.is_enabled("chat_history_lookup")
+                                )
+                                else []
                             )
-                            else []
-                        )
-                        skill_directives = (
-                            skill_cards.extract_skill_directives(raw_turn_text)
-                            if (can_internal and matched_turn.get("v4_mode"))
-                            else []
-                        )
-                        wiki_directives = (
-                            skill_cards.extract_wiki_directives(raw_turn_text)
-                            if (
-                                can_internal
-                                and matched_turn.get("v4_mode")
-                                and user_memory.MEMORY_ENABLED
-                                and bot_plugins.is_enabled("memory_recall")
+                            skill_directives = (
+                                skill_cards.extract_skill_directives(raw_turn_text)
+                                if (can_internal and matched_turn.get("v4_mode"))
+                                else []
                             )
-                            else []
-                        )
+                            wiki_directives = (
+                                skill_cards.extract_wiki_directives(raw_turn_text)
+                                if (
+                                    can_internal
+                                    and matched_turn.get("v4_mode")
+                                    and user_memory.MEMORY_ENABLED
+                                    and bot_plugins.is_enabled("memory_recall")
+                                )
+                                else []
+                            )
+                        except Exception as exc:
+                            sys.stderr.write(
+                                f"[agy-wrapper] directive extraction error: {type(exc).__name__}: {exc}\n"
+                            )
+                            hist_directives, skill_directives, wiki_directives = [], [], []
                         if hist_directives or skill_directives or wiki_directives:
                             should_dispatch = False
                             with state_lock:
@@ -8327,6 +8412,14 @@ def main():
                     with state_lock:
                         comp_meta = compress_rpc_ids.pop(msg_id, None)
                     if comp_meta is not None:
+                        if not PRIVILEGED_SESSION and isinstance(obj, dict) and obj.get("error"):
+                            if quota_rpc_error_text(obj):
+                                obj = {"jsonrpc": "2.0", "id": msg_id, "result": {"stopReason": "end_turn"}}
+                            else:
+                                obj = _sanitize_rpc_error_obj(
+                                    obj,
+                                    extra_paths=(SESSION_CWD, WORK_DIR, CHAT_SANDBOX_DIR, _SCRIPT_DIR, bot_agy_home),
+                                )
                         send_to_client(obj)
                         notify_guard_done(comp_meta[0], comp_meta[1], comp_meta[2], silent=True)
                         continue
@@ -8354,6 +8447,7 @@ def main():
                                     st["user_turns"] = 0
                                     bootstrapped_sessions.pop(sid, None)
                                     session_diets.pop(sid, None)
+                                    session_untrusted_taint.pop(sid, None)
                                 else:
                                     st.setdefault("is_new_session", False)
                                     # Resumed/loaded ACP sessions already carry full history;
@@ -8364,9 +8458,13 @@ def main():
                                 user_memory.clear_session_state(sid)
                         if sid and CHAT_THOUGHT_LEVEL:
                             def _finish_init(session_id=sid, resp_obj=obj):
-                                updated = apply_default_thought_level(
-                                    session_id, resp_obj
-                                )
+                                try:
+                                    updated = apply_default_thought_level(
+                                        session_id, resp_obj
+                                    )
+                                except Exception as exc:
+                                    sys.stderr.write(f"[agy-wrapper] _finish_init error: {type(exc).__name__}\n")
+                                    updated = resp_obj
                                 send_to_client(updated)
 
                             threading.Thread(
@@ -8384,6 +8482,11 @@ def main():
                                 obj,
                                 extra_paths=(SESSION_CWD, WORK_DIR, CHAT_SANDBOX_DIR, _SCRIPT_DIR, bot_agy_home),
                             )
+                    elif not PRIVILEGED_SESSION and isinstance(obj, dict) and obj.get("error"):
+                        obj = _sanitize_rpc_error_obj(
+                            obj,
+                            extra_paths=(SESSION_CWD, WORK_DIR, CHAT_SANDBOX_DIR, _SCRIPT_DIR, bot_agy_home),
+                        )
 
                     send_to_client(obj)
                     continue
@@ -8491,8 +8594,17 @@ def main():
                                 )
                                 if not is_benign_progress:
                                     block_local_tool(u_sid, upd, taint_child=True)
-                        elif not cur_allow_web and tool_update_is_web_search(upd):
-                            block_local_tool(u_sid, upd, taint_child=False)
+                        elif tool_update_is_web_search(upd):
+                            if not cur_allow_web:
+                                block_local_tool(u_sid, upd, taint_child=False)
+                            elif PRIVILEGED_SESSION:
+                                with state_lock:
+                                    if cur_t is not None:
+                                        cur_t["has_untrusted_context"] = True
+                                        if "web_search_result" not in cur_t["untrusted_reasons"]:
+                                            cur_t["untrusted_reasons"].append("web_search_result")
+                                        if u_sid:
+                                            _bounded_put(session_untrusted_taint, u_sid, list(cur_t["untrusted_reasons"]))
                     if upd_kind == "agent_message_chunk":
                         content = upd.get("content") or {}
                         if content.get("type") == "text":
@@ -8533,32 +8645,8 @@ def main():
                         continue
                     with state_lock:
                         cur_t = _get_current_turn_locked(req_sid)
-                        cur_allow_local = (
-                            bool(cur_t.get("allow_local_tools"))
-                            if cur_t
-                            else (
-                                PRIVILEGED_SESSION
-                                and bot_permissions.is_allowed(
-                                    "admin_dm_local_tools",
-                                    actor_role="admin",
-                                    is_dm=True,
-                                    is_global_admin=True,
-                                )
-                            )
-                        )
-                        cur_allow_web = (
-                            bool(cur_t.get("allow_web_search", True))
-                            if cur_t
-                            else (
-                                bot_plugins.is_enabled("web_search")
-                                and bot_permissions.is_allowed(
-                                    "web_search",
-                                    actor_role="admin" if PRIVILEGED_SESSION else "member",
-                                    is_dm=PRIVILEGED_SESSION,
-                                    is_global_admin=PRIVILEGED_SESSION,
-                                )
-                            )
-                        )
+                        cur_allow_local = bool(cur_t.get("allow_local_tools")) if cur_t else None
+                        cur_allow_web = bool(cur_t.get("allow_web_search", True)) if cur_t else None
                         cur_has_untrusted = (
                             bool(cur_t.get("has_untrusted_context")) if cur_t else True
                         )
@@ -8567,16 +8655,45 @@ def main():
                             if cur_t
                             else ["no_active_turn"]
                         )
-                    if not cur_allow_web and is_safe_web_search_permission(params):
+                    if cur_allow_local is None:
+                        cur_allow_local = bool(
+                            PRIVILEGED_SESSION
+                            and bot_permissions.is_allowed(
+                                "admin_dm_local_tools",
+                                actor_role="admin",
+                                is_dm=True,
+                                is_global_admin=True,
+                            )
+                        )
+                    if cur_allow_web is None:
+                        cur_allow_web = bool(
+                            bot_plugins.is_enabled("web_search")
+                            and bot_permissions.is_allowed(
+                                "web_search",
+                                actor_role="admin" if PRIVILEGED_SESSION else "member",
+                                is_dm=PRIVILEGED_SESSION,
+                                is_global_admin=PRIVILEGED_SESSION,
+                            )
+                        )
+                    is_web_perm = is_safe_web_search_permission(params)
+                    if not cur_allow_web and is_web_perm:
                         outcome = pick_reject_outcome(params.get("options"))
                         send_to_child(
                             {"jsonrpc": "2.0", "id": msg_id, "result": outcome}
                         )
                         continue
                     if PRIVILEGED_SESSION and cur_allow_local:
+                        if is_web_perm:
+                            with state_lock:
+                                if cur_t is not None:
+                                    cur_t["has_untrusted_context"] = True
+                                    if "web_search_result" not in cur_t["untrusted_reasons"]:
+                                        cur_t["untrusted_reasons"].append("web_search_result")
+                                    if req_sid:
+                                        _bounded_put(session_untrusted_taint, req_sid, list(cur_t["untrusted_reasons"]))
                         if ADMIN_DM_TURBO:
                             if ADMIN_DM_TURBO_STRICT and cur_has_untrusted:
-                                if cur_allow_web and is_safe_web_search_permission(params):
+                                if cur_allow_web and is_web_perm:
                                     outcome = pick_allow_once_outcome(params.get("options"))
                                     if outcome is not None:
                                         send_to_child(
@@ -8723,19 +8840,76 @@ def main():
                         cur["cancelled"] = True
                 send_to_child(obj)
             elif method == "session/prompt":
-                compact_sid, is_compact_cmd = _is_compact_prompt_msg(obj)
-                if is_compact_cmd:
-                    if _v4_rollover_enabled() and compact_sid:
-                        st_cmp = _get_v4_rollover_state(compact_sid)
-                        last_r_ts = int(st_cmp.get("last_rollover_ts") or 0)
-                        if (
-                            int(st_cmp.get("turns_since_rollover") or 0) == 0
-                            and last_r_ts > 0
-                            and (time.time() - last_r_ts) < 60.0
-                        ):
-                            sys.stderr.write(
-                                "[agy-wrapper] skipped duplicate /compact within 60s of v4 clean rollover\n"
+                dispatch_ready = False
+                target_level = None
+                turn_info = None
+                try:
+                    compact_sid, is_compact_cmd = _is_compact_prompt_msg(obj)
+                    if is_compact_cmd:
+                        if _v4_rollover_enabled() and compact_sid:
+                            st_cmp = _get_v4_rollover_state(compact_sid)
+                            last_r_ts = int(st_cmp.get("last_rollover_ts") or 0)
+                            if (
+                                int(st_cmp.get("turns_since_rollover") or 0) == 0
+                                and last_r_ts > 0
+                                and (time.time() - last_r_ts) < 60.0
+                            ):
+                                sys.stderr.write(
+                                    "[agy-wrapper] skipped duplicate /compact within 60s of v4 clean rollover\n"
+                                )
+                                send_to_client(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": msg_id,
+                                        "result": {"stopReason": "end_turn"},
+                                    }
+                                )
+                                with state_lock:
+                                    skip_cmeta = session_chat_meta.get(compact_sid)
+                                if not skip_cmeta:
+                                    skip_cmeta = _fallback_chat_meta_from_session_key()
+                                if skip_cmeta:
+                                    notify_guard_done(skip_cmeta[0], skip_cmeta[1], skip_cmeta[2], silent=True)
+                                continue
+                            perform_v4_clean_rollover(
+                                compact_sid,
+                                client_req_id=msg_id,
+                                reason="compact_cmd",
                             )
+                            continue
+                        if _should_rollover_compact(compact_sid):
+                            perform_rollover_compaction(msg_id, compact_sid)
+                            continue
+
+                    # V4 zero-race pre-dispatch serial clean-ledger rollover wash:
+                    # runs right here on sys.stdin BEFORE dispatching the 21st turn (0 active turns!)
+                    if not is_compact_cmd and _v4_rollover_enabled():
+                        pre_sid = str((obj.get("params") or {}).get("sessionId") or "")
+                        pre_cmeta = _extract_prompt_chat_meta(obj)
+                        if pre_sid and pre_cmeta is not None:
+                            with state_lock:
+                                backoff_until = float(v4_rollover_fail_until.get(pre_sid) or 0.0)
+                            if time.monotonic() >= backoff_until:
+                                pre_st = _get_v4_rollover_state(pre_sid)
+                                if (
+                                    bool(pre_st.get("rollover_due"))
+                                    or int(pre_st.get("turns_since_rollover") or 0) >= BOT_ROLLOVER_TURNS
+                                ):
+                                    perform_v4_clean_rollover(
+                                        pre_sid,
+                                        client_req_id=None,
+                                        chat_meta=pre_cmeta,
+                                        current_body=_extract_prompt_body_text(obj),
+                                        reason="turn_limit",
+                                    )
+
+                    short_circuit, obj, target_level, turn_info = prepare_prompt_request(obj)
+                    if short_circuit:
+                        sid = str((obj.get("params") or {}).get("sessionId") or "")
+                        if short_circuit == repeat_chain.FOLLOW_TOKEN:
+                            with state_lock:
+                                last_main_session_reply_by_sid.pop(sid, None)
+                            emit_text_chunk(sid, repeat_chain.FOLLOW_TOKEN)
                             send_to_client(
                                 {
                                     "jsonrpc": "2.0",
@@ -8743,78 +8917,43 @@ def main():
                                     "result": {"stopReason": "end_turn"},
                                 }
                             )
-                            continue
-                        perform_v4_clean_rollover(
-                            compact_sid,
-                            client_req_id=msg_id,
-                            reason="compact_cmd",
-                        )
-                        continue
-                    if _should_rollover_compact(compact_sid):
-                        perform_rollover_compaction(msg_id, compact_sid)
+                        else:
+                            send_silent_prompt_result(msg_id, sid)
                         continue
 
-                # V4 zero-race pre-dispatch serial clean-ledger rollover wash:
-                # runs right here on sys.stdin BEFORE dispatching the 21st turn (0 active turns!)
-                if not is_compact_cmd and _v4_rollover_enabled():
-                    pre_sid = str((obj.get("params") or {}).get("sessionId") or "")
-                    pre_cmeta = _extract_prompt_chat_meta(obj)
-                    if pre_sid and pre_cmeta is not None:
-                        pre_st = _get_v4_rollover_state(pre_sid)
-                        if (
-                            bool(pre_st.get("rollover_due"))
-                            or int(pre_st.get("turns_since_rollover") or 0) >= BOT_ROLLOVER_TURNS
-                        ):
-                            perform_v4_clean_rollover(
-                                pre_sid,
-                                client_req_id=None,
-                                chat_meta=pre_cmeta,
-                                current_body=_extract_prompt_body_text(obj),
-                                reason="turn_limit",
-                            )
-
-                short_circuit, obj, target_level, turn_info = prepare_prompt_request(obj)
-                if short_circuit:
                     sid = str((obj.get("params") or {}).get("sessionId") or "")
-                    if short_circuit == repeat_chain.FOLLOW_TOKEN:
-                        with state_lock:
-                            last_main_session_reply_by_sid.pop(sid, None)
-                        emit_text_chunk(sid, repeat_chain.FOLLOW_TOKEN)
-                        send_to_client(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": msg_id,
-                                "result": {"stopReason": "end_turn"},
-                            }
+                    if sid and target_level:
+                        set_session_thought_level(sid, target_level, timeout=4.0)
+                    dispatch_ready = True
+                except (BrokenPipeError, KeyboardInterrupt):
+                    raise
+                except Exception as exc:
+                    if child.poll() is not None:
+                        raise BrokenPipeError("acp child exited during session/prompt preparation")
+                    sys.stderr.write(
+                        f"[agy-wrapper] session/prompt dispatch error: {type(exc).__name__}: {exc}\n"
+                    )
+                    sys.stderr.flush()
+                    if msg_id is not None:
+                        send_silent_prompt_result(
+                            msg_id,
+                            str((obj.get("params") or {}).get("sessionId") or ""),
                         )
-                    else:
-                        send_silent_prompt_result(msg_id, sid)
-                    continue
+                    err_cmeta = _extract_prompt_chat_meta(obj) or _fallback_chat_meta_from_session_key()
+                    if err_cmeta:
+                        notify_guard_done(err_cmeta[0], err_cmeta[1], err_cmeta[2], silent=True)
 
-                sid = str((obj.get("params") or {}).get("sessionId") or "")
-                if sid and target_level:
-                    set_session_thought_level(sid, target_level, timeout=4.0)
-
-                with state_lock:
-                    _register_turn_locked(turn_info)
-
-                send_to_child(obj)
+                if dispatch_ready:
+                    with state_lock:
+                        _register_turn_locked(turn_info)
+                    send_to_child(obj)
             else:
                 send_to_child(obj)
     except (BrokenPipeError, OSError, KeyboardInterrupt):
         pass
     finally:
         _terminate_child_process()
-        if sb_profile_path:
-            try:
-                os.unlink(sb_profile_path)
-            except OSError:
-                pass
-        if sandbox_iso_home:
-            try:
-                shutil.rmtree(sandbox_iso_home, ignore_errors=True)
-            except Exception:
-                pass
+        _cleanup_sandbox_artifacts()
 
 
 if __name__ == "__main__":

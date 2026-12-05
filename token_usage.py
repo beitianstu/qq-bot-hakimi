@@ -36,6 +36,9 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import bot_env  # noqa: E402,F401
+from bot_core import safe_primitives as _safe_primitives  # noqa: E402
+from bot_core import sqlite_util as _sqlite_util  # noqa: E402
+from bot_core import usage_util as _usage_util  # noqa: E402
 
 DEFAULT_DB_PATH = os.path.join(_SCRIPT_DIR, "data", "token_usage.db")
 DEFAULT_CC_LOG_PATH = os.path.join(_SCRIPT_DIR, "data", "cc-connect.log")
@@ -126,13 +129,8 @@ def _resolve_db_path(db_path: str | None = None) -> str:
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        n = int(float(val))
-        return n if n >= 0 else default
-    except (TypeError, ValueError):
-        return default
+    n = _safe_primitives.safe_int(val, default)
+    return n if n >= 0 else default
 
 
 def normalize_chat_identity(
@@ -186,8 +184,9 @@ def normalize_chat_identity(
 
 
 def extract_usage_fields(usage: Any) -> dict[str, int]:
-    """Normalize ACP camelCase or stream-json snake_case usage dict."""
-    if not isinstance(usage, dict):
+    """Normalize ACP camelCase, stream-json snake_case, or OpenAI usage dict."""
+    norm = _usage_util.normalize_usage(usage)
+    if norm is None:
         return {
             "input_tokens": 0,
             "cached_read_tokens": 0,
@@ -196,70 +195,7 @@ def extract_usage_fields(usage: Any) -> dict[str, int]:
             "thought_tokens": 0,
             "total_tokens": 0,
         }
-
-    inp = _safe_int(
-        usage.get("inputTokens")
-        if usage.get("inputTokens") is not None
-        else usage.get("input_tokens")
-        if usage.get("input_tokens") is not None
-        else usage.get("promptTokenCount"),
-        0,
-    )
-    cached_read = _safe_int(
-        usage.get("cachedReadTokens")
-        if usage.get("cachedReadTokens") is not None
-        else usage.get("cache_read_tokens")
-        if usage.get("cache_read_tokens") is not None
-        else usage.get("cached_read_tokens")
-        if usage.get("cached_read_tokens") is not None
-        else usage.get("cachedContentTokenCount"),
-        0,
-    )
-    cached_write = _safe_int(
-        usage.get("cachedWriteTokens")
-        if usage.get("cachedWriteTokens") is not None
-        else usage.get("cache_write_tokens")
-        if usage.get("cache_write_tokens") is not None
-        else usage.get("cached_write_tokens"),
-        0,
-    )
-    out = _safe_int(
-        usage.get("outputTokens")
-        if usage.get("outputTokens") is not None
-        else usage.get("output_tokens")
-        if usage.get("output_tokens") is not None
-        else usage.get("candidatesTokenCount"),
-        0,
-    )
-    thought = _safe_int(
-        usage.get("thoughtTokens")
-        if usage.get("thoughtTokens") is not None
-        else usage.get("thinking_tokens")
-        if usage.get("thinking_tokens") is not None
-        else usage.get("thought_tokens")
-        if usage.get("thought_tokens") is not None
-        else usage.get("thoughtsTokenCount"),
-        0,
-    )
-    total = _safe_int(
-        usage.get("totalTokens")
-        if usage.get("totalTokens") is not None
-        else usage.get("total_tokens")
-        if usage.get("total_tokens") is not None
-        else usage.get("totalTokenCount"),
-        0,
-    )
-    summed = inp + cached_read + cached_write + out
-    if total <= 0:
-        total = summed
-    return {
-        "input_tokens": inp,
-        "cached_read_tokens": cached_read,
-        "cached_write_tokens": cached_write,
-        "output_tokens": out,
-        "thought_tokens": thought,
-        "total_tokens": total,
-    }
+    return norm
 
 
 def _ts_to_local_keys(ts: float) -> tuple[str, str]:
@@ -464,11 +400,13 @@ def record_usage(
             external_key,
         )
 
-        for attempt in range(3):
+        def _write_once() -> bool:
             conn = None
+            tx_started = False
             try:
                 conn = _open_conn(db_path)
                 conn.execute("BEGIN IMMEDIATE")
+                tx_started = True
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO token_events (
@@ -483,26 +421,25 @@ def record_usage(
                     row,
                 )
                 conn.execute("COMMIT")
+                tx_started = False
                 return True
-            except sqlite3.OperationalError:
-                if conn is not None:
+            except Exception:
+                if conn is not None and tx_started:
                     try:
                         conn.execute("ROLLBACK")
                     except Exception:
                         pass
-                if attempt < 2:
-                    time.sleep(0.05 * (attempt + 1))
-                else:
-                    return False
+                raise
             finally:
                 if conn is not None:
                     try:
                         conn.close()
                     except Exception:
                         pass
+
+        return bool(_sqlite_util.run_write_retry(_write_once, retries=6, base_delay=0.05, max_delay=1.2))
     except Exception:
         return False
-    return False
 
 
 # ---------------------------------------------------------------------------
@@ -591,154 +528,153 @@ def sync_from_cc_log(
         sid_to_key = _load_sid_to_key_map(sess_dir)
         abs_log_path = os.path.abspath(log_path)
 
-        for attempt in range(5):
-            conn = _open_conn(resolved_db)
-            tx_started = False
+        for attempt in range(6):
+            # Phase 1: Snapshot sync cursor via lightweight read (NO write lock held)
+            snap_conn = _open_conn(resolved_db)
             try:
-                conn.execute("BEGIN IMMEDIATE")
-                tx_started = True
+                saved_path = _sync_state_get(snap_conn, "cc_log_path", "")
+                saved_inode = _sync_state_get(snap_conn, "cc_log_inode", "")
+                saved_offset = _safe_int(_sync_state_get(snap_conn, "cc_log_offset", "0"), 0)
+                raw_msg_meta = _sync_state_get(snap_conn, "cc_log_msg_meta", "{}")
+                raw_prev_est = _sync_state_get(snap_conn, "cc_log_prev_est", "{}")
+            finally:
+                snap_conn.close()
 
+            try:
+                st = os.stat(log_path)
+                cur_size = int(st.st_size)
+                cur_inode = f"{getattr(st, 'st_dev', 0)}:{getattr(st, 'st_ino', 0)}"
+            except OSError:
+                return {"ok": False, "inserted": 0, "skipped_fast_silent": 0, "skipped_exact_dup": 0}
+
+            reset = (
+                force
+                or saved_path != abs_log_path
+                or (saved_inode and saved_inode != cur_inode)
+                or cur_size < saved_offset
+            )
+            if reset:
+                offset = 0
+                msg_meta: dict[str, dict[str, str]] = {}
+                prev_est_by_asid: dict[str, int] = {}
+            else:
+                offset = saved_offset
+                if cur_size == offset:
+                    return {
+                        "ok": True,
+                        "inserted": 0,
+                        "skipped_fast_silent": 0,
+                        "skipped_exact_dup": 0,
+                        "unchanged": True,
+                    }
                 try:
-                    st = os.stat(log_path)
-                    cur_size = int(st.st_size)
-                    cur_inode = f"{getattr(st, 'st_dev', 0)}:{getattr(st, 'st_ino', 0)}"
-                except OSError:
-                    conn.execute("ROLLBACK")
-                    tx_started = False
-                    return {"ok": False, "inserted": 0, "skipped_fast_silent": 0, "skipped_exact_dup": 0}
-
-                saved_path = _sync_state_get(conn, "cc_log_path", "")
-                saved_inode = _sync_state_get(conn, "cc_log_inode", "")
-                saved_offset = _safe_int(_sync_state_get(conn, "cc_log_offset", "0"), 0)
-
-                reset = (
-                    force
-                    or saved_path != abs_log_path
-                    or (saved_inode and saved_inode != cur_inode)
-                    or cur_size < saved_offset
-                )
-                if reset:
-                    offset = 0
-                    msg_meta: dict[str, dict[str, str]] = {}
-                    prev_est_by_asid: dict[str, int] = {}
-                else:
-                    offset = saved_offset
-                    if cur_size == offset:
-                        conn.execute("ROLLBACK")
-                        tx_started = False
-                        return {
-                            "ok": True,
-                            "inserted": 0,
-                            "skipped_fast_silent": 0,
-                            "skipped_exact_dup": 0,
-                            "unchanged": True,
-                        }
-                    try:
-                        msg_meta = json.loads(_sync_state_get(conn, "cc_log_msg_meta", "{}"))
-                        if not isinstance(msg_meta, dict):
-                            msg_meta = {}
-                    except Exception:
+                    msg_meta = json.loads(raw_msg_meta)
+                    if not isinstance(msg_meta, dict):
                         msg_meta = {}
-                    try:
-                        raw_prev = json.loads(_sync_state_get(conn, "cc_log_prev_est", "{}"))
-                        prev_est_by_asid = (
-                            {str(k): int(v) for k, v in raw_prev.items()}
-                            if isinstance(raw_prev, dict)
-                            else {}
-                        )
-                    except Exception:
-                        prev_est_by_asid = {}
+                except Exception:
+                    msg_meta = {}
+                try:
+                    raw_prev = json.loads(raw_prev_est)
+                    prev_est_by_asid = (
+                        {str(k): int(v) for k, v in raw_prev.items()}
+                        if isinstance(raw_prev, dict)
+                        else {}
+                    )
+                except Exception:
+                    prev_est_by_asid = {}
 
-                pending_ac: collections.deque[tuple[int, float, int]] = collections.deque(maxlen=16)
-                candidates: list[dict[str, Any]] = []
-                skipped_fast_silent = 0
-                consumed_bytes = 0
-                line_idx = 0
+            # Phase 2: Stream and parse log file OUTSIDE any SQLite transaction
+            pending_ac: collections.deque[tuple[int, float, int]] = collections.deque(maxlen=16)
+            candidates: list[dict[str, Any]] = []
+            skipped_fast_silent = 0
+            consumed_bytes = 0
+            line_idx = 0
 
-                def _process_line(line: str, idx: int) -> None:
-                    nonlocal skipped_fast_silent
-                    if 'msg="message received"' in line:
-                        pairs = dict(_LOGFMT_TOKEN_RE.findall(line))
-                        mid = _unescape_logfmt_val(pairs.get("msg_id", ""))
-                        if mid:
-                            msg_meta[str(mid)] = {
-                                "session_key": _unescape_logfmt_val(pairs.get("session", "")),
-                                "user": _unescape_logfmt_val(pairs.get("user", "")),
-                            }
-                            if len(msg_meta) > 1600:
-                                keep_keys = list(msg_meta.keys())[-1000:]
-                                new_meta = {k: msg_meta[k] for k in keep_keys}
-                                msg_meta.clear()
-                                msg_meta.update(new_meta)
-                    elif 'msg="auto-compress: decision"' in line:
-                        pairs = dict(_LOGFMT_TOKEN_RE.findall(line))
-                        est_src = _unescape_logfmt_val(pairs.get("estimate_source", ""))
-                        if est_src != "exact":
-                            return
-                        est = _safe_int(_unescape_logfmt_val(pairs.get("estimate", "0")), 0)
-                        ts_val = _parse_iso_ts(_unescape_logfmt_val(pairs.get("time", "")))
-                        if est > 0 and ts_val is not None:
-                            pending_ac.append((idx, ts_val, est))
-                    elif 'msg="turn complete"' in line and "msg_id=" in line:
-                        pairs = dict(_LOGFMT_TOKEN_RE.findall(line))
-                        ts_str = _unescape_logfmt_val(pairs.get("time", ""))
-                        ts_val = _parse_iso_ts(ts_str)
-                        if ts_val is None:
-                            return
-                        sid = _unescape_logfmt_val(pairs.get("session", ""))
-                        asid = _unescape_logfmt_val(pairs.get("agent_session", ""))
-                        mid = _unescape_logfmt_val(pairs.get("msg_id", ""))
-                        dur_s = _parse_go_duration_sec(_unescape_logfmt_val(pairs.get("turn_duration", "")))
-                        resp_len = _safe_int(_unescape_logfmt_val(pairs.get("response_len", "0")), 0)
-                        silent = _unescape_logfmt_val(pairs.get("silent", "false")).lower() == "true"
+            def _process_line(line: str, idx: int) -> None:
+                nonlocal skipped_fast_silent
+                if 'msg="message received"' in line:
+                    pairs = dict(_LOGFMT_TOKEN_RE.findall(line))
+                    mid = _unescape_logfmt_val(pairs.get("msg_id", ""))
+                    if mid:
+                        msg_meta[str(mid)] = {
+                            "session_key": _unescape_logfmt_val(pairs.get("session", "")),
+                            "user": _unescape_logfmt_val(pairs.get("user", "")),
+                        }
+                        if len(msg_meta) > 1600:
+                            keep_keys = list(msg_meta.keys())[-1000:]
+                            new_meta = {k: msg_meta[k] for k in keep_keys}
+                            msg_meta.clear()
+                            msg_meta.update(new_meta)
+                elif 'msg="auto-compress: decision"' in line:
+                    pairs = dict(_LOGFMT_TOKEN_RE.findall(line))
+                    est_src = _unescape_logfmt_val(pairs.get("estimate_source", ""))
+                    if est_src != "exact":
+                        return
+                    est = _safe_int(_unescape_logfmt_val(pairs.get("estimate", "0")), 0)
+                    ts_val = _parse_iso_ts(_unescape_logfmt_val(pairs.get("time", "")))
+                    if est > 0 and ts_val is not None:
+                        pending_ac.append((idx, ts_val, est))
+                elif 'msg="turn complete"' in line and "msg_id=" in line:
+                    pairs = dict(_LOGFMT_TOKEN_RE.findall(line))
+                    ts_str = _unescape_logfmt_val(pairs.get("time", ""))
+                    ts_val = _parse_iso_ts(ts_str)
+                    if ts_val is None:
+                        return
+                    sid = _unescape_logfmt_val(pairs.get("session", ""))
+                    asid = _unescape_logfmt_val(pairs.get("agent_session", ""))
+                    mid = _unescape_logfmt_val(pairs.get("msg_id", ""))
+                    dur_s = _parse_go_duration_sec(_unescape_logfmt_val(pairs.get("turn_duration", "")))
+                    resp_len = _safe_int(_unescape_logfmt_val(pairs.get("response_len", "0")), 0)
+                    silent = _unescape_logfmt_val(pairs.get("silent", "false")).lower() == "true"
 
-                        matched_est = 0
-                        while pending_ac:
-                            ac_idx, ac_ts, ac_est = pending_ac[0]
-                            if (ts_val - ac_ts) > 2.0 or (idx - ac_idx) > 12:
-                                pending_ac.popleft()
-                                continue
-                            if -0.5 <= (ts_val - ac_ts) <= 2.0:
-                                pending_ac.popleft()
-                                matched_est = ac_est
-                            break
+                    matched_est = 0
+                    while pending_ac:
+                        ac_idx, ac_ts, ac_est = pending_ac[0]
+                        if (ts_val - ac_ts) > 2.0 or (idx - ac_idx) > 12:
+                            pending_ac.popleft()
+                            continue
+                        if -0.5 <= (ts_val - ac_ts) <= 2.0:
+                            pending_ac.popleft()
+                            matched_est = ac_est
+                        break
 
-                        if matched_est <= 0:
-                            return
+                    if matched_est <= 0:
+                        return
 
-                        prev_est = prev_est_by_asid.get(asid) if asid else None
-                        is_fast_silent = silent and dur_s < 0.8 and (prev_est is None or matched_est == prev_est)
-                        if is_fast_silent:
-                            skipped_fast_silent += 1
-                            return
+                    prev_est = prev_est_by_asid.get(asid) if asid else None
+                    is_fast_silent = silent and dur_s < 0.8 and (prev_est is None or matched_est == prev_est)
+                    if is_fast_silent:
+                        skipped_fast_silent += 1
+                        return
 
-                        if asid:
-                            prev_est_by_asid[asid] = matched_est
+                    if asid:
+                        prev_est_by_asid[asid] = matched_est
 
-                        meta = msg_meta.get(mid) or {}
-                        raw_skey = meta.get("session_key") or sid_to_key.get(sid) or ""
-                        if not raw_skey:
-                            return
-                        canon_key, chat_type, canon_gid = normalize_chat_identity(session_key=raw_skey)
-                        candidates.append(
-                            {
-                                "ts": ts_val,
-                                "session_key": canon_key,
-                                "chat_type": chat_type,
-                                "group_id": canon_gid,
-                                "sender_name": str(meta.get("user") or "")[:80],
-                                "agent_session_id": asid[:120],
-                                "total_tokens": matched_est,
-                                "context_used": matched_est,
-                                "is_silent": 1 if silent else 0,
-                                "duration_ms": int(round(dur_s * 1000.0)),
-                                "response_len": resp_len,
-                                "external_key": f"cclog:{ts_str}:{sid}:{mid}",
-                            }
-                        )
+                    meta = msg_meta.get(mid) or {}
+                    raw_skey = meta.get("session_key") or sid_to_key.get(sid) or ""
+                    if not raw_skey:
+                        return
+                    canon_key, chat_type, canon_gid = normalize_chat_identity(session_key=raw_skey)
+                    candidates.append(
+                        {
+                            "ts": ts_val,
+                            "session_key": canon_key,
+                            "chat_type": chat_type,
+                            "group_id": canon_gid,
+                            "sender_name": str(meta.get("user") or "")[:80],
+                            "agent_session_id": asid[:120],
+                            "total_tokens": matched_est,
+                            "context_used": matched_est,
+                            "is_silent": 1 if silent else 0,
+                            "duration_ms": int(round(dur_s * 1000.0)),
+                            "response_len": resp_len,
+                            "external_key": f"cclog:{ts_str}:{sid}:{mid}",
+                        }
+                    )
 
-                bytes_read_total = 0
-                carry = b""
+            bytes_read_total = 0
+            carry = b""
+            try:
                 with open(log_path, "rb") as f:
                     f.seek(offset)
                     while bytes_read_total < _LOG_MAX_BYTES_PER_SYNC:
@@ -766,23 +702,48 @@ def sync_from_cc_log(
                         for line in complete.decode("utf-8", errors="replace").splitlines():
                             _process_line(line, line_idx)
                             line_idx += 1
+            except OSError:
+                return {"ok": False, "inserted": 0, "skipped_fast_silent": 0, "skipped_exact_dup": 0}
 
-                if consumed_bytes <= 0:
+            if consumed_bytes <= 0:
+                return {"ok": True, "inserted": 0, "skipped_fast_silent": 0, "skipped_exact_dup": 0}
+
+            new_offset = offset + consumed_bytes
+            # Trim state caches to keep sync_state compact
+            if len(msg_meta) > 1200:
+                keep_keys = list(msg_meta.keys())[-800:]
+                msg_meta = {k: msg_meta[k] for k in keep_keys}
+            if len(prev_est_by_asid) > 400:
+                keep_asids = list(prev_est_by_asid.keys())[-200:]
+                prev_est_by_asid = {k: prev_est_by_asid[k] for k in keep_asids}
+
+            # Phase 3: Short BEGIN IMMEDIATE transaction for batch write + optimistic cursor CAS
+            conn = _open_conn(resolved_db)
+            tx_started = False
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                tx_started = True
+
+                # Verify no concurrent writer moved sync_state while we scanned disk
+                cur_saved_path = _sync_state_get(conn, "cc_log_path", "")
+                cur_saved_inode = _sync_state_get(conn, "cc_log_inode", "")
+                cur_saved_offset = _safe_int(_sync_state_get(conn, "cc_log_offset", "0"), 0)
+                if (
+                    not force
+                    and (
+                        cur_saved_path != saved_path
+                        or cur_saved_inode != saved_inode
+                        or cur_saved_offset != saved_offset
+                    )
+                ):
                     conn.execute("ROLLBACK")
                     tx_started = False
+                    if attempt < 5:
+                        continue
                     return {"ok": True, "inserted": 0, "skipped_fast_silent": 0, "skipped_exact_dup": 0}
 
-                new_offset = offset + consumed_bytes
                 inserted = 0
                 skipped_exact_dup = 0
-
-                # Trim state caches to keep sync_state compact
-                if len(msg_meta) > 1200:
-                    keep_keys = list(msg_meta.keys())[-800:]
-                    msg_meta = {k: msg_meta[k] for k in keep_keys}
-                if len(prev_est_by_asid) > 400:
-                    keep_asids = list(prev_est_by_asid.keys())[-200:]
-                    prev_est_by_asid = {k: prev_est_by_asid[k] for k in keep_asids}
 
                 if candidates:
                     min_ts = min(c["ts"] for c in candidates) - 35.0
@@ -886,8 +847,7 @@ def sync_from_cc_log(
                         conn.execute("ROLLBACK")
                     except Exception:
                         pass
-                msg = str(exc).lower()
-                if ("locked" in msg or "busy" in msg) and attempt < 4:
+                if _sqlite_util.is_locked_error(exc) and attempt < 5:
                     time.sleep(0.05 * (attempt + 1))
                     continue
                 raise

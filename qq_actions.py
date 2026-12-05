@@ -28,6 +28,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import bot_env  # noqa: E402,F401
+from bot_core import safe_primitives as _safe_primitives  # noqa: E402
 import bot_permissions  # noqa: E402
 import onebot_common  # noqa: E402
 
@@ -64,7 +65,7 @@ def _plugin_setting(plugin_id, key, default=None):
     except Exception:
         return default
 
-MAX_IMAGE_BYTES = int(os.environ.get("MAX_RAW_IMAGE_BYTES", str(12 * 1024 * 1024)))
+MAX_IMAGE_BYTES = _safe_primitives.env_int("MAX_RAW_IMAGE_BYTES", 12 * 1024 * 1024, min_val=1024)
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 
 # Matches [[QQ:action key=value key2="quoted value"]]
@@ -330,9 +331,11 @@ def parse_directive_args(raw_args):
     return onebot_common.parse_directive_args(raw_args)
 
 
-def is_safe_public_url(url, resolve_dns=True):
+def is_safe_public_url(url, resolve_dns=True, allow_fake_ip_qq_media=False):
     """Strict SSRF check for remote image URLs."""
-    return onebot_common.is_safe_public_url(url, resolve_dns=resolve_dns)
+    return onebot_common.is_safe_public_url(
+        url, resolve_dns=resolve_dns, allow_fake_ip_qq_media=allow_fake_ip_qq_media
+    )
 
 
 def is_valid_image_bytes(raw):
@@ -352,10 +355,8 @@ def is_valid_image_bytes(raw):
     return False
 
 
-def download_public_image(url, timeout=6.0):
+def download_public_image(url, timeout=6.0, allow_fake_ip_qq_media=True):
     """Download & validate a public remote image with strict IP-pinned redirect SSRF protection."""
-    if not is_safe_public_url(url, resolve_dns=True):
-        return None, "图片链接不安全或指向内网/本机地址"
     dl_fn = onebot_common.download_safe_public_bytes
     if getattr(dl_fn, "_supports_content_type_check", False):
         raw, err = dl_fn(
@@ -364,8 +365,11 @@ def download_public_image(url, timeout=6.0):
             timeout=timeout,
             allowed_content_types=("image/", "application/octet-stream", "binary/octet-stream", ""),
             blocked_content_types=("image/svg+xml",),
+            allow_fake_ip_qq_media=allow_fake_ip_qq_media,
         )
     else:
+        if not is_safe_public_url(url, resolve_dns=True, allow_fake_ip_qq_media=allow_fake_ip_qq_media):
+            return None, "图片链接不安全或指向内网/本机地址"
         raw, err = dl_fn(
             url,
             max_bytes=MAX_IMAGE_BYTES,
@@ -1206,7 +1210,7 @@ def process_model_output(
                 raw_save,
                 source="chat",
                 source_chat=src_chat,
-                source_user="",
+                source_user=uid,
                 hint=hint_val,
                 max_library_size=max_lib,
             )
@@ -1248,11 +1252,7 @@ def process_model_output(
                 blocked.append({"action": "group_ban", "target": target_qq, "reason": "禁止对管理员或机器人自身执行禁言"})
                 _log(f"BLOCKED group_ban target={target_qq}: protected user")
                 continue
-            try:
-                dur = int(float(args.get("duration", "600")))
-            except (TypeError, ValueError):
-                dur = 600
-            dur = max(0, min(max_ban_secs, dur))
+            dur = _safe_primitives.safe_int(args.get("duration", "600"), 600, min_val=0, max_val=max_ban_secs)
             ok, _, err = call_api(
                 "set_group_ban",
                 {"group_id": int(gid), "user_id": int(target_qq), "duration": dur},
@@ -1609,29 +1609,64 @@ def _parse_local_image_ref(raw_val):
     return False, ""
 
 
-def _is_confined_local_image_path(fs_path):
-    """Strictly verify a local filesystem path stays inside AGY_WORK_DIR with an image extension."""
+def _is_confined_local_image_path(fs_path, allowed_dirs=None, project_dir=_SCRIPT_DIR):
+    """Strictly verify a local filesystem path stays inside allowed local image dirs with an image extension."""
     if not fs_path or "\x00" in fs_path:
         return False
     if os.name != "nt" and (_WIN_DRIVE_RE.match(fs_path) or fs_path.startswith("\\")):
         return False
+    proj_real = os.path.realpath(project_dir or _SCRIPT_DIR)
     work_dir = os.path.realpath(
         os.environ.get("AGY_WORK_DIR", "").strip()
-        or os.path.join(_SCRIPT_DIR, "workspace")
+        or os.path.join(proj_real, "workspace")
     )
-    cand = fs_path if os.path.isabs(fs_path) else os.path.join(work_dir, fs_path)
-    try:
-        real_p = os.path.realpath(cand)
-        if os.path.commonpath([os.path.normcase(work_dir), os.path.normcase(real_p)]) != os.path.normcase(work_dir):
-            return False
-    except (OSError, ValueError):
-        return False
-    if os.path.normcase(real_p) == os.path.normcase(work_dir):
-        return False
-    ext = os.path.splitext(real_p)[1].lower()
-    if ext not in ALLOWED_IMAGE_EXTS:
-        return False
-    return True
+    allowed_roots = [work_dir]
+    for raw_d in (allowed_dirs or ()):
+        ds = str(raw_d or "").strip().replace("\\", "/")
+        if not ds or ds.startswith("/") or ".." in ds.split("/"):
+            continue
+        if not bot_permissions._is_safe_local_dir(ds):
+            continue
+        root_cand = os.path.realpath(os.path.join(proj_real, ds))
+        try:
+            if os.path.commonpath([os.path.normcase(proj_real), os.path.normcase(root_cand)]) != os.path.normcase(proj_real):
+                continue
+        except ValueError:
+            continue
+        if os.path.normcase(root_cand) != os.path.normcase(proj_real) and root_cand not in allowed_roots:
+            allowed_roots.append(root_cand)
+
+    candidates = [fs_path] if os.path.isabs(fs_path) else [
+        os.path.join(work_dir, fs_path),
+        os.path.join(proj_real, fs_path),
+    ]
+    for cand in candidates:
+        try:
+            real_p = os.path.realpath(cand)
+        except OSError:
+            continue
+        ext = os.path.splitext(real_p)[1].lower()
+        if ext not in ALLOWED_IMAGE_EXTS:
+            continue
+        for root in allowed_roots:
+            try:
+                if (
+                    os.path.commonpath([os.path.normcase(root), os.path.normcase(real_p)])
+                    == os.path.normcase(root)
+                    and os.path.normcase(real_p) != os.path.normcase(root)
+                ):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def _proxy_safe_image_url_to_b64(url, timeout=6.0):
+    """Download public/QQ-CDN image via IP-pinned redirect-safe client and return ``base64://...`` or None."""
+    raw, _err = download_public_image(url, timeout=timeout, allow_fake_ip_qq_media=True)
+    if not raw:
+        return None
+    return "base64://" + base64.b64encode(raw).decode("ascii")
 
 
 def filter_outbound_onebot_send(
@@ -1727,8 +1762,9 @@ def filter_outbound_onebot_send(
                     url_allowed = _ok("send_image_url") or (
                         _is_qq_cdn_url(fval) and _ok("send_sticker_reply")
                     )
-                    if url_allowed and is_safe_public_url(fval, resolve_dns=True):
-                        segments.append({"type": "image", "data": {"file": fval}})
+                    b64_uri = _proxy_safe_image_url_to_b64(fval) if url_allowed else None
+                    if b64_uri:
+                        segments.append({"type": "image", "data": {"file": b64_uri}})
                     else:
                         notes.append("blocked:send_image_url")
                 elif fval.lower().startswith("base64://"):
@@ -1808,48 +1844,60 @@ def filter_outbound_onebot_send(
                         changed = True
                         notes.append("blocked:send_image_local")
                     else:
+                        allowed_local_dirs = limits.get("allowed_local_image_dirs")
                         all_ok = True
                         for v in vals:
                             is_loc, fs_p = _parse_local_image_ref(v)
                             if is_loc:
-                                if not _is_confined_local_image_path(fs_p):
+                                if not _is_confined_local_image_path(fs_p, allowed_dirs=allowed_local_dirs):
                                     all_ok = False
                                     break
                             elif v.lower().startswith(("http://", "https://")):
-                                if not is_safe_public_url(v, resolve_dns=True):
-                                    all_ok = False
-                                    break
+                                # Reject mixed local-file + remote HTTP URL segments so NapCat never fetches raw URLs
+                                all_ok = False
+                                break
                         if all_ok:
                             filtered.append(seg)
                         else:
                             changed = True
                             notes.append("blocked:local_file_image")
                 elif is_repeat_follow:
-                    url_ok = all(
-                        is_safe_public_url(v, resolve_dns=True)
-                        for v in vals
-                        if v.lower().startswith(("http://", "https://"))
-                    )
+                    http_vals = [v for v in vals if v.lower().startswith(("http://", "https://"))]
                     non_http_ok = all(
                         v.lower().startswith("base64://")
                         or ("://" not in v and bool(_SAFE_MEDIA_FILENAME_RE.match(v)) and ".." not in v)
                         for v in vals
                         if not v.lower().startswith(("http://", "https://"))
                     )
-                    if _ok("send_sticker_reply") and url_ok and non_http_ok and vals:
-                        filtered.append(seg)
+                    if _ok("send_sticker_reply") and non_http_ok and vals:
+                        if http_vals:
+                            # Proxy-download via IP-pinned redirect-safe client so NapCat never fetches raw URLs
+                            b64_uri = _proxy_safe_image_url_to_b64(http_vals[0])
+                            if b64_uri:
+                                new_dt = {k: v for k, v in dt.items() if k not in ("file", "url")}
+                                new_dt["file"] = b64_uri
+                                filtered.append({"type": "image", "data": new_dt})
+                                changed = True
+                            else:
+                                changed = True
+                                notes.append("blocked:send_sticker_reply")
+                        else:
+                            filtered.append(seg)
                     else:
                         changed = True
                         notes.append("blocked:send_sticker_reply")
                 elif any(v.lower().startswith(("http://", "https://")) for v in vals):
                     http_vals = [v for v in vals if v.lower().startswith(("http://", "https://"))]
-                    all_public = all(is_safe_public_url(v, resolve_dns=True) for v in http_vals)
                     all_allowed = all(
                         _ok("send_image_url") or (_is_qq_cdn_url(v) and _ok("send_sticker_reply"))
                         for v in http_vals
                     )
-                    if all_public and all_allowed:
-                        filtered.append(seg)
+                    b64_uri = _proxy_safe_image_url_to_b64(http_vals[0]) if (all_allowed and http_vals) else None
+                    if all_allowed and b64_uri:
+                        new_dt = {k: v for k, v in dt.items() if k not in ("file", "url")}
+                        new_dt["file"] = b64_uri
+                        filtered.append({"type": "image", "data": new_dt})
+                        changed = True
                     else:
                         changed = True
                         notes.append("blocked:send_image_url")
@@ -1868,8 +1916,22 @@ def filter_outbound_onebot_send(
                     # Block unauthorized bare-filename or unknown-scheme image segments (Fail-Closed)
                     changed = True
                     notes.append("blocked:send_image_bare_filename")
-            else:
+            elif st in ("text", "face"):
                 filtered.append(seg)
+            elif st == "mface":
+                murl = str(dt.get("url") or "").strip()
+                if (
+                    _ok("send_sticker_reply")
+                    and (not murl or is_safe_public_url(murl, resolve_dns=True, allow_fake_ip_qq_media=True))
+                ):
+                    filtered.append(seg)
+                else:
+                    changed = True
+                    notes.append("blocked:seg_mface")
+            else:
+                # Fail-closed: strip any unknown/dangerous segment type (file, record, video, json, forward, etc.)
+                changed = True
+                notes.append(f"blocked:seg_{st or 'unknown'}")
 
         if not changed:
             return obj, False, notes

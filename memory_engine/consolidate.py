@@ -77,8 +77,8 @@ CONTEXT_OVERLAP_MAX_GAP_SECS = 1800
 MAX_HISTORY_ENTRIES = 20
 MAX_PROMPT_SPEAKERS = 15
 MAX_EXISTING_REFS = 30
-CONSOLIDATE_LEASE_TTL_SECS = 150
-CONSOLIDATE_SLOT_TTL_SECS = 180
+CONSOLIDATE_LEASE_TTL_SECS = 240
+CONSOLIDATE_SLOT_TTL_SECS = 240
 _BACKOFF_SCHEDULE_SECS: tuple[int, ...] = (60, 180, 600)
 
 _job_semaphore = threading.Semaphore(MEMORY_MAX_CONCURRENT_JOBS)
@@ -4340,14 +4340,28 @@ def run_idle_flush(
     except Exception:
         skipped_trivial = 0
 
-    idle_keys = _find_idle_chat_keys(
+    # Fetch a broader candidate list and skip chats currently in failure backoff
+    # so alphabetically earlier backed-off chats (e.g. dm:*) never starve later groups.
+    raw_idle_keys = _find_idle_chat_keys(
         db_path=db_path,
         idle_mins=idle_mins,
-        max_windows=max_windows,
+        max_windows=max(max_windows * 4, max_windows + 20),
     )
+    now_check = db.now_ts()
+    ready_keys: list[str] = []
+    backed_off_keys: list[str] = []
+    if raw_idle_keys:
+        with db.read_conn(db_path) as conn:
+            for ck in raw_idle_keys:
+                bo = _get_failure_backoff(conn, ck)
+                if int(bo.get("next_retry_ts") or 0) > now_check:
+                    backed_off_keys.append(ck)
+                else:
+                    ready_keys.append(ck)
+    idle_keys = (ready_keys + backed_off_keys)[:max_windows]
     results: list[dict[str, Any]] = []
     flushed = 0
-    for ck in idle_keys[:max_windows]:
+    for ck in idle_keys:
         res = _run_guarded_consolidation(
             ck,
             db_path=db_path,

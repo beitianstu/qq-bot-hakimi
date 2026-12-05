@@ -69,6 +69,7 @@ _POLICY_RULE_KEYS = (
 _GROUP_ID_RE = re.compile(r"^[0-9]{5,15}$")
 _KEYWORD_SPLIT_RE = re.compile(r"[\r\n,，]+")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_QA_STARTS_WITH_QUESTION_RE = re.compile(r"^\s*问题[0-9]*[：:]")
 _QA_LINE_ANSWER_RE = re.compile(
     r"(?:^|[\r\n])答案[0-9]*[：:]\s*([\s\S]*?)(?=(?:[\r\n]+(?:问题|答案)[0-9]*[：:])|\Z)"
 )
@@ -86,6 +87,7 @@ _POLICY_CACHE_LOCK = threading.Lock()
 _cached_policy: Optional[Dict[str, Any]] = None
 _cached_mtime: Optional[Tuple[int, int]] = None
 _cached_path: Optional[str] = None
+_cached_from_disk: bool = False
 _last_stat_check: float = -10.0
 
 _DECISION_LOCKS_GUARD = threading.Lock()
@@ -209,20 +211,21 @@ def _sanitize_inline_text(val: Any, max_len: int = 0) -> str:
 
 
 def _extract_comment_for_matching(comment: str) -> str:
-    """Extract only the ``答案：`` portion(s) when QQ verification Q&A format is present.
+    """Extract only the ``答案：`` portion(s) when genuine QQ verification Q&A format is present.
 
-    Prevents group verification question text (e.g. ``问题：暗号不要含广告``) from
-    falsely matching ``approve_keywords`` or ``reject_keywords``.
+    Only parses Q&A when the comment starts with ``问题：`` so applicants cannot smuggle
+    blacklisted keywords before a fake ``\\n答案：...`` line.
     """
     text = str(comment or "").replace("\x00", "")
     if not text:
         return ""
-    line_matches = _QA_LINE_ANSWER_RE.findall(text)
-    if line_matches:
-        return "\n".join(m.strip() for m in line_matches).strip()
-    inline_m = _QA_INLINE_QA_RE.match(text.strip())
-    if inline_m:
-        return inline_m.group(1).strip()
+    if _QA_STARTS_WITH_QUESTION_RE.match(text):
+        line_matches = _QA_LINE_ANSWER_RE.findall(text)
+        if line_matches:
+            return "\n".join(m.strip() for m in line_matches).strip()
+        inline_m = _QA_INLINE_QA_RE.match(text.strip())
+        if inline_m:
+            return inline_m.group(1).strip()
     return text
 
 
@@ -677,17 +680,52 @@ def _fail_closed_policy() -> Dict[str, Any]:
 
 def invalidate_policy_cache() -> None:
     """Clear the in-process hot-reload policy cache."""
-    global _cached_policy, _cached_mtime, _cached_path, _last_stat_check
+    global _cached_policy, _cached_mtime, _cached_path, _cached_from_disk, _last_stat_check
     with _POLICY_CACHE_LOCK:
         _cached_policy = None
         _cached_mtime = None
         _cached_path = None
+        _cached_from_disk = False
         _last_stat_check = -10.0
+
+
+def _write_policy_file_locked(clean: Dict[str, Any], target: str) -> Optional[Tuple[int, int]]:
+    target_norm = os.path.abspath(target)
+    parent = os.path.dirname(target_norm)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    text = json.dumps(clean, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=".group_req_policy_", suffix=".tmp", dir=parent)
+    fd_owned = True
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        fd_owned = False
+        with f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        atomic_replace(tmp, target)
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        st = os.stat(target)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def load_policy(path: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
     """Load policy JSON with 0.8s mtime hot-reload cache, shared file lock, and Fail-Closed fallback."""
-    global _cached_policy, _cached_mtime, _cached_path, _last_stat_check
+    global _cached_policy, _cached_mtime, _cached_path, _cached_from_disk, _last_stat_check
     target = get_policy_path(path)
     target_norm = os.path.abspath(target)
     now = time.monotonic()
@@ -702,12 +740,12 @@ def load_policy(path: Optional[str] = None, force: bool = False) -> Dict[str, An
             return copy.deepcopy(_cached_policy)
         prev_policy = (
             copy.deepcopy(_cached_policy)
-            if (_cached_policy is not None and _cached_path == target_norm)
+            if (_cached_policy is not None and _cached_path == target_norm and _cached_from_disk)
             else None
         )
         prev_mtime = (
             _cached_mtime
-            if (_cached_policy is not None and _cached_path == target_norm)
+            if (_cached_policy is not None and _cached_path == target_norm and _cached_from_disk)
             else None
         )
 
@@ -722,6 +760,7 @@ def load_policy(path: Optional[str] = None, force: bool = False) -> Dict[str, An
                     _cached_policy = pol
                     _cached_mtime = None
                     _cached_path = target_norm
+                    _cached_from_disk = False
                     _last_stat_check = time.monotonic()
                 return copy.deepcopy(pol)
 
@@ -738,9 +777,9 @@ def load_policy(path: Optional[str] = None, force: bool = False) -> Dict[str, An
                 pol = normalize_policy(raw)
     except Exception:
         # Fail-Closed on lock timeout / IO / JSON parse error:
-        # Retain previous valid cached policy if available, NEVER poison cache with current mtime.
+        # Retain previous valid disk-loaded cached policy if available, NEVER poison cache.
         with _POLICY_CACHE_LOCK:
-            if _cached_policy is not None and _cached_path == target_norm:
+            if _cached_policy is not None and _cached_path == target_norm and _cached_from_disk:
                 return copy.deepcopy(_cached_policy)
         if prev_policy is not None:
             return copy.deepcopy(prev_policy)
@@ -750,6 +789,7 @@ def load_policy(path: Optional[str] = None, force: bool = False) -> Dict[str, An
         _cached_policy = pol
         _cached_mtime = mtime
         _cached_path = target_norm
+        _cached_from_disk = True
         _last_stat_check = time.monotonic()
     return copy.deepcopy(pol)
 
@@ -760,53 +800,79 @@ def save_policy(
     db_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Normalize, lock, atomically persist policy JSON, and emit ``rule_updated`` SSE event."""
-    global _cached_policy, _cached_mtime, _cached_path, _last_stat_check
+    global _cached_policy, _cached_mtime, _cached_path, _cached_from_disk, _last_stat_check
     target = get_policy_path(path)
     target_norm = os.path.abspath(target)
     clean = normalize_policy(policy)
     clean["updated_at"] = _now_iso()
 
+    with file_lock(_lock_path_for(target), exclusive=True):
+        mtime = _write_policy_file_locked(clean, target)
+        with _POLICY_CACHE_LOCK:
+            _cached_policy = copy.deepcopy(clean)
+            _cached_mtime = mtime
+            _cached_path = target_norm
+            _cached_from_disk = True
+            _last_stat_check = time.monotonic()
+
+    # Notify live SSE monitors that rules changed (fail-soft)
+    try:
+        _emit_event_standalone(
+            "rule_updated",
+            payload={
+                "updated_at": clean["updated_at"],
+                "enabled": clean["enabled"],
+                "global_mode": clean["global"]["mode"],
+                "groups_count": len(clean["groups"]),
+            },
+            db_path=db_path,
+        )
+    except Exception:
+        pass
+
+    return copy.deepcopy(clean)
+
+
+def mutate_policy(
+    mutator_fn: Callable[[Dict[str, Any]], Any],
+    path: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Atomically read-modify-write policy JSON under exclusive file_lock (refuses corrupt files)."""
+    global _cached_policy, _cached_mtime, _cached_path, _cached_from_disk, _last_stat_check
+    target = get_policy_path(path)
+    target_norm = os.path.abspath(target)
     parent = os.path.dirname(target_norm)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    text = json.dumps(clean, ensure_ascii=False, indent=2) + "\n"
 
-    mtime: Optional[Tuple[int, int]] = None
     with file_lock(_lock_path_for(target), exclusive=True):
-        fd, tmp = tempfile.mkstemp(prefix=".group_req_policy_", suffix=".tmp", dir=parent)
-        fd_owned = True
         try:
-            f = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
-            fd_owned = False
-            with f:
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            atomic_replace(tmp, target)
-        except Exception:
-            if fd_owned:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            with open(target, "r", encoding="utf-8-sig") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                raise ValueError("入群审批策略文件格式无效，拒绝覆盖")
+            cur = normalize_policy(raw)
+        except FileNotFoundError:
+            cur = default_policy()
+        except ValueError:
             raise
-        try:
-            st = os.stat(target)
-            mtime = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            mtime = None
+        except Exception as exc:
+            raise ValueError(f"读取入群审批策略文件失败，拒绝覆盖: {exc}") from exc
 
-    with _POLICY_CACHE_LOCK:
-        _cached_policy = copy.deepcopy(clean)
-        _cached_mtime = mtime
-        _cached_path = target_norm
-        _last_stat_check = time.monotonic()
+        draft = copy.deepcopy(cur)
+        res = mutator_fn(draft)
+        nxt = draft if res is None else res
+        clean = normalize_policy(nxt)
+        clean["updated_at"] = _now_iso()
+        mtime = _write_policy_file_locked(clean, target)
+        with _POLICY_CACHE_LOCK:
+            _cached_policy = copy.deepcopy(clean)
+            _cached_mtime = mtime
+            _cached_path = target_norm
+            _cached_from_disk = True
+            _last_stat_check = time.monotonic()
 
-    # Notify live SSE monitors that rules changed (fail-soft)
     try:
         _emit_event_standalone(
             "rule_updated",
@@ -1183,7 +1249,7 @@ def _record_request_internal(
             updates["is_ignored"] = 1
 
         status_transitioned = False
-        if existing["status"] == "pending" and status in ("approved", "rejected"):
+        if existing["status"] in ("pending", "failed") and status in ("approved", "rejected"):
             updates["status"] = status
             if decision_source:
                 updates["decision_source"] = decision_source
@@ -1552,10 +1618,13 @@ def mark_request_handled(
     error_msg: str = "",
     db_path: Optional[str] = None,
     force: bool = False,
+    expected_updated_at: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """Update request handling status and emit an SSE event.
 
     Refuses to overwrite terminal ``approved``/``rejected`` states unless ``force=True``.
+    When ``expected_updated_at`` is provided (claim fencing token from
+    ``_claim_request_for_decision``), refuses to clobber a row reclaimed by a newer worker.
     """
     clean_status = str(status or "").strip().lower()
     if clean_status not in VALID_STATUSES:
@@ -1575,6 +1644,14 @@ def mark_request_handled(
         cur_status = str(row["status"] or "pending").strip().lower()
         if not force and cur_status in _TERMINAL_STATUSES:
             # Never overwrite terminal approved/rejected records unless explicitly forced.
+            return _row_to_dict(row)
+        if (
+            not force
+            and expected_updated_at is not None
+            and cur_status == "processing"
+            and int(row["updated_at"] or 0) != int(expected_updated_at)
+        ):
+            # Another worker reclaimed this request after our processing lease expired.
             return _row_to_dict(row)
 
         if clean_status in ("approved", "rejected"):
@@ -1609,6 +1686,33 @@ def mark_request_handled(
                     now_ts,
                     handled_at,
                     int(row["id"]),
+                ),
+            )
+        elif expected_updated_at is not None:
+            cur = conn.execute(
+                """
+                UPDATE group_requests
+                SET status = ?,
+                    decision_source = ?,
+                    operator_id = ?,
+                    reject_reason = ?,
+                    error_msg = ?,
+                    updated_at = ?,
+                    handled_at = ?
+                WHERE id = ?
+                  AND status = 'processing'
+                  AND updated_at = ?
+                """,
+                (
+                    clean_status,
+                    clean_source,
+                    clean_op,
+                    clean_reason,
+                    err_to_save,
+                    now_ts,
+                    handled_at,
+                    int(row["id"]),
+                    int(expected_updated_at),
                 ),
             )
         else:
@@ -1679,7 +1783,7 @@ def mark_external_group_increase(
         rows = conn.execute(
             """
             SELECT id FROM group_requests
-            WHERE group_id = ? AND user_id = ? AND sub_type = 'add' AND status = 'pending'
+            WHERE group_id = ? AND user_id = ? AND sub_type = 'add' AND status IN ('pending', 'failed')
             ORDER BY id ASC
             """,
             (gid, uid),
@@ -1699,7 +1803,7 @@ def mark_external_group_increase(
                     error_msg = '',
                     updated_at = ?,
                     handled_at = ?
-                WHERE id = ? AND status = 'pending'
+                WHERE id = ? AND status IN ('pending', 'failed')
                 """,
                 (op, now_ts, now_ts, rid),
             )
@@ -1896,8 +2000,9 @@ def _classify_napcat_sync_status(item: Dict[str, Any], checked: bool) -> str:
     for key in ("approved", "approve", "is_agree", "agreed", "is_approved", "agree"):
         if key in item and item[key] is not None:
             if not _to_bool(item[key], True):
-                return "rejected"
-            if _to_bool(item[key], False):
+                if checked:
+                    return "rejected"
+            elif _to_bool(item[key], False):
                 explicit_approve = True
 
     # 3. Non-empty reject/refuse reason implies rejection
@@ -2139,6 +2244,7 @@ def execute_decision(
             "welcome_sent": False,
         }
 
+    claim_token = int(req.get("updated_at") or 0)
     approve_bool = bool(approve)
     clean_reason = str(reason or "").strip()[:120]
     payload: Dict[str, Any] = {
@@ -2165,6 +2271,7 @@ def execute_decision(
             reject_reason="" if approve_bool else clean_reason,
             error_msg=str(exc),
             db_path=db_path,
+            expected_updated_at=claim_token,
         )
         raise
 
@@ -2178,6 +2285,7 @@ def execute_decision(
             reject_reason="" if approve_bool else clean_reason,
             error_msg="",
             db_path=db_path,
+            expected_updated_at=claim_token,
         ) or req
 
         welcome_sent = False
@@ -2228,6 +2336,7 @@ def execute_decision(
         reject_reason="" if approve_bool else clean_reason,
         error_msg=err_msg,
         db_path=db_path,
+        expected_updated_at=claim_token,
     ) or req
     return {
         "ok": False,
@@ -2368,22 +2477,26 @@ def handle_ws_request_event(
     handled = False
 
     if eval_res["action"] in ("approve", "reject"):
-        delay = min(max(0.0, float(eval_res.get("delay_secs") or 0.0)), 15.0)
+        delay = min(max(0.0, float(eval_res.get("delay_secs") or 0.0)), 30.0)
         if delay > 0.0 and callable(sleep_fn):
             sleep_fn(delay)
-        dec_res = execute_decision(
-            req["id"],
-            approve=(eval_res["action"] == "approve"),
-            reason=str(eval_res.get("reason") or ""),
-            decision_source=str(eval_res.get("source") or "auto"),
-            operator_id="auto",
-            napcat_call=napcat_call,
-            db_path=db_path,
-            policy_path=policy_path,
-            send_welcome=True,
-        )
-        final_req = dec_res.get("request") or req
-        handled = bool(dec_res.get("ok"))
+            # Re-check policy after delay in case an admin disabled auto-approval mid-sleep
+            pol = load_policy(path=policy_path, force=True)
+            eval_res = evaluate_request_policy(req, policy=pol)
+        if eval_res["action"] in ("approve", "reject"):
+            dec_res = execute_decision(
+                req["id"],
+                approve=(eval_res["action"] == "approve"),
+                reason=str(eval_res.get("reason") or ""),
+                decision_source=str(eval_res.get("source") or "auto"),
+                operator_id="auto",
+                napcat_call=napcat_call,
+                db_path=db_path,
+                policy_path=policy_path,
+                send_welcome=True,
+            )
+            final_req = dec_res.get("request") or req
+            handled = bool(dec_res.get("ok"))
 
     # Optional admin DM notification (fail-open)
     eff = resolve_group_policy(req["group_id"], policy=pol)

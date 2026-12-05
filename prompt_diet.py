@@ -438,17 +438,14 @@ def render_group_history(
     return "\n".join(out), pending
 
 
+from bot_core import text_sanitize as _text_sanitize
+
 _V2_DATA_TAG_RE = re.compile(r"<\s*/?\s*data(?:\b|[^a-zA-Z0-9_])[^>]*>", re.IGNORECASE)
 
 
 def _neutralize_v2_data_line(text):
-    """Prevent untrusted data lines from closing `<data ...>` blocks or spoofing `⟦...⟧` headers."""
-    if not text:
-        return ""
-    s = str(text)
-    s = _V2_DATA_TAG_RE.sub(lambda m: m.group(0).replace("<", "＜").replace(">", "＞"), s)
-    s = s.replace("⟦", "〔").replace("⟧", "〕")
-    return s
+    """Prevent untrusted data lines from closing `<data ...>`/`<transcript>` blocks or spoofing `⟦...⟧` headers."""
+    return _text_sanitize.neutralize_untrusted_delimiters(text, fence_tags=("data", "transcript"))
 
 
 # ---------------------------------------------------------------------------

@@ -409,7 +409,7 @@ export async function mount(container, ctx) {
 
   const headerBarEl = container.querySelector('#napcat-header-bar');
   const tabsEl = container.querySelector('#napcat-tabs');
-  const quickActionsEl = ctx.setActions('') || document.createElement('div');
+  ctx.setActions('');
   const panes = {
     overview: container.querySelector('#napcat-pane-overview'),
     network: container.querySelector('#napcat-pane-network'),
@@ -592,15 +592,16 @@ export async function mount(container, ctx) {
       ? `<button type="button" class="btn btn-ghost" id="napcat-fullscreen-btn">${ui.fullscreen ? icon('minimize', 15) : icon('maximize', 15)}${ui.fullscreen ? '退出全屏' : '全屏'}</button>`
       : '';
 
-    quickActionsEl.innerHTML = `
+    const actionsEl = ctx.setActions(`
       ${fullscreenHtml}
       ${containerCtrlHtml}
-    `;
+    `);
+    if (!actionsEl) return;
 
-    quickActionsEl.querySelector('#napcat-restart-btn')?.addEventListener('click', () => handleContainerAction('restart'));
-    quickActionsEl.querySelector('#napcat-start-btn')?.addEventListener('click', () => handleContainerAction('start'));
-    quickActionsEl.querySelector('#napcat-proc-restart-btn')?.addEventListener('click', handleProcessRestart);
-    quickActionsEl.querySelector('#napcat-fullscreen-btn')?.addEventListener('click', () => setFullscreen(!ui.fullscreen));
+    actionsEl.querySelector('#napcat-restart-btn')?.addEventListener('click', () => handleContainerAction('restart'));
+    actionsEl.querySelector('#napcat-start-btn')?.addEventListener('click', () => handleContainerAction('start'));
+    actionsEl.querySelector('#napcat-proc-restart-btn')?.addEventListener('click', handleProcessRestart);
+    actionsEl.querySelector('#napcat-fullscreen-btn')?.addEventListener('click', () => setFullscreen(!ui.fullscreen));
   }
 
   // ---- Live SSE: System Telemetry ----

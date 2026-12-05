@@ -53,13 +53,18 @@ def neutralize_prompt_text(text: str) -> str:
     """Neutralize fake system bracket tags, [[QQ:...]] directives, and prompt fence markers.
 
     Guarantees that `<<<UNTRUSTED_CHAT_LOG_START>>>`, `<<<UNTRUSTED_CHAT_LOG_END>>>`,
-    `[[QQ:...]]`, and forged system `[标签...]` prefixes never survive verbatim.
+    `<data>`/`</data>`/`<transcript>`, `⟦...⟧`, `[[QQ:...]]`, and forged system `[标签...]`
+    prefixes never survive verbatim.
     """
     if not text:
         return ""
+    from bot_core import text_sanitize as _text_sanitize
+
     s = str(text)
     s = _QQ_DIRECTIVE_OPEN_RE.sub("［［", s)
     s = _FAKE_PROMPT_TAG_RE.sub("［", s)
+    s = _text_sanitize.neutralize_fake_tags(s)
+    s = _text_sanitize.neutralize_untrusted_delimiters(s, fence_tags=("data", "transcript"))
     if "<<<" in s:
         s = s.replace("<<<", "＜＜＜")
     if ">>>" in s:
@@ -595,11 +600,11 @@ _UNTRUSTED_FENCE_STRIP_RE = re.compile(
 
 # Inline single-bracket synthetic wrapper tags
 _INLINE_SYNTHETIC_TAG_RE = re.compile(
-    r"\[(?:权限边界|权限身份|可用QQ操作|QQ动作权限|QQ戳一戳通知|QQ进群通知|QQ消息引用转发|视觉附件|回复风格(?:补充)?|群聊触发状态|"
-    r"群聊监听状态|群聊复读规则|群聊复读|群聊新消息|私聊触发状态|上下文提醒|以上为近期群聊上下文|跨群动态与记忆速览|"
-    r"本轮状态|状态说明|群成员新增|群成员|插件提示|待审入群申请|"
+    r"\[(?:权限边界|权限身份|可用QQ操作|QQ动作权限|技能权限|QQ戳一戳通知|QQ进群通知|QQ消息引用转发|视觉附件|回复风格(?:补充)?|群聊触发状态|"
+    r"群聊监听状态|群聊复读规则|群聊复读|群聊新消息|私聊触发状态|上下文提醒|以上为近期群聊上下文|跨群动态与记忆速览|跨群动态|核心档案|"
+    r"本轮状态|状态说明|群成员新增|群成员|成员\+?:|新消息\+|插件提示|待审入群申请|"
     r"当前引用较早消息|当前引用消息|转发的聊天记录|引用消息中的转发聊天记录|转发聊天记录结束|"
-    r"历史翻查已关闭|会话归档|表情包库|表情包收藏|只@了你|自定义插件)[^\]\n]*\]"
+    r"历史翻查已关闭|会话归档|表情包库|表情包收藏|表情候选|常用表情|技能卡|知识页|会话前情|会话压缩摘要|记忆目录|记忆\+|只@了你|自定义插件)[^\]\n]*\]"
 )
 
 # Multi-line section headers whose following bullet/system lines belong to the block
@@ -607,17 +612,19 @@ _MULTILINE_SECTION_HEADER_RE = re.compile(
     r"^\s*(?:\[(?:"
     r"相关用户长期记忆|近期对话续接|近期私聊消息ID|近期私聊消息记录|"
     r"群聊近期消息记录|QQ动作权限|可用QQ操作|历史聊天记录|历史记录查阅|"
-    r"跨群动态与记忆速览|表情包库|转发的聊天记录|引用消息中的转发聊天记录"
+    r"跨群动态与记忆速览|跨群动态|核心档案|表情包库|表情候选|常用表情|"
+    r"技能卡|知识页|会话前情|会话压缩摘要|记忆目录|记忆\+|转发的聊天记录|引用消息中的转发聊天记录"
     r")[^\n]*|【(?:前情摘要|近期对话|人物关系|群聊动态速览)】[^\n]*)$"
 )
 
 # Single-line synthetic headers (even if truncated without closing bracket)
 _SINGLELINE_SYNTHETIC_LINE_RE = re.compile(
     r"^\s*\[(?:"
-    r"权限边界|权限身份|QQ动作权限|QQ戳一戳通知|QQ进群通知|QQ消息引用转发|视觉附件|回复风格(?:补充)?|群聊触发状态|"
+    r"权限边界|权限身份|QQ动作权限|技能权限|QQ戳一戳通知|QQ进群通知|QQ消息引用转发|视觉附件|回复风格(?:补充)?|群聊触发状态|"
     r"群聊监听状态|群聊复读规则|群聊复读|群聊新消息|私聊触发状态|上下文提醒|以上为近期群聊上下文|cc-connect|"
-    r"本轮状态|状态说明|群成员新增|群成员|插件提示|待审入群申请|"
-    r"当前引用较早消息|当前引用消息|转发聊天记录结束|历史翻查已关闭|会话归档|表情包收藏|只@了你|自定义插件"
+    r"本轮状态|状态说明|群成员新增|群成员|成员\+?:|新消息\+|插件提示|待审入群申请|"
+    r"当前引用较早消息|当前引用消息|转发聊天记录结束|历史翻查已关闭|会话归档|表情包收藏|表情候选|常用表情|"
+    r"技能卡|知识页|会话前情|会话压缩摘要|记忆目录|记忆\+|只@了你|自定义插件"
     r")[^\n]*$"
 )
 
