@@ -324,6 +324,7 @@ class SessionIdTranslationTests(unittest.TestCase):
             "NAPCAT_TOKEN": "t",
             "GUARD_UDP_PORT": "39999",
             "USER_MEMORY_ENABLED": "0",
+            "BOT_PROMPT_MODE": "lean",
             "AGY_SESSION_ALIAS_FILE": self.alias_file,
         }))
         if extra_env:

@@ -2175,5 +2175,215 @@ class TestGuardrail5V4RolloverWashEchoAndAudit(IsolatedProjectMixin, unittest.Te
         self.assertEqual(sum(1 for r in resps if r.get("id") in (3, 4, 5)), 3)
 
 
+class TestV4PromptAuditOptimizations(IsolatedProjectMixin, unittest.TestCase):
+    """Regression guards for V4 & backend CLI prompt optimizations."""
+
+    def setUp(self) -> None:
+        self.paths = self.start_project_isolation()
+        self.addCleanup(self.stop_project_isolation)
+        bot_plugins.discover_plugins(force=True)
+        bot_plugins.invalidate_cache()
+        bot_permissions.load_policy(force=True)
+
+    def tearDown(self) -> None:
+        bot_plugins.invalidate_cache()
+        bot_permissions.invalidate_cache()
+
+    def test_hajimi_memory_agent_no_sleep_conflict_and_retry_hint(self) -> None:
+        md = mem_consolidate._MEMORY_AGENT_MD
+        self.assertIn("你是后台记忆提炼器", md)
+        self.assertIn("<<<UNTRUSTED_MEMORY_DATA_*>>>", md)
+        self.assertNotIn("add/reinforce/supersede/end", md)
+        self.assertNotIn("owner_uid='bot'", md)
+
+        seen_prompts: list[str] = []
+        responses = [
+            ("not valid json", None, ""),
+            ('{"decision":"keep_both","reason":"ok"}', None, ""),
+        ]
+
+        def _fake_oneshot(blocks, **_kw):
+            seen_prompts.append(blocks[0]["text"])
+            return responses[len(seen_prompts) - 1]
+
+        with tempfile.TemporaryDirectory(prefix="mem_retry_") as tmp_cwd, \
+                mock.patch.object(mem_consolidate, "EXTRACTOR_CWD", tmp_cwd), \
+                mock.patch.object(mem_consolidate, "AGY_BIN", "/usr/bin/fake-agy"), \
+                mock.patch.object(mem_consolidate.agy_oneshot, "run_oneshot", side_effect=_fake_oneshot):
+            res = mem_consolidate.call_agy_json(
+                mem_sleep._build_conflict_prompt({"id": "1", "text": "A"}, {"id": "2", "text": "B"}, "neg"),
+                mem_sleep.CONFLICT_SCHEMA,
+                transport="acp",
+            )
+        self.assertEqual(res, {"decision": "keep_both", "reason": "ok"})
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertNotIn("[格式纠偏]", seen_prompts[0])
+        self.assertIn("[格式纠偏]", seen_prompts[1])
+        self.assertNotIn("输出格式硬约束", seen_prompts[0])
+
+    def test_hajimi_chat_dynamic_tools_and_bot_runner_sync_sandbox(self) -> None:
+        import bot_runner
+
+        md_on = bot_plugins.render_lean_chat_agent_md("# 人设\n", allow_web_search=True)
+        md_off = bot_plugins.render_lean_chat_agent_md("# 人设\n", allow_web_search=False)
+        self.assertIn("tools: [search_web]", md_on)
+        self.assertIn("tools: []", md_off)
+        self.assertNotIn("search_web", md_off)
+
+        proj = os.path.join(self.paths["tmp_dir"], "sync_proj")
+        ws_dir = os.path.join(proj, "workspace")
+        os.makedirs(ws_dir, exist_ok=True)
+        with open(os.path.join(ws_dir, "GEMINI.md"), "w", encoding="utf-8") as f:
+            f.write("## 二、你是谁\n- 我是哈基米。\n")
+        bot_plugins.update_plugin("web_search", enabled=False)
+        with mock.patch.dict(os.environ, {"BOT_PROMPT_MODE": "v4"}, clear=False):
+            ok = bot_runner.sync_sandbox(proj, quiet=True)
+        self.assertTrue(ok)
+        agent_path = os.path.join(proj, "chat-sandbox", ".agents", "agents", "hajimi-chat.md")
+        self.assertTrue(os.path.isfile(agent_path))
+        with open(agent_path, encoding="utf-8") as f:
+            agent_body = f.read()
+        self.assertIn("tools: []", agent_body)
+        self.assertNotIn("search_web", agent_body)
+
+    def test_v4_style_trust_no_web_header_and_custom_plugin_budget(self) -> None:
+        all_off = {
+            "soft_call_wakeup": False,
+            "ambient_listen": False,
+            "repeat_chain": False,
+            "poke_wakeup": False,
+            "group_join_welcome": False,
+            "web_search": False,
+            "multimodal_vision": False,
+            "memory_recall": False,
+            "chat_history_lookup": False,
+            "persona_fewshot_examples": False,
+            "qq_actions": False,
+            "sticker_library": False,
+        }
+        c_off = prompt_spec.render_v4_constitution("## 二、你是谁\n- 我是哈基米。\n", enabled_plugins=all_off)
+        self.assertNotIn("表情包", c_off)
+        self.assertNotIn("回戳", c_off)
+        self.assertNotIn("search_web", c_off)
+        self.assertIn("+T", c_off)
+
+        c_on = prompt_spec.render_v4_constitution("## 二、你是谁\n- 我是哈基米。\n", enabled_plugins={"web_search": True})
+        self.assertIn("禁搜", c_on)
+
+        hdr = prompt_spec.render_v4_status_header(
+            is_group=True,
+            mode_label="点名",
+            sender_name="超级长名字测试群友甲乙丙丁",
+            sender_id="20000001",
+            is_admin=False,
+            web_search_denied=True,
+        )
+        self.assertLessEqual(len(hdr), prompt_spec.V2_STATUS_HEADER_MAX_CHARS)
+        self.assertIn("·禁搜⟧", hdr)
+
+        # Custom plugin fragment must still obey V4_GEMINI_MAX_CHARS
+        class _BigFragPlugin(bot_plugins.BotPlugin):
+            id = "_test_big_frag"
+            name = "大插件"
+            builtin = False
+            default_enabled = True
+
+            def get_system_prompt_fragment(self, settings):
+                return "规则内容" * 400
+
+        with mock.patch.object(bot_plugins, "list_plugins", return_value=[_BigFragPlugin()]), \
+                mock.patch.object(bot_plugins, "is_enabled", return_value=True), \
+                mock.patch.object(bot_plugins, "get_settings", return_value={}):
+            compiled = bot_plugins.render_sandbox_gemini_md(
+                "## 二、你是谁\n- 我是哈基米。\n", prompt_mode="v4"
+            )
+        self.assertLessEqual(len(compiled), prompt_spec.V4_GEMINI_MAX_CHARS)
+
+    def test_v4_sticker_on_demand_gating_and_annotator_dedup(self) -> None:
+        plugin = sticker_plugin_mod.StickerLibraryPlugin()
+        with sticker_library._cache_lock:
+            sticker_library._cache_key = None
+            sticker_library._cache_data = None
+        os.makedirs(os.path.join(self.paths["sticker_library_dir"], "files"), exist_ok=True)
+        raw = _make_png(99)
+        sha = hashlib.sha256(raw).hexdigest()
+        fname = f"1_{sha[:8]}.png"
+        with open(os.path.join(self.paths["sticker_library_dir"], "files", fname), "wb") as f:
+            f.write(raw)
+        with open(os.path.join(self.paths["sticker_library_dir"], "index.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "version": 1,
+                    "next_id": 2,
+                    "items": [
+                        {
+                            "id": 1,
+                            "file": fname,
+                            "sha256": sha,
+                            "name": "点赞猫猫",
+                            "tags": ["赞"],
+                            "usage": "夸人",
+                            "description": "竖大拇指",
+                            "status": "ready",
+                            "review_status": "approved",
+                            "enabled": True,
+                            "unsafe": False,
+                            "source": "webui",
+                        }
+                    ],
+                },
+                f,
+                ensure_ascii=False,
+            )
+        base_ctx = {
+            "actor_role": "member",
+            "is_dm": False,
+            "is_admin": False,
+            "is_privileged": False,
+            "group_id": "30000001",
+            "user_text": "请问 Python GIL 怎么工作",
+            "prompt_mode": "v4",
+        }
+        # When V4 router did NOT select `meme`, skip `<data src=stickers>`
+        sec_skip = plugin.on_prompt_sections({**base_ctx, "v4_selected_cards": ["history"]}, {})
+        self.assertEqual(sec_skip, [])
+        # When V4 router selected `meme`, inject `<data src=stickers>`
+        sec_hit = plugin.on_prompt_sections({**base_ctx, "v4_selected_cards": ["meme"]}, {})
+        self.assertTrue(any("<data src=stickers>" in s for s in sec_hit))
+
+        # Annotator agent holds rules in system layer; user prompt is concise without duplication
+        self.assertIn("is_sticker", sticker_library._ANNOTATOR_AGENT_MD)
+        self.assertIn("unsafe", sticker_library._ANNOTATOR_AGENT_MD)
+        ann_p = sticker_library._build_annotation_prompt(4)
+        self.assertLess(len(ann_p), 80)
+        self.assertNotIn("unsafe", ann_p)
+
+    def test_v4_defaults_aligned_across_templates_wizard_and_schema(self) -> None:
+        with open(os.path.join(PROJECT_DIR, "bot.env.example"), encoding="utf-8") as f1, \
+                open(os.path.join(PROJECT_DIR, "installer", "templates", "bot.env.example"), encoding="utf-8") as f2:
+            t1, t2 = f1.read(), f2.read()
+        self.assertEqual(t1, t2)
+        self.assertIn("BOT_PROMPT_MODE=v4\n", t1)
+        self.assertIn("BOT_LEAN_AGENT=1\n", t1)
+        self.assertIn("MEMORY_AGY_TRANSPORT=acp\n", t1)
+
+        wiz = setup_wizard.render_bot_env(
+            PROJECT_DIR,
+            "10000009",
+            ["10000001"],
+            "tok",
+            "哈基米",
+            "/bin/agy",
+            existing_env={},
+        )
+        self.assertIn("BOT_PROMPT_MODE=v4", wiz)
+        self.assertIn("BOT_LEAN_AGENT=1", wiz)
+        self.assertIn("MEMORY_AGY_TRANSPORT=acp", wiz)
+
+        self.assertEqual(config_schema._SCHEMA_BY_KEY["BOT_PROMPT_MODE"]["default"], "v4")
+        self.assertEqual(config_schema._SCHEMA_BY_KEY["BOT_LEAN_AGENT"]["default"], "1")
+        self.assertEqual(config_schema._SCHEMA_BY_KEY["MEMORY_AGY_TRANSPORT"]["default"], "acp")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,9 +39,9 @@ def _env_flag(name, default):
     return os.environ.get(name, default).strip().lower() not in ("", "0", "false", "no", "off")
 
 
-PROMPT_MODE = (os.environ.get("BOT_PROMPT_MODE", "lean").strip().lower() or "lean")
+PROMPT_MODE = (os.environ.get("BOT_PROMPT_MODE", "v4").strip().lower() or "v4")
 if PROMPT_MODE not in ("lean", "full", "v2", "v4"):
-    PROMPT_MODE = "lean"
+    PROMPT_MODE = "v4"
 HISTORY_DELTA = _env_flag("BOT_HISTORY_DELTA", "1")
 try:
     REFRESH_TURNS = max(0, int(os.environ.get("BOT_PROMPT_REFRESH_TURNS", "30")))

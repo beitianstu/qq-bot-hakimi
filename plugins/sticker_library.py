@@ -249,75 +249,81 @@ class StickerLibraryPlugin(BotPlugin):
                 )
                 exclude_chat = is_privileged and not allow_chat_in_priv
                 if is_v4_prompt:
-                    catalog_size = _int_setting(settings, "catalog_size", 30, 5, 120)
-                    max_per_turn = _int_setting(settings, "max_per_turn", 1, 1, 3)
-                    freq_key = str(settings.get("send_frequency") or "normal").strip().lower()
-                    if freq_key not in _FREQ_DESC:
-                        freq_key = "normal"
+                    v4_sel = ctx.get("v4_selected_cards")
+                    # In live V4 turns, only inject sticker candidates when the router selected `meme`
+                    # (direct unit tests that omit `v4_selected_cards` keep legacy behavior).
+                    if v4_sel is not None and "meme" not in v4_sel and not ctx.get("meme_card_first_loaded"):
+                        formatted_items = []
+                    else:
+                        catalog_size = _int_setting(settings, "catalog_size", 30, 5, 120)
+                        max_per_turn = _int_setting(settings, "max_per_turn", 1, 1, 3)
+                        freq_key = str(settings.get("send_frequency") or "normal").strip().lower()
+                        if freq_key not in _FREQ_DESC:
+                            freq_key = "normal"
 
-                    candidates: List[Dict[str, Any]] = []
-                    use_overview = False
-                    if bool(ctx.get("meme_card_first_loaded")):
-                        all_items = sticker_library.list_stickers()
-                        eligible_items = [
-                            it
-                            for it in all_items
-                            if sticker_library._is_sticker_eligible(it, exclude_chat=exclude_chat)
-                        ]
-                        if 0 < len(eligible_items) <= 20:
-                            use_overview = True
-                            overview_cap = min(20, catalog_size)
-                            ordered = sorted(
-                                eligible_items,
-                                key=lambda x: (0 if x.get("pinned") else 1, int(x.get("id") or 0)),
-                            )[:overview_cap]
-                            ordered.sort(key=lambda x: int(x.get("id") or 0))
-                            candidates = ordered
+                        candidates: List[Dict[str, Any]] = []
+                        use_overview = False
+                        if bool(ctx.get("meme_card_first_loaded")):
+                            all_items = sticker_library.list_stickers()
+                            eligible_items = [
+                                it
+                                for it in all_items
+                                if sticker_library._is_sticker_eligible(it, exclude_chat=exclude_chat)
+                            ]
+                            if 0 < len(eligible_items) <= 20:
+                                use_overview = True
+                                overview_cap = min(20, catalog_size)
+                                ordered = sorted(
+                                    eligible_items,
+                                    key=lambda x: (0 if x.get("pinned") else 1, int(x.get("id") or 0)),
+                                )[:overview_cap]
+                                ordered.sort(key=lambda x: int(x.get("id") or 0))
+                                candidates = ordered
 
-                    if not use_overview:
-                        q_parts: List[str] = []
-                        router_q = str(ctx.get("router_meme_query") or "").strip()
-                        if router_q:
-                            q_parts.append(router_q)
-                        user_q = str(ctx.get("user_text") or "").strip()
-                        if user_q:
-                            q_parts.append(user_q)
-                        raw_recent = ctx.get("recent_lines")
-                        if isinstance(raw_recent, (list, tuple)):
-                            for rline in list(raw_recent)[-2:]:
-                                if isinstance(rline, dict):
-                                    rtxt = str(rline.get("text") or "").strip()
-                                else:
-                                    rtxt = str(rline or "").strip()
-                                if rtxt:
-                                    q_parts.append(rtxt[:80])
-                        ctx_query = " ".join(q_parts).strip()
-                        candidates = sticker_library.search_top_k(
-                            ctx_query,
-                            k=min(5, catalog_size),
-                            exclude_chat=exclude_chat,
-                            query_embedding=ctx.get("query_embedding"),
-                            fallback_if_empty=True,
-                        )
+                        if not use_overview:
+                            q_parts: List[str] = []
+                            router_q = str(ctx.get("router_meme_query") or "").strip()
+                            if router_q:
+                                q_parts.append(router_q)
+                            user_q = str(ctx.get("user_text") or "").strip()
+                            if user_q:
+                                q_parts.append(user_q)
+                            raw_recent = ctx.get("recent_lines")
+                            if isinstance(raw_recent, (list, tuple)):
+                                for rline in list(raw_recent)[-2:]:
+                                    if isinstance(rline, dict):
+                                        rtxt = str(rline.get("text") or "").strip()
+                                    else:
+                                        rtxt = str(rline or "").strip()
+                                    if rtxt:
+                                        q_parts.append(rtxt[:80])
+                            ctx_query = " ".join(q_parts).strip()
+                            candidates = sticker_library.search_top_k(
+                                ctx_query,
+                                k=min(5, catalog_size),
+                                exclude_chat=exclude_chat,
+                                query_embedding=ctx.get("query_embedding"),
+                                fallback_if_empty=True,
+                            )
 
-                    formatted_items: List[str] = []
-                    for it in candidates or ():
-                        if not isinstance(it, dict):
-                            continue
-                        sid = it.get("id")
-                        if sid is None:
-                            continue
-                        name = _sanitize_prompt_piece(it.get("name"))[:12]
-                        clean_tags = [
-                            _sanitize_prompt_piece(t)[:8]
-                            for t in (it.get("tags") or [])
-                            if _sanitize_prompt_piece(t)
-                        ][:2]
-                        tag_str = "/".join(clean_tags)
-                        item_txt = f"#{sid} {name}" if name else f"#{sid}"
-                        if tag_str:
-                            item_txt = f"{item_txt}({tag_str})"
-                        formatted_items.append(item_txt)
+                        formatted_items = []
+                        for it in candidates or ():
+                            if not isinstance(it, dict):
+                                continue
+                            sid = it.get("id")
+                            if sid is None:
+                                continue
+                            name = _sanitize_prompt_piece(it.get("name"))[:12]
+                            clean_tags = [
+                                _sanitize_prompt_piece(t)[:8]
+                                for t in (it.get("tags") or [])
+                                if _sanitize_prompt_piece(t)
+                            ][:2]
+                            tag_str = "/".join(clean_tags)
+                            item_txt = f"#{sid} {name}" if name else f"#{sid}"
+                            if tag_str:
+                                item_txt = f"{item_txt}({tag_str})"
+                            formatted_items.append(item_txt)
 
                     if formatted_items:
                         sections.append(

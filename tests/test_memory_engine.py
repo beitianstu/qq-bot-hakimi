@@ -5274,10 +5274,13 @@ class MemoryAgyTransportTests(unittest.TestCase):
             return _FakeProc
 
         schema = consolidate.CONSOLIDATION_JSON_SCHEMA
+        self.assertEqual(consolidate._resolve_memory_agy_transport(), "acp")
         with mock.patch.object(consolidate, "EXTRACTOR_CWD", self.cwd), \
                 mock.patch.object(consolidate, "AGY_BIN", "/usr/bin/fake-agy"), \
                 mock.patch.object(consolidate.subprocess, "Popen", _make_fake_popen(captured_new)):
-            out_new = consolidate.call_agy_json("test prompt", schema, model="gemini-4-neon", effort="low")
+            out_new = consolidate.call_agy_json(
+                "test prompt", schema, model="gemini-4-neon", effort="low", transport="print"
+            )
         self.assertEqual(out_new, {"window_handoff": {"summary": "ok"}, "ops": []})
         self.assertEqual(len(captured_new), 1)
 
@@ -5295,12 +5298,12 @@ class MemoryAgyTransportTests(unittest.TestCase):
             self.assertEqual(out_new, out_old)
             self.assertEqual(captured_new, captured_old)
 
-    def test_invalid_transport_falls_back_to_print_with_warning(self) -> None:
+    def test_invalid_transport_falls_back_to_acp_with_warning(self) -> None:
         os.environ["MEMORY_AGY_TRANSPORT"] = "bogus_mode"
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            self.assertEqual(consolidate._resolve_memory_agy_transport(), "print")
-            self.assertEqual(consolidate._resolve_memory_agy_transport(), "print")
+            self.assertEqual(consolidate._resolve_memory_agy_transport(), "acp")
+            self.assertEqual(consolidate._resolve_memory_agy_transport(), "acp")
         self.assertEqual(buf.getvalue().count("\n"), 1)
         self.assertIn("MEMORY_AGY_TRANSPORT", buf.getvalue())
 
