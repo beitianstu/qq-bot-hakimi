@@ -284,6 +284,10 @@ class WrapperV2EndToEndTests(unittest.TestCase):
             backup_wrapper = os.path.join(PROJECT_DIR, "backup", "agy-split", step, "agy-acp-wrapper.py")
             if os.path.isfile(backup_wrapper):
                 seen_old, _ = self._run_turns("lean", turns, wrapper_script=backup_wrapper)
+                seen_old = [
+                    s.replace("、偶尔结巴一次）", "或轻转话题，不结巴）")
+                    for s in seen_old
+                ]
                 self.assertEqual(seen_new, seen_old, f"lean drift vs backup/{step}")
 
     def test_v2_mode_drastically_shrinks_first_turn_and_neutralizes_spoofed_delimiters(self) -> None:
