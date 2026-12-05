@@ -407,8 +407,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         window_id TEXT NOT NULL DEFAULT '',
         event_uid TEXT NOT NULL DEFAULT '',
         content_sha256 TEXT NOT NULL DEFAULT '',
-        corrects_event_uid TEXT NOT NULL DEFAULT '',
-        meta_json TEXT NOT NULL DEFAULT ''
+        corrects_event_uid TEXT NOT NULL DEFAULT ''
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_raw_messages_chat_distilled ON raw_messages(chat_key, distilled, id)",
@@ -482,11 +481,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         wiki_version INTEGER NOT NULL DEFAULT 1,
         conflict_group_id TEXT NOT NULL DEFAULT '',
         confidence REAL NOT NULL DEFAULT 0.8,
-        polarity TEXT NOT NULL DEFAULT 'affirmative',
         disclosure_policy TEXT NOT NULL DEFAULT 'normal',
         evidence_origin TEXT NOT NULL DEFAULT 'legacy_v3',
-        valid_from INTEGER NOT NULL DEFAULT 0,
-        valid_until INTEGER NOT NULL DEFAULT 0,
         distinct_sessions_json TEXT NOT NULL DEFAULT '[]'
     )
     """,
@@ -811,7 +807,6 @@ def _ensure_schema(conn: sqlite3.Connection, retries: int = 5) -> None:
                 ("event_uid", "TEXT NOT NULL DEFAULT ''"),
                 ("content_sha256", "TEXT NOT NULL DEFAULT ''"),
                 ("corrects_event_uid", "TEXT NOT NULL DEFAULT ''"),
-                ("meta_json", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in raw_cols:
                     conn.execute(f"ALTER TABLE raw_messages ADD COLUMN {col_name} {col_ddl}")
@@ -825,11 +820,8 @@ def _ensure_schema(conn: sqlite3.Connection, retries: int = 5) -> None:
                 ("wiki_version", "INTEGER NOT NULL DEFAULT 1"),
                 ("conflict_group_id", "TEXT NOT NULL DEFAULT ''"),
                 ("confidence", "REAL NOT NULL DEFAULT 0.8"),
-                ("polarity", "TEXT NOT NULL DEFAULT 'affirmative'"),
                 ("disclosure_policy", "TEXT NOT NULL DEFAULT 'normal'"),
                 ("evidence_origin", "TEXT NOT NULL DEFAULT 'legacy_v3'"),
-                ("valid_from", "INTEGER NOT NULL DEFAULT 0"),
-                ("valid_until", "INTEGER NOT NULL DEFAULT 0"),
                 ("distinct_sessions_json", "TEXT NOT NULL DEFAULT '[]'"),
             ):
                 if col_name not in memory_cols:

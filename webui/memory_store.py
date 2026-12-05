@@ -1836,6 +1836,13 @@ def delete_memory(user_id):
             "DELETE FROM recall_traces WHERE sender_uid = ?",
             (uid,),
         )
+        try:
+            conn.execute(
+                "DELETE FROM memory_tombstones WHERE owner_uid = ? OR scope = ?",
+                (uid, dm_scope),
+            )
+        except Exception:
+            pass
         generation = int(db.get_meta(conn, db.USER_MEMORY_DELETE_GENERATION, "0"))
         db.set_meta(conn, db.USER_MEMORY_DELETE_GENERATION, str(generation + 1))
         if hasattr(db, "record_user_deleted_watermark"):

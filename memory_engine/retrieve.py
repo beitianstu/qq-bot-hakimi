@@ -285,7 +285,6 @@ def _row_to_memory_dict(row: sqlite3.Row) -> dict:
         "updated_at": int(row["updated_at"] or 0),
         "provenance": str(row["provenance"] or "user_stated") if "provenance" in keys else "user_stated",
         "confidence": float(row["confidence"] if ("confidence" in keys and row["confidence"] is not None) else 0.8),
-        "polarity": str(row["polarity"] or "affirmative") if "polarity" in keys else "affirmative",
         "disclosure_policy": str(row["disclosure_policy"] or "normal") if "disclosure_policy" in keys else "normal",
         "evidence_origin": str(row["evidence_origin"] or "legacy_v3") if "evidence_origin" in keys else "legacy_v3",
     }
@@ -2126,16 +2125,16 @@ def build_recall_blocks(
     )
     max_chars = max(20, max_chars_raw)
 
-    # Query tokenization & canonical trivial gate (delegates to tokenizer.is_trivial_query)
+    # Query tokenization & canonical trivial gate (keep query_low strictly from query_str
+    # so V4 lurk L0 peer filtering is never polluted by auxiliary recent_context!).
     has_anaphora_cue = bool(_ANAPHORA_CUE_RE.search(query_str))
     query_is_trivial = tokenizer.is_trivial_query(query_str) and (not has_anaphora_cue)
+    query_low = query_str.lower()
     recent_ctx_clean = str(recent_context or "").strip()[:240]
-    search_query_str = (
-        f"{query_str} {recent_ctx_clean}".strip()
-        if (recent_ctx_clean and not query_is_trivial)
-        else query_str
+    use_recent_ctx = bool(
+        recent_ctx_clean and (not query_is_trivial) and (has_anaphora_cue or len(query_str) <= 24)
     )
-    query_low = search_query_str.lower()
+    search_query_str = f"{query_str} {recent_ctx_clean}".strip() if use_recent_ctx else query_str
     q_ascii, q_cjk_segs, q_cjk_bigrams, q_proper, q_all = _extract_terms_cached(search_query_str)
 
     cur_turn = 0
@@ -2383,7 +2382,7 @@ def build_recall_blocks(
                 "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
                 "       keywords_json, importance, proof_count, occurred_at, ended_at, "
                 "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
-                "       provenance, confidence, polarity, disclosure_policy, evidence_origin "
+                "       provenance, confidence, disclosure_policy, evidence_origin "
                 "FROM memories "
             )
             if effective_allowed_scopes:
@@ -2444,7 +2443,7 @@ def build_recall_blocks(
                         "       m.fact_key, m.text, m.keywords_json, m.importance, m.proof_count, "
                         "       m.occurred_at, m.ended_at, m.last_mentioned_ts, m.last_recalled_ts, m.status, "
                         "       m.created_at, m.updated_at, m.provenance, m.confidence, "
-                        "       m.polarity, m.disclosure_policy, m.evidence_origin, "
+                        "       m.disclosure_policy, m.evidence_origin, "
                         "       bm25(memories_fts) AS bm25_score "
                         "FROM memories_fts "
                         "JOIN memories m ON m.id = memories_fts.mem_id "
@@ -2517,7 +2516,7 @@ def build_recall_blocks(
                         "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
                         "       keywords_json, importance, proof_count, occurred_at, ended_at, "
                         "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
-                        "       provenance, confidence, polarity, disclosure_policy, evidence_origin, embedding "
+                        "       provenance, confidence, disclosure_policy, evidence_origin, embedding "
                         "FROM memories "
                         f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
                         "  AND status = 'active' "
@@ -2565,7 +2564,7 @@ def build_recall_blocks(
                             "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
                             "       keywords_json, importance, proof_count, occurred_at, ended_at, "
                             "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
-                            "       provenance, confidence, polarity, disclosure_policy, evidence_origin "
+                            "       provenance, confidence, disclosure_policy, evidence_origin "
                             "FROM memories "
                             f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
                             "  AND status = 'active' "
@@ -3088,6 +3087,7 @@ def build_recall_blocks(
                         "occurred_at": mem["occurred_at"],
                         "time_anchor": anchor,
                         "status": mem["status"],
+                        "disclosure_policy": str(mem.get("disclosure_policy") or "normal"),
                         "C": round(item["C"], 4),
                         "C_lit": round(item["C_lit"], 4),
                         "C_sem": round(item["C_sem"], 4),
@@ -3138,16 +3138,21 @@ def build_recall_blocks(
 
             # Anaphora open_threads fast-path (<5ms, 0 LLM): when the user asks a follow-up
             # like "上次说的那个地方/那件事怎么样了" and L2 recall missed or scored weakly,
-            # surface up to 2 recent strictly-scoped open_threads for this chat.
+            # surface up to 2 recent strictly-scoped open_threads for this chat (both l2_lines
+            # and `selected` so V4/V2 `render_v2_memory_delta` receives and dedups them!).
+            anaphora_scope_ok = (not is_group) or (bool(gid) and f"group:{gid}" in effective_allowed_scope_set)
             if (
                 has_anaphora_cue
+                and (not is_v4_lurk)
+                and anaphora_scope_ok
                 and (not chosen or float(gate_info.get("max_c") or 0.0) < 0.35)
                 and effective_allowed_scopes
             ):
                 chat_key_cur = db.make_chat_key(is_group=is_group, group_id=gid, user_id=sender_uid)
+                chat_scope_cur = db.chat_scope_for(is_group=is_group, group_id=gid, user_id=sender_uid)
                 if chat_key_cur:
                     th_rows = conn.execute(
-                        "SELECT open_threads, created_at FROM session_handoffs "
+                        "SELECT window_id, open_threads, created_at FROM session_handoffs "
                         "WHERE chat_key = ? AND open_threads != '' "
                         "ORDER BY created_at DESC LIMIT 2",
                         (chat_key_cur,),
@@ -3157,12 +3162,29 @@ def build_recall_blocks(
                         if not th_txt:
                             continue
                         th_date = db.ts_to_date(tr["created_at"])
-                        th_prefix = f"[近期未完话题·{th_date}]" if th_date else "[近期未完话题]"
-                        th_line = f"- {th_prefix} {th_txt}"
+                        th_anchor = f"近期未完话题·{th_date}" if th_date else "近期未完话题"
+                        th_line = f"- [{th_anchor}] {th_txt}"
                         sep_len = 1 if l2_lines else 0
                         if used_chars + sep_len + len(th_line) <= max_chars:
                             l2_lines.append(th_line)
                             used_chars += sep_len + len(th_line)
+                            selected.append(
+                                {
+                                    "id": f"handoff:{tr['window_id']}",
+                                    "scope": chat_scope_cur,
+                                    "owner_uid": "",
+                                    "owner_name": "",
+                                    "kind": "episodic",
+                                    "category": "未完话题",
+                                    "text": th_txt,
+                                    "occurred_at": th_date,
+                                    "time_anchor": th_anchor,
+                                    "status": "active",
+                                    "disclosure_policy": "normal",
+                                    "C": 0.38,
+                                    "channels": ["anaphora_handoff"],
+                                }
+                            )
                             gate_info["anaphora_open_threads"] = True
 
     # Commit session state ONLY for actually rendered items
@@ -3665,73 +3687,19 @@ def query_wiki_page(
     matched_rows: list[dict[str, Any]] = []
     try:
         with db.read_conn(resolved_db) as conn:
-            rows: list[sqlite3.Row] = []
-            public_nicks: dict[str, str] = {}
-            fts_q = tokenizer.build_fts_query(q_text) if q_text else ""
-            if fts_q:
-                gid_clean = db.sanitize_uid(group_id) if is_group else ""
-                uid_clean = db.sanitize_uid(user_id)
-                members_by_group: dict[str, set[str]] = {}
-                if is_group:
-                    members_by_group, _, public_nicks = _load_public_user_group_index(conn)
-                    allowed_pub_uids = set(members_by_group.get(gid_clean, set()))
-                    if uid_clean:
-                        allowed_pub_uids.add(uid_clean)
-                    for pu in peer_uids or ():
-                        pu_c = db.sanitize_uid(pu)
-                        if pu_c:
-                            allowed_pub_uids.add(pu_c)
-                else:
-                    allowed_pub_uids = {uid_clean} if uid_clean else set()
-
-                try:
-                    fts_rows: list[sqlite3.Row] = []
-                    for sc_chunk in _iter_chunks(allowed_scopes):
-                        fts_rows.extend(
-                            conn.execute(
-                                "SELECT m.id, m.scope, m.owner_uid, m.group_id, m.kind, m.category, m.text, "
-                                "       m.occurred_at, m.importance, m.confidence, m.proof_count, m.updated_at "
-                                "FROM memories_fts "
-                                "JOIN memories m ON m.id = memories_fts.mem_id "
-                                "WHERE memories_fts MATCH ? "
-                                f"  AND m.scope IN ({_sql_in_placeholders(sc_chunk)}) "
-                                "  AND m.status = 'active' "
-                                "ORDER BY bm25(memories_fts), m.id LIMIT 120",
-                                (fts_q, *sc_chunk),
-                            ).fetchall()
-                        )
-                    seen_fts: set[str] = set()
-                    for fr in fts_rows:
-                        fid = str(fr["id"] or "")
-                        if not fid or fid in seen_fts:
-                            continue
-                        f_sc = str(fr["scope"] or "")
-                        f_ouid = str(fr["owner_uid"] or "")
-                        if f_sc == "user_public" and f_ouid not in allowed_pub_uids:
-                            continue
-                        if is_group and f_sc.startswith("group:") and f_sc != f"group:{gid_clean}":
-                            continue
-                        if (not is_group) and f_sc.startswith("dm:") and f_sc != f"dm:{uid_clean}":
-                            continue
-                        seen_fts.add(fid)
-                        rows.append(fr)
-                except sqlite3.OperationalError:
-                    rows = []
-
-            if not rows:
-                rows, public_nicks = _fetch_m1_scoped_wiki_rows(
-                    conn,
-                    columns_sql=(
-                        "id, scope, owner_uid, group_id, kind, category, text, "
-                        "occurred_at, importance, confidence, proof_count, updated_at"
-                    ),
-                    is_group=is_group,
-                    group_id=group_id,
-                    user_id=user_id,
-                    allowed_scopes=allowed_scopes,
-                    peer_uids=peer_uids,
-                    order_limit_sql="ORDER BY importance DESC, proof_count DESC, updated_at DESC LIMIT 1000",
-                )
+            rows, public_nicks = _fetch_m1_scoped_wiki_rows(
+                conn,
+                columns_sql=(
+                    "id, scope, owner_uid, group_id, kind, category, text, "
+                    "occurred_at, importance, confidence, proof_count, updated_at"
+                ),
+                is_group=is_group,
+                group_id=group_id,
+                user_id=user_id,
+                allowed_scopes=allowed_scopes,
+                peer_uids=peer_uids,
+                order_limit_sql="ORDER BY importance DESC, proof_count DESC, updated_at DESC LIMIT 1000",
+            )
             uid_set = {str(r["owner_uid"] or "") for r in rows if str(r["owner_uid"] or "")}
             name_map = _resolve_user_names(conn, uid_set, allowed_scopes, {}) if uid_set else {}
             for p_uid, p_nick in public_nicks.items():

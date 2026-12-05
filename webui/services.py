@@ -3473,11 +3473,11 @@ def _compute_overview_locked():
             agy_pinned = False
 
     prompt_mode = stores._resolve_prompt_mode(env)
-    lean_agent_enabled = stores._bool_flag(env.get("BOT_LEAN_AGENT", "1"), True)
+    lean_agent_enabled = stores._bool_flag(env.get("BOT_LEAN_AGENT", "0"), False)
     lean_agent_only = stores._split_csv(env.get("BOT_LEAN_AGENT_ONLY", ""))
-    mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "acp").strip().lower()
+    mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "print").strip().lower()
     if mem_transport not in ("print", "acp"):
-        mem_transport = "acp"
+        mem_transport = "print"
     judge_mode = (
         silence_judge.get_judge_mode(env)
         if silence_judge is not None
@@ -3513,8 +3513,8 @@ def _compute_overview_locked():
         "session_alias_count": len(aliases_map),
         "silence_judge_mode": judge_mode,
         "silence_judge_model": judge_model,
-        "ambient_min_gap_secs": int(float(env.get("AMBIENT_MIN_GAP_SECS", "90") or 90)),
-        "ambient_max_per_window": int(float(env.get("AMBIENT_MAX_PER_WINDOW", "2") or 2)),
+        "ambient_min_gap_secs": int(float(env.get("AMBIENT_MIN_GAP_SECS", "45") or 45)),
+        "ambient_max_per_window": int(float(env.get("AMBIENT_MAX_PER_WINDOW", "4") or 4)),
         "ambient_listen_enabled": stores._bool_flag(env.get("GUARD_AMBIENT_LISTEN", "1"), True),
         "guard_ambient_gap_secs": float(env.get("GUARD_AMBIENT_GAP_SECS", "20") or 20),
         "ambient_trailing_enabled": (
@@ -4086,9 +4086,9 @@ def get_runtime_status(window_days=7.0):
         refresh_turns = max(0, int(env.get("BOT_PROMPT_REFRESH_TURNS", "30") or 30))
     except (TypeError, ValueError):
         refresh_turns = 30
-    mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "acp").strip().lower()
+    mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "print").strip().lower()
     if mem_transport not in ("print", "acp"):
-        mem_transport = "acp"
+        mem_transport = "print"
 
     # 1. BOT_AGY_HOME & pin-agy
     raw_home = str(env.get("BOT_AGY_HOME") or "").strip()
@@ -4144,7 +4144,7 @@ def get_runtime_status(window_days=7.0):
     }
 
     # 2. Lean agent & session aliases
-    lean_enabled = stores._bool_flag(env.get("BOT_LEAN_AGENT", "1"), True)
+    lean_enabled = stores._bool_flag(env.get("BOT_LEAN_AGENT", "0"), False)
     lean_only = stores._split_csv(env.get("BOT_LEAN_AGENT_ONLY", ""))
     persona_sync = stores.get_persona_sync_status()
     agent_path = stores._sandbox_lean_agent_path()
@@ -4231,17 +4231,17 @@ def get_runtime_status(window_days=7.0):
         }
 
     try:
-        rollover_turns = max(0, int(env.get("BOT_ROLLOVER_TURNS", "20") or 20))
+        rollover_turns = max(0, int(env.get("BOT_ROLLOVER_TURNS", "40") or 40))
     except (TypeError, ValueError):
-        rollover_turns = 20
+        rollover_turns = 40
     try:
         rollover_keep_recent = max(1, int(env.get("BOT_ROLLOVER_KEEP_RECENT", "8") or 8))
     except (TypeError, ValueError):
         rollover_keep_recent = 8
     try:
-        rollover_max_tokens = max(0, int(env.get("BOT_ROLLOVER_MAX_TOKENS", "40000") or 40000))
+        rollover_max_tokens = max(0, int(env.get("BOT_ROLLOVER_MAX_TOKENS", "100000") or 100000))
     except (TypeError, ValueError):
-        rollover_max_tokens = 40000
+        rollover_max_tokens = 100000
     router_url = str(env.get("BOT_ROUTER_URL") or "").strip()
     router_model = str(env.get("BOT_ROUTER_MODEL") or "").strip()
 

@@ -6913,13 +6913,14 @@ def main():
         # Inject session continuity (first turn only) + L0/L2 long-term memories (strictly public-only in groups!)
         dm_group_names = get_group_name_map() if (is_global_admin and not is_qq_group) else None
         _recent_ctx_parts: list[str] = []
-        _quoted_txt = str(meta.get("quoted_text") or "").strip()
-        if _quoted_txt:
-            _recent_ctx_parts.append(_quoted_txt[:120])
-        for _rl in (meta.get("recent_lines") or ())[-2:]:
-            _rls = str(_rl or "").strip()
-            if _rls:
-                _recent_ctx_parts.append(_rls[:80])
+        _replied_txt = str(meta.get("replied_older_text") or "").strip()
+        if _replied_txt:
+            _recent_ctx_parts.append(_replied_txt[:120])
+        for _he in (meta.get("history_entries") or ())[-2:]:
+            if isinstance(_he, dict):
+                _ht = str(_he.get("text") or "").strip()
+                if _ht:
+                    _recent_ctx_parts.append(_ht[:80])
         _recent_ctx = " ".join(_recent_ctx_parts)[:240]
         mem_blocks = user_memory.build_prompt_memory_blocks(
             sender_id="" if is_join_event else sender_id,

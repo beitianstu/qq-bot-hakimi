@@ -533,6 +533,9 @@ def render_v2_memory_delta(
         text_raw = _clean(mem.get("text") or "")
         if not text_raw:
             continue
+        if str(mem.get("disclosure_policy") or "normal").strip().lower() == "implicit_only":
+            if "隐式遵守" not in text_raw:
+                text_raw = f"{text_raw}（隐式遵守·勿主动提及）"
         owner_uid = str(mem.get("owner_uid") or "").strip()
         owner_name = _clean(mem.get("owner_name") or owner_uid or "")
         anchor = _clean(mem.get("time_anchor") or "")

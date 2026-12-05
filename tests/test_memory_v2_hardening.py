@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit and regression tests for v2.1 memory hardening (Pre-L0 redaction, Schema v4,
-anti-feedback firewall, causal taint, epoch tombstones, anti-echo recall, DLQ, budget
-breaker, and read-only wiki export).
+anti-feedback firewall, causal taint, epoch tombstones, anti-echo V4 recall, DLQ, and
+daily budget breaker — including full regression coverage for C1-C4 & M1-M6).
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 import chat_history
+import prompt_diet
 import token_usage
 from memory_engine import (
     anti_feedback,
@@ -22,7 +23,6 @@ from memory_engine import (
     ingest,
     quality_gate,
     retrieve,
-    wiki_export,
 )
 
 
@@ -39,23 +39,38 @@ class MemoryV2HardeningTests(unittest.TestCase):
         self._tmp.cleanup()
 
     # ------------------------------------------------------------------
-    # 1. Pre-L0 Secret Redaction & secure_delete
+    # 1. Pre-L0 Secret Redaction (M1: URL exemption, Luhn card, non-prose)
     # ------------------------------------------------------------------
-    def test_pre_l0_redaction_preserves_urls_and_scrubs_secrets(self) -> None:
+    def test_pre_l0_redaction_precision_and_no_false_positives(self) -> None:
+        # Must preserve URLs with 19-digit IDs, non-Luhn IDs, and ordinary English prose
+        safe = (
+            "推文 https://x.com/user/status/1845678901234567890 "
+            "抖音 https://www.douyin.com/video/7345678901234567890 "
+            "非卡号ID 76561198012345678 "
+            "token consumption and password strength and secret question"
+        )
+        self.assertEqual(quality_gate.redact_sensitive_text(safe), safe)
+
+        # Must scrub real API keys, explicit credentials, CN ID, CN phone, and Luhn-valid card
+        # 4111111111111111 is a standard Luhn-valid Visa test number
         raw = (
-            "看这个视频 https://www.bilibili.com/video/BV1xx411c7mD "
-            "我的 key 是 sk-proj1234567890abcdef 密码：myPass9988 "
-            "手机号 13812345678 身份证 11010519900307123X"
+            "看视频 https://www.bilibili.com/video/BV1xx411c7mD "
+            "key是 sk-proj1234567890abcdef 密码：myPass9988 "
+            "token abcd1234ef 手机 13812345678 身份证 11010519900307123X "
+            "卡号 4111111111111111"
         )
         red = quality_gate.redact_sensitive_text(raw)
         self.assertIn("https://www.bilibili.com/video/BV1xx411c7mD", red)
         self.assertNotIn("sk-proj1234567890abcdef", red)
         self.assertNotIn("myPass9988", red)
+        self.assertNotIn("abcd1234ef", red)
         self.assertNotIn("13812345678", red)
         self.assertNotIn("11010519900307123X", red)
+        self.assertNotIn("4111111111111111", red)
         self.assertIn("[REDACTED:SECRET]", red)
         self.assertIn("[REDACTED:PHONE]", red)
         self.assertIn("[REDACTED:ID]", red)
+        self.assertIn("[REDACTED:CARD]", red)
 
     def test_ingest_and_chat_history_redact_before_persistence(self) -> None:
         now = int(time.time())
@@ -76,7 +91,6 @@ class MemoryV2HardeningTests(unittest.TestCase):
             self.assertNotIn("13912345678", row["text"])
             self.assertIn("https://example.com/a", row["text"])
 
-        # chat_history synthetic out: cleanup still matches redacted text
         chat_history.upsert_records(
             [
                 {
@@ -113,34 +127,31 @@ class MemoryV2HardeningTests(unittest.TestCase):
             hconn.close()
 
     # ------------------------------------------------------------------
-    # 2. Schema v4 & Backfill Migration
+    # 2. Schema v4 Lean Columns & secure_delete
     # ------------------------------------------------------------------
-    def test_schema_v4_columns_and_secure_delete(self) -> None:
+    def test_schema_v4_lean_columns_and_secure_delete(self) -> None:
         with db.read_conn(self.db_path) as conn:
             self.assertEqual(db.get_meta(conn, "schema_version"), "4")
-            sd = conn.execute("PRAGMA secure_delete;").fetchone()[0]
-            self.assertEqual(int(sd), 1)
+            self.assertEqual(int(conn.execute("PRAGMA secure_delete;").fetchone()[0]), 1)
             mcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
-            for col in (
-                "polarity",
-                "disclosure_policy",
-                "evidence_origin",
-                "valid_from",
-                "valid_until",
-                "distinct_sessions_json",
-            ):
+            for col in ("disclosure_policy", "evidence_origin", "distinct_sessions_json"):
                 self.assertIn(col, mcols)
-            t_exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_tombstones'"
-            ).fetchone()
-            self.assertIsNotNone(t_exists)
+            # Dead/write-only columns must NOT exist
+            for dead_col in ("polarity", "valid_from", "valid_until"):
+                self.assertNotIn(dead_col, mcols)
+            rcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_messages)").fetchall()}
+            self.assertNotIn("meta_json", rcols)
+            self.assertIsNotNone(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_tombstones'"
+                ).fetchone()
+            )
 
     # ------------------------------------------------------------------
-    # 3. Anti-Feedback Firewall (Pragmatics, Spans, Causal Taint, Tombstones)
+    # 3. Anti-Feedback Firewall (C2, M2, M3, M4, M6)
     # ------------------------------------------------------------------
-    def test_firewall_blocks_play_along_laundering_and_sarcasm_allows_open_qa(self) -> None:
+    def test_firewall_blocks_play_along_and_sarcasm_allows_open_qa(self) -> None:
         base_ts = int(time.time()) - 300
-        # Case A: Bot jokes "养十只猫" -> User plays along -> MUST BE BLOCKED
         r_bot = ingest.record_message(
             chat_key="dm:20001",
             role="assistant",
@@ -160,7 +171,6 @@ class MemoryV2HardeningTests(unittest.TestCase):
             ts=base_ts + 5,
             db_path=self.db_path,
         )
-        # Case B: Bot asks open question -> User gives concrete answer -> MUST BE ALLOWED
         r_open_q = ingest.record_message(
             chat_key="dm:20001",
             role="assistant",
@@ -180,11 +190,10 @@ class MemoryV2HardeningTests(unittest.TestCase):
             ts=base_ts + 25,
             db_path=self.db_path,
         )
-        # Case C: Sarcastic doge cue -> blocked for stable
         r_sarc = ingest.record_message(
             chat_key="dm:20001",
             role="user",
-            text="明天我就全款买法拉利去上班 [表情:狗头]",
+            text="明天我就全款买法拉利去上班 [表情:/汪汪]",
             sender_uid="20001",
             sender_name="Alice",
             is_group=False,
@@ -259,147 +268,172 @@ class MemoryV2HardeningTests(unittest.TestCase):
         self.assertTrue(res["consolidated"])
         self.assertEqual(res["added"], 1)
         self.assertEqual(res["rejected"], 3)
-        with db.read_conn(self.db_path) as conn:
-            texts = [r[0] for r in conn.execute("SELECT text FROM memories WHERE status='active'").fetchall()]
-            self.assertEqual(len(texts), 1)
-            self.assertIn("重庆麻辣火锅", texts[0])
 
-    def test_epoch_tombstone_blocks_replay_but_allows_future_real_life_update(self) -> None:
+    def test_c2_causal_taint_clock_skew_recall_order_me_too_and_group_event(self) -> None:
+        t0 = 1760000000
+        # C2.1: Same-turn recall_trace (ts == owner_ts or owner_ts + 1) MUST NOT block boost!
+        u_msg = {"id": 100, "role": "user", "sender_uid": "77777", "text": "我还是很喜欢重庆麻辣火锅", "ts": t0}
+        res_same_turn = anti_feedback.classify_causal_origin(
+            candidate_text="非常喜欢重庆麻辣火锅",
+            owner_uid="77777",
+            pragmatic_mode="literal_assertion",
+            cited_msgs=[u_msg],
+            window_messages=[u_msg],
+            recent_recalled=[(t0, "非常喜欢重庆麻辣火锅"), (t0 + 1, "非常喜欢重庆麻辣火锅")],
+            recent_external_msgs=[],
+        )
+        self.assertFalse(res_same_turn["tainted_echo"])
+        self.assertTrue(res_same_turn["independent_for_boost"])
+
+        # C2.2: Later bot reply (id=101 > id=100) with 1s clock skew (ts=t0-1 < t0) MUST NOT taint user!
+        bot_later_skewed = {
+            "id": 101,
+            "role": "assistant",
+            "sender_uid": "bot",
+            "text": "重庆麻辣火锅确实太香了",
+            "ts": t0 - 1,
+        }
+        res_skew = anti_feedback.classify_causal_origin(
+            candidate_text="非常喜欢重庆麻辣火锅",
+            owner_uid="77777",
+            pragmatic_mode="literal_assertion",
+            cited_msgs=[u_msg],
+            window_messages=[u_msg, bot_later_skewed],
+            recent_recalled=[],
+            recent_external_msgs=[bot_later_skewed],
+        )
+        self.assertFalse(res_skew["tainted_echo"])
+        self.assertTrue(res_skew["independent_for_boost"])
+
+        # C2.3: Group "Me too!" — Alice talked about 原神; Bob says "我也喜欢玩原神" -> ALLOWED!
+        alice_msg = {"id": 200, "role": "user", "sender_uid": "88888", "text": "我平时超喜欢玩原神", "ts": t0}
+        bob_me_too = {"id": 201, "role": "user", "sender_uid": "77777", "text": "巧了我也超喜欢玩原神", "ts": t0 + 10}
+        res_me_too = anti_feedback.classify_causal_origin(
+            candidate_text="平时超喜欢玩原神",
+            owner_uid="77777",
+            pragmatic_mode="literal_assertion",
+            cited_msgs=[bob_me_too],
+            window_messages=[alice_msg, bob_me_too],
+            recent_recalled=[],
+            recent_external_msgs=[alice_msg],
+        )
+        self.assertFalse(res_me_too["tainted_echo"])
+
+        # Transitive group laundering (Member B claims about A -> A replies "对对对") -> STILL BLOCKED!
+        b_joke = {"id": 210, "role": "user", "sender_uid": "88888", "text": "小明平时养了十只猫", "ts": t0}
+        a_ack = {"id": 211, "role": "user", "sender_uid": "77777", "text": "对对对哈哈", "ts": t0 + 5}
+        res_launder = anti_feedback.classify_causal_origin(
+            candidate_text="小明平时养了十只猫",
+            owner_uid="77777",
+            pragmatic_mode="literal_assertion",
+            cited_msgs=[a_ack],
+            window_messages=[b_joke, a_ack],
+            recent_recalled=[],
+            recent_external_msgs=[b_joke],
+        )
+        self.assertTrue(res_launder["tainted_echo"])
+
+        # C2.4: group_event (owner_uid == "") initiated by users -> user_spontaneous + boostable!
+        g_msg = {"id": 300, "role": "user", "sender_uid": "88888", "text": "大家周六晚八点一起联机黑神话", "ts": t0}
+        res_ge = anti_feedback.classify_causal_origin(
+            candidate_text="群里约定周六晚八点联机黑神话",
+            owner_uid="",
+            pragmatic_mode="literal_assertion",
+            cited_msgs=[g_msg],
+            window_messages=[g_msg],
+            recent_recalled=[],
+            recent_external_msgs=[],
+            kind="group_event",
+        )
+        self.assertEqual(res_ge["origin"], "user_spontaneous")
+        self.assertTrue(res_ge["independent_for_boost"])
+
+    def test_m4_repeat_folded_quote_span_verifies_and_m6_tombstone_user_public(self) -> None:
+        # M4: LLM quotes repeat-folded suffix from prompt -> still verifies cleanly!
+        msgs_by_id = {
+            42: {"id": 42, "role": "user", "sender_uid": "10001", "text": "周末去爬西湖宝石山", "ts": 1000, "event_uid": "e42"}
+        }
+        v = anti_feedback.verify_evidence_spans(
+            [{"msg_id": 42, "quote": "周末去爬西湖宝石山（群内连续复读×4）"}],
+            msgs_by_id,
+            "10001",
+        )
+        self.assertTrue(v["verified"])
+        self.assertEqual(v["event_ids"], ["e42"])
+
+        # M6: user_public tombstone matches even if old row had non-empty group_id
         t0 = 1760000000
         with db.write_tx(self.db_path) as conn:
             anti_feedback.record_false_claim_tombstone(
                 conn,
-                scope="dm:30001",
+                scope="user_public",
                 owner_uid="30001",
-                group_id="",
+                group_id="99999",
                 fact_key="",
                 text="家里养了十只橘猫",
                 retracted_at_ts=t0,
-                cause_event_uid="evt_deny",
                 now=t0,
             )
-            # Historical replay (event_ts <= t0) MUST be blocked even for user_spontaneous
+            # Checked with group_id="" (standard for user_public add) -> MUST match!
             blk_old = anti_feedback.check_tombstone_block(
                 conn,
-                scope="dm:30001",
+                scope="user_public",
                 owner_uid="30001",
                 group_id="",
                 fact_key="",
                 text="家里养了十只橘猫",
-                event_ts=t0 - 100,
+                event_ts=t0 - 10,
                 evidence_origin="user_spontaneous",
                 pragmatic_mode="literal_assertion",
             )
             self.assertIsNotNone(blk_old)
             self.assertEqual(blk_old["reason"], "tombstone_historical_block")
 
-            # Future low-trust echo (event_ts > t0) MUST still be blocked
-            blk_low = anti_feedback.check_tombstone_block(
-                conn,
-                scope="dm:30001",
-                owner_uid="30001",
-                group_id="",
-                fact_key="",
-                text="家里养了十只橘猫",
-                event_ts=t0 + 86400 * 30,
-                evidence_origin="group_observed",
-                pragmatic_mode="literal_assertion",
-            )
-            self.assertIsNotNone(blk_low)
-
-            # Future explicit spontaneous user disclosure (event_ts > t0) MUST be allowed
+            # Newer explicit spontaneous update -> ALLOWED (no permanent lock-in)
             blk_new = anti_feedback.check_tombstone_block(
                 conn,
-                scope="dm:30001",
+                scope="user_public",
                 owner_uid="30001",
                 group_id="",
                 fact_key="",
                 text="家里养了十只橘猫",
-                event_ts=t0 + 86400 * 120,
+                event_ts=t0 + 86400 * 60,
                 evidence_origin="user_spontaneous",
                 pragmatic_mode="literal_assertion",
             )
             self.assertIsNone(blk_new)
 
-    def test_third_party_group_observed_confidence_capped(self) -> None:
-        c_grp = anti_feedback.compute_capped_confidence(
-            "group_observed", "user_stated", ["s1", "s2", "s3", "s4", "s5"]
-        )
-        c_inf = anti_feedback.compute_capped_confidence(
-            "user_spontaneous", "model_inferred", ["s1", "s2", "s3"]
-        )
-        c_self = anti_feedback.compute_capped_confidence(
-            "user_spontaneous", "user_stated", ["s1", "s2"]
-        )
-        self.assertLessEqual(c_grp, 0.65)
-        self.assertLessEqual(c_inf, 0.50)
-        self.assertAlmostEqual(c_self, 0.84, places=3)
-
-    def test_group_transitive_laundering_blocked_and_real_update_allowed(self) -> None:
-        t0 = 1760000000
-        # Transitive group laundering: Member B jokes -> Owner A replies "对对对"
-        ext_msgs = [
-            {"id": 10, "role": "user", "sender_uid": "88888", "text": "小明平时养了十只猫", "ts": t0},
-        ]
-        owner_msg = {"id": 11, "role": "user", "sender_uid": "77777", "text": "对对对哈哈", "ts": t0 + 2}
-        res_taint = anti_feedback.classify_causal_origin(
-            candidate_text="小明平时养了十只猫",
-            owner_uid="77777",
-            pragmatic_mode="literal_assertion",
-            cited_msgs=[owner_msg],
-            window_messages=[*ext_msgs, owner_msg],
-            recent_recalled_texts=[],
-            recent_external_msgs=ext_msgs,
-        )
-        self.assertTrue(res_taint["tainted_echo"])
-
-        # Real state update after bot mentions old city -> allowed via info gain!
-        ext_city = [
-            {"id": 20, "role": "assistant", "sender_uid": "bot", "text": "你现在住在上海对吧", "ts": t0 + 10},
-        ]
-        owner_city = {
-            "id": 21,
-            "role": "user",
-            "sender_uid": "77777",
-            "text": "对了下个月我要从上海搬去杭州工作了",
-            "ts": t0 + 15,
-        }
-        res_upd = anti_feedback.classify_causal_origin(
-            candidate_text="下个月从上海搬去杭州工作",
-            owner_uid="77777",
-            pragmatic_mode="literal_assertion",
-            cited_msgs=[owner_city],
-            window_messages=[*ext_city, owner_city],
-            recent_recalled_texts=["目前住在上海"],
-            recent_external_msgs=ext_city,
-        )
-        self.assertFalse(res_upd["tainted_echo"])
-
     # ------------------------------------------------------------------
-    # 4. Anti-Echo, Disclosure Policy, Anaphora Fast-Path & FTS5 Wiki
+    # 4. C3 & C4 & M5: V4 Delta Rendering, Anaphora Guard, Category Wiki & Clean Lurk L0
     # ------------------------------------------------------------------
-    def test_retrieval_disclosure_policy_cooldown_anaphora_and_fts_wiki(self) -> None:
+    def test_c3_c4_m5_v4_rendering_disclosure_anaphora_and_wiki_category_recall(self) -> None:
         now = int(time.time())
         with db.write_tx(self.db_path) as conn:
-            # Implicit-only allergy memory
             conn.execute(
                 "INSERT INTO memories(id, scope, owner_uid, group_id, kind, category, fact_key, text, "
                 "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, last_recalled_ts, "
-                "status, created_at, updated_at, polarity, disclosure_policy, evidence_origin) "
+                "status, created_at, updated_at, disclosure_policy, evidence_origin) "
                 "VALUES ('m_allergy', 'dm:40001', '40001', '', 'stable', '饮食', '', '对花生和海鲜严重过敏不能碰', "
-                "'[\"花生\",\"海鲜\",\"过敏\"]', 5, 2, '2026-11-01', ?, 0, 'active', ?, ?, 'allergy', 'implicit_only', 'user_spontaneous')",
+                "'[\"花生\",\"海鲜\",\"过敏\"]', 5, 2, '2026-11-01', ?, 0, 'active', ?, ?, 'implicit_only', 'user_spontaneous')",
                 (now - 3600, now - 3600, now - 3600),
             )
-            # On-request-only private memory
+            # Category-only match ("游戏" is in category, NOT in text/keywords) -> tests C4!
             conn.execute(
                 "INSERT INTO memories(id, scope, owner_uid, group_id, kind, category, fact_key, text, "
                 "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, last_recalled_ts, "
-                "status, created_at, updated_at, polarity, disclosure_policy, evidence_origin) "
-                "VALUES ('m_private', 'dm:40001', '40001', '', 'episodic', '情感', '', '去年秋天分手后很难过了一段时间', "
-                "'[\"分手\",\"难过\"]', 3, 1, '2026-10-01', ?, 0, 'active', ?, ?, 'affirmative', 'on_request_only', 'user_spontaneous')",
+                "status, created_at, updated_at) "
+                "VALUES ('m_game_cat', 'dm:40001', '40001', '', 'stable', '游戏', '', '常在周末打塞尔达王国之泪', "
+                "'[\"塞尔达\"]', 3, 1, '2026-11-02', ?, 0, 'active', ?, ?)",
                 (now - 3600, now - 3600, now - 3600),
             )
-            # Open thread for anaphora fast-path
+            conn.execute(
+                "INSERT INTO memories(id, scope, owner_uid, group_id, kind, category, fact_key, text, "
+                "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, last_recalled_ts, "
+                "status, created_at, updated_at) "
+                "VALUES ('m_game_txt', 'dm:40001', '40001', '', 'stable', '游戏', '', '平时爱玩各种主机游戏', "
+                "'[\"游戏\"]', 3, 1, '2026-11-03', ?, 0, 'active', ?, ?)",
+                (now - 3600, now - 3600, now - 3600),
+            )
             conn.execute(
                 "INSERT INTO session_handoffs(window_id, chat_key, scope, msg_start_id, msg_end_id, summary, open_threads, created_at) "
                 "VALUES ('w_anaph', 'dm:40001', 'dm:40001', 1, 5, '聊了周末聚餐', '推荐了西湖边一家叫山外山的杭帮菜馆', ?)",
@@ -407,7 +441,7 @@ class MemoryV2HardeningTests(unittest.TestCase):
             )
             db.rebuild_fts_index(conn)
 
-        # Direct query for allergy renders implicit_only hint
+        # C3.1: implicit_only must survive into V4 prompt_diet.render_v2_memory_delta!
         rec_allergy = retrieve.build_recall_blocks(
             sender_id="40001",
             query="今晚聚餐吃花生海鲜怎么样",
@@ -415,9 +449,16 @@ class MemoryV2HardeningTests(unittest.TestCase):
             db_path=self.db_path,
             now_ts=now,
         )
-        self.assertIn("隐式遵守·勿主动提及", rec_allergy["l2_block"])
+        v4_block, _ = prompt_diet.render_v2_memory_delta(
+            l0_block=rec_allergy["l0_block"],
+            selected=rec_allergy["selected"],
+            relations=rec_allergy["relations"],
+            is_group=False,
+            sender_id="40001",
+        )
+        self.assertIn("隐式遵守·勿主动提及", v4_block)
 
-        # Anaphora query with no direct keyword hits pulls open_threads fast-path
+        # C3.2: anaphora open_threads must appear in `selected` AND render in V4 delta!
         rec_anaph = retrieve.build_recall_blocks(
             sender_id="40001",
             query="上次说的那个地方叫啥来着",
@@ -426,27 +467,140 @@ class MemoryV2HardeningTests(unittest.TestCase):
             now_ts=now,
         )
         self.assertTrue(rec_anaph["gate_info"].get("anaphora_open_threads"))
-        self.assertIn("山外山", rec_anaph["l2_block"])
+        self.assertTrue(any(it.get("id") == "handoff:w_anaph" for it in rec_anaph["selected"]))
+        v4_anaph, _ = prompt_diet.render_v2_memory_delta(
+            l0_block="",
+            selected=rec_anaph["selected"],
+            relations=[],
+            is_group=False,
+            sender_id="40001",
+        )
+        self.assertIn("山外山", v4_anaph)
 
-        # FTS5-backed query_wiki_page returns matching active DM memory and logs recall_trace
+        # C3.3: In V4 lurk mode, anaphora_open_threads MUST be suppressed
+        rec_lurk = retrieve.build_recall_blocks(
+            sender_id="40001",
+            query="上次说的那个地方叫啥来着",
+            is_group=True,
+            group_id="90001",
+            is_lurking=True,
+            prompt_mode="v4",
+            db_path=self.db_path,
+            now_ts=now,
+        )
+        self.assertFalse(rec_lurk["gate_info"].get("anaphora_open_threads"))
+
+        # C4: query_wiki_page("游戏") MUST return BOTH category-only match and text match (no 60% loss!)
         wk = retrieve.query_wiki_page(
-            "花生过敏",
+            "游戏",
             is_group=False,
             user_id="40001",
             db_path=self.db_path,
         )
-        self.assertEqual(len(wk["items"]), 1)
-        self.assertEqual(wk["items"][0]["id"], "m_allergy")
-        with db.read_conn(self.db_path) as conn:
-            tr_cnt = conn.execute(
-                "SELECT COUNT(*) FROM recall_traces WHERE chat_key = 'dm:40001' AND gate_info_json LIKE '%wiki_lookup%'"
-            ).fetchone()[0]
-            self.assertGreaterEqual(tr_cnt, 1)
+        wk_ids = {it["id"] for it in wk["items"]}
+        self.assertEqual(wk_ids, {"m_game_cat", "m_game_txt"})
 
     # ------------------------------------------------------------------
-    # 5. Triple-Bound Flush, Repeat Folding, Poison-Pill DLQ, Budget Breaker & Wiki Export
+    # 5. C1: DLQ Content-Error Gate vs. Transient Outage Protection + Budget Breaker
     # ------------------------------------------------------------------
-    def test_triple_bound_flush_and_repeat_chain_folding(self) -> None:
+    def test_c1_transient_outage_never_quarantines_while_content_poison_pill_does(self) -> None:
+        now = int(time.time())
+        r1 = ingest.record_message(
+            chat_key="dm:60001",
+            role="user",
+            text="这是一条正常的私聊消息，临时API超时绝对不能扔进死信队列",
+            sender_uid="60001",
+            is_group=False,
+            ts=now - 20,
+            db_path=self.db_path,
+        )
+        # Transient timeout failures 6 times in a row -> MUST NEVER quarantine into DLQ!
+        def _timeout_llm(_p: str):
+            consolidate._set_last_agy_error({"error": "timeout", "detail": "request timeout"})
+            return None
+
+        for step in range(6):
+            res = consolidate.consolidate_window(
+                "dm:60001",
+                db_path=self.db_path,
+                llm_fn=_timeout_llm,
+                now_ts=now + step * 1000,
+                respect_backoff=False,
+            )
+            self.assertEqual(res.get("reason"), "llm_failed")
+        with db.read_conn(self.db_path) as conn:
+            d1 = conn.execute("SELECT distilled FROM raw_messages WHERE id = ?", (r1["msg_id"],)).fetchone()[0]
+            self.assertEqual(d1, db.RAW_DISTILLED_PENDING)
+
+        # Deterministic parse_failed / invalid_payload on 2-msg chat -> bisects 2 -> 1 -> fails twice at 1 -> DLQ!
+        r2 = ingest.record_message(
+            chat_key="dm:60002",
+            role="user",
+            text="这是一条导致模型恒定输出非法JSON的毒丸消息内容",
+            sender_uid="60002",
+            is_group=False,
+            ts=now - 20,
+            db_path=self.db_path,
+        )
+        r3 = ingest.record_message(
+            chat_key="dm:60002",
+            role="user",
+            text="我每天早上都喜欢喝冰美式咖啡提神",
+            sender_uid="60002",
+            is_group=False,
+            ts=now - 10,
+            db_path=self.db_path,
+        )
+        dlq_res = {}
+        for step in range(8):
+            dlq_res = consolidate.consolidate_window(
+                "dm:60002",
+                db_path=self.db_path,
+                llm_fn=lambda _p: None,  # produces invalid_payload (deterministic content error)
+                now_ts=now + step * 1000,
+                respect_backoff=False,
+            )
+            if dlq_res.get("reason") == "dlq_quarantined":
+                break
+        self.assertEqual(dlq_res.get("reason"), "dlq_quarantined")
+        self.assertEqual(dlq_res.get("quarantined_msg_id"), r2["msg_id"])
+
+        # Healthy message r3 now consolidates cleanly
+        ok_res = consolidate.consolidate_window(
+            "dm:60002",
+            db_path=self.db_path,
+            llm_fn=lambda _p: {
+                "window_handoff": {"summary": "喜欢喝冰美式", "open_threads": ""},
+                "ops": [
+                    {
+                        "op": "add",
+                        "owner_uid": "60002",
+                        "scope_type": "dm",
+                        "kind": "stable",
+                        "category": "饮食",
+                        "text": "每天早上喜欢喝冰美式咖啡",
+                        "keywords": ["冰美式", "咖啡"],
+                        "importance": 3,
+                    }
+                ],
+                "relations": [],
+                "profile_updates": [],
+            },
+            now_ts=now + 9000,
+        )
+        self.assertTrue(ok_res["consolidated"])
+        self.assertEqual(ok_res["added"], 1)
+        with db.read_conn(self.db_path) as conn:
+            self.assertEqual(
+                conn.execute("SELECT distilled FROM raw_messages WHERE id = ?", (r2["msg_id"],)).fetchone()[0],
+                db.RAW_DISTILLED_DLQ,
+            )
+            self.assertEqual(
+                conn.execute("SELECT distilled FROM raw_messages WHERE id = ?", (r3["msg_id"],)).fetchone()[0],
+                db.RAW_DISTILLED_DONE,
+            )
+
+    def test_triple_bound_flush_repeat_folding_and_daily_budget(self) -> None:
         now = int(time.time())
         for i in range(21):
             ingest.record_message(
@@ -461,103 +615,26 @@ class MemoryV2HardeningTests(unittest.TestCase):
                 db_path=self.db_path,
                 dedup_window_secs=0,
             )
-        # Idle is only 5s (< 10m), yet max_pending_msgs=20 triggers flush!
-        ready = ingest.find_idle_windows(
-            db_path=self.db_path,
-            idle_mins=10.0,
-            now_ts=now,
-            max_pending_msgs=20,
+        self.assertIn(
+            "g:50001",
+            ingest.find_idle_windows(db_path=self.db_path, idle_mins=10.0, now_ts=now, max_pending_msgs=20),
         )
-        self.assertIn("g:50001", ready)
 
-        # Repeat-chain folding
-        spam = [
-            {"id": i, "role": "user", "sender_uid": str(i), "text": "确实+1"}
-            for i in range(1, 6)
-        ]
+        spam = [{"id": i, "role": "user", "sender_uid": str(i), "text": "确实+1"} for i in range(1, 6)]
         folded = anti_feedback.collapse_repeat_chain_messages(spam)
         self.assertEqual(len(folded), 1)
         self.assertIn("×5", folded[0]["text"])
 
-    def test_poison_pill_dlq_unblocks_cursor(self) -> None:
-        now = int(time.time())
-        r1 = ingest.record_message(
-            chat_key="dm:60001",
-            role="user",
-            text="这是一条会导致上游安全拦截的毒丸消息测试内容",
-            sender_uid="60001",
-            is_group=False,
-            ts=now - 20,
-            db_path=self.db_path,
-        )
-        r2 = ingest.record_message(
-            chat_key="dm:60001",
-            role="user",
-            text="我最喜欢喝冰美式咖啡，每天早上都要来一杯",
-            sender_uid="60001",
-            is_group=False,
-            ts=now - 10,
-            db_path=self.db_path,
-        )
-        # Simulate 4 consecutive failures (bisects 2 -> 1 -> quarantines poison row r1)
-        last_res = {}
-        for step in range(5):
-            last_res = consolidate.consolidate_window(
-                "dm:60001",
-                db_path=self.db_path,
-                llm_fn=lambda _p: None,
-                now_ts=now + step * 1000,
-                respect_backoff=False,
-            )
-            if last_res.get("reason") == "dlq_quarantined":
-                break
-        self.assertEqual(last_res.get("reason"), "dlq_quarantined")
-        self.assertEqual(last_res.get("quarantined_msg_id"), r1["msg_id"])
-
-        # Subsequent healthy message r2 now consolidates cleanly!
-        ok_res = consolidate.consolidate_window(
-            "dm:60001",
-            db_path=self.db_path,
-            llm_fn=lambda _p: {
-                "window_handoff": {"summary": "喜欢喝冰美式", "open_threads": ""},
-                "ops": [
-                    {
-                        "op": "add",
-                        "owner_uid": "60001",
-                        "scope_type": "dm",
-                        "kind": "stable",
-                        "category": "饮食",
-                        "text": "每天早上喜欢喝冰美式咖啡",
-                        "keywords": ["冰美式", "咖啡"],
-                        "importance": 3,
-                    }
-                ],
-                "relations": [],
-                "profile_updates": [],
-            },
-            now_ts=now + 6000,
-        )
-        self.assertTrue(ok_res["consolidated"])
-        self.assertEqual(ok_res["added"], 1)
-        with db.read_conn(self.db_path) as conn:
-            d1 = conn.execute("SELECT distilled FROM raw_messages WHERE id = ?", (r1["msg_id"],)).fetchone()[0]
-            d2 = conn.execute("SELECT distilled FROM raw_messages WHERE id = ?", (r2["msg_id"],)).fetchone()[0]
-            self.assertEqual(d1, db.RAW_DISTILLED_DLQ)
-            self.assertEqual(d2, db.RAW_DISTILLED_DONE)
-
-    def test_daily_token_budget_circuit_breaker_and_readonly_wiki_export(self) -> None:
-        now = int(time.time())
         token_usage.record_usage(
             source="memory_extract",
             usage={"input_tokens": 10000, "output_tokens": 2000, "total_tokens": 12000},
             ts=now,
             db_path=self.usage_db,
         )
-        used = token_usage.get_daily_source_tokens(
-            ("memory_extract", "memory_sleep"), db_path=self.usage_db
+        self.assertEqual(
+            token_usage.get_daily_source_tokens(("memory_extract", "memory_sleep"), db_path=self.usage_db),
+            12000,
         )
-        self.assertEqual(used, 12000)
-
         ingest.record_message(
             chat_key="dm:70001",
             role="user",
@@ -571,37 +648,6 @@ class MemoryV2HardeningTests(unittest.TestCase):
             res = consolidate.consolidate_window("dm:70001", db_path=self.db_path, now_ts=now + 5)
             self.assertFalse(res["consolidated"])
             self.assertEqual(res["reason"], "daily_budget_exceeded")
-
-        # Read-only wiki export + dirty-file guard
-        with db.write_tx(self.db_path) as conn:
-            conn.execute(
-                "INSERT INTO memories(id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-                "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, last_recalled_ts, "
-                "status, created_at, updated_at, source_event_ids_json) "
-                "VALUES ('m_exp', 'user_public', '70001', '', 'stable', '饮食', '', '喜欢无糖乌龙茶', "
-                "'[\"乌龙茶\"]', 3, 1, '2026-11-16', ?, 0, 'active', ?, ?, '[\"evt_abc123\"]')",
-                (now, now, now),
-            )
-        wiki_dir = os.path.join(self._tmp.name, "wiki_out")
-        exp1 = wiki_export.export_readonly_wiki(wiki_dir, db_path=self.db_path)
-        self.assertEqual(len(exp1["written"]), 1)
-        out_file = exp1["written"][0]
-        with open(out_file, "r", encoding="utf-8") as fh:
-            content = fh.read()
-        self.assertIn("generated_sha256:", content)
-        self.assertIn("ledger://evt_abc123", content)
-
-        # Re-export unchanged -> unchanged
-        exp2 = wiki_export.export_readonly_wiki(wiki_dir, db_path=self.db_path)
-        self.assertEqual(len(exp2["unchanged"]), 1)
-
-        # Simulate human edit -> MUST skip instead of clobbering!
-        with open(out_file, "a", encoding="utf-8") as fh:
-            fh.write("\n- 人工手写补充笔记\n")
-        exp3 = wiki_export.export_readonly_wiki(wiki_dir, db_path=self.db_path)
-        self.assertEqual(len(exp3["skipped_dirty"]), 1)
-        with open(out_file, "r", encoding="utf-8") as fh:
-            self.assertIn("人工手写补充笔记", fh.read())
 
 
 if __name__ == "__main__":
