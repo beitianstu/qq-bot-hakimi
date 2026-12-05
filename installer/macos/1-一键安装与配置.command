@@ -5,7 +5,7 @@
 # =============================================================================
 set -u
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:${PATH:-}:/usr/bin:/bin:/usr/sbin:/sbin"
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -265,7 +265,7 @@ AGY_PATH="$(find_agy || true)"
 if [ -z "$AGY_PATH" ]; then
   warn "未检测到 Antigravity CLI (agy)。机器人需要通过 agy 调用大模型。"
   if ask_yes_no "是否立即一键安装官方 Antigravity CLI (agy)？" "Y"; then
-    agy_tmp="$(mktemp "${TMPDIR:-/tmp}/agy-install.XXXXXX.sh")"
+    agy_tmp="$(mktemp "${TMPDIR:-/tmp}/agy-install.XXXXXX")"
     info "正在通过 HTTPS (TLS 1.2+) 下载官方 Antigravity CLI 安装脚本..."
     if curl --proto '=https' --tlsv1.2 -fsSL https://antigravity.google/cli/install.sh -o "$agy_tmp" && [ -s "$agy_tmp" ]; then
       if bash "$agy_tmp"; then

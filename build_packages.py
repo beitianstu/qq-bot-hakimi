@@ -31,6 +31,7 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 import bot_env  # noqa: E402
+from bot_core import sqlite_util as _sqlite_util  # noqa: E402
 
 INSTALLER_DIR = os.path.join(PROJECT_DIR, "installer")
 BIN_DIR = os.path.join(INSTALLER_DIR, "binaries")
@@ -158,8 +159,23 @@ def _load_forbidden_strings():
         "MEMORY_DB_PATH",
         "USER_MEMORY_DIR",
         "MEMORY_EXTRACTOR_CWD",
+        "BOT_AGY_HOME",
     ):
         _add(env_data.get(path_key))
+    agy_bin_val = str(env_data.get("AGY_BIN") or "").strip()
+    if (
+        agy_bin_val
+        and os.path.isabs(agy_bin_val)
+        and agy_bin_val not in ("/usr/local/bin/agy", "/opt/homebrew/bin/agy", "/usr/bin/agy")
+    ):
+        _add(agy_bin_val)
+    webui_token_file = os.path.join(PROJECT_DIR, "data", "run", "webui.token")
+    if os.path.isfile(webui_token_file):
+        try:
+            with open(webui_token_file, "r", encoding="utf-8-sig") as tf:
+                _add(tf.read().strip())
+        except OSError:
+            pass
 
     # 2. Local config.toml (management token, admin_from, admin user_ids, platform token, paths)
     toml_path = os.path.join(PROJECT_DIR, "config.toml")
@@ -213,18 +229,18 @@ def _load_forbidden_strings():
             else:
                 _walk_json_secrets(obj)
 
-    # 4. Local runtime data/ (real group IDs & QQ UIDs >= 7 digits from sessions & all data/*.db)
+    # 4. Local runtime data/ (real group IDs & QQ UIDs from sessions & all data/*.db)
     sessions_dir = os.path.join(PROJECT_DIR, "data", "sessions")
     if os.path.isdir(sessions_dir):
         for fname in sorted(os.listdir(sessions_dir)):
-            for m in re.finditer(r"(?:^|[^0-9])([1-9][0-9]{6,11})(?:[^0-9]|$)", fname):
+            for m in re.finditer(r"(?:^|[^0-9])([1-9][0-9]{5,14})(?:[^0-9]|$)", fname):
                 _add(m.group(1))
             if fname.endswith(".json"):
                 fpath = os.path.join(sessions_dir, fname)
                 try:
                     with open(fpath, "r", encoding="utf-8-sig") as f:
                         head = f.read(4096)
-                    for m in re.finditer(r"qq:[gu]:([1-9][0-9]{6,11})", head):
+                    for m in re.finditer(r"qq:[gu]:([1-9][0-9]{4,14})", head):
                         _add(m.group(1))
                 except OSError:
                     pass
@@ -241,7 +257,17 @@ def _load_forbidden_strings():
         "session_key",
         "scope",
     })
-    _QQ_ID_RE = re.compile(r"(?<![0-9])([1-9][0-9]{6,11})(?![0-9])")
+    _DB_EXACT_QQ_COLS = frozenset({
+        "group_id",
+        "user_id",
+        "sender_id",
+        "owner_uid",
+        "operator_id",
+        "invitor_id",
+    })
+    _QQ_EXACT_RE = re.compile(r"^[1-9][0-9]{4,14}$")
+    _QQ_KEY_RE = re.compile(r"qq:[gu]:([1-9][0-9]{4,14})")
+    _QQ_ID_RE = re.compile(r"(?<![0-9])([1-9][0-9]{6,14})(?![0-9])")
     data_dir = os.path.join(PROJECT_DIR, "data")
     if os.path.isdir(data_dir):
         for fname in sorted(os.listdir(data_dir)):
@@ -252,8 +278,7 @@ def _load_forbidden_strings():
                 continue
             conn = None
             try:
-                uri_path = urllib.parse.quote(os.path.abspath(db_path), safe="/:")
-                conn = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True)
+                conn = sqlite3.connect(_sqlite_util.sqlite_ro_uri(db_path), uri=True)
                 tables = [
                     row[0]
                     for row in conn.execute(
@@ -273,13 +298,21 @@ def _load_forbidden_strings():
                     except sqlite3.Error:
                         continue
                     for col_name in cols:
-                        if col_name.lower() not in _DB_PRIVACY_COLS:
+                        col_low = col_name.lower()
+                        if col_low not in _DB_PRIVACY_COLS:
                             continue
                         if not re.fullmatch(r"[A-Za-z0-9_]+", col_name):
                             continue
                         try:
                             for (val,) in conn.execute(f'SELECT DISTINCT "{col_name}" FROM "{tbl}"').fetchall():
-                                for m in _QQ_ID_RE.finditer(str(val or "")):
+                                val_s = str(val or "").strip()
+                                if not val_s:
+                                    continue
+                                if col_low in _DB_EXACT_QQ_COLS and _QQ_EXACT_RE.fullmatch(val_s):
+                                    _add(val_s)
+                                for m in _QQ_KEY_RE.finditer(val_s):
+                                    _add(m.group(1))
+                                for m in _QQ_ID_RE.finditer(val_s):
                                     _add(m.group(1))
                         except sqlite3.Error:
                             pass
@@ -564,6 +597,10 @@ def _stage_common(stage_root):
             raise FileNotFoundError(f"缺少核心脚本: {src}")
         _copy_file(src, os.path.join(stage_root, fname))
     _copy_tree_filtered(
+        os.path.join(PROJECT_DIR, "bot_core"),
+        os.path.join(stage_root, "bot_core"),
+    )
+    _copy_tree_filtered(
         os.path.join(PROJECT_DIR, "memory_engine"),
         os.path.join(stage_root, "memory_engine"),
     )
@@ -730,11 +767,11 @@ def audit_staged_package(stage_root, platform_name):
                 if not (st_mode & stat.S_IXUSR):
                     errors.append(f"[macos] 脚本缺少可执行权限 +x: {rel}")
 
-            # Scan text for forbidden personal strings
+            # Scan text for forbidden personal strings (never skip non-UTF-8 files silently)
             try:
                 text = raw.decode("utf-8-sig")
             except UnicodeDecodeError:
-                continue
+                text = raw.decode("latin-1")
 
             for needle in get_forbidden_strings():
                 if needle in text:

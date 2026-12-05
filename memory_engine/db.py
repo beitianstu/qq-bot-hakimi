@@ -588,6 +588,9 @@ def _resolve_db_path(db_path: str | None = None) -> str:
     return os.path.abspath(os.path.expanduser(raw))
 
 
+resolve_db_path = _resolve_db_path
+
+
 def _is_file_db(resolved: str) -> bool:
     return bool(resolved) and resolved != ":memory:" and not resolved.startswith("file:")
 
@@ -802,6 +805,24 @@ def _ensure_schema(conn: sqlite3.Connection, retries: int = 5) -> None:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_lineage ON memories(root_lineage_id)"
+            )
+            # Performance indexes eliminating full-table scans in sleep, consolidation, and temporal recall
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_raw_messages_ts ON raw_messages(ts)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_recall_traces_created_at ON recall_traces(created_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_logs_action_ts ON audit_logs(action, created_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_status_scope_owner_grp_upd "
+                "ON memories(status, scope, owner_uid, group_id, updated_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_status_occurred "
+                "ON memories(scope, status, occurred_at)"
             )
             # Ensure baseline wiki version 1 row exists
             wv_exists = conn.execute("SELECT 1 FROM wiki_versions LIMIT 1").fetchone()
@@ -1649,7 +1670,11 @@ def validate_wiki_candidate(
             ouid = str(r["owner_uid"] or "").strip().lower()
             txt = str(r["text"] or "").strip()
             prov = str(r["provenance"] or "").strip()
-            if not sc or not (sc == "user_public" or sc.startswith("group:") or sc.startswith("dm:")):
+            if not sc or not (
+                sc == "user_public"
+                or (sc.startswith("group:") and len(sc) > 6)
+                or (sc.startswith("dm:") and len(sc) > 3)
+            ):
                 errors.append(f"invalid_scope:{mid}")
             if not txt:
                 errors.append(f"empty_text:{mid}")
@@ -1805,16 +1830,21 @@ def rollback_wiki_version(
             ).fetchone()
             if row is None:
                 return {"ok": False, "error": "target_version_not_found", "restored_count": 0}
-        avail = conn.execute(
-            "SELECT COUNT(*) FROM memories WHERE status = 'wiki_archived' AND wiki_version = ?",
+        scope_rows = conn.execute(
+            "SELECT DISTINCT scope FROM memories WHERE status = 'wiki_archived' AND wiki_version = ?",
             (tver,),
-        ).fetchone()
-        if not avail or int(avail[0] or 0) <= 0:
+        ).fetchall()
+        restored_scopes = [str(r[0]) for r in scope_rows if str(r[0] or "").strip()]
+        if not restored_scopes:
             return {"ok": False, "error": "no_archived_rows_for_version", "restored_count": 0}
 
+        # Only archive currently active rows in scopes actually being restored by tver,
+        # so scoped promotions (e.g. group:A) never wipe unrelated scopes (user_public / group:B).
+        ph = ",".join("?" for _ in restored_scopes)
         conn.execute(
-            "UPDATE memories SET status = 'wiki_archived', updated_at = ? WHERE status = 'active'",
-            (now,),
+            f"UPDATE memories SET status = 'wiki_archived', updated_at = ? "
+            f"WHERE status = 'active' AND scope IN ({ph})",
+            (now, *restored_scopes),
         )
         cur_res = conn.execute(
             "UPDATE memories SET status = 'active', updated_at = ? "

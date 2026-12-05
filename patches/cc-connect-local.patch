@@ -475,7 +475,7 @@ index f1aad67..c6a0c5d 100644
  
  	// Reply footer composition flags. The footer renders up to two lines:
  	//   line 1 — model · [effort ·] out/in/cw/cr · ctx%   (gated by showContextIndicator)
-@@ -974,14 +984,99 @@ func (e *Engine) SetAutoCompressConfig(enabled bool, maxTokens int, minGap time.
+@@ -974,14 +984,109 @@ func (e *Engine) SetAutoCompressConfig(enabled bool, maxTokens int, minGap time.
  // legacy behavior of deciding from the text-length heuristic when no exact
  // API-reported usage exists; the default (false) makes such turns wait for
  // exact data instead of guessing.
@@ -575,22 +575,32 @@ index f1aad67..c6a0c5d 100644
 +//   - "none":   no compression this turn.
 +func (e *Engine) autoCompressDecision(estimate int, last, now time.Time) (bool, string) {
 +	return e.autoCompressDecisionWithConfig(e.getAutoCompressSnapshot(), estimate, last, now)
++}
++
++// isTruthyEnv returns true for "1", "true", "yes", or "on" (case-insensitive).
++func isTruthyEnv(name string) bool {
++	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
++	case "1", "true", "yes", "on":
++		return true
++	default:
++		return false
++	}
  }
  
  // SetResetOnIdle configures automatic session rotation after prolonged inactivity.
-@@ -3360,6 +3455,11 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
+@@ -3360,6 +3465,11 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
  		"threshold", e.resetOnIdle,
  	)
  
 +	// Local patch: CC_SILENT_IDLE_RESET=1 keeps automatic idle session rotation
 +	// notices out of the chat (the rotation still happens and is logged; manual
 +	// /new still replies as before).
-+	silentIdleReset := os.Getenv("CC_SILENT_IDLE_RESET") == "1"
++	silentIdleReset := isTruthyEnv("CC_SILENT_IDLE_RESET")
 +
  	// Check if the old session has an agent process that needs graceful
  	// shutdown. If so, tell the user we're wrapping up before blocking.
  	e.interactiveMu.Lock()
-@@ -3367,7 +3467,7 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
+@@ -3367,7 +3477,7 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
  	hasAgent := hasState && state != nil && state.agentSession != nil && state.agentSession.Alive()
  	e.interactiveMu.Unlock()
  
@@ -599,7 +609,7 @@ index f1aad67..c6a0c5d 100644
  		// Notify the user before the potentially long close. The close
  		// returns as soon as the process exits (usually seconds), but
  		// Stop hooks can take up to 120s.
-@@ -3391,7 +3491,9 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
+@@ -3391,7 +3501,9 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions
  	e.cleanupInteractiveState(interactiveKey)
  	session.UnlockWithoutUpdate(lockGen)
  
@@ -610,7 +620,7 @@ index f1aad67..c6a0c5d 100644
  	return newSession, newGen
  }
  
-@@ -3411,7 +3513,12 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
+@@ -3411,7 +3523,12 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
  	// queued message before adoptPendingFromPlaceholder sees it.
  	state.mu.Lock()
  	e.interactiveMu.Unlock()
@@ -624,11 +634,11 @@ index f1aad67..c6a0c5d 100644
  
  	// Allow queueing when agentSession is nil (session is starting up,
  	// issue #565). Only reject if the session was established and died.
-@@ -3429,10 +3536,21 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
+@@ -3429,10 +3546,21 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
  		e.logStaleUserMessageDropped("reject_before_queue", msg, interactiveKey, snap)
  		return true
  	}
-+	silentQueueNotice := os.Getenv("CC_SILENT_QUEUE_NOTICE") == "1"
++	silentQueueNotice := isTruthyEnv("CC_SILENT_QUEUE_NOTICE")
  	if len(state.pendingMessages) >= e.maxQueuedMessages {
  		depth := len(state.pendingMessages)
 -		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
@@ -648,7 +658,7 @@ index f1aad67..c6a0c5d 100644
  	}
  	state.pendingMessages = append(state.pendingMessages, queuedMessage{
  		messageID:         msg.MessageID,
-@@ -3462,6 +3580,8 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
+@@ -3462,6 +3590,8 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
  	}
  	runMessageAccepted(msg)
  	queueDepth := len(state.pendingMessages)
@@ -657,7 +667,7 @@ index f1aad67..c6a0c5d 100644
  
  	slog.Debug("user message accepted into queue",
  		"session", msg.SessionKey,
-@@ -3476,7 +3596,9 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
+@@ -3476,7 +3606,9 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
  		"user", msg.UserName,
  		"queue_depth", queueDepth,
  	)
@@ -668,7 +678,7 @@ index f1aad67..c6a0c5d 100644
  	return true
  }
  
-@@ -6271,7 +6393,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
+@@ -6271,7 +6403,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
  			// cache_read (the three are disjoint subsets that sum to the full prompt,
  			// per Anthropic's usage semantics), which already includes everything
  			// the model will see on the next inference call.
@@ -678,7 +688,7 @@ index f1aad67..c6a0c5d 100644
  				// Resolve the exact prompt size, and record WHY it was
  				// unavailable when it was. "The agent reported a small prompt"
  				// and "the agent reported nothing and we guessed from text"
-@@ -6315,17 +6438,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
+@@ -6315,17 +6448,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
  				// CAN report exact usage but has none for this turn yet. Wait for
  				// it rather than guess — a wrong guess either compacts early,
  				// dropping context still in use, or never compacts at all.
@@ -703,7 +713,7 @@ index f1aad67..c6a0c5d 100644
  					)
  					if triggered {
  						triggerAutoCompress = true
-@@ -6339,7 +6465,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
+@@ -6339,7 +6475,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
  					slog.Debug("auto-compress: skipped, waiting for exact usage",
  						"reason", estimateSource,
  						"heuristic_estimate", contextEstimate,
@@ -712,7 +722,7 @@ index f1aad67..c6a0c5d 100644
  						"session_key", sessionKey,
  					)
  				}
-@@ -6621,11 +6747,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
+@@ -6621,11 +6757,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
  					slog.Info("auto-compress: triggering", "session", sessionKey)
  
  					// Notify user before compressing so they know the context is about to change.
@@ -722,7 +732,7 @@ index f1aad67..c6a0c5d 100644
 +					// Local patch: CC_SILENT_AUTO_COMPRESS=1 keeps automatic compression
 +					// out of the chat entirely (runCompress already hides its result for
 +					// auto runs); a manual /compress still reports progress.
-+					if os.Getenv("CC_SILENT_AUTO_COMPRESS") != "1" {
++					if !isTruthyEnv("CC_SILENT_AUTO_COMPRESS") {
 +						compressNotice := e.i18n.T(MsgCompressing)
 +						if tokenEst > 0 {
 +							compressNotice = fmt.Sprintf("%s (~%dk tokens)", compressNotice, tokenEst/1000)
@@ -733,7 +743,7 @@ index f1aad67..c6a0c5d 100644
  
  					// Run compress inline while the session is still locked.
  					e.runCompress(state, session, sessions, sessionKey, state.platform, state.replyCtx, true, lockGen)
-@@ -7024,6 +7155,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
+@@ -7024,6 +7165,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
  			return false
  		}
  
@@ -745,7 +755,7 @@ index f1aad67..c6a0c5d 100644
  		drainEvents(as.Events())
  
  		session.AddHistory("user", queued.content)
-@@ -7044,6 +7180,17 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
+@@ -7044,6 +7190,17 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
  
  		slog.Info("processing queued message", "session", sessionKey)
  		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, time.Now(), stopTyping, sendDone, queued.replyCtx, lockGen)
@@ -888,7 +898,7 @@ index 240ba7a..ec71b98 100644
  
 +	// Local patch: listen on loopback only unless CC_MANAGEMENT_HOST says
 +	// otherwise (e.g. "0.0.0.0"), so the API is not reachable from the LAN.
-+	host := strings.TrimSpace(os.Getenv("CC_MANAGEMENT_HOST"))
++	host := strings.Trim(strings.TrimSpace(os.Getenv("CC_MANAGEMENT_HOST")), "[]")
 +	if host == "" {
 +		host = "127.0.0.1"
 +	}
@@ -925,7 +935,7 @@ index c0ea7ea..86ace94 100644
  func New(opts map[string]any) (core.Platform, error) {
  	wsURL, _ := opts["ws_url"].(string)
  	if wsURL == "" {
-@@ -153,11 +164,103 @@ func (p *Platform) readLoop(ctx context.Context) {
+@@ -153,11 +164,108 @@ func (p *Platform) readLoop(ctx context.Context) {
  		// Otherwise it's an event
  		postType, _ := payload["post_type"].(string)
  		if postType == "message" {
@@ -1003,6 +1013,11 @@ index c0ea7ea..86ace94 100644
 +					p.safeHandleMessage(msg)
 +				}()
 +			case <-ctx.Done():
++				p.dispatchMu.Lock()
++				if cur, ok := p.sessionChans[key]; ok && cur == ch {
++					delete(p.sessionChans, key)
++				}
++				p.dispatchMu.Unlock()
 +				return
 +			}
 +		case <-timer.C:

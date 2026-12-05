@@ -607,10 +607,10 @@ class AgyOneshotPackagingAndImportsTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 names.add(node.module.split(".")[0])
         allowed_stdlib = {
-            "__future__", "json", "math", "os", "queue", "re", "signal",
+            "__future__", "atexit", "json", "math", "os", "queue", "re", "signal",
             "subprocess", "sys", "threading", "time", "typing",
         }
-        self.assertEqual(names - allowed_stdlib, {"agy_home", "bot_env"})
+        self.assertEqual(names - allowed_stdlib, {"agy_home", "bot_core", "bot_env"})
 
 
 if __name__ == "__main__":

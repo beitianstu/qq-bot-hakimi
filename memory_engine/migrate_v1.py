@@ -29,6 +29,11 @@ else:
         sys.path.insert(0, _ROOT)
     from memory_engine import db, quality_gate, tokenizer
 
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+from bot_core import sqlite_util as _sqlite_util  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # Path & Deterministic ID Helpers
@@ -91,7 +96,7 @@ def _upsert_profile_idempotent(
     """Insert or idempotently merge a v1 profile without doubling counts or lists."""
     row = conn.execute(
         "SELECT nicknames_json, seen_groups_json, relationship, summary, "
-        "msg_count, first_seen_ts, last_seen_ts, updated_at "
+        "msg_count, first_seen_ts, last_seen_ts, updated_at, profile_updated_at "
         "FROM profiles WHERE profile_key = ?",
         (profile_key,),
     ).fetchone()
@@ -104,13 +109,14 @@ def _upsert_profile_idempotent(
     clean_first = max(0, int(first_seen_ts or 0))
     clean_last = max(0, int(last_seen_ts or 0))
     clean_upd = max(0, int(updated_at or 0))
+    clean_prof_upd = clean_upd if (clean_rel or clean_summary) else 0
 
     if row is None:
         conn.execute(
             "INSERT INTO profiles("
             "profile_key, scope, entity_id, nicknames_json, seen_groups_json, "
-            "relationship, summary, msg_count, first_seen_ts, last_seen_ts, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "relationship, summary, msg_count, first_seen_ts, last_seen_ts, updated_at, profile_updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 profile_key,
                 scope,
@@ -123,6 +129,7 @@ def _upsert_profile_idempotent(
                 clean_first,
                 clean_last,
                 clean_upd,
+                clean_prof_upd,
             ),
         )
         return
@@ -160,6 +167,9 @@ def _upsert_profile_idempotent(
     ex_upd = int(row["updated_at"] or 0)
     merged_upd = max(ex_upd, clean_upd)
 
+    ex_prof_upd = int(row["profile_updated_at"] or 0)
+    merged_prof_upd = max(ex_prof_upd, clean_prof_upd) if (merged_rel or merged_sum) else ex_prof_upd
+
     # Skip redundant write when nothing actually changed (strict idempotency)
     if (
         merged_nicks == ex_nicks
@@ -169,13 +179,14 @@ def _upsert_profile_idempotent(
         and merged_cnt == ex_cnt
         and merged_first == ex_first
         and merged_last == ex_last
+        and merged_prof_upd == ex_prof_upd
     ):
         return
 
     conn.execute(
         "UPDATE profiles SET "
         "nicknames_json = ?, seen_groups_json = ?, relationship = ?, summary = ?, "
-        "msg_count = ?, first_seen_ts = ?, last_seen_ts = ?, updated_at = ? "
+        "msg_count = ?, first_seen_ts = ?, last_seen_ts = ?, updated_at = ?, profile_updated_at = ? "
         "WHERE profile_key = ?",
         (
             db.json_dumps_compact(merged_nicks),
@@ -186,6 +197,7 @@ def _upsert_profile_idempotent(
             merged_first,
             merged_last,
             merged_upd,
+            merged_prof_upd,
             profile_key,
         ),
     )
@@ -193,16 +205,7 @@ def _upsert_profile_idempotent(
 
 def _sqlite_ro_uri(resolved_db: str) -> str:
     """Build a percent-encoded SQLite read-only URI safe for paths with `#`, `?`, or `%`."""
-    if resolved_db.startswith("file:"):
-        if "mode=" in resolved_db:
-            return resolved_db
-        sep = "&" if "?" in resolved_db else "?"
-        return f"{resolved_db}{sep}mode=ro"
-    norm_path = os.path.abspath(resolved_db).replace("\\", "/")
-    quoted = urllib.parse.quote(norm_path, safe="/:")
-    if os.name == "nt" and not quoted.startswith("/"):
-        quoted = "/" + quoted
-    return f"file:{quoted}?mode=ro"
+    return _sqlite_util.sqlite_ro_uri(resolved_db)
 
 
 def _sanitize_profile_field(text: str, max_len: int) -> str:

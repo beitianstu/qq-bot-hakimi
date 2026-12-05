@@ -30,6 +30,7 @@ import urllib.request
 
 from . import napcat_api, stores
 import bot_env  # noqa: E402
+from bot_core import sqlite_util as _sqlite_util  # noqa: E402
 import file_lock  # noqa: E402
 import onebot_common  # noqa: E402
 import token_usage  # noqa: E402
@@ -113,8 +114,9 @@ _proc_cache_lock = threading.Lock()
 _proc_cache = {"ts": 0.0, "data": None}
 _PROC_CACHE_TTL = 3.0
 
-# 3-second thread-safe cache for get_overview()
+# 3-second thread-safe cache for get_overview() (+ single-flight compute lock)
 _overview_cache_lock = threading.Lock()
+_overview_compute_lock = threading.Lock()
 _overview_cache = {"ts": 0.0, "data": None}
 _OVERVIEW_CACHE_TTL = 3.0
 
@@ -308,9 +310,18 @@ def invalidate_overview_cache():
 
 def _read_pid_file(path):
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            val = int(f.read().strip())
-            return val if val > 0 else None
+        with open(path, "r", encoding="utf-8-sig") as f:
+            raw = f.read().strip()
+        if not raw:
+            return None
+        if raw.startswith("{"):
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj.get("pid") is not None:
+                val = int(obj["pid"])
+                return val if val > 0 else None
+            return None
+        val = int(raw)
+        return val if val > 0 else None
     except Exception:
         return None
 
@@ -995,6 +1006,8 @@ _DEBUG_BLOCKED_ACTIONS = frozenset({
     "get_rkey",
     "nc_get_rkey",
     "download_file",
+    "get_file",
+    "get_image",
     "clean_cache",
     "set_restart",
     "set_restart_plugin",
@@ -1010,6 +1023,9 @@ _DEBUG_BLOCKED_ACTIONS = frozenset({
     "move_group_file",
     "delete_friend",
     "set_group_leave",
+    "set_group_kick",
+    "set_group_ban",
+    "set_group_admin",
 })
 
 # Default read-only OneBot actions permitted by /api/napcat/debug/call
@@ -1051,7 +1067,14 @@ def call_napcat_debug_api(action, params=None):
         raise ServiceError("接口参数 params 必须是 JSON 对象", status_code=400)
 
     act_low = act.lower()
-    if act_low in _DEBUG_BLOCKED_ACTIONS or act_low.lstrip("_") in _DEBUG_BLOCKED_ACTIONS:
+    # Strip OneBot v11 transport suffixes (_async / _rate_limited) and leading underscores
+    # before evaluating blocklist so `get_cookies_async` / `_get_rkey_rate_limited` cannot bypass it.
+    act_base = re.sub(r"(?:_async|_rate_limited)+$", "", act_low).lstrip("_")
+    if (
+        act_low in _DEBUG_BLOCKED_ACTIONS
+        or act_low.lstrip("_") in _DEBUG_BLOCKED_ACTIONS
+        or act_base in _DEBUG_BLOCKED_ACTIONS
+    ):
         raise stores.ForbiddenError(f"安全策略永久禁止通过接口调试调用高危 OneBot 动作：{act}")
 
     if act_low not in _DEBUG_READONLY_ACTIONS:
@@ -3091,33 +3114,58 @@ def get_group_requests_policy():
     }
 
 
+def _validate_group_request_rule_enums(gr, rule_obj, *, scope_label="global"):
+    if not isinstance(rule_obj, dict):
+        return
+    if "mode" in rule_obj and rule_obj["mode"] is not None:
+        m = str(rule_obj["mode"]).strip().lower()
+        if m not in gr.VALID_MODES:
+            raise stores.StoreError(
+                f"{scope_label}.mode 无效（{rule_obj['mode']}），可选值：{', '.join(gr.VALID_MODES)}",
+                status_code=400,
+            )
+    if "handle_invite" in rule_obj and rule_obj["handle_invite"] is not None:
+        hm = str(rule_obj["handle_invite"]).strip().lower()
+        if hm not in gr.VALID_INVITE_MODES:
+            raise stores.StoreError(
+                f"{scope_label}.handle_invite 无效（{rule_obj['handle_invite']}），可选值：{', '.join(gr.VALID_INVITE_MODES)}",
+                status_code=400,
+            )
+
+
 def update_group_requests_policy(payload):
     gr = _get_group_requests_mod()
     if not isinstance(payload, dict):
         raise stores.StoreError("策略更新请求体必须是 JSON 对象", status_code=400)
 
-    cur = gr.load_policy(force=True)
-    merged = copy.deepcopy(cur)
-
-    if "enabled" in payload:
-        merged["enabled"] = bool(payload["enabled"])
     if "global" in payload:
         if not isinstance(payload["global"], dict):
             raise stores.StoreError("global 必须是对象", status_code=400)
-        new_glob = dict(merged.get("global") or {})
-        new_glob.update(payload["global"])
-        merged["global"] = new_glob
+        _validate_group_request_rule_enums(gr, payload["global"], scope_label="global")
     if "groups" in payload:
         if not isinstance(payload["groups"], dict):
             raise stores.StoreError("groups 必须是对象", status_code=400)
-        merged["groups"] = {
-            str(k).strip(): v
-            for k, v in payload["groups"].items()
-            if str(k or "").strip() and v is not None
-        }
+        for raw_gid, g_val in payload["groups"].items():
+            if g_val is not None:
+                _validate_group_request_rule_enums(gr, g_val, scope_label=f"groups.{raw_gid}")
+
+    def _apply(merged):
+        if "enabled" in payload:
+            merged["enabled"] = bool(payload["enabled"])
+        if "global" in payload:
+            new_glob = dict(merged.get("global") or {})
+            new_glob.update(payload["global"])
+            merged["global"] = new_glob
+        if "groups" in payload:
+            merged["groups"] = {
+                str(k).strip(): v
+                for k, v in payload["groups"].items()
+                if str(k or "").strip() and v is not None
+            }
+        return merged
 
     try:
-        saved = gr.save_policy(merged)
+        saved = gr.mutate_policy(_apply)
     except ValueError as exc:
         raise stores.StoreError(str(exc), status_code=400)
 
@@ -3234,6 +3282,20 @@ def get_overview(force=False):
             and (now_mono - _overview_cache["ts"]) < _OVERVIEW_CACHE_TTL
         ):
             return copy.deepcopy(_overview_cache["data"])
+
+    with _overview_compute_lock:
+        now_mono2 = time.monotonic()
+        with _overview_cache_lock:
+            if (
+                not force
+                and _overview_cache["data"] is not None
+                and (now_mono2 - _overview_cache["ts"]) < _OVERVIEW_CACHE_TTL
+            ):
+                return copy.deepcopy(_overview_cache["data"])
+        return _compute_overview_locked()
+
+
+def _compute_overview_locked():
 
     env = stores.parse_bot_env()
     _, _, _, mgmt_port = _cc_cfg()
@@ -3509,15 +3571,19 @@ def get_overview(force=False):
     }
 
     sandbox_in_sync = bool(persona_sync.get("in_sync"))
+    lean_agent_in_sync = bool(persona_sync.get("lean_agent_in_sync", True))
     sb_saved_tokens = int(persona_sync.get("saved_tokens") or 0)
     sandbox_clean = bool(persona_sync.get("sandbox_clean"))
     sandbox_extra_files = list(persona_sync.get("sandbox_extra_files") or [])
-    if sandbox_in_sync:
+    effective_sandbox_ok = sandbox_in_sync and (lean_agent_in_sync or not lean_agent_enabled)
+    if effective_sandbox_ok:
         sync_detail = (
             f"chat-sandbox/GEMINI.md 已按当前插件配置同步（已精简约 {sb_saved_tokens} tokens）"
             if sb_saved_tokens > 0
             else "workspace/GEMINI.md 与 chat-sandbox/GEMINI.md 内容一致"
         )
+    elif sandbox_in_sync and lean_agent_enabled and not lean_agent_in_sync:
+        sync_detail = "chat-sandbox 精简 Agent（hajimi-chat.md）与当前人设/插件不同步，建议一键同步"
     else:
         sync_detail = "chat-sandbox/GEMINI.md 与当前人设或插件编译结果不一致，建议一键同步"
 
@@ -3530,13 +3596,14 @@ def get_overview(force=False):
     )
 
     config_health = {
-        "ok": consistency["valid"] and sandbox_in_sync and sandbox_clean,
+        "ok": consistency["valid"] and effective_sandbox_ok and sandbox_clean,
         "valid": consistency["valid"],
+        "lean_agent_in_sync": lean_agent_in_sync,
         "problems": consistency["problems"],
         "checks": consistency["checks"] + [
             {
                 "name": "chat-sandbox 人设同步",
-                "ok": sandbox_in_sync,
+                "ok": effective_sandbox_ok,
                 "detail": sync_detail,
             },
             {
@@ -3675,10 +3742,11 @@ def _run_bot_runner(subcommand, timeout=30.0):
         raise ServiceError("找不到 bot_runner.py，无法执行服务控制操作", status_code=500)
     py_bin = bot_env.resolve_python_bin(PROJECT_DIR)
     runner_env = bot_env.build_subprocess_env()
-    # Sync architecture/transport switches from disk so commenting/removing them
+    # Sync all managed bot.env schema keys from disk so commenting/removing any key
     # in bot.env never inherits stale values captured when WebUI first started.
     disk_env = stores.parse_bot_env()
-    for _sync_key in (
+    managed_sync_keys = {item["key"] for item in getattr(stores, "ENV_SCHEMA", ()) if isinstance(item, dict) and item.get("key")}
+    managed_sync_keys.update({
         "BOT_AGY_HOME",
         "MEMORY_AGY_TRANSPORT",
         "BOT_LEAN_AGENT",
@@ -3692,7 +3760,10 @@ def _run_bot_runner(subcommand, timeout=30.0):
         "BOT_ROUTER_URL",
         "BOT_ROUTER_MODEL",
         "BOT_ROUTER_API_KEY",
-    ):
+    })
+    for _sync_key in managed_sync_keys:
+        if bot_env.is_dangerous_env_key(_sync_key):
+            continue
         if _sync_key in disk_env:
             runner_env[_sync_key] = str(disk_env.get(_sync_key) or "")
         else:
@@ -3889,9 +3960,10 @@ def get_session_archive(chat_key="", session_key="", is_group=None, target_id=""
     env = stores.parse_bot_env()
     enabled = stores._bool_flag(env.get("CHAT_HISTORY_ENABLED", "1"), True)
     try:
-        retention_days = max(0, int(env.get("CHAT_HISTORY_RETENTION_DAYS", "30") or 30))
+        raw_ret = env.get("CHAT_HISTORY_RETENTION_DAYS")
+        retention_days = max(0, int(raw_ret)) if raw_ret not in (None, "") else 0
     except (TypeError, ValueError):
-        retention_days = 30
+        retention_days = 0
 
     db_path = (
         chat_history.HISTORY_DB_PATH
@@ -3911,7 +3983,7 @@ def get_session_archive(chat_key="", session_key="", is_group=None, target_id=""
     lim = max(1, min(200, int(limit or 80)))
     off = max(0, int(offset or 0))
     q = str(query or "").strip()
-    uri = f"file:{urllib.parse.quote(os.path.abspath(db_path), safe='/:')}?mode=ro"
+    uri = _sqlite_util.sqlite_ro_uri(db_path)
     conn = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=3.0)
@@ -3919,8 +3991,9 @@ def get_session_archive(chat_key="", session_key="", is_group=None, target_id=""
         where = "chat_key = ?"
         params = [resolved_key]
         if q:
-            like = f"%{q}%"
-            where += " AND (text LIKE ? OR sender_name LIKE ? OR user_id LIKE ?)"
+            q_esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{q_esc}%"
+            where += " AND (text LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\' OR user_id LIKE ? ESCAPE '\\')"
             params.extend([like, like, like])
         total_row = conn.execute(f"SELECT COUNT(1) AS cnt FROM messages WHERE {where}", params).fetchone()
         total = int(total_row["cnt"] if total_row else 0)
@@ -4181,6 +4254,21 @@ def get_runtime_status(window_days=7.0):
             "by_mode": {},
         }
 
+    try:
+        rollover_turns = max(0, int(env.get("BOT_ROLLOVER_TURNS", "40") or 40))
+    except (TypeError, ValueError):
+        rollover_turns = 40
+    try:
+        rollover_keep_recent = max(1, int(env.get("BOT_ROLLOVER_KEEP_RECENT", "8") or 8))
+    except (TypeError, ValueError):
+        rollover_keep_recent = 8
+    try:
+        rollover_max_tokens = max(0, int(env.get("BOT_ROLLOVER_MAX_TOKENS", "100000") or 100000))
+    except (TypeError, ValueError):
+        rollover_max_tokens = 100000
+    router_url = str(env.get("BOT_ROUTER_URL") or "").strip()
+    router_model = str(env.get("BOT_ROUTER_MODEL") or "").strip()
+
     return {
         "timestamp": _now_iso(),
         "prompt_mode": prompt_mode,
@@ -4188,6 +4276,13 @@ def get_runtime_status(window_days=7.0):
         "prompt_refresh_turns": refresh_turns,
         "memory_agy_transport": mem_transport,
         "memory_model": str(env.get("MEMORY_MODEL") or "gemini-4-neon"),
+        "v4_rollover": {
+            "rollover_turns": rollover_turns,
+            "rollover_keep_recent": rollover_keep_recent,
+            "rollover_max_tokens": rollover_max_tokens,
+            "router_configured": bool(router_url and router_model),
+            "router_model": router_model,
+        },
         "agy_home": agy_home_info,
         "lean_agent": lean_agent_info,
         "silence_judge": {

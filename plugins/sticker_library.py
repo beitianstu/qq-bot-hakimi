@@ -61,7 +61,7 @@ class StickerLibraryPlugin(BotPlugin):
     builtin = True
     default_enabled = True
     hot_reload = True
-    affects_sandbox_prompt = False
+    affects_sandbox_prompt = True
     requires = ("qq_actions",)
     capabilities = ("send_sticker_library", "collect_sticker")
     related_views = ("stickers", "permissions")

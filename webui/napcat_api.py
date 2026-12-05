@@ -66,6 +66,7 @@ def _is_masked_secret_value(val: Any) -> bool:
     return s in ("[REDACTED]", "<redacted>")
 
 _auth_lock = threading.Lock()
+_auth_login_lock = threading.Lock()
 _auth_state: Dict[str, Any] = {
     "port": 0,
     "token_hash": "",
@@ -252,90 +253,124 @@ def get_credential(force: bool = False, timeout: float = 2.5) -> Tuple[Optional[
                 "error": _auth_state["last_error"],
             }
 
-    url = f"http://127.0.0.1:{port}/api/auth/login"
-    ok, res, _ = _raw_http_json(url, method="POST", payload={"hash": thash}, timeout=timeout)
-
-    if not ok or not isinstance(res, dict):
-        err = str(res or "连接 NapCat WebUI 失败")
+    with _auth_login_lock:
+        # Re-check cache after acquiring single-flight login lock so concurrent
+        # dashboard requests never stampede NapCat's /api/auth/login rate limiter.
+        now2 = time.time()
         with _auth_lock:
-            _auth_state.update({
-                "port": port,
-                "token_hash": thash,
-                "credential": "",
-                "acquired_at": 0.0,
+            if (
+                not force
+                and _auth_state["credential"]
+                and _auth_state["port"] == port
+                and _auth_state["token_hash"] == thash
+                and (now2 - _auth_state["acquired_at"]) < _CREDENTIAL_TTL
+            ):
+                return _auth_state["credential"], {
+                    "ok": True,
+                    "authenticated": True,
+                    "require_2fa": False,
+                    "disabled": False,
+                    "error": "",
+                }
+            if (
+                not force
+                and _auth_state["last_error"]
+                and _auth_state["port"] == port
+                and _auth_state["token_hash"] == thash
+                and (now2 - _auth_state["last_fail_at"]) < 4.0
+            ):
+                return None, {
+                    "ok": False,
+                    "authenticated": False,
+                    "require_2fa": bool(_auth_state["require_2fa"]),
+                    "disabled": False,
+                    "error": _auth_state["last_error"],
+                }
+
+        url = f"http://127.0.0.1:{port}/api/auth/login"
+        ok, res, _ = _raw_http_json(url, method="POST", payload={"hash": thash}, timeout=timeout)
+
+        if not ok or not isinstance(res, dict):
+            err = str(res or "连接 NapCat WebUI 失败")
+            with _auth_lock:
+                _auth_state.update({
+                    "port": port,
+                    "token_hash": thash,
+                    "credential": "",
+                    "acquired_at": 0.0,
+                    "require_2fa": False,
+                    "last_error": err,
+                    "last_fail_at": time.time(),
+                })
+            return None, {
+                "ok": False,
+                "authenticated": False,
                 "require_2fa": False,
-                "last_error": err,
-                "last_fail_at": time.time(),
-            })
-        return None, {
-            "ok": False,
-            "authenticated": False,
-            "require_2fa": False,
-            "disabled": False,
-            "error": err,
-        }
+                "disabled": False,
+                "error": err,
+            }
 
-    code = res.get("code")
-    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        code = res.get("code")
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
 
-    if code == 0 and data.get("require2FA"):
-        err = "NapCat WebUI 已开启两步验证 (2FA)，无法自动免登直连部分管理接口"
-        with _auth_lock:
-            _auth_state.update({
-                "port": port,
-                "token_hash": thash,
-                "credential": "",
-                "acquired_at": 0.0,
+        if code == 0 and data.get("require2FA"):
+            err = "NapCat WebUI 已开启两步验证 (2FA)，无法自动免登直连部分管理接口"
+            with _auth_lock:
+                _auth_state.update({
+                    "port": port,
+                    "token_hash": thash,
+                    "credential": "",
+                    "acquired_at": 0.0,
+                    "require_2fa": True,
+                    "last_error": err,
+                    "last_fail_at": time.time(),
+                })
+            return None, {
+                "ok": False,
+                "authenticated": False,
                 "require_2fa": True,
+                "disabled": False,
+                "error": err,
+            }
+
+        cred = str(data.get("Credential") or "")
+        if code == 0 and cred:
+            with _auth_lock:
+                _auth_state.update({
+                    "port": port,
+                    "token_hash": thash,
+                    "credential": cred,
+                    "acquired_at": time.time(),
+                    "require_2fa": False,
+                    "last_error": "",
+                    "last_fail_at": 0.0,
+                })
+            return cred, {
+                "ok": True,
+                "authenticated": True,
+                "require_2fa": False,
+                "disabled": False,
+                "error": "",
+            }
+
+        err = str(res.get("message") or f"NapCat WebUI 登录失败 (code={code})")
+        with _auth_lock:
+            _auth_state.update({
+                "port": port,
+                "token_hash": thash,
+                "credential": "",
+                "acquired_at": 0.0,
+                "require_2fa": False,
                 "last_error": err,
                 "last_fail_at": time.time(),
             })
         return None, {
             "ok": False,
             "authenticated": False,
-            "require_2fa": True,
+            "require_2fa": False,
             "disabled": False,
             "error": err,
         }
-
-    cred = str(data.get("Credential") or "")
-    if code == 0 and cred:
-        with _auth_lock:
-            _auth_state.update({
-                "port": port,
-                "token_hash": thash,
-                "credential": cred,
-                "acquired_at": time.time(),
-                "require_2fa": False,
-                "last_error": "",
-                "last_fail_at": 0.0,
-            })
-        return cred, {
-            "ok": True,
-            "authenticated": True,
-            "require_2fa": False,
-            "disabled": False,
-            "error": "",
-        }
-
-    err = str(res.get("message") or f"NapCat WebUI 登录失败 (code={code})")
-    with _auth_lock:
-        _auth_state.update({
-            "port": port,
-            "token_hash": thash,
-            "credential": "",
-            "acquired_at": 0.0,
-            "require_2fa": False,
-            "last_error": err,
-            "last_fail_at": time.time(),
-        })
-    return None, {
-        "ok": False,
-        "authenticated": False,
-        "require_2fa": False,
-        "disabled": False,
-        "error": err,
-    }
 
 
 def api_request(
@@ -810,11 +845,8 @@ def _match_existing_adapter(
                 used_indices.add(j)
                 return ex
 
-    # 4. Same positional index fallback (e.g. user renamed & changed port while editing)
-    if 0 <= idx < len(existing_items) and idx not in used_indices and isinstance(existing_items[idx], dict):
-        used_indices.add(idx)
-        return existing_items[idx]
-
+    # Never fall back to positional index matching: deleting/reordering adapters must
+    # never transplant one adapter's secret token onto a different adapter.
     return None
 
 

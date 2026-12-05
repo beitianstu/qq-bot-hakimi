@@ -65,6 +65,8 @@ if __name__ == "__main__":
     os.environ["BOT_ENV_FILE"] = os.path.join(_cli_project_dir, "bot.env")
 
 import bot_env  # noqa: E402
+from bot_core import safe_primitives as _safe_primitives  # noqa: E402
+from bot_core import sandbox_sync as _sandbox_sync  # noqa: E402
 
 
 DEFAULT_BOT_NAME = "哈基米"
@@ -206,6 +208,7 @@ _STANDARD_ENV_KEYS = {
     "BOT_CALL_NAMES",
     "BOT_SOFT_CALL_CUES",
     "AGY_BIN",
+    "BOT_AGY_HOME",
     "AGY_THOUGHT_LEVEL",
     "AGY_LURK_THOUGHT_LEVEL",
     "AGY_TASK_THOUGHT_LEVEL",
@@ -213,6 +216,8 @@ _STANDARD_ENV_KEYS = {
     "AGY_WORK_DIR",
     "ADMIN_DM_TURBO",
     "CHAT_SANDBOX_DIR",
+    "BOT_LEAN_AGENT",
+    "BOT_LEAN_AGENT_ONLY",
     "GROUP_HISTORY_COUNT",
     "BOT_HISTORY_DELTA",
     "BOT_PROMPT_MODE",
@@ -242,6 +247,7 @@ _STANDARD_ENV_KEYS = {
     "MEMORY_EXTRACTOR_CWD",
     "MEMORY_MODEL",
     "MEMORY_EFFORT",
+    "MEMORY_AGY_TRANSPORT",
     "MEMORY_MAX_CONCURRENT_JOBS",
     "MEMORY_GROUP_MEMORY_ENABLED",
     "MEMORY_GROUP_WINDOW_SIZE",
@@ -430,6 +436,8 @@ def _probe_agy_version(agy_path):
             [agy_path, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5.0,
             env=bot_env.build_subprocess_env(),
             creationflags=bot_env.subprocess_creationflags(detached=False),
@@ -578,6 +586,8 @@ def render_bot_env(
         "",
         "# ---- Antigravity / wrapper ----",
         f"AGY_BIN={_format_env_value(agy_bin)}",
+        "# 可选：独立 agy 登录态目录（留空则使用默认 ~/.gemini）",
+        f"BOT_AGY_HOME={_format_env_value(_get('BOT_AGY_HOME', ''))}",
         f"AGY_THOUGHT_LEVEL={_format_env_value(_get('AGY_THOUGHT_LEVEL', 'medium'))}",
         f"AGY_LURK_THOUGHT_LEVEL={_format_env_value(_get('AGY_LURK_THOUGHT_LEVEL', 'low'))}",
         f"AGY_TASK_THOUGHT_LEVEL={_format_env_value(_get('AGY_TASK_THOUGHT_LEVEL', 'xhigh'))}",
@@ -589,6 +599,9 @@ def render_bot_env(
         f"ADMIN_DM_TURBO={_format_env_value(_get('ADMIN_DM_TURBO', '1'))}",
         "# 群聊和普通用户私聊的工作目录：只放一份 GEMINI.md，别的什么都没有",
         f"CHAT_SANDBOX_DIR={_format_env_value(sandbox_dir)}",
+        "# 轻量聊天 Agent（1 = 群聊与普通私聊改用精简版 hajimi-chat.md 省流；0 = 使用标准代理）",
+        f"BOT_LEAN_AGENT={_format_env_value(_get('BOT_LEAN_AGENT', '0'))}",
+        f"BOT_LEAN_AGENT_ONLY={_format_env_value(_get('BOT_LEAN_AGENT_ONLY', ''))}",
         f"GROUP_HISTORY_COUNT={_format_env_value(_get('GROUP_HISTORY_COUNT', '30'))}",
         "# 群聊历史增量注入：首轮/压缩后给完整窗口，之后每轮只给上一轮之后新增的消息（0 = 每轮全量）",
         f"BOT_HISTORY_DELTA={_format_env_value(_get('BOT_HISTORY_DELTA', '1'))}",
@@ -602,6 +615,9 @@ def render_bot_env(
         f"BOT_ROLLOVER_TURNS={_format_env_value(_get('BOT_ROLLOVER_TURNS', '20'))}",
         f"BOT_ROLLOVER_KEEP_RECENT={_format_env_value(_get('BOT_ROLLOVER_KEEP_RECENT', '8'))}",
         f"BOT_ROLLOVER_MAX_TOKENS={_format_env_value(_get('BOT_ROLLOVER_MAX_TOKENS', '40000'))}",
+        "# 潜水沉默前置裁判（off = 关闭；shadow = 影子记录；active = 拦截低价值潜水）",
+        f"BOT_SILENCE_JUDGE_MODE={_format_env_value(_get('BOT_SILENCE_JUDGE_MODE', 'off'))}",
+        f"BOT_SILENCE_JUDGE_MODEL={_format_env_value(_get('BOT_SILENCE_JUDGE_MODEL', ''))}",
         "# lean 模式下每隔多少轮重新完整注入一次规则块（0 = 不定期刷新）",
         f"BOT_PROMPT_REFRESH_TURNS={_format_env_value(_get('BOT_PROMPT_REFRESH_TURNS', '30'))}",
         "# 没人叫时主动接梗的频率：两次至少隔 AMBIENT_MIN_GAP_SECS 秒，每 AMBIENT_WINDOW_SECS 秒最多 AMBIENT_MAX_PER_WINDOW 次（0 = 不限次数）",
@@ -631,6 +647,7 @@ def render_bot_env(
         f"MEMORY_EXTRACTOR_CWD={_format_env_value(extractor_cwd)}",
         f"MEMORY_MODEL={_format_env_value(_get('MEMORY_MODEL', 'gemini-4-neon'))}",
         f"MEMORY_EFFORT={_format_env_value(_get('MEMORY_EFFORT', 'low'))}",
+        f"MEMORY_AGY_TRANSPORT={_format_env_value(_get('MEMORY_AGY_TRANSPORT', 'print'))}",
         f"MEMORY_MAX_CONCURRENT_JOBS={_format_env_value(_get('MEMORY_MAX_CONCURRENT_JOBS', '2'))}",
         "# 是否启用群聊共享群记忆：1 开 / 0 关",
         f"MEMORY_GROUP_MEMORY_ENABLED={_format_env_value(_get('MEMORY_GROUP_MEMORY_ENABLED', '1'))}",
@@ -1491,48 +1508,22 @@ def apply_setup(project_dir, choices, existing_env, reset_tokens=False):
     webui_json_str = json.dumps(webui_obj, ensure_ascii=False, indent=4) + "\n"
     _atomic_write_text(webui_json_path, webui_json_str, mode=0o600)
 
-    # 9. Sync workspace/GEMINI.md -> chat-sandbox/GEMINI.md via bot_plugins.render_sandbox_gemini_md
+    # 9. Sync workspace/GEMINI.md -> chat-sandbox/GEMINI.md + hajimi-chat.md via shared sandbox_sync
     ws_gemini = os.path.join(root, "workspace", "GEMINI.md")
-    sb_gemini = os.path.join(root, "chat-sandbox", "GEMINI.md")
     sandbox_synced = False
     if os.path.isfile(ws_gemini):
-        with open(ws_gemini, "r", encoding="utf-8-sig") as f_ws:
-            src_text = f_ws.read()
-        try:
-            import bot_plugins
-            if (
-                not os.environ.get("BOT_PLUGINS_FILE", "").strip()
-                and os.path.normcase(root) != os.path.normcase(os.path.abspath(_SCRIPT_DIR))
-            ):
-                other_cfg_path = os.path.join(root, "data", "bot_plugins.json")
-                if os.path.isfile(other_cfg_path):
-                    with open(other_cfg_path, "r", encoding="utf-8-sig") as cf:
-                        cfg_override = bot_plugins.normalize_config(json.load(cf))
-                else:
-                    cfg_override = bot_plugins.default_config()
-            else:
-                cfg_override = bot_plugins.load_config(force=True)
-            compiled_text = bot_plugins.render_sandbox_gemini_md(src_text, config=cfg_override)
-        except Exception:
-            compiled_text = src_text
-        want_bytes = compiled_text.encode("utf-8")
-        need_write = True
-        if os.path.isfile(sb_gemini):
-            try:
-                with open(sb_gemini, "rb") as f_sb:
-                    if f_sb.read() == want_bytes:
-                        need_write = False
-            except OSError:
-                pass
-        if need_write:
-            bot_env.atomic_write_bytes(sb_gemini, want_bytes)
-        sandbox_synced = True
+        sync_res = _sandbox_sync.sync_chat_sandbox(
+            root,
+            workspace_gemini_path=ws_gemini,
+            sandbox_dir=os.path.join(root, "chat-sandbox"),
+        )
+        sandbox_synced = bool(sync_res.get("ok"))
 
     webui_host = (os.environ.get("WEBUI_HOST") or existing_env.get("WEBUI_HOST") or "127.0.0.1").strip()
     raw_webui_port = (os.environ.get("WEBUI_PORT") or existing_env.get("WEBUI_PORT") or "8765").strip()
     webui_port = _parse_port_int(raw_webui_port, 8765)
     display_webui_host = "127.0.0.1" if webui_host in ("0.0.0.0", "::", "") else webui_host
-    bot_webui_url = f"http://{display_webui_host}:{webui_port}"
+    bot_webui_url = _safe_primitives.format_host_port_url("http", display_webui_host, webui_port)
 
     return {
         "project_dir": root,

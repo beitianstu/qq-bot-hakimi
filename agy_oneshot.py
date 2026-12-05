@@ -12,6 +12,7 @@ Python 3.9+ compatible.
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
@@ -30,59 +31,35 @@ if _SCRIPT_DIR not in sys.path:
 
 import agy_home  # noqa: E402
 import bot_env  # noqa: E402
+from bot_core import proc_util as _proc_util  # noqa: E402
+from bot_core import usage_util as _usage_util  # noqa: E402
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _ABS_POSIX_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._\-\u4e00-\u9fff]+){2,}")
 _ABS_WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'<>|]+")
 
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[Any] = set()
+
+
+def _cleanup_all_active_procs() -> None:
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+        _ACTIVE_PROCS.clear()
+    for p in procs:
+        try:
+            if p.poll() is None:
+                _proc_util.kill_process_tree(p, graceful_timeout=0.3, kill_timeout=1.0)
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_all_active_procs)
+
 
 def _normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
-    """Normalize ACP / Gemini token usage payloads into canonical snake_case ints."""
-    if not isinstance(raw, dict) or not raw:
-        return None
-
-    def _pick(*keys: str) -> Tuple[int, bool]:
-        for k in keys:
-            if k in raw and raw[k] is not None and not isinstance(raw[k], bool):
-                try:
-                    fval = float(raw[k])
-                    if not math.isfinite(fval):
-                        continue
-                    n = int(fval)
-                    return (n if n >= 0 else 0), True
-                except (TypeError, ValueError, OverflowError):
-                    continue
-        return 0, False
-
-    inp, has_inp = _pick("inputTokens", "input_tokens", "promptTokenCount", "prompt_tokens")
-    cached_read, has_cr = _pick(
-        "cachedReadTokens", "cache_read_tokens", "cached_read_tokens", "cachedContentTokenCount"
-    )
-    cached_write, has_cw = _pick(
-        "cachedWriteTokens", "cache_write_tokens", "cached_write_tokens"
-    )
-    out, has_out = _pick(
-        "outputTokens", "output_tokens", "candidatesTokenCount", "completion_tokens"
-    )
-    thought, has_th = _pick(
-        "thoughtTokens", "thinking_tokens", "thought_tokens", "thoughtsTokenCount"
-    )
-    total, has_tot = _pick("totalTokens", "total_tokens", "totalTokenCount")
-
-    if not any((has_inp, has_cr, has_cw, has_out, has_th, has_tot)):
-        return None
-
-    summed = inp + cached_read + cached_write + out
-    if total <= 0:
-        total = summed
-    return {
-        "input_tokens": inp,
-        "cached_read_tokens": cached_read,
-        "cached_write_tokens": cached_write,
-        "output_tokens": out,
-        "thought_tokens": thought,
-        "total_tokens": total,
-    }
+    """Normalize ACP / Gemini / OpenAI token usage payloads via shared bot_core.usage_util."""
+    return _usage_util.normalize_usage(raw)
 
 
 def _sanitize_error_text(text: Any, max_len: int = 160, *, tail: bool = False) -> str:
@@ -147,76 +124,7 @@ def _extract_chunk_text(content: Any) -> str:
 
 def _kill_process_tree(proc: Any) -> None:
     """Terminate/kill the subprocess and its entire process group/tree safely."""
-    pid = getattr(proc, "pid", None)
-    if not pid:
-        return
-    if os.name != "nt":
-        if proc.poll() is None:
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-            try:
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                pass
-            except Exception:
-                pass
-            if proc.poll() is None:
-                try:
-                    os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except (ProcessLookupError, OSError):
-            return
-        deadline = time.monotonic() + 0.3
-        while time.monotonic() < deadline:
-            try:
-                os.killpg(pid, 0)
-            except (ProcessLookupError, OSError):
-                return
-            time.sleep(0.03)
-        try:
-            os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        except OSError:
-            pass
-    else:
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
-                creationflags=bot_env.subprocess_creationflags(),
-            )
-        except Exception:
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-        try:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait(timeout=2.0)
-        except Exception:
-            pass
+    _proc_util.kill_process_tree(proc, graceful_timeout=1.5, kill_timeout=2.0)
 
 
 def _select_reject_outcome(options: Any) -> Dict[str, Any]:
@@ -357,6 +265,9 @@ def run_oneshot(
         except Exception as exc:
             return "", None, f"spawn_failed: {_sanitize_error_text(type(exc).__name__)}"
 
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.add(proc)
+
         started_notified = False
         timed_out_flag: List[bool] = [False]
         t_out: Optional[threading.Thread] = None
@@ -377,22 +288,11 @@ def run_oneshot(
                     except Exception:
                         pass
                 _kill_process_tree(proc)
-                if t_out_started and t_out is not None:
-                    t_out.join(timeout=2.0)
-                if t_err_started and t_err is not None:
-                    t_err.join(timeout=2.0)
-                # Close pipes ONLY when reader threads are no longer blocked on them
-                if proc.stdout is not None and (not t_out_started or t_out is None or not t_out.is_alive()):
-                    try:
-                        proc.stdout.close()
-                    except Exception:
-                        pass
-                if proc.stderr is not None and (not t_err_started or t_err is None or not t_err.is_alive()):
-                    try:
-                        proc.stderr.close()
-                    except Exception:
-                        pass
+                _proc_util.safe_close_pipe(proc.stdout, t_out if t_out_started else None, join_timeout=2.0)
+                _proc_util.safe_close_pipe(proc.stderr, t_err if t_err_started else None, join_timeout=2.0)
             finally:
+                with _ACTIVE_PROCS_LOCK:
+                    _ACTIVE_PROCS.discard(proc)
                 if started_notified and on_proc_exit is not None:
                     try:
                         on_proc_exit(proc)

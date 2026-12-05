@@ -1869,6 +1869,8 @@ def delete_memory(user_id):
         )
         generation = int(db.get_meta(conn, db.USER_MEMORY_DELETE_GENERATION, "0"))
         db.set_meta(conn, db.USER_MEMORY_DELETE_GENERATION, str(generation + 1))
+        if hasattr(db, "record_user_deleted_watermark"):
+            db.record_user_deleted_watermark(conn, uid)
         db.log_audit(
             conn,
             run_type="webui",

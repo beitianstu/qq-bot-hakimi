@@ -318,9 +318,31 @@ class HajimiHTTPServer(ThreadingHTTPServer):
         self._sse_lock = threading.Lock()
         self._active_sse_count = 0
         self.max_sse_connections = MAX_SSE_CONNECTIONS
+        self._conn_sem = threading.BoundedSemaphore(64)
 
         self.address_family = socket.AF_INET6 if ":" in clean_host else socket.AF_INET
         super().__init__((clean_host, bind_port), RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request_thread(self, request, client_address):
+        acquired = self._conn_sem.acquire(timeout=0.2)
+        if not acquired:
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Content-Length: 19\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"Server busy (limit)"
+                )
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
     def verify_request(self, request, client_address):
         if not getattr(self, "allow_remote", False):
@@ -523,6 +545,52 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             pass
         return True
 
+    def _handle_post_token_login(self):
+        """Validate `POST /auth/login` form submission -> set HttpOnly SameSite=Strict cookie & 303 redirect."""
+        if not getattr(self.server, "require_auth", True):
+            self.close_connection = True
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self._send_security_headers()
+            self.end_headers()
+            return
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        if not _ASCII_PORT_RE.match(raw_len):
+            self.close_connection = True
+            self._send_auth_required(is_api=False)
+            return
+        length = int(raw_len)
+        if length <= 0 or length > 8192:
+            self.close_connection = True
+            self._send_auth_required(is_api=False)
+            return
+        try:
+            body_bytes = self.rfile.read(length)
+            form = urllib.parse.parse_qs(body_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+            provided = (form.get("token", [""])[0] or "").strip()
+        except Exception:
+            self._send_auth_required(is_api=False)
+            return
+        expected = getattr(self.server, "auth_token", "") or ""
+        if not expected or not provided or not hmac.compare_digest(provided, expected):
+            self._send_auth_required(is_api=False)
+            return
+        try:
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header(
+                "Set-Cookie",
+                f"{AUTH_COOKIE_NAME}={expected}; Path=/; HttpOnly; SameSite=Strict",
+            )
+            self.send_header("Location", "/")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self._send_security_headers()
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     def _send_auth_required(self, is_api=True):
         accept = (self.headers.get("Accept") or "").lower()
         if not is_api and "text/html" in accept and "application/json" not in accept:
@@ -541,7 +609,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 "button{width:100%;padding:10px;border:0;border-radius:8px;background:#6366f1;color:#fff;font-weight:600;cursor:pointer}"
                 "</style></head><body><div class='card'><h1>需要本地访问令牌</h1>"
                 f"<p>请输入 <code>{token_hint}</code> 中的访问令牌（或通过启动器自动打开控制台）。</p>"
-                "<form method='GET' action='/'><input name='token' type='password' placeholder='粘贴本地 WebUI Token' autocomplete='off' required>"
+                "<form method='POST' action='/auth/login'><input name='token' type='password' placeholder='粘贴本地 WebUI Token' autocomplete='off' required>"
                 "<button type='submit'>验证并进入控制台</button></form></div></body></html>"
             ).encode("utf-8")
             self.close_connection = True
@@ -729,7 +797,20 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             raise stores.StoreError(f"请求体过大（上限 {limit_mb} MB）", status_code=413)
         if length == 0:
             return {}
-        raw = self.rfile.read(length)
+        # Chunked read with wall-clock deadline prevents slow-loris body trickle
+        read_deadline = time.monotonic() + 15.0
+        chunks = []
+        remaining = length
+        while remaining > 0:
+            if time.monotonic() > read_deadline:
+                self.close_connection = True
+                raise stores.StoreError("读取请求体超时", status_code=408)
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
         if not raw.strip():
             return {}
         try:
@@ -1260,6 +1341,9 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                     return self._serve_static("index.html")
                 return self._serve_static("join-monitor.html")
 
+        if method == "POST" and path == "/auth/login":
+            return self._handle_post_token_login()
+
         if not path.startswith("/api/"):
             return self._send_error_json("接口路径不存在", status_code=404)
 
@@ -1268,6 +1352,12 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
 
         if not self._validate_csrf(method, path, host_info):
             return
+
+        # Close keep-alive if a DELETE carries an unread body so stream framing never desyncs
+        if method == "DELETE":
+            raw_del_len = (self.headers.get("Content-Length") or "0").strip()
+            if _ASCII_PORT_RE.match(raw_del_len) and int(raw_del_len) > 0:
+                self.close_connection = True
 
         self._invalidate_overview_before_ok = (
             method in _MUTATING_METHODS and path not in _READONLY_POST_PATHS

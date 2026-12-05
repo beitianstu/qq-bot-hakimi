@@ -595,7 +595,7 @@ def _load_known_groups(
 
     for row in conn.execute(
         "SELECT entity_id, scope, nicknames_json, summary "
-        "FROM profiles WHERE scope LIKE 'group:%'"
+        "FROM profiles WHERE scope GLOB 'group:*'"
     ).fetchall():
         sc = str(row["scope"] or "")
         g = db.sanitize_uid(row["entity_id"] or (sc[6:] if sc.startswith("group:") else ""))
@@ -609,7 +609,7 @@ def _load_known_groups(
             group_summaries[g] = summ
 
     for row in conn.execute(
-        "SELECT DISTINCT chat_key FROM session_handoffs WHERE chat_key LIKE 'g:%'"
+        "SELECT DISTINCT chat_key FROM session_handoffs WHERE chat_key GLOB 'g:*'"
     ).fetchall():
         ck = str(row[0] or "")
         g = db.sanitize_uid(ck[2:] if ck.startswith("g:") else "")
@@ -618,7 +618,7 @@ def _load_known_groups(
 
     for row in conn.execute(
         "SELECT DISTINCT scope, group_id FROM memories "
-        "WHERE scope LIKE 'group:%' OR (scope = 'user_public' AND group_id != '')"
+        "WHERE scope GLOB 'group:*' OR (scope = 'user_public' AND group_id != '')"
     ).fetchall():
         sc = str(row[0] or "")
         g = db.sanitize_uid(row[1] or (sc[6:] if sc.startswith("group:") else ""))
@@ -626,7 +626,7 @@ def _load_known_groups(
             known_groups[g] = ""
 
     for row in conn.execute(
-        "SELECT DISTINCT chat_key, group_id FROM raw_messages WHERE chat_key LIKE 'g:%'"
+        "SELECT DISTINCT chat_key, group_id FROM raw_messages WHERE chat_key GLOB 'g:*'"
     ).fetchall():
         ck = str(row[0] or "")
         g = db.sanitize_uid(row[1] or (ck[2:] if ck.startswith("g:") else ""))
@@ -2906,7 +2906,7 @@ def build_recall_blocks(
                         + 0.28 * freshness_a
                         + 0.16 * i_norm
                         + 0.14 * trust_dim
-                        + 0.15 * math.log1p(proof)
+                        + 0.15 * confirm_dim
                     )
                     * (1.0 + 10.0 * rrf)
                     * owner_mult
@@ -3603,10 +3603,9 @@ def build_wiki_index_block(
     if not allowed_scopes:
         return ""
     resolved_db = db_path or db.default_db_path()
-    if not os.path.isfile(resolved_db):
+    if db._is_file_db(resolved_db) and not os.path.isfile(resolved_db):
         return ""
     try:
-        db.init_db(resolved_db)
         with db.read_conn(resolved_db) as conn:
             rows, public_nicks = _fetch_m1_scoped_wiki_rows(
                 conn,
@@ -3646,14 +3645,20 @@ def build_wiki_index_block(
     except Exception:
         return ""
 
+    from bot_core import text_sanitize as _text_sanitize
+
     entities: list[str] = []
     for ouid, cnt in top_ents:
-        nm = _sanitize_prompt_singleline(name_map.get(ouid) or ouid)
+        nm = _text_sanitize.neutralize_untrusted_delimiters(
+            _sanitize_prompt_singleline(name_map.get(ouid) or ouid)
+        )
         if nm:
             entities.append(f"{nm[:14]}({int(cnt)})")
     topics: list[str] = []
     for raw_cat, cnt in top_cats:
-        cat = _sanitize_prompt_singleline(raw_cat)
+        cat = _text_sanitize.neutralize_untrusted_delimiters(
+            _sanitize_prompt_singleline(raw_cat)
+        )
         if cat:
             topics.append(f"{cat[:12]}({int(cnt)})")
     if not entities and not topics:
@@ -3699,18 +3704,17 @@ def query_wiki_page(
         return {"ok": True, "items": [], "block": "<data src=wiki>\n[知识页]\n（未找到相关已激活记忆）\n</data>"}
 
     resolved_db = db_path or db.default_db_path()
-    if not os.path.isfile(resolved_db):
+    if db._is_file_db(resolved_db) and not os.path.isfile(resolved_db):
         return {"ok": True, "items": [], "block": "<data src=wiki>\n[知识页]\n（未找到相关已激活记忆）\n</data>"}
 
     combined_q = f"{who_text} {q_text}".strip()
     terms_info = tokenizer.extract_content_terms(combined_q)
-    tokens = [t.lower() for t in (terms_info.get("all_terms") or ()) if t and len(t.strip()) >= 1]
+    tokens = sorted({t.lower() for t in (terms_info.get("all_terms") or ()) if t and len(t.strip()) >= 1})
     if not tokens and combined_q:
         tokens = [combined_q.lower()]
 
     matched_rows: list[dict[str, Any]] = []
     try:
-        db.init_db(resolved_db)
         with db.read_conn(resolved_db) as conn:
             rows, public_nicks = _fetch_m1_scoped_wiki_rows(
                 conn,
@@ -3762,16 +3766,17 @@ def query_wiki_page(
     except Exception:
         matched_rows = []
 
-    now_dt = datetime.datetime.now()
+    from bot_core import text_sanitize as _text_sanitize
+
+    now_dt = datetime.datetime.now(db.TZ_CN)
     out_lines: list[str] = []
     for row in matched_rows:
         clean_txt = _sanitize_prompt_singleline(row.get("text") or "")
         if not clean_txt:
             continue
-        clean_txt = clean_txt.replace("⟦", "〔").replace("⟧", "〕")
-        clean_txt = re.sub(r"<\s*/?\s*data\b[^>]*>", "", clean_txt, flags=re.IGNORECASE)
+        clean_txt = _text_sanitize.neutralize_untrusted_delimiters(clean_txt)
         owner = _sanitize_prompt_singleline(row.get("owner_name") or row.get("owner_uid") or "")
-        owner = owner.replace("⟦", "〔").replace("⟧", "〕")
+        owner = _text_sanitize.neutralize_untrusted_delimiters(owner)
         anchor = format_time_anchor(str(row.get("kind") or "stable"), str(row.get("occurred_at") or ""), now_dt=now_dt)
         sc = str(row.get("scope") or "")
         sc_tag = "[私]" if (not is_group and sc.startswith("dm:")) else ""

@@ -160,6 +160,7 @@ _S_DEFAULT_EXAMPLES = (
 )
 
 _HEADING_RE = re.compile(r"^##\s+(.+)$", re.MULTILINE)
+_H1_HEADING_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
 
 
 def _extract_markdown_section(text: str, keyword: str) -> str:
@@ -173,6 +174,45 @@ def _extract_markdown_section(text: str, keyword: str) -> str:
             end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
             return text[start:end].strip()
     return ""
+
+
+def _build_priority_section(src: str) -> str:
+    """Preserve user's custom `# ...` title heading when present."""
+    if src:
+        m = _H1_HEADING_RE.search(src)
+        if m:
+            custom_title = m.group(1).strip().splitlines()[0][:80]
+            if custom_title:
+                return (
+                    f"# {custom_title}\n\n"
+                    "你在 QQ 里和大家聊天。优先级从高到低：**安全与权限 > 诚实不编造 > 角色扮演**。\n"
+                )
+    return _S_SECTION_PRIORITY
+
+
+def _extract_who_block(src: str, max_chars: int = 450) -> str:
+    """Extract custom `## 二、你是谁`, cleanly truncating if > max_chars instead of overwriting with default persona."""
+    who_sec = _extract_markdown_section(src, "你是谁")
+    if not who_sec:
+        return _S_DEFAULT_WHO
+    if len(who_sec) <= max_chars:
+        return who_sec + "\n"
+    # Keep as many whole lines as fit within max_chars; fallback to clean character truncation
+    kept: List[str] = []
+    used = 0
+    for line in who_sec.splitlines():
+        add_len = len(line) + (1 if kept else 0)
+        if used + add_len > max_chars - 1:
+            if not kept:
+                kept.append(line[: max_chars - 2].rstrip() + "…")
+            else:
+                rem = max_chars - used - 2
+                if rem >= 12:
+                    kept.append(line[:rem].rstrip() + "…")
+            break
+        kept.append(line)
+        used += add_len
+    return "\n".join(kept).rstrip() + "\n"
 
 
 def _compact_examples_from_workspace(section_text: str, max_examples: int = 12) -> str:
@@ -204,17 +244,13 @@ def _compact_examples_from_workspace(section_text: str, max_examples: int = 12) 
 def render_v2_constitution(workspace_text: str = "") -> str:
     """Compile the S-layer V2 static constitution from ``workspace/GEMINI.md`` (<= 4,000 chars)."""
     src = str(workspace_text or "").lstrip("\ufeff")
-    who_sec = _extract_markdown_section(src, "你是谁")
-    if who_sec and len(who_sec) <= 450:
-        who_block = who_sec + "\n"
-    else:
-        who_block = _S_DEFAULT_WHO
+    who_block = _extract_who_block(src, max_chars=450)
 
     ex_sec = _extract_markdown_section(src, "示例")
     examples_block = _compact_examples_from_workspace(ex_sec, max_examples=12)
 
     parts = [
-        _S_SECTION_PRIORITY,
+        _build_priority_section(src),
         _S_SECTION_TRUST,
         who_block,
         _S_SECTION_DECISION,
@@ -344,11 +380,10 @@ def render_v2_status_header(
 
 
 def neutralize_v2_delimiters(text: str) -> str:
-    """Neutralize spoofed V2 status delimiters (``⟦`` / ``⟧``) in untrusted text."""
-    s = str(text or "")
-    if "⟦" in s or "⟧" in s:
-        s = s.replace("⟦", "〔").replace("⟧", "〕")
-    return s
+    """Neutralize spoofed V2/V4 status delimiters (``⟦`` / ``⟧``) in untrusted text."""
+    from bot_core import text_sanitize as _text_sanitize
+
+    return _text_sanitize.neutralize_v2_delimiters(text)
 
 
 # ---------------------------------------------------------------------------
@@ -464,6 +499,25 @@ def _v4_build_examples(src: str, enabled: Dict[str, bool], max_examples: int = 8
     return "## 八、语气与互动参考（仅示意风格，勿照搬）\n" + "\n".join(picked) + "\n"
 
 
+def _v4_build_style_section(enabled: Dict[str, bool]) -> str:
+    lines = [
+        "## 四、说话风格与自然互动",
+        "- 温柔有教养、会接梗；遇到梗先顺着设定往前推一步，实在顺不下再轻调侃。",
+        "- 长短句式自然变化，闲聊以短句为主，开头直接切正文；逗号多用空格代替，句尾通常不加句号。",
+        "- 用口语自然表达情绪，不写动作神态旁白或句尾括号，不用客服腔、Markdown 和“主人/人家”；自称“我”，“喵”偶尔点缀即可。",
+        "- 被夸、被撒娇、被摸头或被起哄时可以轻轻害羞（话变短、用省略号、偶尔结巴一次），平时从容自然。",
+    ]
+    sticker_on = bool(enabled.get("sticker_library", True))
+    actions_on = bool(enabled.get("qq_actions", True))
+    if sticker_on and actions_on:
+        lines.append("- 氛围合适时可以自然配一张表情包或轻轻回戳一下，让聊天更有活人感。")
+    elif sticker_on:
+        lines.append("- 氛围合适时可以自然配一张表情包，让聊天更有活人感。")
+    elif actions_on:
+        lines.append("- 氛围合适时可以轻轻回戳一下，让聊天更有活人感。")
+    return "\n".join(lines) + "\n"
+
+
 def render_v4_constitution(
     workspace_text: str = "",
     enabled_plugins: Optional[Dict[str, bool]] = None,
@@ -473,23 +527,29 @@ def render_v4_constitution(
     import skill_cards as _skill_cards
 
     _ = plugin_settings  # reserved for future per-plugin S-layer tuning
-    enabled: Dict[str, bool] = dict(enabled_plugins) if isinstance(enabled_plugins, dict) else {}
-    src = str(workspace_text or "").lstrip("\ufeff")
-    who_sec = _extract_markdown_section(src, "你是谁")
-    if who_sec and len(who_sec) <= 450:
-        who_block = who_sec + "\n"
+    if isinstance(enabled_plugins, dict):
+        enabled: Dict[str, bool] = dict(enabled_plugins)
     else:
-        who_block = _S_DEFAULT_WHO
+        try:
+            cfg = bot_plugins.load_config()
+            enabled = {
+                p.id: bot_plugins.is_enabled(p.id, config=cfg)
+                for p in bot_plugins.list_plugins()
+            }
+        except Exception:
+            enabled = {}
+    src = str(workspace_text or "").lstrip("\ufeff")
+    who_block = _extract_who_block(src, max_chars=450)
 
-    skill_dir = _skill_cards.render_directory(enabled_plugins=enabled if enabled_plugins is not None else None)
+    skill_dir = _skill_cards.render_directory(enabled_plugins=enabled)
     examples_block = _v4_build_examples(src, enabled, max_examples=8)
 
     parts = [
-        _S_SECTION_PRIORITY,
+        _build_priority_section(src),
         _V4_SECTION_TRUST,
         who_block,
         _v4_build_decision_section(enabled),
-        _V4_SECTION_STYLE,
+        _v4_build_style_section(enabled),
         _v4_build_honesty_section(enabled),
         skill_dir,
         _v4_build_memory_section(enabled),

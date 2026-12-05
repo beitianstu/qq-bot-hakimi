@@ -920,6 +920,7 @@ _cache_lock = threading.Lock()
 _cached_policy = None
 _cached_mtime = None
 _cached_path = None
+_cached_from_disk = False
 _last_stat_check = -10.0
 
 _live_env_lock = threading.Lock()
@@ -931,12 +932,13 @@ _live_env_last_check = -10.0
 
 def invalidate_cache():
     """Clear cached policy & live-env snapshots (useful in tests and hot-reload)."""
-    global _cached_policy, _cached_mtime, _cached_path, _last_stat_check
+    global _cached_policy, _cached_mtime, _cached_path, _cached_from_disk, _last_stat_check
     global _live_env_cache, _live_env_mtime, _live_env_path, _live_env_last_check
     with _cache_lock:
         _cached_policy = None
         _cached_mtime = None
         _cached_path = None
+        _cached_from_disk = False
         _last_stat_check = -10.0
     with _live_env_lock:
         _live_env_cache = {}
@@ -1295,7 +1297,7 @@ def load_policy(path=None, force=False):
       valid cache exists.
     - Always returns a ``copy.deepcopy`` so callers cannot mutate shared cache.
     """
-    global _cached_policy, _cached_mtime, _cached_path, _last_stat_check
+    global _cached_policy, _cached_mtime, _cached_path, _cached_from_disk, _last_stat_check
     target = os.path.abspath(get_permissions_file(path))
     now = time.monotonic()
 
@@ -1357,12 +1359,13 @@ def load_policy(path=None, force=False):
             _cached_policy = pol
             _cached_mtime = None
             _cached_path = target
+            _cached_from_disk = False
             _last_stat_check = now
         return copy.deepcopy(pol)
 
     if read_failed or pol is None:
         with _cache_lock:
-            if _cached_policy is not None and _cached_path == target:
+            if _cached_policy is not None and _cached_path == target and _cached_from_disk:
                 return copy.deepcopy(_cached_policy)
         return copy.deepcopy(_fail_closed_policy())
 
@@ -1370,25 +1373,26 @@ def load_policy(path=None, force=False):
         _cached_policy = pol
         _cached_mtime = file_sig
         _cached_path = target
+        _cached_from_disk = True
         _last_stat_check = now
     return copy.deepcopy(pol)
 
 
 def save_policy(policy, path=None):
     """Validate, lock, and atomically write policy to disk."""
-    global _cached_policy, _cached_mtime, _cached_path, _last_stat_check
+    global _cached_policy, _cached_mtime, _cached_path, _cached_from_disk, _last_stat_check
     target = os.path.abspath(get_permissions_file(path))
     clean = normalize_policy(policy)
     clean["updated_at"] = _now_iso()
 
     with file_lock(_lock_path_for(target), exclusive=True):
         mtime = _write_policy_locked(clean, target)
-
-    with _cache_lock:
-        _cached_policy = copy.deepcopy(clean)
-        _cached_mtime = mtime
-        _cached_path = target
-        _last_stat_check = time.monotonic()
+        with _cache_lock:
+            _cached_policy = copy.deepcopy(clean)
+            _cached_mtime = mtime
+            _cached_path = target
+            _cached_from_disk = True
+            _last_stat_check = time.monotonic()
     return copy.deepcopy(clean)
 
 
@@ -1399,7 +1403,7 @@ def mutate_policy(mutator_fn, path=None):
     ``None``, or return a new policy dict. Raises ``ValueError`` if an existing disk
     file is corrupt rather than silently overwriting it with defaults.
     """
-    global _cached_policy, _cached_mtime, _cached_path, _last_stat_check
+    global _cached_policy, _cached_mtime, _cached_path, _cached_from_disk, _last_stat_check
     target = os.path.abspath(get_permissions_file(path))
     parent = os.path.dirname(target)
     if parent:
@@ -1425,12 +1429,12 @@ def mutate_policy(mutator_fn, path=None):
         clean = normalize_policy(nxt)
         clean["updated_at"] = _now_iso()
         mtime = _write_policy_locked(clean, target)
-
-    with _cache_lock:
-        _cached_policy = copy.deepcopy(clean)
-        _cached_mtime = mtime
-        _cached_path = target
-        _last_stat_check = time.monotonic()
+        with _cache_lock:
+            _cached_policy = copy.deepcopy(clean)
+            _cached_mtime = mtime
+            _cached_path = target
+            _cached_from_disk = True
+            _last_stat_check = time.monotonic()
     return copy.deepcopy(clean)
 
 
@@ -1708,7 +1712,7 @@ def _load_live_env_map():
             _live_env_path == env_path
             and (now - _live_env_last_check) < 0.8
         ):
-            return _live_env_cache
+            return dict(_live_env_cache)
         _live_env_last_check = now
         try:
             st = os.stat(env_path)
@@ -1716,7 +1720,7 @@ def _load_live_env_map():
         except OSError:
             mtime = None
         if _live_env_path == env_path and _live_env_mtime == mtime:
-            return _live_env_cache
+            return dict(_live_env_cache)
 
     parsed = {}
     read_ok = True

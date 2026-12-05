@@ -79,6 +79,9 @@ if __name__ == "__main__":
         os.environ.setdefault("BOT_ENV_FILE", os.path.join(_cli_project_dir, "bot.env"))
 
 import bot_env  # noqa: E402
+from bot_core import proc_util as _proc_util  # noqa: E402
+from bot_core import safe_primitives as _safe_primitives  # noqa: E402
+from bot_core import sandbox_sync as _sandbox_sync  # noqa: E402
 import file_lock  # noqa: E402
 
 
@@ -198,16 +201,16 @@ def _get_process_create_time(pid):
         except OSError:
             pass
 
-    # macOS / POSIX fallback: locale-invariant ps lstart
+    # macOS / POSIX fallback: locale & timezone-invariant ps lstart (LC_ALL=C, TZ=UTC)
     try:
-        ps_env = os.environ.copy()
-        ps_env["LC_ALL"] = "C"
         res = subprocess.run(
             ["ps", "-o", "lstart=", "-p", str(pid)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2.0,
-            env=ps_env,
+            env=_proc_util.posix_ps_env(),
         )
         if res.returncode == 0:
             norm = " ".join((res.stdout or "").split())
@@ -233,13 +236,7 @@ def _get_process_cmdline(pid):
                 f"$p = Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\"; "
                 "if ($p) { $p.CommandLine }"
             )
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=4.0,
-                creationflags=bot_env.subprocess_creationflags(detached=False),
-            )
+            res = _proc_util.run_powershell_utf8(ps_cmd, timeout=4.0)
             if res.returncode == 0:
                 out = (res.stdout or "").strip()
                 if out:
@@ -379,7 +376,12 @@ def _has_stop_file(path):
 
 
 def _rotate_log_if_needed(log_path, max_bytes=_LOG_MAX_BYTES, backups=_LOG_BACKUPS, force=False):
-    """Rotate ``log_path`` -> ``log_path.1``..``log_path.<backups>`` if size >= ``max_bytes`` (or forced)."""
+    """Rotate ``log_path`` -> ``log_path.1``..``log_path.<backups>`` if size >= ``max_bytes`` (or forced).
+
+    Stages ``log_path`` to a temporary sibling FIRST so that if ``log_path`` is locked
+    (e.g. open in another Windows process), existing ``.1``..``.N`` backups are never
+    shifted or destroyed.
+    """
     if not log_path or backups <= 0:
         return False
     if not force:
@@ -394,19 +396,33 @@ def _rotate_log_if_needed(log_path, max_bytes=_LOG_MAX_BYTES, backups=_LOG_BACKU
         if not os.path.isfile(log_path):
             return False
 
-    rotated = False
-    for idx in range(backups, 0, -1):
-        src = f"{log_path}.{idx - 1}" if idx > 1 else log_path
+    stage_path = f"{log_path}.rotating.{os.getpid()}"
+    try:
+        file_lock.atomic_replace(log_path, stage_path)
+    except OSError:
+        return False
+
+    for idx in range(backups, 1, -1):
+        src = f"{log_path}.{idx - 1}"
         dst = f"{log_path}.{idx}"
         if not os.path.exists(src):
             continue
         try:
             file_lock.atomic_replace(src, dst)
-            if idx == 1:
-                rotated = True
         except OSError:
             pass
-    return rotated
+
+    try:
+        file_lock.atomic_replace(stage_path, f"{log_path}.1")
+        return True
+    except OSError:
+        # Restore active log if moving staged file to .1 failed
+        try:
+            if not os.path.exists(log_path):
+                file_lock.atomic_replace(stage_path, log_path)
+        except OSError:
+            pass
+        return False
 
 
 class _RotatingLogWriter:
@@ -450,7 +466,10 @@ class _RotatingLogWriter:
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._fp = open(self.log_path, "ab")
-        self._size = 0
+        try:
+            self._size = os.fstat(self._fp.fileno()).st_size
+        except OSError:
+            self._size = 0
 
     def write_bytes(self, data):
         if not data:
@@ -622,57 +641,6 @@ def validate_config(project_dir, check_cc_bin=True):
 
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_DANGEROUS_ENV_EXACT = frozenset({
-    "PATH",
-    "NODE_OPTIONS",
-    "BOT_PLUGINS_DIR",
-    "NAPCAT_CONFIG_DIR",
-    "BOT_ENV_FILE",
-    "WEBUI_HOST",
-    "WEBUI_PORT",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE",
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "SHELLOPTS",
-    "PS4",
-    "CDPATH",
-    "PROMPT_COMMAND",
-    "ZDOTDIR",
-    "FPATH",
-    "PERL5OPT",
-    "PERL5LIB",
-    "RUBYOPT",
-    "RUBYLIB",
-    "JAVA_TOOL_OPTIONS",
-    "_JAVA_OPTIONS",
-    "CLASSPATH",
-    "GOPROXY",
-    "GOENV",
-    "GIT_SSH_COMMAND",
-    "GIT_EXEC_PATH",
-    "COMSPEC",
-    "PATHEXT",
-    "WINDIR",
-    "SYSTEMROOT",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "FTP_PROXY",
-})
-_DANGEROUS_ENV_PREFIXES = (
-    "LD_",
-    "DYLD_",
-    "PYTHON",
-    "GLIBC_",
-    "NODE_",
-    "NPM_CONFIG_",
-)
-_DANGEROUS_ENV_SUFFIXES = ("_PROXY",)
 
 
 def _is_dangerous_env_key(key):
@@ -680,14 +648,7 @@ def _is_dangerous_env_key(key):
     k = str(key or "").strip()
     if not k or not _ENV_KEY_RE.match(k):
         return True
-    ku = k.upper()
-    if ku in _DANGEROUS_ENV_EXACT:
-        return True
-    if any(ku.startswith(pref) for pref in _DANGEROUS_ENV_PREFIXES):
-        return True
-    if any(ku.endswith(suf) for suf in _DANGEROUS_ENV_SUFFIXES):
-        return True
-    return False
+    return bool(bot_env.is_dangerous_env_key(k))
 
 
 def _is_safe_env_value(val):
@@ -1029,7 +990,7 @@ def terminate_pid(
 
     # Windows graceful shutdown: stop-file signal & CTRL_BREAK_EVENT before taskkill /F
     if stop_file:
-        stop_deadline = time.monotonic() + min(timeout, 6.0)
+        stop_deadline = time.monotonic() + min(timeout, 18.0)
         while time.monotonic() < stop_deadline:
             if not _is_alive_reaping(pid, proc=proc):
                 return True
@@ -1060,6 +1021,8 @@ def terminate_pid(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10.0,
             creationflags=flags,
         )
@@ -1157,21 +1120,15 @@ def _find_matching_pids(required_substrings, exclude_substrings=(), required_reg
                 continue
         return found
 
-    # Windows: best-effort PowerShell CIM query
+    # Windows: best-effort PowerShell CIM query (UTF-8 safe)
     try:
         ps_cmd = (
             "Get-CimInstance Win32_Process | "
             "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
         )
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            creationflags=bot_env.subprocess_creationflags(detached=False),
-        )
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
+        res_ps = _proc_util.run_powershell_utf8(ps_cmd, timeout=5.0)
+        if res_ps.returncode == 0:
+            for line in (res_ps.stdout or "").splitlines():
                 if "\t" not in line:
                     continue
                 pid_s, cmd_s = line.split("\t", 1)
@@ -1185,6 +1142,20 @@ def _find_matching_pids(required_substrings, exclude_substrings=(), required_reg
     except Exception:
         pass
     return found
+
+
+def _find_orphan_cc_supervisor_pids(project_dir):
+    p = _paths(project_dir)
+    return _find_matching_pids(
+        required_substrings=["bot_runner.py", "--supervise-cc", p["root"]],
+    )
+
+
+def _find_orphan_ws_supervisor_pids(project_dir):
+    p = _paths(project_dir)
+    return _find_matching_pids(
+        required_substrings=["bot_runner.py", "--supervise-ws-guard", p["root"]],
+    )
 
 
 def _find_orphan_cc_pids(project_dir):
@@ -1322,30 +1293,30 @@ def _compile_sandbox_gemini_bytes(project_dir, src_path):
 
 
 def sync_sandbox(project_dir, quiet=False):
-    """Atomically compile and sync workspace/GEMINI.md -> chat-sandbox/GEMINI.md."""
+    """Atomically compile and sync workspace/GEMINI.md -> chat-sandbox/GEMINI.md & hajimi-chat.md."""
     p = _paths(project_dir)
     src = p["workspace_gemini"]
-    dst = p["sandbox_gemini"]
 
     if not os.path.isfile(src):
         if not quiet:
             print(f"提示：找不到 {src}，跳过人设沙箱同步。", file=sys.stderr)
         return False
 
-    os.makedirs(p["sandbox_dir"], exist_ok=True)
-    want_bytes = _compile_sandbox_gemini_bytes(p["root"], src)
+    res = _sandbox_sync.sync_chat_sandbox(
+        p["root"],
+        workspace_gemini_path=src,
+        sandbox_dir=p["sandbox_dir"],
+    )
+    if not res.get("ok"):
+        if not quiet:
+            print(f"提示：找不到 {src}，跳过人设沙箱同步。", file=sys.stderr)
+        return False
 
-    if os.path.isfile(dst):
-        try:
-            with open(dst, "rb") as f:
-                if f.read() == want_bytes:
-                    if not quiet:
-                        print("chat-sandbox/GEMINI.md 已与当前人设及插件配置一致，无需更新。")
-                    return True
-        except OSError:
-            pass
+    if not res.get("changed"):
+        if not quiet:
+            print("chat-sandbox/GEMINI.md 已与当前人设及插件配置一致，无需更新。")
+        return True
 
-    _atomic_write_bytes(dst, want_bytes)
     if not quiet:
         print("已将 workspace/GEMINI.md 按当前插件配置同步到 chat-sandbox/GEMINI.md")
     return True
@@ -1435,7 +1406,7 @@ def run_supervise_ws_guard(project_dir):
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    creationflags=_windows_child_creationflags(),
+                    **_proc_util.isolated_popen_kwargs(detached=False),
                 )
                 _write_pid(
                     p["pid_ws_worker"],
@@ -1457,13 +1428,7 @@ def run_supervise_ws_guard(project_dir):
                     if rc is None:
                         terminate_pid(worker_proc.pid, timeout=5.0, tree=True, proc=worker_proc)
                         rc = worker_proc.poll()
-                    if pump_t is not None:
-                        pump_t.join(timeout=3.0)
-                    if worker_proc.stdout is not None:
-                        try:
-                            worker_proc.stdout.close()
-                        except OSError:
-                            pass
+                    _proc_util.safe_close_pipe(worker_proc.stdout, pump_t, join_timeout=3.0)
                     _remove_pid(p["pid_ws_worker"], expected_pid=worker_proc.pid)
                     worker_proc = None
                 log_writer.close()
@@ -1536,7 +1501,7 @@ def run_supervise_cc(project_dir, extra_args=None):
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    creationflags=_windows_child_creationflags(),
+                    **_proc_util.isolated_popen_kwargs(detached=False),
                 )
                 _write_pid(
                     p["pid_cc"],
@@ -1558,13 +1523,7 @@ def run_supervise_cc(project_dir, extra_args=None):
                     if rc is None:
                         terminate_pid(cc_proc.pid, timeout=5.0, tree=True, proc=cc_proc)
                         rc = cc_proc.poll()
-                    if pump_t is not None:
-                        pump_t.join(timeout=3.0)
-                    if cc_proc.stdout is not None:
-                        try:
-                            cc_proc.stdout.close()
-                        except OSError:
-                            pass
+                    _proc_util.safe_close_pipe(cc_proc.stdout, pump_t, join_timeout=3.0)
                     _remove_pid(p["pid_cc"], expected_pid=cc_proc.pid)
                     cc_proc = None
                 log_writer.close()
@@ -1765,7 +1724,7 @@ def cmd_start(project_dir, extra_args=None):
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    creationflags=_windows_child_creationflags(),
+                    **_proc_util.isolated_popen_kwargs(detached=False),
                 )
                 _write_pid(p["pid_cc"], cc_proc.pid, role="cc-connect", project_dir=p["root"])
                 tee_t = _start_log_pump(cc_proc.stdout, log_writer)
@@ -1782,13 +1741,7 @@ def cmd_start(project_dir, extra_args=None):
                     if rc is None:
                         terminate_pid(cc_proc.pid, timeout=5.0, tree=True, proc=cc_proc)
                         rc = cc_proc.poll()
-                    if tee_t is not None:
-                        tee_t.join(timeout=3.0)
-                    if cc_proc.stdout is not None:
-                        try:
-                            cc_proc.stdout.close()
-                        except OSError:
-                            pass
+                    _proc_util.safe_close_pipe(cc_proc.stdout, tee_t, join_timeout=3.0)
                     _remove_pid(p["pid_cc"], expected_pid=cc_proc.pid)
                     cc_proc = None
                 log_writer.close()
@@ -1960,6 +1913,17 @@ def _cmd_stop_locked(project_dir):
             stop_file=p["stop_cc_sup"],
         )
         stopped_any = True
+    for orphan_sup in _find_orphan_cc_supervisor_pids(p["root"]):
+        if orphan_sup != start_pid and file_lock.is_pid_alive(orphan_sup):
+            terminate_pid(
+                orphan_sup,
+                timeout=15.0,
+                tree=False,
+                expected_role="cc-supervisor",
+                expected_project_dir=p["root"],
+                stop_file=p["stop_cc_sup"],
+            )
+            stopped_any = True
     _remove_pid(p["pid_start"])
     _clear_stop_file(p["stop_cc_sup"])
 
@@ -2016,6 +1980,18 @@ def _cmd_stop_locked(project_dir):
         )
         ws_stopped = True
         stopped_any = True
+    for orphan_ws_sup in _find_orphan_ws_supervisor_pids(p["root"]):
+        if orphan_ws_sup != ws_sup_pid and file_lock.is_pid_alive(orphan_ws_sup):
+            terminate_pid(
+                orphan_ws_sup,
+                timeout=12.0,
+                tree=False,
+                expected_role="ws-guard-supervisor",
+                expected_project_dir=p["root"],
+                stop_file=p["stop_ws_sup"],
+            )
+            ws_stopped = True
+            stopped_any = True
     _remove_pid(p["pid_ws_sup"])
     _clear_stop_file(p["stop_ws_sup"])
 
@@ -2185,14 +2161,14 @@ def cmd_restart_ws_guard(project_dir):
 # ---------------------------------------------------------------------------
 
 def _webui_settings(project_dir):
-    p = _paths(project_dir)
-    env_cfg = parse_bot_env(p["env"])
-    host = (os.environ.get("WEBUI_HOST") or env_cfg.get("WEBUI_HOST") or "127.0.0.1").strip()
-    raw_port = (os.environ.get("WEBUI_PORT") or env_cfg.get("WEBUI_PORT") or "8765").strip()
+    # WEBUI_HOST / WEBUI_PORT are blocked from bot.env overlay for bind-safety;
+    # read strictly from process environment variables with loopback default.
+    _ = project_dir
+    host = (os.environ.get("WEBUI_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    raw_port = (os.environ.get("WEBUI_PORT") or "8765").strip()
     port = _parse_port_int(raw_port, 8765)
     display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    url_host = f"[{display_host}]" if (":" in display_host and not display_host.startswith("[")) else display_host
-    url = f"http://{url_host}:{port}"
+    url = _safe_primitives.format_host_port_url("http", display_host, port)
     return host, port, display_host, url
 
 

@@ -17,7 +17,7 @@ class PokeWakeupPlugin(BotPlugin):
     builtin = True
     default_enabled = True
     hot_reload = True
-    affects_sandbox_prompt = False
+    affects_sandbox_prompt = True
     env_flags = ("GUARD_POKE_LISTEN",)
     related_views = ("config", "workbench", "permissions")
 

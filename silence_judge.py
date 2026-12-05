@@ -68,6 +68,38 @@ _PATH_WIN_RE = re.compile(r"[A-Za-z]:\\[^\s\"'<>|]+")
 _PATH_TILDE_RE = re.compile(r"~/[^\s\"'<>|]+")
 
 _SHADOW_WRITE_LOCK = threading.Lock()
+_JUDGE_CONCURRENCY_SEM = threading.BoundedSemaphore(2)
+_CB_LOCK = threading.Lock()
+_CB_CONSECUTIVE_ERRORS = 0
+_CB_OPEN_UNTIL = 0.0
+_CB_ERROR_THRESHOLD = 3
+_CB_COOLDOWN_SECS = 60.0
+_TS_PREFIX_RE = re.compile(r"^\[\d{1,2}:\d{2}\]\s*")
+
+
+def reset_circuit_breaker() -> None:
+    """Reset the silence-judge consecutive-error circuit breaker (used in tests/recovery)."""
+    global _CB_CONSECUTIVE_ERRORS, _CB_OPEN_UNTIL
+    with _CB_LOCK:
+        _CB_CONSECUTIVE_ERRORS = 0
+        _CB_OPEN_UNTIL = 0.0
+
+
+def _cb_is_open() -> bool:
+    with _CB_LOCK:
+        return time.monotonic() < _CB_OPEN_UNTIL
+
+
+def _cb_record_outcome(ok: bool) -> None:
+    global _CB_CONSECUTIVE_ERRORS, _CB_OPEN_UNTIL
+    with _CB_LOCK:
+        if ok:
+            _CB_CONSECUTIVE_ERRORS = 0
+            _CB_OPEN_UNTIL = 0.0
+        else:
+            _CB_CONSECUTIVE_ERRORS += 1
+            if _CB_CONSECUTIVE_ERRORS >= _CB_ERROR_THRESHOLD:
+                _CB_OPEN_UNTIL = time.monotonic() + _CB_COOLDOWN_SECS
 
 
 def get_judge_mode(env: dict[str, str] | None = None) -> str:
@@ -210,11 +242,13 @@ def build_judge_prompt(
 
     # Remove trailing duplicate when NapCat history already contains the current message
     if ctx_lines and safe_body != "(空消息)":
-        tail_body = ctx_lines[-1][2:].strip()
+        tail_body = _TS_PREFIX_RE.sub("", ctx_lines[-1][2:].strip())
         if (
             tail_body == f"{safe_sender}: {safe_body}"
-            or tail_body.endswith(f": {safe_body}")
-            and safe_sender in tail_body.split(":", 1)[0]
+            or (
+                tail_body.endswith(f": {safe_body}")
+                and safe_sender in tail_body.split(":", 1)[0]
+            )
         ):
             ctx_lines.pop()
 
@@ -315,6 +349,38 @@ def _ensure_judge_agent_file(cwd: str) -> None:
     os.replace(tmp_path, agent_path)
 
 
+def _record_judge_usage(
+    usage_val: Any,
+    *,
+    group_id: str,
+    model: str,
+    decision: str,
+    duration_ms: int,
+    response_len: int,
+) -> None:
+    if not isinstance(usage_val, dict) or not usage_val:
+        return
+    try:
+        import token_usage as _token_usage
+
+        _gid = str(group_id or "").strip()
+        _token_usage.record_usage(
+            usage=usage_val,
+            session_key=(f"qq:g:{_gid}" if _gid else "system:silence_judge"),
+            is_group=bool(_gid),
+            group_id=_gid,
+            source="silence_judge",
+            model=model,
+            thought_level="low",
+            is_silent=(decision == "NO"),
+            is_ambient=True,
+            duration_ms=duration_ms,
+            response_len=response_len,
+        )
+    except Exception:
+        pass
+
+
 def judge_turn(
     *,
     mode_label: str,
@@ -330,9 +396,20 @@ def judge_turn(
     runner_fn: Callable[..., dict[str, Any]] | None = None,
     on_proc_start: Callable[[Any], None] | None = None,
     on_proc_exit: Callable[[Any], None] | None = None,
+    use_circuit_breaker: bool | None = None,
 ) -> dict[str, Any]:
     """Run one stateless silence judgment. Always fails open to ``SPEAK`` on error."""
     started = time.monotonic()
+    enforce_guards = (runner_fn is None) if use_circuit_breaker is None else bool(use_circuit_breaker)
+    if enforce_guards and _cb_is_open():
+        return {
+            "decision": "SPEAK",
+            "ok": False,
+            "error": "circuit_breaker_open",
+            "usage": None,
+            "duration_ms": 0,
+        }
+
     allow_repeat = bool(str(repeat_offer or "").strip())
     prompt = build_judge_prompt(
         mode_label=mode_label,
@@ -343,6 +420,18 @@ def judge_turn(
     )
     eff_model = str(model or get_judge_model()).strip()
     eff_timeout = get_judge_timeout_secs() if timeout_secs is None else max(1.0, float(timeout_secs))
+
+    sem_acquired = False
+    if enforce_guards:
+        sem_acquired = _JUDGE_CONCURRENCY_SEM.acquire(timeout=0.05)
+        if not sem_acquired:
+            return {
+                "decision": "SPEAK",
+                "ok": False,
+                "error": "judge_concurrency_limited",
+                "usage": None,
+                "duration_ms": max(0, int(round((time.monotonic() - started) * 1000.0))),
+            }
 
     try:
         if runner_fn is not None:
@@ -391,6 +480,8 @@ def judge_turn(
                     "error": err_out,
                 }
     except Exception as exc:
+        if enforce_guards:
+            _cb_record_outcome(False)
         dur_ms = max(0, int(round((time.monotonic() - started) * 1000.0)))
         return {
             "decision": "SPEAK",
@@ -399,19 +490,33 @@ def judge_turn(
             "usage": None,
             "duration_ms": dur_ms,
         }
+    finally:
+        if sem_acquired:
+            _JUDGE_CONCURRENCY_SEM.release()
 
     dur_ms = max(0, int(round((time.monotonic() - started) * 1000.0)))
     if not isinstance(raw_res, dict) or not raw_res.get("ok"):
+        if enforce_guards:
+            _cb_record_outcome(False)
         err_msg = ""
+        usage_err = raw_res.get("usage") if isinstance(raw_res, dict) else None
         if isinstance(raw_res, dict):
             err_msg = str(raw_res.get("error") or "judge_failed")
         else:
             err_msg = "invalid_judge_result"
+        _record_judge_usage(
+            usage_err,
+            group_id=group_id,
+            model=eff_model,
+            decision="SPEAK",
+            duration_ms=dur_ms,
+            response_len=len(str(raw_res.get("text") or "")) if isinstance(raw_res, dict) else 0,
+        )
         return {
             "decision": "SPEAK",
             "ok": False,
             "error": _sanitize_error(err_msg),
-            "usage": raw_res.get("usage") if isinstance(raw_res, dict) else None,
+            "usage": usage_err,
             "duration_ms": dur_ms,
         }
 
@@ -419,27 +524,17 @@ def judge_turn(
         str(raw_res.get("text") or ""),
         allow_repeat=allow_repeat,
     )
+    if enforce_guards:
+        _cb_record_outcome(parsed_ok)
     usage_val = raw_res.get("usage")
-    if isinstance(usage_val, dict) and usage_val:
-        try:
-            import token_usage as _token_usage
-
-            _gid = str(group_id or "").strip()
-            _token_usage.record_usage(
-                usage=usage_val,
-                session_key=(f"qq:g:{_gid}" if _gid else "system:silence_judge"),
-                is_group=bool(_gid),
-                group_id=_gid,
-                source="silence_judge",
-                model=eff_model,
-                thought_level="low",
-                is_silent=(decision == "NO"),
-                is_ambient=True,
-                duration_ms=dur_ms,
-                response_len=len(str(raw_res.get("text") or "")),
-            )
-        except Exception:
-            pass
+    _record_judge_usage(
+        usage_val,
+        group_id=group_id,
+        model=eff_model,
+        decision=decision,
+        duration_ms=dur_ms,
+        response_len=len(str(raw_res.get("text") or "")),
+    )
     return {
         "decision": decision,
         "ok": parsed_ok,

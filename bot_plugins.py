@@ -521,6 +521,7 @@ _discover_lock = threading.RLock()
 _registry_lock = threading.Lock()
 _registry_dir: Optional[str] = None
 _registry_dir_fp: Optional[Tuple[Tuple[str, int, int], ...]] = None
+_registry_fp_checked_at: float = 0.0
 _registry_plugins: Dict[str, BotPlugin] = {}
 _registry_cap_map: Dict[str, BotPlugin] = {}
 _registry_load_errors: List[Dict[str, str]] = []
@@ -795,15 +796,27 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
       or spoofing ``builtin = True``.
     - Never holds ``_cache_lock`` or ``_registry_lock`` across ``exec_module`` or ``file_lock``.
     """
-    global _registry_dir, _registry_dir_fp, _registry_plugins, _registry_cap_map
+    global _registry_dir, _registry_dir_fp, _registry_fp_checked_at, _registry_plugins, _registry_cap_map
     global _registry_load_errors, _registry_loaded
 
     pdir = os.path.abspath(get_plugins_dir())
+    now_m = time.monotonic()
+
+    if not force:
+        with _registry_lock:
+            if (
+                _registry_loaded
+                and _registry_dir == pdir
+                and (now_m - _registry_fp_checked_at) < _STAT_CHECK_INTERVAL
+            ):
+                return dict(_registry_plugins)
+
     cur_fp = _compute_plugins_dir_fingerprint(pdir)
 
     if not force:
         with _registry_lock:
             if _registry_loaded and _registry_dir == pdir and _registry_dir_fp == cur_fp:
+                _registry_fp_checked_at = now_m
                 return dict(_registry_plugins)
 
     with _discover_lock:
@@ -812,6 +825,7 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
         if not force:
             with _registry_lock:
                 if _registry_loaded and _registry_dir == pdir and _registry_dir_fp == cur_fp:
+                    _registry_fp_checked_at = time.monotonic()
                     return dict(_registry_plugins)
 
         pdir_real = os.path.realpath(pdir)
@@ -820,6 +834,14 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
         is_default_plugins_dir = pdir_real_nc == default_pdir_real_nc
 
         raw_enabled_map, cfg_read_ok = _read_raw_enabled_map()
+        cfg_file_exists = os.path.isfile(os.path.abspath(get_plugins_file()))
+        allow_auto_custom = (
+            os.environ.get("BOT_PLUGINS_ALLOW_AUTO_ENABLE_CUSTOM", "").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+        # In the default plugins/ dir or whenever bot_plugins.json already exists on disk,
+        # unlisted custom plugins MUST require explicit admin opt-in before exec_module runs.
+        require_explicit_custom_optin = (is_default_plugins_dir or cfg_file_exists) and not allow_auto_custom
 
         loaded: Dict[str, BotPlugin] = {}
         cap_map: Dict[str, BotPlugin] = {}
@@ -900,6 +922,8 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
                         if cfg_read_ok:
                             if pid in raw_enabled_map:
                                 is_on = bool(raw_enabled_map[pid])
+                            elif require_explicit_custom_optin:
+                                is_on = False
                             else:
                                 is_on = _coerce_bool(meta.get("default_enabled"), False)
                             if is_on:
@@ -912,6 +936,8 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
                     if not any_enabled:
                         for meta in valid_metas:
                             stub = _StaticPluginStub(meta, fpath_real)
+                            if require_explicit_custom_optin and stub.id not in raw_enabled_map:
+                                stub.default_enabled = False
                             loaded[stub.id] = stub
                         continue
 
@@ -982,6 +1008,7 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
         with _registry_lock:
             _registry_dir = pdir
             _registry_dir_fp = cur_fp
+            _registry_fp_checked_at = time.monotonic()
             _registry_plugins = loaded
             _registry_cap_map = cap_map
             _registry_load_errors = errors
@@ -1021,6 +1048,7 @@ _cache_lock = threading.Lock()
 _cached_path: Optional[str] = None
 _cached_config: Optional[Dict[str, Any]] = None
 _cached_sig: Optional[Tuple[int, int]] = None
+_cached_from_disk: bool = False
 _cached_epoch: int = 0
 _last_stat_check: float = 0.0
 _STAT_CHECK_INTERVAL = 0.8
@@ -1117,12 +1145,16 @@ def _needs_custom_plugin_reload(raw_plugins: Any) -> bool:
 
 
 def invalidate_cache() -> None:
-    global _cached_config, _cached_sig, _cached_epoch, _last_stat_check
+    global _cached_config, _cached_sig, _cached_from_disk, _cached_epoch, _last_stat_check
+    global _registry_fp_checked_at
     with _cache_lock:
         _cached_config = None
         _cached_sig = None
+        _cached_from_disk = False
         _cached_epoch = 0
         _last_stat_check = 0.0
+    with _registry_lock:
+        _registry_fp_checked_at = 0.0
 
 
 def _write_config_locked(cfg: Dict[str, Any], path: str) -> Optional[Tuple[int, int]]:
@@ -1168,7 +1200,7 @@ def load_config(force: bool = False) -> Dict[str, Any]:
     - Preserves last valid cache (or fails closed without caching mtime) on read/parse error.
     - Auto-syncs registry when ``registry_epoch`` or plugins directory fingerprint changes.
     """
-    global _cached_path, _cached_config, _cached_sig, _cached_epoch, _last_stat_check
+    global _cached_path, _cached_config, _cached_sig, _cached_from_disk, _cached_epoch, _last_stat_check
 
     path = os.path.abspath(get_plugins_file())
     now = time.monotonic()
@@ -1238,13 +1270,14 @@ def load_config(force: bool = False) -> Dict[str, Any]:
             _cached_path = path
             _cached_config = cfg
             _cached_sig = None
+            _cached_from_disk = False
             _cached_epoch = int(cfg.get("registry_epoch") or 0)
             _last_stat_check = now
         return copy.deepcopy(cfg)
 
     if read_failed:
         with _cache_lock:
-            if _cached_config is not None and _cached_path == path:
+            if _cached_config is not None and _cached_path == path and _cached_from_disk:
                 return copy.deepcopy(_cached_config)
         return copy.deepcopy(_fail_closed_config())
 
@@ -1259,6 +1292,7 @@ def load_config(force: bool = False) -> Dict[str, Any]:
         _cached_path = path
         _cached_config = cfg
         _cached_sig = file_sig
+        _cached_from_disk = True
         _cached_epoch = int(cfg.get("registry_epoch") or 0)
         _last_stat_check = now
     return copy.deepcopy(cfg)
@@ -1266,29 +1300,33 @@ def load_config(force: bool = False) -> Dict[str, Any]:
 
 def save_config(raw: Any, path: Optional[str] = None) -> Dict[str, Any]:
     """Normalize and atomically persist ``data/bot_plugins.json``."""
-    global _cached_path, _cached_config, _cached_sig, _cached_epoch, _last_stat_check
+    global _cached_path, _cached_config, _cached_sig, _cached_from_disk, _cached_epoch, _last_stat_check
 
     target = os.path.abspath(path or get_plugins_file())
     lock_path = target + ".lock"
 
-    # Normalize outside file_lock? Preserve existing registry_epoch if caller didn't specify one
     cfg = normalize_config(raw)
     cfg["updated_at"] = _now_iso()
+    is_default_target = target == os.path.abspath(get_plugins_file())
 
     with file_lock(lock_path, exclusive=True):
         sig = _write_config_locked(cfg, target)
+        if is_default_target:
+            with _cache_lock:
+                _cached_path = target
+                _cached_config = copy.deepcopy(cfg)
+                _cached_sig = sig
+                _cached_from_disk = True
+                _cached_epoch = int(cfg.get("registry_epoch") or 0)
+                _last_stat_check = time.monotonic()
 
     if _needs_custom_plugin_reload(cfg.get("plugins")):
         discover_plugins(force=True)
         cfg = normalize_config(cfg)
-
-    if target == os.path.abspath(get_plugins_file()):
-        with _cache_lock:
-            _cached_path = target
-            _cached_config = copy.deepcopy(cfg)
-            _cached_sig = sig
-            _cached_epoch = int(cfg.get("registry_epoch") or 0)
-            _last_stat_check = time.monotonic()
+        if is_default_target:
+            with _cache_lock:
+                if _cached_path == target and _cached_sig == sig:
+                    _cached_config = copy.deepcopy(cfg)
 
     return copy.deepcopy(cfg)
 
@@ -1298,13 +1336,14 @@ def mutate_config(
     path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Atomically read-modify-write ``bot_plugins.json`` under an exclusive ``file_lock``."""
-    global _cached_path, _cached_config, _cached_sig, _cached_epoch, _last_stat_check
+    global _cached_path, _cached_config, _cached_sig, _cached_from_disk, _cached_epoch, _last_stat_check
 
     target = os.path.abspath(path or get_plugins_file())
     parent = os.path.dirname(target)
     if parent:
         os.makedirs(parent, exist_ok=True)
     lock_path = target + ".lock"
+    is_default_target = target == os.path.abspath(get_plugins_file())
 
     # Ensure plugin registry is initialized before entering file_lock
     discover_plugins()
@@ -1329,18 +1368,23 @@ def mutate_config(
         cfg = normalize_config(nxt)
         cfg["updated_at"] = _now_iso()
         sig = _write_config_locked(cfg, target)
+        if is_default_target:
+            with _cache_lock:
+                _cached_path = target
+                _cached_config = copy.deepcopy(cfg)
+                _cached_sig = sig
+                _cached_from_disk = True
+                _cached_epoch = int(cfg.get("registry_epoch") or 0)
+                _last_stat_check = time.monotonic()
 
     # If mutator enabled a previously unloaded custom plugin, execute & load it now (outside locks)
     if _needs_custom_plugin_reload(cfg.get("plugins")):
         discover_plugins(force=True)
-
-    if target == os.path.abspath(get_plugins_file()):
-        with _cache_lock:
-            _cached_path = target
-            _cached_config = copy.deepcopy(cfg)
-            _cached_sig = sig
-            _cached_epoch = int(cfg.get("registry_epoch") or 0)
-            _last_stat_check = time.monotonic()
+        if is_default_target:
+            cfg = normalize_config(cfg)
+            with _cache_lock:
+                if _cached_path == target and _cached_sig == sig:
+                    _cached_config = copy.deepcopy(cfg)
 
     return copy.deepcopy(cfg)
 
@@ -1698,12 +1742,22 @@ _LEAN_CHAT_AGENT_FRONTMATTER = (
 )
 
 
-def render_lean_chat_agent_md(compiled_gemini_text: str) -> str:
+def render_lean_chat_agent_md(
+    compiled_gemini_text: str,
+    *,
+    allow_web_search: bool = True,
+) -> str:
     """Render ``chat-sandbox/.agents/agents/hajimi-chat.md`` from compiled GEMINI.md text."""
     body = str(compiled_gemini_text or "").lstrip("\ufeff")
     if body and not body.endswith("\n"):
         body += "\n"
-    return _LEAN_CHAT_AGENT_FRONTMATTER + "\n" + body
+    if allow_web_search:
+        frontmatter = _LEAN_CHAT_AGENT_FRONTMATTER
+    else:
+        frontmatter = _LEAN_CHAT_AGENT_FRONTMATTER.replace(
+            "tools: [search_web]\n", "tools: []\n", 1
+        )
+    return frontmatter + "\n" + body
 
 
 # ---------------------------------------------------------------------------
@@ -1840,6 +1894,7 @@ def _read_workspace_gemini_text() -> str:
 def compute_token_budget(
     config: Optional[Dict[str, Any]] = None,
     workspace_gemini_text: Optional[str] = None,
+    prompt_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Calculate live active vs saved Token estimates across all plugins & GEMINI.md."""
     cfg = config if isinstance(config, dict) else load_config()
@@ -1888,7 +1943,11 @@ def compute_token_budget(
         if workspace_gemini_text is not None
         else _read_workspace_gemini_text()
     )
-    compiled_gemini = render_sandbox_gemini_md(raw_gemini, config=cfg) if raw_gemini else ""
+    compiled_gemini = (
+        render_sandbox_gemini_md(raw_gemini, config=cfg, prompt_mode=prompt_mode)
+        if raw_gemini
+        else ""
+    )
     raw_gemini_chars = len(raw_gemini)
     compiled_gemini_chars = len(compiled_gemini)
     saved_gemini_chars = max(0, raw_gemini_chars - compiled_gemini_chars)
@@ -1960,13 +2019,21 @@ def build_ui_state(
     env_map: Optional[Dict[str, str]] = None,
     workspace_gemini_text: Optional[str] = None,
     force: bool = False,
+    prompt_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build complete declarative payload for WebUI「插件管理」."""
     if force:
         discover_plugins(force=True)
     cfg = load_config(force=force)
     plugins = list_plugins()
-    budget = compute_token_budget(config=cfg, workspace_gemini_text=workspace_gemini_text)
+    eff_mode = prompt_mode
+    if eff_mode is None and isinstance(env_map, dict) and env_map.get("BOT_PROMPT_MODE"):
+        eff_mode = str(env_map.get("BOT_PROMPT_MODE") or "").strip().lower()
+    budget = compute_token_budget(
+        config=cfg,
+        workspace_gemini_text=workspace_gemini_text,
+        prompt_mode=eff_mode,
+    )
     env_src = env_map if isinstance(env_map, dict) else {}
 
     catalog_items: List[Dict[str, Any]] = []

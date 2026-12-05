@@ -1143,10 +1143,10 @@ export async function mount(container, ctx) {
     });
   }
 
-  async function selectGroupMemory(gid) {
+  async function selectGroupMemory(gid, { discardDraft = false } = {}) {
     const next = String(gid || '');
     if (!next || saving || destroyed) return;
-    if (isGroupDirty()) {
+    if (!discardDraft && isGroupDirty()) {
       if (next === selectedGid) return;
       const ok = await confirmModal({ title: '当前群共享记忆有未保存修改', message: '切换群将放弃当前草稿，是否继续？', confirmText: '继续', danger: true });
       if (!ok || destroyed || saving) return;
@@ -1298,10 +1298,20 @@ export async function mount(container, ctx) {
       b.addEventListener('click', async () => {
         const gid = selectedGid;
         const seq = groupLoadSeq;
+        const dirty = isGroupDirty();
+        if (dirty) {
+          const ok = await confirmModal({
+            title: '恢复将重新加载群记忆',
+            message: '当前有未保存草稿，是否放弃并恢复该群记忆条目？',
+            confirmText: '继续',
+            danger: true,
+          });
+          if (!ok || destroyed || saving || seq !== groupLoadSeq) return;
+        }
         try {
           await apiPost(`/api/memories/items/${encodeURIComponent(b.dataset.restoreGitem)}/restore`, {});
           showToast('已恢复群记忆条目', 'success');
-          if (seq === groupLoadSeq) await selectGroupMemory(gid);
+          if (seq === groupLoadSeq) await selectGroupMemory(gid, { discardDraft: dirty });
         } catch (err) {
           showToast(`恢复失败: ${err.message}`, 'error');
         }

@@ -48,6 +48,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import bot_env  # noqa: E402,F401  (loads bot.env before settings are read)
+from bot_core import safe_primitives as _safe_primitives  # noqa: E402
 import onebot_common  # noqa: E402
 
 try:
@@ -656,8 +657,12 @@ def _maybe_prune_locked(conn):
             pass
 
 
+_writer_inflight_cond = threading.Condition()
+_writer_inflight = 0
+
+
 def flush_writer(timeout=3.0):
-    """Drain any queued async history records and flush them synchronously to SQLite."""
+    """Drain any queued async history records and wait for in-flight batches to commit."""
     q = _writer_queue
     if q is None:
         return 0
@@ -672,11 +677,25 @@ def flush_writer(timeout=3.0):
                 break
         if not batch:
             break
-        by_db = {}
-        for db_p, rec in batch:
-            by_db.setdefault(db_p, []).append(rec)
-        for db_p, recs in by_db.items():
-            flushed += upsert_records(recs, db_path=db_p)
+        try:
+            by_db = {}
+            for db_p, rec in batch:
+                by_db.setdefault(db_p, []).append(rec)
+            for db_p, recs in by_db.items():
+                flushed += upsert_records(recs, db_path=db_p)
+        finally:
+            for _ in batch:
+                try:
+                    q.task_done()
+                except ValueError:
+                    pass
+    # Also wait for any batch already dequeued by _writer_thread to finish committing
+    with _writer_inflight_cond:
+        while _writer_inflight > 0:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            _writer_inflight_cond.wait(timeout=min(0.25, rem))
     return flushed
 
 
@@ -690,24 +709,38 @@ def _ensure_writer_thread():
         _writer_queue = queue.Queue(maxsize=2000)
 
         def _loop():
+            global _writer_inflight
             q = _writer_queue
             while True:
                 try:
                     first = q.get()
                 except Exception:
                     return
+                with _writer_inflight_cond:
+                    _writer_inflight += 1
                 batch = [first]
-                while len(batch) < 50:
-                    try:
-                        batch.append(q.get_nowait())
-                    except queue.Empty:
-                        break
-                # Group by db_path (normally always None -> default)
-                by_db = {}
-                for db_p, rec in batch:
-                    by_db.setdefault(db_p, []).append(rec)
-                for db_p, recs in by_db.items():
-                    upsert_records(recs, db_path=db_p)
+                try:
+                    while len(batch) < 50:
+                        try:
+                            batch.append(q.get_nowait())
+                        except queue.Empty:
+                            break
+                    # Group by db_path (normally always None -> default)
+                    by_db = {}
+                    for db_p, rec in batch:
+                        by_db.setdefault(db_p, []).append(rec)
+                    for db_p, recs in by_db.items():
+                        upsert_records(recs, db_path=db_p)
+                finally:
+                    for _ in batch:
+                        try:
+                            q.task_done()
+                        except ValueError:
+                            pass
+                    with _writer_inflight_cond:
+                        _writer_inflight = max(0, _writer_inflight - 1)
+                        if _writer_inflight == 0:
+                            _writer_inflight_cond.notify_all()
 
         _writer_thread = threading.Thread(target=_loop, name="chat-history-writer", daemon=True)
         _writer_thread.start()
@@ -1323,18 +1356,18 @@ def parse_time_expr(raw, is_end=False, now_dt=None):
         val = int(s)
         return val // 1000 if len(s) == 13 else val
 
-    # Relative shorthand: -2h / 2h / 30m / 3d
+    # Relative shorthand: -2h / 2h / 30m / 3d (clamped to prevent OverflowError on huge values)
     m_rel = re.match(r"^-?(\d+(?:\.\d+)?)\s*([mhd]|min|mins|hour|hours|day|days|分钟|小时|天)$", low)
     if m_rel:
-        amt = float(m_rel.group(1))
+        amt = _safe_primitives.safe_float(m_rel.group(1), 0.0, min_val=0.0, max_val=36500.0 * 24.0 * 60.0)
         unit = m_rel.group(2)
         if unit in ("m", "min", "mins", "分钟"):
-            delta = datetime.timedelta(minutes=amt)
+            delta = datetime.timedelta(minutes=min(amt, 36500.0 * 24.0 * 60.0))
         elif unit in ("h", "hour", "hours", "小时"):
-            delta = datetime.timedelta(hours=amt)
+            delta = datetime.timedelta(hours=min(amt, 36500.0 * 24.0))
         else:
-            delta = datetime.timedelta(days=amt)
-        return int((now - delta).timestamp())
+            delta = datetime.timedelta(days=min(amt, 36500.0))
+        return max(0, int(now.timestamp() - delta.total_seconds()))
 
     # Chinese day words: 今天 / 昨天 / 前天 [+ HH:MM]
     m_cn = re.match(r"^(今天|今日|昨天|昨日|前天)(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?$", s)
@@ -1568,18 +1601,15 @@ def normalize_history_query(raw_args):
         "1", "true", "yes", "on",
     )
 
-    try:
-        limit = int(float(a.get("limit") or a.get("count") or a.get("n") or 0))
-    except (TypeError, ValueError):
-        limit = 0
-    try:
-        offset = max(0, int(float(a.get("offset") or a.get("skip") or 0)))
-    except (TypeError, ValueError):
-        offset = 0
-    try:
-        window = int(float(a.get("window") or a.get("context") or a.get("radius") or 0))
-    except (TypeError, ValueError):
-        window = 0
+    limit = _safe_primitives.safe_int(
+        a.get("limit") or a.get("count") or a.get("n") or 0, 0
+    )
+    offset = _safe_primitives.safe_int(
+        a.get("offset") or a.get("skip") or 0, 0, min_val=0
+    )
+    window = _safe_primitives.safe_int(
+        a.get("window") or a.get("context") or a.get("radius") or 0, 0
+    )
 
     # Infer action if omitted or aliased
     if action in ("find", "grep", "filter"):

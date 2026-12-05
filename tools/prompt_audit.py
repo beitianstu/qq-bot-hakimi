@@ -88,7 +88,17 @@ def _query(path, sql, params=()):
     mode=ro open fails; immutable=1 reads the file as-is without locking. If a
     concurrent write leaves a torn page, retry on a private copy.
     """
-    uri = "file:{}?mode=ro&immutable=1".format(urllib.parse.quote(os.path.abspath(path)))
+    proj_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if proj_dir not in sys.path:
+        sys.path.insert(0, proj_dir)
+    try:
+        from bot_core import sqlite_util as _sqlite_util
+        uri = _sqlite_util.sqlite_ro_uri(path) + "&immutable=1"
+    except Exception:
+        abs_p = os.path.abspath(path).replace("\\", "/")
+        if not abs_p.startswith("/"):
+            abs_p = "/" + abs_p
+        uri = "file:{}?mode=ro&immutable=1".format(urllib.parse.quote(abs_p, safe="/:"))
     try:
         con = sqlite3.connect(uri, uri=True, timeout=5)
         try:
@@ -216,16 +226,30 @@ def user_turns(db_path):
     return out
 
 
+def _safe_mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
 def recent_dbs(limit=None, directory=None):
     files = glob.glob(os.path.join(directory or conversations_dir(), "*.db"))
-    files.sort(key=os.path.getmtime, reverse=True)
-    return files[:limit] if limit else files
+    stamped = []
+    for p in files:
+        try:
+            stamped.append((os.path.getmtime(p), p))
+        except OSError:
+            continue
+    stamped.sort(key=lambda item: item[0], reverse=True)
+    ordered = [p for _, p in stamped]
+    return ordered[:limit] if limit else ordered
 
 
 def describe_conversation(db_path):
     turns = user_turns(db_path)
     info = {"id": os.path.basename(db_path)[:-3], "path": db_path, "user_turns": len(turns),
-            "mtime": os.path.getmtime(db_path), "chat": "", "qq": bool(turns)}
+            "mtime": _safe_mtime(db_path), "chat": "", "qq": bool(turns)}
     if turns:
         m = _CC_HEADER_RE.search(turns[0])
         if m:
@@ -345,7 +369,11 @@ def print_turns(shares, top=20):
 
 
 def compare(old, new):
-    o, n = old["request"], new["request"]
+    o = (old or {}).get("request")
+    n = (new or {}).get("request")
+    if not isinstance(o, dict) or not isinstance(n, dict):
+        print("无法对比：旧或新审计结果缺少 gen_metadata request 数据")
+        return
     print("固定前缀：{:,} → {:,} tok（{:+,}）".format(
         _fixed_prefix_tokens(o), _fixed_prefix_tokens(n), _fixed_prefix_tokens(n) - _fixed_prefix_tokens(o)))
     print("  系统提示：{:,} → {:,} tok".format(o["system_prompt_tokens"], n["system_prompt_tokens"]))
@@ -388,7 +416,7 @@ def main(argv=None):
         texts = []
         cutoff = time.time() - args.days * 86400 if args.days else 0
         for p in recent_dbs():
-            if os.path.getmtime(p) < cutoff:
+            if _safe_mtime(p) < cutoff:
                 break
             turns = user_turns(p)
             if turns:

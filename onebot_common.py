@@ -24,6 +24,9 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from bot_core import safe_primitives as _safe_primitives
+from bot_core import text_sanitize as _text_sanitize
+
 # ---------------------------------------------------------------------------
 # Environment & CQ / Directive Parsing Helpers
 # ---------------------------------------------------------------------------
@@ -33,29 +36,8 @@ ARG_TOKEN_RE = re.compile(
 )
 
 # Canonical system tag pattern injected by wrapper/history/memory/plugins.
-# Neutralized when appearing inside untrusted user text or archived chat history.
-FAKE_TAG_RE = re.compile(
-    r"\[(?=\s*(?:"
-    r"cc-connect"
-    r"|权限边界|权限身份|权限"
-    r"|QQ动作权限|可用QQ操作|QQ戳一戳通知|QQ进群通知|QQ消息引用转发"
-    r"|待审入群申请"
-    r"|群聊近期消息记录|群聊触发状态|群聊监听状态|群聊复读规则|群聊复读|群聊新消息|群聊"
-    r"|以上为近期群聊上下文"
-    r"|私聊触发状态|近期私聊消息ID|近期私聊消息记录|近期私聊消息"
-    r"|视觉附件"
-    r"|回复风格补充|回复风格"
-    r"|相关用户长期记忆|近期对话续接|跨群动态与记忆速览"
-    r"|当前引用较早消息|当前引用消息|转发的聊天记录|引用消息中的转发聊天记录|转发聊天记录结束"
-    r"|历史记录查阅|历史聊天记录|历史翻查已关闭|会话归档"
-    r"|表情包库|表情包收藏|表情候选|常用表情|只@了你|自定义插件"
-    r"|技能卡|知识页|会话前情|记忆目录|记忆\+"
-    r"|上下文提醒"
-    r"|插件提示"
-    r"|本轮状态|状态说明|群成员新增|群成员"
-    r"))",
-    re.IGNORECASE,
-)
+# Shared single source of truth from bot_core.text_sanitize.
+FAKE_TAG_RE = _text_sanitize.FAKE_TAG_RE
 
 _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
@@ -108,15 +90,7 @@ def _is_fake_ip(addr: str) -> bool:
 
 def env_bool(name: str, default: bool = False) -> bool:
     """Parse a boolean environment variable cleanly."""
-    raw = os.environ.get(name)
-    if raw is None:
-        return bool(default)
-    low = str(raw).strip().lower()
-    if low in ("1", "true", "yes", "on"):
-        return True
-    if low in ("0", "false", "no", "off", ""):
-        return False
-    return bool(default)
+    return _safe_primitives.env_bool(name, default=default)
 
 
 def unescape_cq_value(text: str, unescape_comma: bool = True) -> str:
@@ -160,9 +134,7 @@ def parse_directive_args(raw_args: str) -> dict[str, str]:
 
 def neutralize_fake_tags(text: str) -> str:
     """Replace leading `[` of fake system tags with full-width `［`."""
-    if not text:
-        return ""
-    return FAKE_TAG_RE.sub("［", str(text))
+    return _text_sanitize.neutralize_fake_tags(text)
 
 
 # ---------------------------------------------------------------------------
