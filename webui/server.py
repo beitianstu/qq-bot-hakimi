@@ -226,6 +226,72 @@ def _parse_host_header(raw_host):
     return h, None
 
 
+_LOGIN_FAIL_LOCK = threading.Lock()
+_LOGIN_FAIL_LOG = {}  # ip -> [monotonic_ts, ...]
+_LOGIN_MAX_FAILS = 10
+_LOGIN_WINDOW_SECS = 60.0
+
+_EXCHANGE_CODE_LOCK = threading.Lock()
+_EXCHANGE_CODES = {}  # code -> expire_monotonic_ts
+_EXCHANGE_CODE_TTL_SECS = 60.0
+
+
+def _check_login_rate_limit(client_ip):
+    ip = str(client_ip or "unknown")
+    now = time.monotonic()
+    with _LOGIN_FAIL_LOCK:
+        stamps = [t for t in _LOGIN_FAIL_LOG.get(ip, []) if (now - t) < _LOGIN_WINDOW_SECS]
+        _LOGIN_FAIL_LOG[ip] = stamps
+        return len(stamps) < _LOGIN_MAX_FAILS
+
+
+def _record_login_failure(client_ip):
+    ip = str(client_ip or "unknown")
+    now = time.monotonic()
+    with _LOGIN_FAIL_LOCK:
+        stamps = [t for t in _LOGIN_FAIL_LOG.get(ip, []) if (now - t) < _LOGIN_WINDOW_SECS]
+        stamps.append(now)
+        _LOGIN_FAIL_LOG[ip] = stamps
+        if len(_LOGIN_FAIL_LOG) > 512:
+            for k in list(_LOGIN_FAIL_LOG.keys())[:128]:
+                _LOGIN_FAIL_LOG.pop(k, None)
+
+
+def _issue_exchange_code():
+    code = secrets.token_urlsafe(24)
+    now = time.monotonic()
+    with _EXCHANGE_CODE_LOCK:
+        for k, exp in list(_EXCHANGE_CODES.items()):
+            if exp <= now:
+                _EXCHANGE_CODES.pop(k, None)
+        _EXCHANGE_CODES[code] = now + _EXCHANGE_CODE_TTL_SECS
+    return code
+
+
+def _consume_exchange_code(code):
+    c = str(code or "").strip()
+    if not c:
+        return False
+    now = time.monotonic()
+    with _EXCHANGE_CODE_LOCK:
+        exp = _EXCHANGE_CODES.pop(c, None)
+    return bool(exp is not None and exp > now)
+
+
+def _is_trusted_https_proxy(handler):
+    if not getattr(handler.server, "allow_remote", False):
+        return False
+    xfp = (handler.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    return xfp == "https"
+
+
+def _cookie_header_value(expected_token, *, is_https=False):
+    val = f"{AUTH_COOKIE_NAME}={expected_token}; Path=/; HttpOnly; SameSite=Strict"
+    if is_https:
+        val += "; Secure"
+    return val
+
+
 def _parse_origin_url(raw_url):
     """Parse Origin or Referer URL into (scheme, normalized_host, normalized_port) or None."""
     s = str(raw_url or "").strip()
@@ -269,6 +335,7 @@ def _parse_int_param(val, default, min_val=None, max_val=None):
 
 class HajimiHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    block_on_close = False
     allow_reuse_address = (os.name != "nt")
 
     def __init__(
@@ -510,21 +577,33 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def _try_handle_query_token_login(self, path, qs):
-        """Validate `GET /?token=<tok>` -> set HttpOnly SameSite=Strict cookie & 302 redirect to clean URL."""
-        if "token" not in qs:
+        """Validate `GET /?token=<tok>` or one-time `GET /?code=<code>` -> set HttpOnly cookie & 302 redirect."""
+        has_token = "token" in qs
+        has_code = "code" in qs
+        if not has_token and not has_code:
             return False
         if not getattr(self.server, "require_auth", True):
             return False
+        client_ip = (self.client_address[0] if self.client_address else "")
+        if not _check_login_rate_limit(client_ip):
+            self._send_error_json("登录尝试过于频繁，请稍后再试", status_code=HTTPStatus.TOO_MANY_REQUESTS)
+            return True
         expected = getattr(self.server, "auth_token", "") or ""
-        provided = (qs.get("token", [""])[0] or "").strip()
-        if not expected or not provided or not hmac.compare_digest(provided, expected):
+        ok_auth = False
+        if has_code:
+            ok_auth = _consume_exchange_code((qs.get("code", [""])[0] or "").strip())
+        elif has_token:
+            provided = (qs.get("token", [""])[0] or "").strip()
+            ok_auth = bool(expected and provided and hmac.compare_digest(provided, expected))
+        if not ok_auth or not expected:
+            _record_login_failure(client_ip)
             self._send_auth_required(is_api=False)
             return True
 
         remaining_pairs = [
             (k, v)
             for k, vals in qs.items()
-            if k != "token"
+            if k not in ("token", "code")
             for v in vals
         ]
         clean_loc = path if path.startswith("/") else "/"
@@ -534,7 +613,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.FOUND)
             self.send_header(
                 "Set-Cookie",
-                f"{AUTH_COOKIE_NAME}={expected}; Path=/; HttpOnly; SameSite=Strict",
+                _cookie_header_value(expected, is_https=_is_trusted_https_proxy(self)),
             )
             self.send_header("Location", clean_loc)
             self.send_header("Cache-Control", "no-store")
@@ -556,6 +635,11 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             self._send_security_headers()
             self.end_headers()
             return
+        client_ip = (self.client_address[0] if self.client_address else "")
+        if not _check_login_rate_limit(client_ip):
+            self.close_connection = True
+            self._send_error_json("登录尝试过于频繁，请 1 分钟后再试", status_code=HTTPStatus.TOO_MANY_REQUESTS)
+            return
         raw_len = (self.headers.get("Content-Length") or "0").strip()
         if not _ASCII_PORT_RE.match(raw_len):
             self.close_connection = True
@@ -575,13 +659,14 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             return
         expected = getattr(self.server, "auth_token", "") or ""
         if not expected or not provided or not hmac.compare_digest(provided, expected):
+            _record_login_failure(client_ip)
             self._send_auth_required(is_api=False)
             return
         try:
             self.send_response(HTTPStatus.SEE_OTHER)
             self.send_header(
                 "Set-Cookie",
-                f"{AUTH_COOKIE_NAME}={expected}; Path=/; HttpOnly; SameSite=Strict",
+                _cookie_header_value(expected, is_https=_is_trusted_https_proxy(self)),
             )
             self.send_header("Location", "/")
             self.send_header("Cache-Control", "no-store")
@@ -659,19 +744,21 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         referer = self.headers.get("Referer")
 
+        allowed_schemes = ("http", "https") if _is_trusted_https_proxy(self) else ("http",)
+
         if origin is not None:
             parsed = _parse_origin_url(origin)
             if not parsed:
                 self._send_error_json("拒绝跨站请求（非法 Origin）", status_code=HTTPStatus.FORBIDDEN)
                 return False
             orig_scheme, orig_host, orig_port = parsed
-            if orig_scheme != "http":
+            if orig_scheme not in allowed_schemes:
                 self._send_error_json("拒绝跨站请求（Origin 协议不匹配）", status_code=HTTPStatus.FORBIDDEN)
                 return False
             if orig_host != req_host and orig_host not in allowed_hosts:
                 self._send_error_json("拒绝跨站请求（Origin 不在允许列表）", status_code=HTTPStatus.FORBIDDEN)
                 return False
-            if srv_port is not None and orig_port != srv_port:
+            if srv_port is not None and not (orig_scheme == "https" and orig_port == 443) and orig_port != srv_port:
                 self._send_error_json("拒绝跨站请求（Origin 端口不匹配）", status_code=HTTPStatus.FORBIDDEN)
                 return False
         elif referer is not None and referer.strip():
@@ -680,13 +767,13 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json("拒绝跨站请求（非法 Referer）", status_code=HTTPStatus.FORBIDDEN)
                 return False
             ref_scheme, ref_host, ref_port = parsed
-            if ref_scheme != "http":
+            if ref_scheme not in allowed_schemes:
                 self._send_error_json("拒绝跨站请求（Referer 协议不匹配）", status_code=HTTPStatus.FORBIDDEN)
                 return False
             if ref_host != req_host and ref_host not in allowed_hosts:
                 self._send_error_json("拒绝跨站请求（Referer 不在允许列表）", status_code=HTTPStatus.FORBIDDEN)
                 return False
-            if srv_port is not None and ref_port != srv_port:
+            if srv_port is not None and not (ref_scheme == "https" and ref_port == 443) and ref_port != srv_port:
                 self._send_error_json("拒绝跨站请求（Referer 端口不匹配）", status_code=HTTPStatus.FORBIDDEN)
                 return False
 
@@ -753,6 +840,13 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         if getattr(self, "_invalidate_overview_before_ok", False):
             services.invalidate_overview_cache()
             self._invalidate_overview_before_ok = False
+            req_path = urllib.parse.urlparse(getattr(self, "path", "") or "").path.rstrip("/")
+            if not req_path.startswith("/api/services/"):
+                try:
+                    if services.control_client.is_native_engine(stores.parse_bot_env()):
+                        services.control_client.reload_core()
+                except Exception:
+                    pass
         self._send_json(status_code, {"ok": True, "data": data})
 
     def _send_error_json(self, message, status_code=HTTPStatus.BAD_REQUEST, extra=None):
@@ -1365,6 +1459,16 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
 
         try:
             # --- Overview & Analytics ---
+            if method == "POST" and path == "/api/auth/exchange-code":
+                self._read_json_body(allow_empty=True)
+                return self._send_ok({"code": _issue_exchange_code(), "ttl_secs": int(_EXCHANGE_CODE_TTL_SECS)})
+
+            if method == "GET" and path == "/api/core/jobs":
+                st = qs.get("status", [""])[0]
+                jt = qs.get("job_type", [""])[0]
+                lim = _parse_int_param(qs.get("limit", ["100"])[0], 100, min_val=1, max_val=500)
+                return self._send_ok(services.get_worker_jobs(status=st, job_type=jt, limit=lim))
+
             if method == "GET" and path == "/api/overview":
                 force = _parse_bool_param(qs.get("refresh", [""])[0], False)
                 return self._send_ok(services.get_overview(force=force))
@@ -1893,6 +1997,30 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                         )
                     )
 
+                if parts == ["dlq"] and method == "GET":
+                    limit = _parse_int_param(qs.get("limit", ["100"])[0], 100, min_val=1, max_val=500)
+                    ck = qs.get("chat_key", [""])[0]
+                    return self._send_ok(stores.list_dlq_messages(limit=limit, chat_key=ck))
+
+                if len(parts) == 3 and parts[0] == "dlq" and parts[2] == "replay" and method == "POST":
+                    self._read_json_body(allow_empty=True)
+                    return self._send_ok(stores.replay_dlq_message(parts[1]))
+
+                if len(parts) == 3 and parts[0] == "dlq" and parts[2] == "discard" and method == "POST":
+                    self._read_json_body(allow_empty=True)
+                    return self._send_ok(stores.discard_dlq_message(parts[1]))
+
+                if parts == ["tombstones"] and method == "GET":
+                    limit = _parse_int_param(qs.get("limit", ["200"])[0], 200, min_val=1, max_val=500)
+                    scope = qs.get("scope", [""])[0]
+                    owner_uid = qs.get("owner_uid", [""])[0]
+                    return self._send_ok(
+                        stores.list_memory_tombstones(limit=limit, scope=scope, owner_uid=owner_uid)
+                    )
+
+                if len(parts) == 2 and parts[0] == "tombstones" and method == "DELETE":
+                    return self._send_ok(stores.delete_memory_tombstone(parts[1]))
+
                 if len(parts) == 3 and parts[0] == "items" and parts[2] == "restore" and method == "POST":
                     mem_id = parts[1]
                     self._read_json_body(allow_empty=True)
@@ -1909,7 +2037,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                     scope = body.get("scope", "public") if isinstance(body, dict) else "public"
                     return self._send_ok(stores.trigger_consolidation(uid, scope=scope))
 
-                if len(parts) == 1 and parts[0] not in ("groups", "conflicts", "maintenance", "items"):
+                if len(parts) == 1 and parts[0] not in ("groups", "conflicts", "maintenance", "items", "dlq", "tombstones"):
                     uid = parts[0]
                     if method == "GET":
                         gmap = services.napcat_get_group_list().get("group_map", {})

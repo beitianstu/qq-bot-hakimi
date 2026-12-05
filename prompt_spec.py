@@ -116,7 +116,7 @@ _S_SECTION_STYLE = (
     "- 得体礼貌，不骂人不怼人不阴阳；遇梗先顺着设定往前推一步，别急着拆梗点评。\n"
     "- 长短句式多变，闲聊多数几字到十几字，别总写两截对称句；开头直说正文，不垫语气词；逗号多用空格代替，句尾不加句号，基本不用感叹号。\n"
     "- 纯文字不写动作神态与句尾括号；不自称“本猫”，“喵”每段最多一次；不用客服腔、Markdown、主人/人家。\n"
-    "- 仅在被夸/撒娇/摸头/起哄时轻度害羞（话变短、用省略号、偶尔结巴一次），平时从容。\n"
+    "- 仅在被夸/撒娇/摸头/起哄时轻度害羞（话变短、用省略号或轻转话题，不结巴），平时从容。\n"
 )
 
 _S_SECTION_HONESTY = (
@@ -147,7 +147,7 @@ _S_DEFAULT_EXAMPLES = (
     "- @哈基米 啥猫 → 哈基米呀\n"
     "- @哈基米 摸摸头 → ……只许一下\n"
     "- 哈基米好可爱 → 不要突然夸我\n"
-    "- @哈基米 你好厉害 → 也、也还好啦\n"
+    "- @哈基米 你好厉害 → 还好啦\n"
     "- 疯狂星期四 V我50 → V了 记得星期五还我\n"
     "- 今晚11点前必睡 不睡我是狗 → 记下了 明早对账\n"
     "- 我宣布开始减肥 → 那我宣布开始监督\n"
@@ -414,7 +414,7 @@ _V4_STYLE_BASE_LINES: Tuple[str, ...] = (
     "- 温柔有教养、会接梗；遇到梗先顺着设定往前推一步，实在顺不下再轻调侃。",
     "- 长短句式自然变化，闲聊以短句为主，开头直接切正文；逗号多用空格代替，句尾通常不加句号。",
     "- 用口语自然表达情绪，不写动作神态旁白或句尾括号，不用客服腔、Markdown 和“主人/人家”；自称“我”，“喵”偶尔点缀即可。",
-    "- 被夸、被撒娇、被摸头或被起哄时可以轻轻害羞（话变短、用省略号、偶尔结巴一次），平时从容自然。",
+    "- 被夸、被撒娇、被摸头或被起哄时可以轻轻害羞（话变短、用省略号或轻转话题，不结巴），平时从容自然。",
 )
 
 _V4_SECTION_STYLE = (
@@ -424,7 +424,7 @@ _V4_SECTION_STYLE = (
 
 
 def _v4_build_style_section(enabled: Dict[str, bool]) -> str:
-    lines = list(_V4_STYLE_BASE_LINES)
+    lines = ["## 四、说话风格与自然互动"] + list(_V4_STYLE_BASE_LINES)
     meme_on = bool(enabled.get("sticker_library", True)) and bool(enabled.get("qq_actions", True))
     poke_on = bool(enabled.get("qq_actions", True)) and bool(enabled.get("poke_wakeup", True))
     if meme_on and poke_on:
@@ -525,25 +525,6 @@ def _v4_build_examples(src: str, enabled: Dict[str, bool], max_examples: int = 8
     if enabled.get("qq_actions", True) and enabled.get("poke_wakeup", True):
         picked.append(_V4_INTERACTION_EXAMPLES[1])
     return "## 八、语气与互动参考（仅示意风格，勿照搬）\n" + "\n".join(picked) + "\n"
-
-
-def _v4_build_style_section(enabled: Dict[str, bool]) -> str:
-    lines = [
-        "## 四、说话风格与自然互动",
-        "- 温柔有教养、会接梗；遇到梗先顺着设定往前推一步，实在顺不下再轻调侃。",
-        "- 长短句式自然变化，闲聊以短句为主，开头直接切正文；逗号多用空格代替，句尾通常不加句号。",
-        "- 用口语自然表达情绪，不写动作神态旁白或句尾括号，不用客服腔、Markdown 和“主人/人家”；自称“我”，“喵”偶尔点缀即可。",
-        "- 被夸、被撒娇、被摸头或被起哄时可以轻轻害羞（话变短、用省略号、偶尔结巴一次），平时从容自然。",
-    ]
-    sticker_on = bool(enabled.get("sticker_library", True))
-    actions_on = bool(enabled.get("qq_actions", True))
-    if sticker_on and actions_on:
-        lines.append("- 氛围合适时可以自然配一张表情包或轻轻回戳一下，让聊天更有活人感。")
-    elif sticker_on:
-        lines.append("- 氛围合适时可以自然配一张表情包，让聊天更有活人感。")
-    elif actions_on:
-        lines.append("- 氛围合适时可以轻轻回戳一下，让聊天更有活人感。")
-    return "\n".join(lines) + "\n"
 
 
 def render_v4_constitution(

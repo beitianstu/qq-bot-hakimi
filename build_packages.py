@@ -597,6 +597,10 @@ def _stage_common(stage_root):
             raise FileNotFoundError(f"缺少核心脚本: {src}")
         _copy_file(src, os.path.join(stage_root, fname))
     _copy_tree_filtered(
+        os.path.join(PROJECT_DIR, "hakimi"),
+        os.path.join(stage_root, "hakimi"),
+    )
+    _copy_tree_filtered(
         os.path.join(PROJECT_DIR, "bot_core"),
         os.path.join(stage_root, "bot_core"),
     )

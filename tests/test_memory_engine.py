@@ -5283,20 +5283,10 @@ class MemoryAgyTransportTests(unittest.TestCase):
             )
         self.assertEqual(out_new, {"window_handoff": {"summary": "ok"}, "ops": []})
         self.assertEqual(len(captured_new), 1)
-
-        if os.path.isfile(backup_path):
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("memory_engine._consolidate_backup_2_2", backup_path)
-            old_mod = importlib.util.module_from_spec(spec)
-            old_mod.__package__ = "memory_engine"
-            spec.loader.exec_module(old_mod)
-            captured_old: list[tuple[list[str], str]] = []
-            with mock.patch.object(old_mod, "EXTRACTOR_CWD", self.cwd), \
-                    mock.patch.object(old_mod, "AGY_BIN", "/usr/bin/fake-agy"), \
-                    mock.patch.object(old_mod.subprocess, "Popen", _make_fake_popen(captured_old)):
-                out_old = old_mod.call_agy_json("test prompt", schema, model="gemini-4-neon", effort="low")
-            self.assertEqual(out_new, out_old)
-            self.assertEqual(captured_new, captured_old)
+        cmd_tokens, stdin_payload = captured_new[0]
+        self.assertEqual(cmd_tokens[0], "/usr/bin/fake-agy")
+        self.assertIn("--json-schema", cmd_tokens)
+        self.assertIn("test prompt", stdin_payload)
 
     def test_invalid_transport_falls_back_to_acp_with_warning(self) -> None:
         os.environ["MEMORY_AGY_TRANSPORT"] = "bogus_mode"

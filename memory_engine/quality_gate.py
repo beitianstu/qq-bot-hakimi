@@ -199,27 +199,7 @@ def _redact_non_url_segment(seg: str) -> str:
     return out
 
 
-def redact_sensitive_text(text: str) -> str:
-    """Scrub hard secrets and high-risk PII in-place before raw chat persistence.
-
-    Exempts `http(s)://...` URLs from phone/card/prose scrubbing (while still masking
-    explicit API tokens if embedded in a URL), requires Luhn+BIN checks for bank cards,
-    and avoids redacting ordinary English prose like 'token consumption' or 'password strength'.
-    """
-    if not text:
-        return ""
-    s = str(text)
-    parts: list[str] = []
-    pos = 0
-    for m in _REDACT_URL_RE.finditer(s):
-        if m.start() > pos:
-            parts.append(_redact_non_url_segment(s[pos : m.start()]))
-        # Preserve URL structure while still redacting explicit API tokens if leaked in query params
-        parts.append(_REDACT_EXPLICIT_SECRET_RE.sub("[REDACTED:SECRET]", m.group(0)))
-        pos = m.end()
-    if pos < len(s):
-        parts.append(_redact_non_url_segment(s[pos:]))
-    return "".join(parts)
+from hakimi.infra.sanitize import redact_sensitive_text  # noqa: E402,F401
 
 
 def find_sensitive_matches(text: str) -> list[str]:

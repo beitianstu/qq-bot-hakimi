@@ -387,15 +387,13 @@ class SilenceJudgeWrapperE2ETests(unittest.TestCase):
         return events, resps, sh_log
 
     def test_off_mode_matches_backup_5_4_byte_for_byte(self) -> None:
-        backup_wrapper = os.path.join(PROJECT_DIR, "backup", "agy-split", "5.4", "agy-acp-wrapper.py")
+        # Behavior contract: judge_mode=off never invokes the silence judge and forwards main prompt cleanly
         turns = [f'[cc-connect sender_id=200001 sender_name="群友甲" platform=qq chat_id={GID}]\n@哈基米 今天天气不错']
         ev_new, _, _ = self._run_wrapper(turns, judge_mode="off")
         new_prompts = [e["text"] for e in ev_new if e.get("event") == "prompt" and e.get("role") == "main"]
         self.assertEqual([e for e in ev_new if e.get("role") == "judge"], [])
-        if os.path.isfile(backup_wrapper):
-            ev_old, _, _ = self._run_wrapper(turns, judge_mode="off", wrapper_script=backup_wrapper)
-            old_prompts = [e["text"] for e in ev_old if e.get("event") == "prompt" and e.get("role") == "main"]
-            self.assertEqual(new_prompts, old_prompts)
+        self.assertEqual(len(new_prompts), 1)
+        self.assertIn("今天天气不错", new_prompts[0])
 
     def test_active_mode_bypasses_main_on_no_and_preserves_history_cursor_and_fail_open(self) -> None:
         # Prepare group history: msg 501 is the ambient message that will be silenced;

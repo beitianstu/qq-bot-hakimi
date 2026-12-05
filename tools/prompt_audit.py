@@ -251,9 +251,16 @@ def describe_conversation(db_path):
     info = {"id": os.path.basename(db_path)[:-3], "path": db_path, "user_turns": len(turns),
             "mtime": _safe_mtime(db_path), "chat": "", "qq": bool(turns)}
     if turns:
-        m = _CC_HEADER_RE.search(turns[0])
+        first = turns[0]
+        m = _CC_HEADER_RE.search(first)
         if m:
             info["chat"] = "{}:{}".format(m.group(2), m.group(3))
+        elif first.startswith("⟦群·") or "⟦群·" in first:
+            info["chat"] = "group:v4"
+            info["qq"] = True
+        elif first.startswith("⟦私·") or "⟦私·" in first:
+            info["chat"] = "dm:v4"
+            info["qq"] = True
     return info
 
 
@@ -262,7 +269,7 @@ def resolve_conv(arg):
         for p in recent_dbs():
             if describe_conversation(p)["qq"]:
                 return p
-        raise SystemExit("没找到带 [cc-connect 的 QQ 会话")
+        raise SystemExit("没找到带 [cc-connect 或 V4 头的 QQ 会话")
     if os.path.isfile(arg):
         return arg
     p = os.path.join(conversations_dir(), arg if arg.endswith(".db") else arg + ".db")

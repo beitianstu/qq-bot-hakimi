@@ -85,9 +85,10 @@ def _archive_allowed():
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
 
 HISTORY_ENABLED = onebot_common.env_bool("CHAT_HISTORY_ENABLED", True)
+_DEFAULT_HISTORY_DB_PATH = os.path.join(_SCRIPT_DIR, "data", "chat_history.db")
 HISTORY_DB_PATH = (
     os.environ.get("CHAT_HISTORY_DB", "").strip()
-    or os.path.join(_SCRIPT_DIR, "data", "chat_history.db")
+    or _DEFAULT_HISTORY_DB_PATH
 )
 SESSIONS_DIR = (
     os.environ.get("CC_SESSIONS_DIR", "").strip()
@@ -215,8 +216,26 @@ def _is_ascii_digits(val, allow_negative=False):
     return bool(s) and s.isascii() and s.isdigit()
 
 
+def _resolve_history_db_path(db_path=None):
+    raw = str(db_path or "").strip()
+    if raw:
+        return raw
+    env_p = os.environ.get("CHAT_HISTORY_DB", "").strip()
+    if env_p:
+        return env_p
+    if HISTORY_DB_PATH != _DEFAULT_HISTORY_DB_PATH:
+        return HISTORY_DB_PATH
+    rt_env = os.environ.get("RUNTIME_DB_PATH", "").strip()
+    if rt_env:
+        return os.path.abspath(os.path.expanduser(rt_env))
+    rt_default = os.path.join(_SCRIPT_DIR, "data", "runtime.db")
+    if os.path.isfile(rt_default):
+        return rt_default
+    return HISTORY_DB_PATH
+
+
 def _connect(db_path=None):
-    path = db_path or HISTORY_DB_PATH
+    path = _resolve_history_db_path(db_path)
     norm_path = os.path.abspath(path)
     parent = os.path.dirname(norm_path)
     if parent:
@@ -321,7 +340,10 @@ def render_onebot_message(segments, member_map=None, bot_qq_id="", _depth=0):
                 summary = str(cdata.get("summary") or "").strip()
                 parts.append(summary if summary else "[图片]")
             elif ctype == "face":
-                parts.append("[表情]")
+                from hakimi.qq.onebot import QQ_FACE_ALIASES as _FACE_ALIASES
+                fid = str(cdata.get("id") or "").strip()
+                alias = _FACE_ALIASES.get(fid, "")
+                parts.append(f"[表情:{alias}]" if alias else "[表情]")
             elif ctype == "record":
                 parts.append("[语音]")
             elif ctype == "video":
@@ -376,10 +398,13 @@ def render_onebot_message(segments, member_map=None, bot_qq_id="", _depth=0):
             summary = str(dt.get("summary") or "").strip()
             parts.append(summary if summary else "[商城表情]")
         elif st == "face":
+            from hakimi.qq.onebot import QQ_FACE_ALIASES as _FACE_ALIASES
             raw_face = dt.get("raw")
             face_text = ""
             if isinstance(raw_face, dict):
-                face_text = str(raw_face.get("faceText") or "").strip()
+                face_text = str(raw_face.get("faceText") or "").strip().lstrip("/")
+            if not face_text:
+                face_text = _FACE_ALIASES.get(str(dt.get("id") or "").strip(), "")
             parts.append(f"[表情:{face_text}]" if face_text else "[表情]")
         elif st == "record":
             parts.append("[语音]")
@@ -518,8 +543,8 @@ def _redact_history_text(text):
     if not s:
         return ""
     try:
-        from memory_engine import quality_gate as _qg
-        return _qg.redact_sensitive_text(s)
+        from hakimi.infra import sanitize as _san
+        return _san.redact_sensitive_text(s)
     except Exception:
         return s
 
@@ -588,10 +613,10 @@ def upsert_records(records, db_path=None):
                                 WHERE chat_key = ?
                                   AND is_bot = 1
                                   AND message_id LIKE 'out:%'
-                                  AND abs(ts - ?) <= 10
+                                  AND ts BETWEEN ? AND ?
                                   AND text = ?
                                 """,
-                                (r["chat_key"], ts_val, redacted_texts[idx]),
+                                (r["chat_key"], ts_val - 10, ts_val + 10, redacted_texts[idx]),
                             )
 
                 conn.execute("COMMIT")

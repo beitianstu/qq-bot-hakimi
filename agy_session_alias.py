@@ -365,6 +365,53 @@ def record_rollover(
         return False
 
 
+def get_taint(cc_sid: str, *, alias_file: Optional[str] = None) -> List[str]:
+    """Return persisted untrusted taint reasons for ``cc_sid`` (empty list if untainted)."""
+    sid_str = str(cc_sid or "").strip()
+    if not is_session_id(sid_str):
+        return []
+    try:
+        data = _read_data_with_quarantine(get_alias_file(alias_file))
+        ent = data.get(sid_str)
+        if isinstance(ent, dict) and isinstance(ent.get("untrusted_taint"), list):
+            return [str(x) for x in ent["untrusted_taint"] if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def set_taint(cc_sid: str, reasons: List[str], *, alias_file: Optional[str] = None) -> bool:
+    """Persist untrusted taint reasons for ``cc_sid`` across 30m idle reloads."""
+    sid_str = str(cc_sid or "").strip()
+    if not is_session_id(sid_str):
+        return False
+    clean = [str(x).strip() for x in (reasons or []) if str(x).strip()][:16]
+    try:
+        path = get_alias_file(alias_file)
+        with _THREAD_LOCK:
+            with file_lock.file_lock(_lock_path_for(path), exclusive=True, timeout=_LOCK_TIMEOUT_SECS):
+                data, _ = _load_raw_locked(path, quarantine_on_corrupt=True)
+                ent = data.get(sid_str) if isinstance(data.get(sid_str), dict) else {}
+                if not clean:
+                    if "untrusted_taint" not in ent:
+                        return True
+                    ent.pop("untrusted_taint", None)
+                else:
+                    if not ent:
+                        ent = {"current": sid_str, "agent": "default", "history": [sid_str]}
+                    ent["untrusted_taint"] = clean
+                ent["updated_at"] = int(time.time())
+                data[sid_str] = ent
+                _write_json_atomic_locked(path, data)
+        return True
+    except Exception:
+        return False
+
+
+def clear_taint(cc_sid: str, *, alias_file: Optional[str] = None) -> bool:
+    return set_taint(cc_sid, [], alias_file=alias_file)
+
+
 def reverse(agy_sid: str, *, alias_file: Optional[str] = None) -> Optional[str]:
     """Look up the root ``cc_sid`` currently mapped to ``agy_sid``, or ``None``. Never raises."""
     sid_str = str(agy_sid or "")

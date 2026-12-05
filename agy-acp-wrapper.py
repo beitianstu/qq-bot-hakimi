@@ -141,8 +141,15 @@ def _is_ascii_signed_int(val):
     return _safe_primitives.is_ascii_digits(s)
 
 
-def _udp_hmac_secret():
+def _internal_ipc_secret():
+    sec = str(os.environ.get("INTERNAL_IPC_SECRET") or "").strip()
+    if sec:
+        return sec
     return str(GUARD_WS_TOKEN or NAPCAT_TOKEN or "").strip()
+
+
+def _udp_hmac_secret():
+    return _internal_ipc_secret()
 
 
 _sign_udp_payload = onebot_common.sign_udp_payload
@@ -4167,6 +4174,8 @@ def main():
                 session_rejected_chat_models.pop(cc_sid, None)
                 session_untrusted_taint.pop(cc_sid, None)
                 session_ctx_usage.pop(cc_sid, None)
+            if PRIVILEGED_SESSION:
+                agy_session_alias.clear_taint(cc_sid)
             if CHAT_THOUGHT_LEVEL:
                 try:
                     set_session_thought_level(cc_sid, CHAT_THOUGHT_LEVEL, timeout=4.0)
@@ -4817,6 +4826,8 @@ def main():
                 session_rejected_chat_models.pop(cc_sid, None)
                 session_untrusted_taint.pop(cc_sid, None)
                 session_ctx_usage.pop(cc_sid, None)
+            if PRIVILEGED_SESSION:
+                agy_session_alias.clear_taint(cc_sid)
                 last_main_session_reply_by_sid.pop(cc_sid, None)
             if CHAT_THOUGHT_LEVEL:
                 try:
@@ -5444,7 +5455,7 @@ def main():
         if platform == "qq":
             clean_body, turn_env = turn_envelope.extract_verified_turn_envelope(
                 clean_body,
-                secret=NAPCAT_TOKEN,
+                secret=_internal_ipc_secret(),
                 chat_type="group" if is_qq_group else "private",
                 chat_id=chat_id if is_qq_group else sender_id,
                 sender_id=sender_id,
@@ -5478,7 +5489,7 @@ def main():
         poke_event = (
             onebot_common.parse_verified_poke_marker(
                 clean_body,
-                secret=NAPCAT_TOKEN,
+                secret=_internal_ipc_secret(),
                 chat_type="group" if is_qq_group else "private",
                 chat_id=chat_id if is_qq_group else sender_id,
                 sender_id=sender_id,
@@ -5525,7 +5536,7 @@ def main():
         join_event = (
             onebot_common.parse_verified_join_marker(
                 clean_body,
-                secret=NAPCAT_TOKEN,
+                secret=_internal_ipc_secret(),
                 chat_id=chat_id,
                 sender_id=sender_id,
             )
@@ -5547,7 +5558,7 @@ def main():
         if platform == "qq" and not is_synthetic_notice:
             clean_body, wire_ctx = onebot_common.extract_verified_context_wire_marker(
                 clean_body,
-                secret=NAPCAT_TOKEN,
+                secret=_internal_ipc_secret(),
                 chat_type="group" if is_qq_group else "private",
                 chat_id=chat_id if is_qq_group else sender_id,
                 sender_id=sender_id,
@@ -5566,7 +5577,7 @@ def main():
         if platform == "qq" and not is_synthetic_notice:
             stripped_bm, had_bare_marker = onebot_common.extract_verified_bare_mention_marker(
                 clean_body,
-                secret=NAPCAT_TOKEN,
+                secret=_internal_ipc_secret(),
                 chat_type="group" if is_qq_group else "private",
                 chat_id=chat_id if is_qq_group else sender_id,
                 sender_id=sender_id,
@@ -5577,7 +5588,7 @@ def main():
                 if turn_env is None:
                     clean_body, turn_env = turn_envelope.extract_verified_turn_envelope(
                         clean_body,
-                        secret=NAPCAT_TOKEN,
+                        secret=_internal_ipc_secret(),
                         chat_type="group" if is_qq_group else "private",
                         chat_id=chat_id if is_qq_group else sender_id,
                         sender_id=sender_id,
@@ -5587,7 +5598,7 @@ def main():
                 if wire_ctx is None:
                     clean_body, wire_ctx = onebot_common.extract_verified_context_wire_marker(
                         clean_body,
-                        secret=NAPCAT_TOKEN,
+                        secret=_internal_ipc_secret(),
                         chat_type="group" if is_qq_group else "private",
                         chat_id=chat_id if is_qq_group else sender_id,
                         sender_id=sender_id,
@@ -6751,7 +6762,7 @@ def main():
         if not is_task and style_on:
             if (not compact_mode) and bot_plugins.get_setting("style_hygiene", "inject_style_reminder", True):
                 add_section(
-                    "[回复风格: 温柔得体、会接梗的猫娘群友。措辞干净有礼貌，不说脏字粗口，不怼人不阴阳；出现梗时优先顺着对方往下说：接受对方的设定再往前推一步（接龙、续剧情、照着句式续一句、假装给你东西就假装收下），别急着拆梗、点评、纠正或唱反调；顺不下去再轻轻调侃，点到为止；没梗就正常聊。长短和句式每次都不一样，多数几个字到十几个字；别写“前半句，后半句”那种两截对称的句子；开头直接说内容，别先垫语气词；逗号多用空格代替，句尾不加句号。被夸、被撒娇、被摸头时可以害羞一下（话变短、用省略号、偶尔结巴一次），平时从容，别演过头；不自称“本猫”，“喵”偶尔才用；纯文字，不写动作神态，句尾不加括号；认真提问就认真答（不受字数限制），涉及时效或不确定的先联网查，查不到直说]",
+                    "[回复风格: 温柔得体、会接梗的猫娘群友。措辞干净有礼貌，不说脏字粗口，不怼人不阴阳；出现梗时优先顺着对方往下说：接受对方的设定再往前推一步（接龙、续剧情、照着句式续一句、假装给你东西就假装收下），别急着拆梗、点评、纠正或唱反调；顺不下去再轻轻调侃，点到为止；没梗就正常聊。长短和句式每次都不一样，多数几个字到十几个字；别写“前半句，后半句”那种两截对称的句子；开头直接说内容，别先垫语气词；逗号多用空格代替，句尾不加句号。被夸、被撒娇、被摸头时可以害羞一下（话变短、用省略号或轻转话题，不结巴），平时从容，别演过头；不自称“本猫”，“喵”偶尔才用；纯文字，不写动作神态，句尾不加括号；认真提问就认真答（不受字数限制），涉及时效或不确定的先联网查，查不到直说]",
                     "style",
                 )
             if (not v4_mode) and bot_plugins.get_setting("style_hygiene", "inject_motif_guard", True):
@@ -6959,12 +6970,28 @@ def main():
             _mark_untrusted("cross_group_memory")
         elif PRIVILEGED_SESSION and (
             any(
-                isinstance(m_it, dict) and str(m_it.get("scope") or "").startswith("group:")
+                isinstance(m_it, dict)
+                and (
+                    str(m_it.get("scope") or "").startswith("group:")
+                    or str(m_it.get("scope") or "") == "user_public"
+                )
                 for m_it in (mem_blocks.get("selected") or ())
             )
             or any(
-                isinstance(r_it, dict) and str(r_it.get("scope") or "").startswith("group:")
+                isinstance(r_it, dict)
+                and (
+                    str(r_it.get("scope") or "").startswith("group:")
+                    or str(r_it.get("scope") or "") == "user_public"
+                )
                 for r_it in (mem_blocks.get("relations") or ())
+            )
+            or any(
+                isinstance(p_it, dict)
+                and (
+                    str(p_it.get("scope") or "").startswith("group:")
+                    or str(p_it.get("scope") or "") == "user_public"
+                )
+                for p_it in (mem_blocks.get("profiles") or mem_blocks.get("profile_blocks") or ())
             )
         ):
             _mark_untrusted("group_memory")
@@ -7270,6 +7297,14 @@ def main():
         # the stateful ACP conversation history until /new, /compact, or rollover.
         # Keep current-turn reasons FIRST so logs preserve specific trigger tags.
         if session_id:
+            if PRIVILEGED_SESSION and not has_untrusted_context:
+                with state_lock:
+                    in_mem_taint = session_id in session_untrusted_taint
+                if not in_mem_taint:
+                    persisted_taint = agy_session_alias.get_taint(session_id)
+                    if persisted_taint:
+                        with state_lock:
+                            _bounded_put(session_untrusted_taint, session_id, list(persisted_taint))
             with state_lock:
                 if has_untrusted_context:
                     _bounded_put(session_untrusted_taint, session_id, list(untrusted_reasons))
@@ -7277,6 +7312,11 @@ def main():
                     has_untrusted_context = True
                     if "prior_turn_taint" not in untrusted_reasons:
                         untrusted_reasons.append("prior_turn_taint")
+            if PRIVILEGED_SESSION and has_untrusted_context:
+                try:
+                    agy_session_alias.set_taint(session_id, list(untrusted_reasons))
+                except Exception:
+                    pass
         if not display_body:
             if has_current_images:
                 display_body = "[发送了图片/表情包]"
@@ -8366,6 +8406,8 @@ def main():
                                 _bounded_put(session_lifecycle, sid, st)
                             if init_method == "session/new":
                                 user_memory.clear_session_state(sid)
+                                if PRIVILEGED_SESSION:
+                                    agy_session_alias.clear_taint(sid)
                         if sid and CHAT_THOUGHT_LEVEL:
                             def _finish_init(session_id=sid, resp_obj=obj):
                                 try:
@@ -8456,27 +8498,11 @@ def main():
                             cur_allow_web = bool(cur_t.get("allow_web_search", True)) if cur_t else None
                             approved_ids = cur_t.get("allowed_tool_call_ids") if cur_t else None
                         if cur_allow_local is None:
-                            cur_allow_local = bool(
-                                PRIVILEGED_SESSION
-                                and bot_permissions.is_allowed(
-                                    "admin_dm_local_tools",
-                                    actor_role="admin",
-                                    group_id=None,
-                                    is_dm=True,
-                                    is_global_admin=True,
-                                )
-                            )
+                            # Fail-closed when no active turn context exists
+                            cur_allow_local = False
                         if cur_allow_web is None:
-                            cur_allow_web = bool(
-                                bot_plugins.is_enabled("web_search")
-                                and bot_permissions.is_allowed(
-                                    "web_search",
-                                    actor_role="admin" if PRIVILEGED_SESSION else "member",
-                                    group_id=None,
-                                    is_dm=PRIVILEGED_SESSION,
-                                    is_global_admin=PRIVILEGED_SESSION,
-                                )
-                            )
+                            # Fail-closed when no active turn context exists
+                            cur_allow_web = False
                         if not cur_allow_local:
                             tc_id = str(upd.get("toolCallId") or upd.get("id") or "").strip()
                             if tool_update_is_allowed_in_sandbox(upd):

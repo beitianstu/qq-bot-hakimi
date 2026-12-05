@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import napcat_api, stores
+from . import control_client, napcat_api, stores
 import bot_env  # noqa: E402
 from bot_core import sqlite_util as _sqlite_util  # noqa: E402
 import file_lock  # noqa: E402
@@ -1256,8 +1256,35 @@ def control_napcat_container(action):
         _napcat_container_lock.release()
 
 
+def _build_docker_cli_env():
+    """Return a minimal scrubbed environment for Docker CLI (never leaks bot.env secrets)."""
+    base = bot_env.build_sandbox_subprocess_env()
+    for k, v in os.environ.items():
+        ku = str(k).upper()
+        if ku.startswith(("DOCKER_", "COMPOSE_", "BUILDKIT_", "XDG_")) or ku in (
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "SSH_AUTH_SOCK",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "SYSTEMROOT",
+            "COMSPEC",
+        ):
+            base[k] = v
+    return base
+
+
 def _control_napcat_container_locked(act):
-    env = bot_env.build_subprocess_env()
+    env = _build_docker_cli_env()
     cflags = bot_env.subprocess_creationflags()
 
     try:
@@ -1564,6 +1591,55 @@ def list_sessions():
     admin_ids = set(stores._split_csv(env.get("ADMIN_QQ_IDS", "")))
     group_map = napcat_get_group_list().get("group_map", {})
     mem_names = stores._memory_user_map()
+
+    if control_client.is_native_engine(env):
+        ok, data = control_client.list_sessions(env)
+        rows = data.get("sessions") if (ok and isinstance(data, dict) and isinstance(data.get("sessions"), list)) else None
+        source = "hakimi-core" if rows is not None else "runtime-db"
+        if rows is None:
+            try:
+                from hakimi.store import sessions as _rt_sess
+                rows = _rt_sess.list_sessions()
+            except Exception:
+                rows = []
+        enriched = []
+        for r in rows or []:
+            ck = str(r.get("chat_key") or "")
+            is_grp = ck.startswith("g:")
+            tid = ck[2:] if is_grp else (ck[3:] if ck.startswith("dm:") else ck)
+            disp = (group_map.get(tid) or f"QQ 群 {tid}") if is_grp else (mem_names.get(tid) or f"QQ {tid}")
+            upd_ts = int(r.get("updated_at") or 0)
+            upd_iso = datetime.datetime.fromtimestamp(upd_ts).astimezone().isoformat(timespec="seconds") if upd_ts > 0 else ""
+            enriched.append({
+                "id": ck,
+                "name": disp,
+                "session_key": ck,
+                "chat_key": ck,
+                "platform": "qq",
+                "is_group": is_grp,
+                "target_id": tid,
+                "is_admin": (not is_grp) and (tid in admin_ids),
+                "display_name": disp,
+                "agent_type": "acp-native",
+                "agent_session_id": str(r.get("active_agy_sid") or ""),
+                "model": str(r.get("model") or ""),
+                "thought_level": str(r.get("thought_level") or ""),
+                "turns_since_rollover": int(r.get("turns_since_rollover") or 0),
+                "active": True,
+                "live": bool(ok and r.get("active_agy_sid")),
+                "history_count": int(r.get("turns_since_rollover") or 0),
+                "updated_at": upd_iso,
+                "last_message": "",
+            })
+        enriched.sort(key=lambda s: (1 if s["live"] else 0, s["updated_at"]), reverse=True)
+        return {
+            "sessions": enriched,
+            "source": source,
+            "total": len(enriched),
+            "live_count": sum(1 for s in enriched if s["live"]),
+            "active_count": len(enriched),
+        }
+
     aliases = _read_session_aliases_readonly()
     disk = _load_disk_session_store()
     disk_agent_sids = {}
@@ -1800,6 +1876,18 @@ def delete_session(session_id):
     sid = str(session_id or "").strip()
     if not sid or "/" in sid or ".." in sid:
         raise ServiceError("无效的会话 ID")
+    env = stores.parse_bot_env()
+    if control_client.is_native_engine(env):
+        ok, data = control_client.delete_session(sid, env=env)
+        if ok:
+            return {"deleted": True, "session_id": sid, "detail": data}
+        try:
+            from hakimi.store import sessions as _rt_sess
+            if _rt_sess.delete_session(sid):
+                return {"deleted": True, "session_id": sid, "detail": {"source": "runtime-db"}}
+        except Exception:
+            pass
+        raise ServiceError(f"删除会话失败：{data}", status_code=502)
     _, _, proj, _ = _cc_cfg()
     ok, data, status = _cc_call(
         f"/api/v1/projects/{urllib.parse.quote(proj, safe='')}/sessions/{urllib.parse.quote(sid, safe='')}",
@@ -1832,6 +1920,19 @@ def send_session_message(payload):
         target_id = tid
         if not chat_type:
             chat_type = "group" if is_grp else "private"
+
+    if channel != "napcat":
+        env = stores.parse_bot_env()
+        if control_client.is_native_engine(env):
+            ck = (
+                session_key
+                if session_key.startswith(("g:", "dm:"))
+                else (f"g:{target_id}" if (chat_type == "group" or session_key.startswith("qq:g:")) else f"dm:{target_id}")
+            )
+            ok, data = control_client.send_message({"chat_key": ck, "message": message}, env=env)
+            if not ok:
+                raise ServiceError(f"通过 hakimi-core 发送消息失败：{data}", status_code=502)
+            return {"sent": True, "channel": "hakimi-core", "target_id": target_id, "result": data}
 
     if channel == "napcat":
         if not target_id:
@@ -2168,11 +2269,38 @@ def inspect_processes(force=False):
                 start_loop_pid = p["pid"]
                 break
 
+    core_pid_file = _read_pid_file(os.path.join(RUN_DIR, "hakimi-core.pid"))
+    worker_pid_file = _read_pid_file(os.path.join(RUN_DIR, "hakimi-worker.pid"))
+
+    hakimi_core = None
+    if core_pid_file and core_pid_file in procs and "hakimi.daemons.core" in _cmd_lower(procs[core_pid_file]["command"]):
+        hakimi_core = procs[core_pid_file]
+    if hakimi_core is None:
+        for p in procs.values():
+            if "hakimi.daemons.core" in _cmd_lower(p["command"]) and "bot_runner.py" not in _cmd_lower(p["command"]):
+                hakimi_core = p
+                break
+    if hakimi_core is None and core_pid_file and _pid_alive(core_pid_file):
+        hakimi_core = procs.get(core_pid_file) or _synthetic_proc(core_pid_file)
+
+    hakimi_worker = None
+    if worker_pid_file and worker_pid_file in procs and "hakimi.daemons.worker" in _cmd_lower(procs[worker_pid_file]["command"]):
+        hakimi_worker = procs[worker_pid_file]
+    if hakimi_worker is None:
+        for p in procs.values():
+            if "hakimi.daemons.worker" in _cmd_lower(p["command"]) and "bot_runner.py" not in _cmd_lower(p["command"]):
+                hakimi_worker = p
+                break
+    if hakimi_worker is None and worker_pid_file and _pid_alive(worker_pid_file):
+        hakimi_worker = procs.get(worker_pid_file) or _synthetic_proc(worker_pid_file)
+
     result = {
         "start_loop_pid": start_loop_pid,
         "ws_guard_supervisor": ws_sup,
         "ws_guard_worker": ws_worker,
         "cc_connect": cc_proc,
+        "hakimi_core": hakimi_core,
+        "hakimi_worker": hakimi_worker,
         "acp_wrappers": wrappers,
         "acp_total_rss_mb": round(sum(w["rss_mb"] for w in wrappers), 1),
     }
@@ -2334,14 +2462,38 @@ def _entry_sort_ts(entry):
     return 0.0
 
 
+def get_worker_jobs(status="", job_type="", limit=100):
+    """Fetch background ``worker_jobs`` via Control API or direct ``runtime.db`` read."""
+    env = stores.parse_bot_env()
+    if control_client.is_native_engine(env):
+        ok, data = control_client.get_jobs(status=status, job_type=job_type, limit=limit, env=env)
+        if ok and isinstance(data, dict):
+            return {
+                "source": "hakimi-core",
+                "summary": data.get("summary") or {},
+                "jobs": data.get("jobs") or [],
+            }
+    try:
+        from hakimi.store import jobs as _rt_jobs
+        return {
+            "source": "runtime-db",
+            "summary": _rt_jobs.queue_stats(),
+            "jobs": _rt_jobs.list_jobs(status=status, job_type=job_type, limit=limit),
+        }
+    except Exception:
+        return {"source": "unavailable", "summary": {}, "jobs": []}
+
+
 def tail_logs(source="all", lines=150, level="", query="", max_bytes=512 * 1024):
     src = str(source or "all").strip().lower()
-    if src not in ("all", "cc-connect", "ws-guard"):
+    if src not in ("all", "cc-connect", "ws-guard", "hakimi-core", "hakimi-worker"):
         src = "all"
     lim = min(max(int(lines or 150), 1), 2000)
     lvl_filter = str(level or "").strip().upper()
     q_low = str(query or "").strip().lower()
     read_bytes = max(1024, int(max_bytes or (512 * 1024)))
+    core_log_path = os.path.join(DATA_DIR, "hakimi-core.log")
+    worker_log_path = os.path.join(DATA_DIR, "hakimi-worker.log")
 
     entries = []
     if src in ("all", "cc-connect"):
@@ -2350,6 +2502,16 @@ def tail_logs(source="all", lines=150, level="", query="", max_bytes=512 * 1024)
     if src in ("all", "ws-guard"):
         for off, line in _read_tail_lines_with_offsets(WS_GUARD_LOG_PATH, max_lines=lim, max_bytes=read_bytes):
             entries.append(parse_ws_guard_log_line(line, offset=off))
+    if src in ("all", "hakimi-core") and os.path.isfile(core_log_path):
+        for off, line in _read_tail_lines_with_offsets(core_log_path, max_lines=lim, max_bytes=read_bytes):
+            ent = parse_ws_guard_log_line(line, offset=off)
+            ent["source"] = "hakimi-core"
+            entries.append(ent)
+    if src in ("all", "hakimi-worker") and os.path.isfile(worker_log_path):
+        for off, line in _read_tail_lines_with_offsets(worker_log_path, max_lines=lim, max_bytes=read_bytes):
+            ent = parse_ws_guard_log_line(line, offset=off)
+            ent["source"] = "hakimi-worker"
+            entries.append(ent)
 
     if src == "all":
         entries.sort(key=_entry_sort_ts)
@@ -3425,14 +3587,60 @@ def _compute_overview_locked():
         "processes": wrappers,
     }
 
-    up_count = sum(1 for x in (napcat_ok, ws_ok, cc_ok) if x)
-    overall = "healthy" if up_count == 3 and consistency["valid"] else ("stopped" if up_count == 0 else "degraded")
+    is_native = control_client.is_native_engine(env)
+    core_proc = procs.get("hakimi_core")
+    worker_proc = procs.get("hakimi_worker")
+    core_ok, core_live = control_client.get_status(env) if is_native else (False, {})
+    core_running = bool(core_ok or (core_proc is not None and core_proc.get("pid") is not None))
+    worker_running = bool(worker_proc is not None and worker_proc.get("pid") is not None)
+
+    hakimi_core_service = {
+        "ok": bool(core_ok),
+        "running": core_running,
+        "status": "running" if core_ok else ("degraded" if core_running else "stopped"),
+        "pid": core_proc.get("pid") if core_proc else (core_live.get("pid") if core_ok else None),
+        "rss_mb": core_proc.get("rss_mb", 0.0) if core_proc else 0.0,
+        "uptime_seconds": core_live.get("uptime_secs") if core_ok else (core_proc.get("uptime_seconds") if core_proc else None),
+        "napcat_ws_connected": bool(core_live.get("napcat_ws_connected")) if core_ok else False,
+        "acp_pool": core_live.get("acp_pool") if core_ok else {},
+        "worker_jobs": core_live.get("worker_jobs") if core_ok else {},
+    }
+    hakimi_worker_service = {
+        "ok": worker_running,
+        "running": worker_running,
+        "status": "running" if worker_running else "stopped",
+        "pid": worker_proc.get("pid") if worker_proc else None,
+        "rss_mb": worker_proc.get("rss_mb", 0.0) if worker_proc else 0.0,
+        "uptime_seconds": worker_proc.get("uptime_seconds") if worker_proc else None,
+    }
+
+    if is_native:
+        # Mirror live native health cleanly onto overview summary cards
+        cc_service["ok"] = bool(core_ok)
+        cc_service["running"] = core_running
+        cc_service["status"] = hakimi_core_service["status"]
+        cc_service["pid"] = hakimi_core_service["pid"]
+        cc_service["rss_mb"] = hakimi_core_service["rss_mb"]
+        cc_service["uptime_seconds"] = hakimi_core_service["uptime_seconds"]
+        cc_service["version"] = "hakimi-core (native)"
+        cc_service["error"] = "" if core_ok else str(core_live.get("error") or "")
+        ws_service["ok"] = bool(core_ok and hakimi_core_service["napcat_ws_connected"])
+        ws_service["running"] = core_running
+        ws_service["status"] = "running" if ws_service["ok"] else ("degraded" if core_running else "stopped")
+        ws_service["pid"] = hakimi_core_service["pid"]
+        up_count = sum(1 for x in (napcat_ok, core_ok, worker_running) if x)
+        overall = "healthy" if up_count == 3 else ("stopped" if up_count == 0 else "degraded")
+    else:
+        up_count = sum(1 for x in (napcat_ok, ws_ok, cc_ok) if x)
+        overall = "healthy" if up_count == 3 and consistency["valid"] else ("stopped" if up_count == 0 else "degraded")
 
     group_sess_cnt = sum(1 for s in sess_data["sessions"] if s["is_group"])
     dm_sess_cnt = sess_data["total"] - group_sess_cnt
 
     services_obj = {
         "napcat": napcat_service,
+        "hakimi_core": hakimi_core_service,
+        "hakimi_worker": hakimi_worker_service,
         "ws_guard": ws_service,
         "cc_connect": cc_service,
         "acp": acp_service,
@@ -3491,6 +3699,9 @@ def _compute_overview_locked():
     aliases_map = _read_session_aliases_readonly()
 
     runtime = {
+        "core_engine": "native" if control_client.is_native_engine(env) else "cc_connect",
+        "dlq_count": int(mem_stats.get("dlq_count") or 0),
+        "tombstones_count": int(mem_stats.get("tombstones_count") or 0),
         "thought_level": env.get("AGY_THOUGHT_LEVEL", "medium"),
         "lurk_thought_level": env.get("AGY_LURK_THOUGHT_LEVEL") or env.get("AGY_THOUGHT_LEVEL", "medium"),
         "task_thought_level": env.get("AGY_TASK_THOUGHT_LEVEL", "xhigh"),
@@ -3735,7 +3946,13 @@ def _run_bot_runner(subcommand, timeout=30.0):
     # Sync all managed bot.env schema keys from disk so commenting/removing any key
     # in bot.env never inherits stale values captured when WebUI first started.
     disk_env = stores.parse_bot_env()
-    managed_sync_keys = {item["key"] for item in getattr(stores, "ENV_SCHEMA", ()) if isinstance(item, dict) and item.get("key")}
+    managed_sync_keys = set(getattr(stores, "_SCHEMA_BY_KEY", {}).keys())
+    if not managed_sync_keys:
+        for _grp in getattr(stores, "CONFIG_SCHEMA", ()):
+            if isinstance(_grp, dict):
+                for _item in _grp.get("fields") or ():
+                    if isinstance(_item, dict) and _item.get("key"):
+                        managed_sync_keys.add(_item["key"])
     managed_sync_keys.update(getattr(stores, "ARCH_SYNC_ENV_KEYS", ()))
     for _sync_key in managed_sync_keys:
         if bot_env.is_dangerous_env_key(_sync_key):
@@ -3833,27 +4050,35 @@ def _run_control_locked(act, action):
         }
 
     if act == "start-bot":
-        consistency = stores.check_config_consistency()
-        if not consistency["valid"]:
-            raise ServiceError(
-                "配置校验未通过，拒绝启动：" + "；".join(consistency["problems"]),
-                status_code=400,
-                extra={"problems": consistency["problems"]},
-            )
+        is_native = control_client.is_native_engine(stores.parse_bot_env())
+        if not is_native:
+            consistency = stores.check_config_consistency()
+            if not consistency["valid"]:
+                raise ServiceError(
+                    "配置校验未通过，拒绝启动：" + "；".join(consistency["problems"]),
+                    status_code=400,
+                    extra={"problems": consistency["problems"]},
+                )
         procs = inspect_processes(force=True)
-        if procs["cc_connect"] is not None:
+        existing_proc = procs.get("hakimi_core") if is_native else procs.get("cc_connect")
+        if existing_proc is not None:
+            pname = "hakimi-core" if is_native else "cc-connect"
             return {
                 "action": act,
                 "ok": True,
                 "already_running": True,
-                "pid": procs["cc_connect"]["pid"],
-                "message": f"cc-connect 已在运行中（PID {procs['cc_connect']['pid']}），无需重复启动。",
+                "pid": existing_proc["pid"],
+                "message": f"{pname} 已在运行中（PID {existing_proc['pid']}），无需重复启动。",
             }
 
         rc, output = _run_bot_runner("start-bg", timeout=30.0)
         time.sleep(0.5)
         after = inspect_processes(force=True)
-        pid = (after.get("cc_connect") or {}).get("pid") or after.get("start_loop_pid")
+        pid = (
+            (after.get("hakimi_core") or {}).get("pid")
+            if is_native
+            else ((after.get("cc_connect") or {}).get("pid") or after.get("start_loop_pid"))
+        )
         ok = rc == 0
         return {
             "action": act,
@@ -3868,17 +4093,23 @@ def _run_control_locked(act, action):
         }
 
     if act == "restart-bot":
-        consistency = stores.check_config_consistency()
-        if not consistency["valid"]:
-            raise ServiceError(
-                "配置校验未通过，拒绝重启（避免停机后无法启动）：" + "；".join(consistency["problems"]),
-                status_code=400,
-                extra={"problems": consistency["problems"]},
-            )
+        is_native = control_client.is_native_engine(stores.parse_bot_env())
+        if not is_native:
+            consistency = stores.check_config_consistency()
+            if not consistency["valid"]:
+                raise ServiceError(
+                    "配置校验未通过，拒绝重启（避免停机后无法启动）：" + "；".join(consistency["problems"]),
+                    status_code=400,
+                    extra={"problems": consistency["problems"]},
+                )
         rc, output = _run_bot_runner("restart", timeout=45.0)
         time.sleep(0.5)
         after = inspect_processes(force=True)
-        pid = (after.get("cc_connect") or {}).get("pid") or after.get("start_loop_pid")
+        pid = (
+            (after.get("hakimi_core") or {}).get("pid")
+            if is_native
+            else ((after.get("cc_connect") or {}).get("pid") or after.get("start_loop_pid"))
+        )
         ok = rc == 0
         return {
             "action": act,
@@ -3942,9 +4173,13 @@ def get_session_archive(chat_key="", session_key="", is_group=None, target_id=""
         retention_days = 0
 
     db_path = (
-        chat_history.HISTORY_DB_PATH
-        if chat_history is not None
-        else os.path.join(DATA_DIR, "chat_history.db")
+        chat_history._resolve_history_db_path()
+        if (chat_history is not None and hasattr(chat_history, "_resolve_history_db_path"))
+        else (
+            chat_history.HISTORY_DB_PATH
+            if chat_history is not None
+            else os.path.join(DATA_DIR, "chat_history.db")
+        )
     )
     if not os.path.isfile(db_path):
         return {

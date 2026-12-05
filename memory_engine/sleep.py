@@ -27,12 +27,49 @@ import uuid
 from typing import Any, Callable
 
 if __package__:
-    from . import db, embedder, quality_gate, tokenizer
+    from . import anti_feedback, db, embedder, quality_gate, tokenizer
 else:
     _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _ROOT not in sys.path:
         sys.path.insert(0, _ROOT)
-    from memory_engine import db, embedder, quality_gate, tokenizer
+    from memory_engine import anti_feedback, db, embedder, quality_gate, tokenizer
+
+
+_PHASE1_DELETE_CHUNK = 500
+_DISCLOSURE_STRICTNESS: dict[str, int] = {
+    "normal": 0,
+    "implicit_only": 1,
+    "on_request_only": 2,
+}
+_PROVENANCE_TRUST: dict[str, int] = {
+    "model_inferred": 0,
+    "user_stated": 1,
+    "tool_verified": 2,
+}
+
+
+def _strictest_disclosure(a: str, b: str) -> str:
+    na = str(a or "normal").strip().lower()
+    nb = str(b or "normal").strip().lower()
+    if na not in _DISCLOSURE_STRICTNESS:
+        na = "normal"
+    if nb not in _DISCLOSURE_STRICTNESS:
+        nb = "normal"
+    return na if _DISCLOSURE_STRICTNESS[na] >= _DISCLOSURE_STRICTNESS[nb] else nb
+
+
+def _highest_trust_origin(a: str, b: str) -> str:
+    oa = str(a or "legacy_v3").strip().lower() or "legacy_v3"
+    ob = str(b or "legacy_v3").strip().lower() or "legacy_v3"
+    ca = anti_feedback.TIER_CAPS.get(oa, 0.70)
+    cb = anti_feedback.TIER_CAPS.get(ob, 0.70)
+    return oa if ca >= cb else ob
+
+
+def _highest_trust_provenance(a: str, b: str) -> str:
+    pa = str(a or "user_stated").strip().lower() or "user_stated"
+    pb = str(b or "user_stated").strip().lower() or "user_stated"
+    return pa if _PROVENANCE_TRUST.get(pa, 1) >= _PROVENANCE_TRUST.get(pb, 1) else pb
 
 
 # ---------------------------------------------------------------------------
@@ -550,6 +587,9 @@ def _build_conflict_prompt(
             "kind": _sanitize_untrusted_field(older.get("kind", ""), max_len=24),
             "text": _sanitize_untrusted_field(older["text"], max_len=300),
             "proof_count": int(older.get("proof_count", 1) or 1),
+            "confidence": round(float(older.get("confidence") if older.get("confidence") is not None else 0.8), 3),
+            "evidence_origin": _sanitize_untrusted_field(older.get("evidence_origin", "legacy_v3"), max_len=32),
+            "provenance": _sanitize_untrusted_field(older.get("provenance", "user_stated"), max_len=32),
             "occurred_at": _sanitize_untrusted_field(older.get("occurred_at", ""), max_len=32),
             "updated_at": db.now_str(older.get("updated_at")),
         },
@@ -559,6 +599,9 @@ def _build_conflict_prompt(
             "kind": _sanitize_untrusted_field(newer.get("kind", ""), max_len=24),
             "text": _sanitize_untrusted_field(newer["text"], max_len=300),
             "proof_count": int(newer.get("proof_count", 1) or 1),
+            "confidence": round(float(newer.get("confidence") if newer.get("confidence") is not None else 0.8), 3),
+            "evidence_origin": _sanitize_untrusted_field(newer.get("evidence_origin", "legacy_v3"), max_len=32),
+            "provenance": _sanitize_untrusted_field(newer.get("provenance", "user_stated"), max_len=32),
             "occurred_at": _sanitize_untrusted_field(newer.get("occurred_at", ""), max_len=32),
             "updated_at": db.now_str(newer.get("updated_at")),
         },
@@ -658,78 +701,95 @@ def _phase1_expiry_and_cleanup(
     pruned_audits = 0
     pruned_handoffs = 0
 
-    with db.write_tx(db_path) as conn:
-        # 1a. Archive stale episodic & group_event memories (NEVER stable/joke or importance >= 5)
-        # Anti-feedback invariant: passive retrieval (last_recalled_ts) NEVER extends archive lifespan.
-        stale_rows = conn.execute(
-            "SELECT id, history_json FROM memories "
-            "WHERE status = 'active' "
-            "AND kind IN ('episodic', 'group_event') "
-            "AND COALESCE(importance, 3) < 5 "
-            "AND MAX(COALESCE(last_mentioned_ts, 0), COALESCE(created_at, 0)) < ?",
-            (archive_cutoff,),
-        ).fetchall()
+    # 1a. Archive stale episodic & group_event memories in <=500-row chunked transactions
+    # (NEVER archives stable/joke or importance >= 5; passive last_recalled_ts NEVER extends lifespan).
+    while True:
+        with db.write_tx(db_path) as conn:
+            stale_rows = conn.execute(
+                "SELECT id, history_json FROM memories "
+                "WHERE status = 'active' "
+                "AND kind IN ('episodic', 'group_event') "
+                "AND COALESCE(importance, 3) < 5 "
+                "AND MAX(COALESCE(last_mentioned_ts, 0), COALESCE(created_at, 0)) < ? "
+                "LIMIT ?",
+                (archive_cutoff, _PHASE1_DELETE_CHUNK),
+            ).fetchall()
+            if not stale_rows:
+                break
+            for row in stale_rows:
+                mem_id = str(row["id"])
+                new_hist = _append_history(
+                    str(row["history_json"] or "[]"),
+                    {"action": "sleep_archive", "ts": now},
+                )
+                conn.execute(
+                    "UPDATE memories SET status = 'archived', history_json = ?, updated_at = ? "
+                    "WHERE id = ? AND status = 'active'",
+                    (new_hist, now, mem_id),
+                )
+                archived_count += 1
+            if len(stale_rows) < _PHASE1_DELETE_CHUNK:
+                break
 
-        for row in stale_rows:
-            mem_id = str(row["id"])
-            new_hist = _append_history(
-                str(row["history_json"] or "[]"),
-                {"action": "sleep_archive", "ts": now},
-            )
-            conn.execute(
-                "UPDATE memories SET status = 'archived', history_json = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'active'",
-                (new_hist, now, mem_id),
-            )
-            # Keep archived rows in memories_fts so explicit >=2-term queries can still dig them up.
-            archived_count += 1
+    # 1b. Delete expired raw_messages ONLY when raw_retention_days > 0, in <=500-row chunks,
+    # and STRICTLY limited to distilled IN (1, 2) so pending (0) and DLQ (3) rows are NEVER deleted!
+    if raw_retention_days > 0:
+        while True:
+            with db.write_tx(db_path) as conn:
+                cur_raw = conn.execute(
+                    "DELETE FROM raw_messages WHERE id IN ("
+                    "SELECT id FROM raw_messages WHERE ts < ? AND distilled IN (1, 2) LIMIT ?"
+                    ")",
+                    (raw_cutoff, _PHASE1_DELETE_CHUNK),
+                )
+                deleted = max(0, int(cur_raw.rowcount or 0))
+                purged_raw_count += deleted
+                if deleted < _PHASE1_DELETE_CHUNK:
+                    break
 
-        # 1b. Delete expired raw_messages ONLY when raw_retention_days > 0 (0 = immutable ledger!)
-        if raw_retention_days > 0:
-            cur_raw = conn.execute(
-                "DELETE FROM raw_messages WHERE ts < ?",
-                (raw_cutoff,),
-            )
-            purged_raw_count = max(0, int(cur_raw.rowcount or 0))
-
-        # 1c. Prune recall_traces: keep latest 5000 rows AND within last 30 days
-        trace_pivot = conn.execute(
+    # 1c. Prune recall_traces in <=500-row chunks: keep latest 5000 rows AND within last 30 days
+    with db.read_conn(db_path) as rconn:
+        trace_pivot = rconn.execute(
             "SELECT id FROM recall_traces ORDER BY id DESC LIMIT 1 OFFSET ?",
             (RECALL_TRACE_KEEP_ROWS,),
         ).fetchone()
-        if trace_pivot is not None:
-            cur_tr = conn.execute(
-                "DELETE FROM recall_traces WHERE id <= ? OR created_at < ?",
-                (int(trace_pivot[0]), trace_cutoff),
-            )
-        else:
-            cur_tr = conn.execute(
-                "DELETE FROM recall_traces WHERE created_at < ?",
-                (trace_cutoff,),
-            )
-        pruned_traces = max(0, int(cur_tr.rowcount or 0))
+    trace_pivot_id = int(trace_pivot[0]) if trace_pivot is not None else None
+    while True:
+        with db.write_tx(db_path) as conn:
+            if trace_pivot_id is not None:
+                cur_tr = conn.execute(
+                    "DELETE FROM recall_traces WHERE id IN ("
+                    "SELECT id FROM recall_traces WHERE id <= ? OR created_at < ? LIMIT ?"
+                    ")",
+                    (trace_pivot_id, trace_cutoff, _PHASE1_DELETE_CHUNK),
+                )
+            else:
+                cur_tr = conn.execute(
+                    "DELETE FROM recall_traces WHERE id IN ("
+                    "SELECT id FROM recall_traces WHERE created_at < ? LIMIT ?"
+                    ")",
+                    (trace_cutoff, _PHASE1_DELETE_CHUNK),
+                )
+            deleted = max(0, int(cur_tr.rowcount or 0))
+            pruned_traces += deleted
+            if deleted < _PHASE1_DELETE_CHUNK:
+                break
 
-        # 1d. Prune audit_logs: keep latest 10000 rows AND within last 90 days.
-        # Persist delete_user_memory watermarks to meta_kv BEFORE pruning audit_logs so
-        # deleted-user timestamps are never forgotten after log rotation.
-        audit_pivot = conn.execute(
+    # 1d. Prune audit_logs in <=500-row chunks (persisting delete_user_memory watermarks FIRST)
+    with db.read_conn(db_path) as rconn:
+        audit_pivot = rconn.execute(
             "SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET ?",
             (AUDIT_LOG_KEEP_ROWS,),
         ).fetchone()
-        if audit_pivot is not None:
+    audit_pivot_id = int(audit_pivot[0]) if audit_pivot is not None else None
+    with db.write_tx(db_path) as conn:
+        if audit_pivot_id is not None:
             del_wm_rows = conn.execute(
                 "SELECT target_id, MAX(created_at) FROM audit_logs "
                 "WHERE action = 'delete_user_memory' AND (id <= ? OR created_at < ?) "
                 "GROUP BY target_id",
-                (int(audit_pivot[0]), audit_cutoff),
+                (audit_pivot_id, audit_cutoff),
             ).fetchall()
-            for wm_r in del_wm_rows:
-                if wm_r[0] and wm_r[1]:
-                    db.record_user_deleted_watermark(conn, str(wm_r[0]), int(wm_r[1]))
-            cur_au = conn.execute(
-                "DELETE FROM audit_logs WHERE id <= ? OR created_at < ?",
-                (int(audit_pivot[0]), audit_cutoff),
-            )
         else:
             del_wm_rows = conn.execute(
                 "SELECT target_id, MAX(created_at) FROM audit_logs "
@@ -737,22 +797,41 @@ def _phase1_expiry_and_cleanup(
                 "GROUP BY target_id",
                 (audit_cutoff,),
             ).fetchall()
-            for wm_r in del_wm_rows:
-                if wm_r[0] and wm_r[1]:
-                    db.record_user_deleted_watermark(conn, str(wm_r[0]), int(wm_r[1]))
-            cur_au = conn.execute(
-                "DELETE FROM audit_logs WHERE created_at < ?",
-                (audit_cutoff,),
-            )
-        pruned_audits = max(0, int(cur_au.rowcount or 0))
+        for wm_r in del_wm_rows:
+            if wm_r[0] and wm_r[1]:
+                db.record_user_deleted_watermark(conn, str(wm_r[0]), int(wm_r[1]))
+    while True:
+        with db.write_tx(db_path) as conn:
+            if audit_pivot_id is not None:
+                cur_au = conn.execute(
+                    "DELETE FROM audit_logs WHERE id IN ("
+                    "SELECT id FROM audit_logs WHERE id <= ? OR created_at < ? LIMIT ?"
+                    ")",
+                    (audit_pivot_id, audit_cutoff, _PHASE1_DELETE_CHUNK),
+                )
+            else:
+                cur_au = conn.execute(
+                    "DELETE FROM audit_logs WHERE id IN ("
+                    "SELECT id FROM audit_logs WHERE created_at < ? LIMIT ?"
+                    ")",
+                    (audit_cutoff, _PHASE1_DELETE_CHUNK),
+                )
+            deleted = max(0, int(cur_au.rowcount or 0))
+            pruned_audits += deleted
+            if deleted < _PHASE1_DELETE_CHUNK:
+                break
 
-        # 1e. Prune old session_handoffs (> raw_retention_days, or 60d when 0), keeping at least latest 10 per chat_key
-        handoff_chats = conn.execute(
-            "SELECT DISTINCT chat_key FROM session_handoffs WHERE created_at < ?",
-            (handoff_cutoff,),
-        ).fetchall()
-        for hrow in handoff_chats:
-            h_ck = str(hrow[0] or "")
+    # 1e. Prune old session_handoffs per chat_key (short per-chat transactions)
+    with db.read_conn(db_path) as rconn:
+        handoff_chats = [
+            str(r[0] or "")
+            for r in rconn.execute(
+                "SELECT DISTINCT chat_key FROM session_handoffs WHERE created_at < ?",
+                (handoff_cutoff,),
+            ).fetchall()
+        ]
+    for h_ck in handoff_chats:
+        with db.write_tx(db_path) as conn:
             keep_rows = conn.execute(
                 "SELECT window_id FROM session_handoffs "
                 "WHERE chat_key = ? "
@@ -781,7 +860,8 @@ _PHASE2_LIVE_SELECT_SQL = (
     "SELECT id, scope, owner_uid, group_id, text, fact_key, keywords_json, "
     "importance, proof_count, occurred_at, last_mentioned_ts, last_recalled_ts, "
     "status, history_json, created_at, updated_at, "
-    "source_event_ids_json, root_lineage_id "
+    "source_event_ids_json, root_lineage_id, "
+    "provenance, confidence, disclosure_policy, evidence_origin, distinct_sessions_json "
     "FROM memories WHERE id IN (?, ?)"
 )
 
@@ -893,7 +973,8 @@ def _phase2_dedup_and_conflicts(
         rows = conn.execute(
             "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
             "keywords_json, importance, proof_count, occurred_at, "
-            "last_mentioned_ts, last_recalled_ts, history_json, created_at, updated_at "
+            "last_mentioned_ts, last_recalled_ts, history_json, created_at, updated_at, "
+            "provenance, confidence, disclosure_policy, evidence_origin, distinct_sessions_json "
             "FROM memories WHERE status = 'active' "
             "ORDER BY scope, owner_uid, group_id, updated_at DESC, id ASC"
         ).fetchall()
@@ -999,16 +1080,60 @@ def _phase2_dedup_and_conflicts(
                                 w_set, l_set = set(w_events), set(l_events)
                                 same_lineage = bool(w_lin and l_lin and w_lin == l_lin)
                                 overlapping_evts = bool(w_set and l_set and (w_set & l_set))
+                                w_sess = [
+                                    str(x).strip()
+                                    for x in db.json_loads_safe(live_w["distinct_sessions_json"], [])
+                                    if str(x).strip()
+                                ]
+                                l_sess = [
+                                    str(x).strip()
+                                    for x in db.json_loads_safe(live_l["distinct_sessions_json"], [])
+                                    if str(x).strip()
+                                ]
+                                w_sess_set, l_sess_set = set(w_sess), set(l_sess)
+                                merged_sessions: list[str] = []
+                                for s_tok in w_sess + l_sess:
+                                    if s_tok not in merged_sessions:
+                                        merged_sessions.append(s_tok)
+                                merged_sessions = merged_sessions[-20:]
+                                new_independent_sessions = l_sess_set - w_sess_set
                                 if same_lineage or overlapping_evts:
-                                    # Anti-feedback: same lineage or overlapping source events NEVER inflate proof_count
                                     merged_proof = max(
                                         int(live_w["proof_count"] or 1),
                                         int(live_l["proof_count"] or 1),
                                     )
+                                elif w_sess_set or l_sess_set:
+                                    # Anti-feedback: only increment proof_count when loser adds genuinely new sessions
+                                    if new_independent_sessions:
+                                        merged_proof = max(
+                                            int(live_w["proof_count"] or 1),
+                                            int(live_l["proof_count"] or 1),
+                                        ) + len(new_independent_sessions)
+                                    else:
+                                        merged_proof = max(
+                                            int(live_w["proof_count"] or 1),
+                                            int(live_l["proof_count"] or 1),
+                                        )
                                 else:
                                     merged_proof = int(live_w["proof_count"] or 1) + int(
                                         live_l["proof_count"] or 1
                                     )
+                                merged_origin = _highest_trust_origin(
+                                    str(live_w["evidence_origin"] or "legacy_v3"),
+                                    str(live_l["evidence_origin"] or "legacy_v3"),
+                                )
+                                merged_prov = _highest_trust_provenance(
+                                    str(live_w["provenance"] or "user_stated"),
+                                    str(live_l["provenance"] or "user_stated"),
+                                )
+                                merged_disc = _strictest_disclosure(
+                                    str(live_w["disclosure_policy"] or "normal"),
+                                    str(live_l["disclosure_policy"] or "normal"),
+                                )
+                                merged_conf = anti_feedback.compute_capped_confidence(
+                                    merged_origin, merged_prov, merged_sessions
+                                )
+                                merged_sessions_json = db.json_dumps_compact(merged_sessions)
                                 merged_events_json = db.json_dumps_compact(sorted(w_set | l_set))
                                 merged_lineage = w_lin or l_lin or str(live_w["id"])
                                 merged_imp = max(
@@ -1054,6 +1179,8 @@ def _phase2_dedup_and_conflicts(
                                     "UPDATE memories SET proof_count = ?, importance = ?, fact_key = ?, "
                                     "keywords_json = ?, last_mentioned_ts = ?, last_recalled_ts = ?, "
                                     "source_event_ids_json = ?, root_lineage_id = ?, "
+                                    "provenance = ?, confidence = ?, disclosure_policy = ?, "
+                                    "evidence_origin = ?, distinct_sessions_json = ?, "
                                     "history_json = ?, updated_at = ? "
                                     "WHERE id = ? AND status = 'active' AND updated_at = ?",
                                     (
@@ -1065,6 +1192,11 @@ def _phase2_dedup_and_conflicts(
                                         merged_last_recalled,
                                         merged_events_json,
                                         merged_lineage,
+                                        merged_prov,
+                                        merged_conf,
+                                        merged_disc,
+                                        merged_origin,
+                                        merged_sessions_json,
                                         winner_hist,
                                         now,
                                         winner["id"],
@@ -1558,10 +1690,15 @@ def _phase3_profile_refresh(
         with db.read_conn(db_path) as conn:
             delete_generation = db.get_meta(conn, db.USER_MEMORY_DELETE_GENERATION)
             has_prof_upd_col = _profiles_has_profile_updated_at(conn)
+            # L0 Privacy & Anti-Feedback Guard: NEVER fold implicit_only / on_request_only
+            # or low-trust model_inferred / reactive_to_bot memories into always-injected L0 profiles!
             if scope.startswith("group:"):
                 mem_rows = conn.execute(
                     "SELECT kind, category, text, proof_count, importance "
                     "FROM memories WHERE scope = ? AND group_id = ? AND status = 'active' "
+                    "AND COALESCE(disclosure_policy, 'normal') = 'normal' "
+                    "AND COALESCE(evidence_origin, 'legacy_v3') NOT IN ('model_inferred', 'reactive_to_bot') "
+                    "AND COALESCE(provenance, 'user_stated') != 'model_inferred' "
                     "ORDER BY proof_count DESC, importance DESC, updated_at DESC LIMIT 25",
                     (scope, group_id or eid),
                 ).fetchall()
@@ -1569,6 +1706,9 @@ def _phase3_profile_refresh(
                 mem_rows = conn.execute(
                     "SELECT kind, category, text, proof_count, importance "
                     "FROM memories WHERE scope = ? AND owner_uid = ? AND status = 'active' "
+                    "AND COALESCE(disclosure_policy, 'normal') = 'normal' "
+                    "AND COALESCE(evidence_origin, 'legacy_v3') NOT IN ('model_inferred', 'reactive_to_bot') "
+                    "AND COALESCE(provenance, 'user_stated') != 'model_inferred' "
                     "ORDER BY proof_count DESC, importance DESC, updated_at DESC LIMIT 25",
                     (scope, owner_uid or eid),
                 ).fetchall()

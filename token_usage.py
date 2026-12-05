@@ -129,6 +129,8 @@ CREATE INDEX IF NOT EXISTS idx_te_ts ON token_events(ts);
 CREATE INDEX IF NOT EXISTS idx_te_session_ts ON token_events(session_key, ts);
 CREATE INDEX IF NOT EXISTS idx_te_group_ts ON token_events(group_id, ts);
 CREATE INDEX IF NOT EXISTS idx_te_day ON token_events(day_key);
+CREATE INDEX IF NOT EXISTS idx_te_day_source ON token_events(day_key, source, total_tokens);
+CREATE INDEX IF NOT EXISTS idx_te_ts_type_sess ON token_events(ts, chat_type, session_key);
 CREATE INDEX IF NOT EXISTS idx_te_source ON token_events(source, ts);
 CREATE INDEX IF NOT EXISTS idx_te_asid_ts ON token_events(agent_session_id, ts);
 
@@ -148,7 +150,17 @@ def _resolve_db_path(db_path: str | None = None) -> str:
     if raw:
         return raw
     env_p = os.environ.get("TOKEN_USAGE_DB", "").strip()
-    return env_p or TOKEN_USAGE_DB_PATH
+    if env_p:
+        return env_p
+    if TOKEN_USAGE_DB_PATH != DEFAULT_DB_PATH:
+        return TOKEN_USAGE_DB_PATH
+    rt_env = os.environ.get("RUNTIME_DB_PATH", "").strip()
+    if rt_env:
+        return os.path.abspath(os.path.expanduser(rt_env))
+    rt_default = os.path.join(_SCRIPT_DIR, "data", "runtime.db")
+    if os.path.isfile(rt_default):
+        return rt_default
+    return TOKEN_USAGE_DB_PATH
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -547,12 +559,18 @@ def sync_from_cc_log(
         return {"ok": True, "inserted": 0, "skipped_fast_silent": 0, "skipped_exact_dup": 0}
 
     with _SYNC_LOCK:
-        # Load session-ID mapping outside SQLite write transaction to minimize lock hold time
-        sid_to_key = _load_sid_to_key_map(sess_dir)
         abs_log_path = os.path.abspath(log_path)
+        sid_to_key: dict[str, str] | None = None
 
         for attempt in range(6):
-            # Phase 1: Snapshot sync cursor via lightweight read (NO write lock held)
+            # Phase 1: Stat log file & snapshot sync cursor BEFORE parsing 5MB sessions/*.json!
+            try:
+                st = os.stat(log_path)
+                cur_size = int(st.st_size)
+                cur_inode = f"{getattr(st, 'st_dev', 0)}:{getattr(st, 'st_ino', 0)}"
+            except OSError:
+                return {"ok": False, "inserted": 0, "skipped_fast_silent": 0, "skipped_exact_dup": 0}
+
             snap_conn = _open_conn(resolved_db)
             try:
                 saved_path = _sync_state_get(snap_conn, "cc_log_path", "")
@@ -562,13 +580,6 @@ def sync_from_cc_log(
                 raw_prev_est = _sync_state_get(snap_conn, "cc_log_prev_est", "{}")
             finally:
                 snap_conn.close()
-
-            try:
-                st = os.stat(log_path)
-                cur_size = int(st.st_size)
-                cur_inode = f"{getattr(st, 'st_dev', 0)}:{getattr(st, 'st_ino', 0)}"
-            except OSError:
-                return {"ok": False, "inserted": 0, "skipped_fast_silent": 0, "skipped_exact_dup": 0}
 
             reset = (
                 force
@@ -605,6 +616,10 @@ def sync_from_cc_log(
                     )
                 except Exception:
                     prev_est_by_asid = {}
+
+            # Only parse sessions/*.json when log file actually grew or reset!
+            if sid_to_key is None:
+                sid_to_key = _load_sid_to_key_map(sess_dir)
 
             # Phase 2: Stream and parse log file OUTSIDE any SQLite transaction
             pending_ac: collections.deque[tuple[int, float, int]] = collections.deque(maxlen=16)

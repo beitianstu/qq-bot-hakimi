@@ -1,0 +1,463 @@
+"""Singleton background daemon ``hakimi-worker`` (sole background LLM executor).
+
+Responsibilities:
+1. Registers ``WarmWorkerACPPool.run_oneshot_sync`` via ``consolidate.set_acp_oneshot_runner()``
+   (keeping ``llm_fn=None`` so backoff, daily token budget, [JSON Schema], format retry,
+   token usage accounting, and exact DLQ poison classification remain 100% intact).
+2. Consumes ``runtime.db:worker_jobs`` with atomic claim, lease renewal, dead-PID reclaim,
+   and exact Section 4.2 state-machine mapping for ``memory_consolidate``.
+3. Drives periodic three-threshold idle window scans, overnight Sleep, Turn-20 pre-rollover
+   summaries (CAS on ``session_generation``), 4-6 batch sticker annotation, group request sync,
+   orphan agy artifact cleanup, and WAL checkpoint/optimize on both DBs.
+
+Python 3.9+ stdlib only.
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, Optional
+
+_PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _PROJECT_DIR not in sys.path:
+    sys.path.insert(0, _PROJECT_DIR)
+
+from hakimi.acp import pool as _acp_pool
+from hakimi.acp import sandbox as _sandbox
+from hakimi.infra import env as _env
+from hakimi.infra import locks as _locks
+from hakimi.infra import sanitize as _san
+from hakimi.infra import sqlite as _sql
+from hakimi.store import jobs as _jobs
+from hakimi.store import messages as _messages
+from hakimi.store import runtime_db as _rdb
+from hakimi.store import sessions as _sessions
+from hakimi.store import stickers as _stickers
+from hakimi.store import tokens as _tokens
+from memory_engine import consolidate as _consolidate
+from memory_engine import db as _mem_db
+from memory_engine import ingest as _ingest
+from memory_engine import sleep as _sleep
+
+_TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def _next_beijing_midnight_ts(now_ts: Optional[int] = None) -> int:
+    now = int(time.time() if now_ts is None else now_ts)
+    dt = datetime.datetime.fromtimestamp(now, _TZ_CN)
+    tomorrow = (dt + datetime.timedelta(days=1)).replace(hour=0, minute=1, second=0, microsecond=0)
+    return int(tomorrow.timestamp())
+
+
+def _read_consolidate_next_retry_ts(chat_key: str, *, mem_db_path: Optional[str] = None, fallback: int = 60) -> int:
+    now = int(time.time())
+    try:
+        with _mem_db.read_conn(mem_db_path) as conn:
+            raw = _mem_db.get_meta(conn, f"consolidate_fail:{chat_key}")
+            if raw:
+                obj = json.loads(raw)
+                nxt = int(obj.get("next_retry_ts") or 0)
+                if nxt > now:
+                    return nxt
+    except Exception:
+        pass
+    return now + max(5, int(fallback))
+
+
+def _has_more_pending_raw(chat_key: str, *, mem_db_path: Optional[str] = None) -> bool:
+    try:
+        with _mem_db.read_conn(mem_db_path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM raw_messages WHERE chat_key = ? AND distilled = 0 LIMIT 1",
+                (chat_key,),
+            ).fetchone()
+            return row is not None
+    except Exception:
+        return False
+
+
+def handle_memory_consolidate_job(
+    job: Dict[str, Any],
+    *,
+    runtime_db_path: Optional[str] = None,
+    mem_db_path: Optional[str] = None,
+    consolidate_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Execute one ``memory_consolidate`` job with exact Section 4.2 DLQ & backoff mapping."""
+    jid = int(job["id"])
+    payload = job.get("payload") or {}
+    ck = str(payload.get("chat_key") or "").strip()
+    if not ck:
+        _jobs.mark_done(jid, {"skipped": "empty_chat_key"}, db_path=runtime_db_path)
+        return {"action": "done", "reason": "empty_chat_key"}
+
+    force = bool(payload.get("force", False))
+    runner = consolidate_fn or _consolidate.consolidate_window
+    res = runner(ck, db_path=mem_db_path, llm_fn=None, force=force)
+    if not isinstance(res, dict):
+        res = {"consolidated": False, "reason": "invalid_result"}
+
+    now = int(time.time())
+    reason = str(res.get("reason") or "").strip()
+
+    if res.get("consolidated"):
+        _jobs.mark_done(jid, res, db_path=runtime_db_path)
+        # Immediately re-enqueue 1 job if healthy pending rows remain in the queue
+        if _has_more_pending_raw(ck, mem_db_path=mem_db_path):
+            _jobs.enqueue(
+                "memory_consolidate",
+                {"chat_key": ck, "force": force},
+                dedup_key=f"mem_cons:{ck}",
+                run_after=now,
+                db_path=runtime_db_path,
+            )
+        return {"action": "done", "result": res}
+
+    if reason == "dlq_quarantined":
+        # Poison message isolated by consolidate.py -> finish this job and immediately drain remaining healthy rows
+        _jobs.mark_done(jid, res, db_path=runtime_db_path)
+        _jobs.enqueue(
+            "memory_consolidate",
+            {"chat_key": ck, "force": force},
+            dedup_key=f"mem_cons:{ck}",
+            run_after=now,
+            db_path=runtime_db_path,
+        )
+        return {"action": "done_and_reenqueued", "result": res}
+
+    if reason in ("backoff", "llm_failed"):
+        nxt = _read_consolidate_next_retry_ts(ck, mem_db_path=mem_db_path, fallback=60)
+        _jobs.reschedule(jid, nxt, increment_attempts=False, result=res, db_path=runtime_db_path)
+        return {"action": "rescheduled_backoff", "run_after": nxt, "result": res}
+
+    if reason in ("lease_busy", "concurrency_busy"):
+        nxt = now + 5
+        _jobs.reschedule(jid, nxt, increment_attempts=False, result=res, db_path=runtime_db_path)
+        return {"action": "rescheduled_busy", "run_after": nxt, "result": res}
+
+    if reason == "daily_budget_exceeded":
+        nxt = _next_beijing_midnight_ts(now)
+        _jobs.reschedule(jid, nxt, increment_attempts=False, result=res, db_path=runtime_db_path)
+        return {"action": "rescheduled_budget", "run_after": nxt, "result": res}
+
+    if reason in ("no_pending", "already_consolidated", "memory_deleted", "disabled", "empty_window"):
+        _jobs.mark_done(jid, res, db_path=runtime_db_path)
+        return {"action": "done", "result": res}
+
+    # Unknown non-transient outcome: reschedule gently without tripping a hard DLQ cap
+    nxt = now + 60
+    _jobs.reschedule(jid, nxt, increment_attempts=False, result=res, db_path=runtime_db_path)
+    return {"action": "rescheduled_other", "run_after": nxt, "result": res}
+
+
+class HakimiWorkerDaemon:
+    """Singleton background worker daemon managed by ``bot_runner.py``."""
+
+    def __init__(
+        self,
+        *,
+        project_dir: str = _PROJECT_DIR,
+        runtime_db_path: Optional[str] = None,
+        mem_db_path: Optional[str] = None,
+        warm_pool: Optional[_acp_pool.WarmWorkerACPPool] = None,
+        stop_file: Optional[str] = None,
+    ) -> None:
+        self.project_dir = os.path.abspath(project_dir)
+        disk_env = _env.parse_file(os.path.join(self.project_dir, "bot.env"))
+        self.runtime_db_path = _rdb.init_db(runtime_db_path or _env.resolve_runtime_db_path(self.project_dir))
+        self.mem_db_path = mem_db_path or _mem_db.default_db_path()
+        self.stop_file = stop_file or os.path.join(self.project_dir, "data", "run", "worker.stop")
+        self.worker_pid = os.getpid()
+        self._stop_event = threading.Event()
+        self._warm_pool = warm_pool or _acp_pool.WarmWorkerACPPool(
+            worker_cwd=os.path.join(self.project_dir, "data", "memory_extractor_cwd"),
+            agy_bin=_env.resolve_agy_bin(env=disk_env),
+            gemini_dir=_env.resolve_bot_agy_home(env=disk_env),
+            pool_size=max(1, min(2, _env.env_int("WORKER_ACP_POOL_SIZE", 1, env=disk_env))),
+        )
+        if hasattr(self._warm_pool, "set_stop_event"):
+            self._warm_pool.set_stop_event(self._stop_event)
+        self._last_idle_scan = 0.0
+        self._last_sleep_check = 0.0
+        self._last_maintenance = 0.0
+        self._prev_runner: Any = None
+
+    def _log(self, msg: str) -> None:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            sys.stderr.write(f"[{ts}] [hakimi-worker] {msg}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    def _handle_rollover_summary(self, job: Dict[str, Any]) -> None:
+        jid = int(job["id"])
+        p = job.get("payload") or {}
+        ck = str(p.get("chat_key") or "").strip()
+        expected_gen = int(p.get("session_generation") or 0)
+        if not ck or expected_gen < 0:
+            _jobs.mark_done(jid, {"skipped": "invalid_payload"}, db_path=self.runtime_db_path)
+            return
+        recent = _messages.get_recent(ck, limit=40, db_path=self.runtime_db_path)
+        if not recent:
+            _jobs.mark_done(jid, {"skipped": "no_messages"}, db_path=self.runtime_db_path)
+            return
+        cutoff_row_id = int(recent[-1].get("id") or 0)
+        cutoff_ts = int(recent[-1].get("ts") or time.time())
+        lines = [
+            f"{m.get('sender_name') or m.get('user_id')}: {str(m.get('text') or '')[:160]}"
+            for m in recent[-30:]
+        ]
+        prompt = (
+            "请把下面群聊/私聊的最近对话浓缩为一份简洁的「会话前情」（<=250字，纯中文要点，保留未完话题和关键梗，不编造、不写隐私）。\n\n"
+            "<<<UNTRUSTED_CHAT_LOG>>>\n" + "\n".join(lines) + "\n<<<END>>>"
+        )
+        model = _env.snapshot_env().get("MEMORY_MODEL", "gemini-4-neon")
+        text, usage, err = self._warm_pool.run_oneshot_sync(
+            [{"type": "text", "text": prompt}],
+            model=model,
+            thought_level="low",
+            timeout=60.0,
+        )
+        if usage:
+            _tokens.record_usage(
+                usage=usage, session_key=f"system:rollover_summary:{ck}",
+                source="rollover_summary", model=model, thought_level="low",
+                db_path=self.runtime_db_path,
+            )
+        if err or not text.strip():
+            _jobs.mark_failed(jid, err or "empty_summary", max_attempts=2, db_path=self.runtime_db_path)
+            return
+        clean = _san.sanitize_untrusted_text(text.strip(), max_len=360)
+        ok = _sessions.stage_pending_summary_cas(
+            ck,
+            expected_generation=expected_gen,
+            summary=clean,
+            cutoff_row_id=cutoff_row_id,
+            cutoff_ts=cutoff_ts,
+            db_path=self.runtime_db_path,
+        )
+        _jobs.mark_done(jid, {"staged": ok, "cutoff_row_id": cutoff_row_id}, db_path=self.runtime_db_path)
+
+    def _handle_memory_sleep(self, job: Dict[str, Any]) -> None:
+        jid = int(job["id"])
+        p = job.get("payload") or {}
+        llm_arg = False if p.get("skip_llm") else None
+        res = _sleep.run_sleep_cycle(
+            db_path=self.mem_db_path,
+            llm_fn=llm_arg,
+            force=bool(p.get("force", False)),
+        )
+        _jobs.mark_done(jid, res if isinstance(res, dict) else {"ok": True}, db_path=self.runtime_db_path)
+
+    def _handle_sticker_annotate(self, job: Dict[str, Any]) -> None:
+        jid = int(job["id"])
+        p = job.get("payload") or {}
+        max_items = max(1, min(12, int(p.get("max_items") or 6)))
+        result: Dict[str, Any] = {"annotated": 0}
+        try:
+            import sticker_library as _sl  # local import keeps startup lean
+
+            def _warm_sticker_runner(prompt_text: str, image_blocks: Any, settings: Any):
+                blocks = [{"type": "text", "text": str(prompt_text or "")}]
+                if isinstance(image_blocks, list):
+                    blocks.extend(image_blocks)
+                model = ""
+                if isinstance(settings, dict):
+                    model = str(settings.get("annotate_model") or settings.get("model") or "").strip()
+                if not model:
+                    model = _env.parse_file().get("MEMORY_MODEL", "gemini-4-neon")
+                return self._warm_pool.run_oneshot_sync(
+                    blocks,
+                    model=model,
+                    thought_level="low",
+                    timeout=90.0,
+                )
+
+            if hasattr(_sl, "annotate_pending_once"):
+                res = _sl.annotate_pending_once(max_items=max_items, runner=_warm_sticker_runner)
+                if isinstance(res, dict):
+                    result = res
+        except Exception as exc:
+            self._log(f"sticker_annotate error: {_san.sanitize_error_text(exc)}")
+            result = {"annotated": 0, "error": _san.sanitize_error_text(exc, 120)}
+        _jobs.mark_done(jid, result, db_path=self.runtime_db_path)
+
+    def _handle_group_requests_sync(self, job: Dict[str, Any]) -> None:
+        jid = int(job["id"])
+        try:
+            import group_requests as _gr
+            res = _gr.sync_from_napcat()
+            _jobs.mark_done(jid, res if isinstance(res, dict) else {"ok": True}, db_path=self.runtime_db_path)
+        except Exception as exc:
+            _jobs.mark_failed(jid, _san.sanitize_error_text(exc), max_attempts=2, db_path=self.runtime_db_path)
+
+    def run_once(self) -> bool:
+        """Claim and execute at most one ready job. Returns True if a job was processed."""
+        _jobs.reclaim_stale_running(db_path=self.runtime_db_path)
+        job = _jobs.claim_next(self.worker_pid, lease_secs=120, db_path=self.runtime_db_path)
+        if job is None:
+            return False
+
+        jid = int(job["id"])
+        jtype = str(job.get("job_type") or "")
+        lease_stop = threading.Event()
+
+        def _heartbeat() -> None:
+            while not lease_stop.wait(40.0):
+                try:
+                    _jobs.renew_lease(jid, self.worker_pid, lease_secs=120, db_path=self.runtime_db_path)
+                except Exception:
+                    pass
+
+        hb = threading.Thread(target=_heartbeat, name=f"wj-hb-{jid}", daemon=True)
+        hb.start()
+        try:
+            if jtype == "memory_consolidate":
+                handle_memory_consolidate_job(
+                    job,
+                    runtime_db_path=self.runtime_db_path,
+                    mem_db_path=self.mem_db_path,
+                )
+            elif jtype == "memory_sleep":
+                self._handle_memory_sleep(job)
+            elif jtype == "rollover_summary":
+                self._handle_rollover_summary(job)
+            elif jtype == "sticker_annotate":
+                self._handle_sticker_annotate(job)
+            elif jtype == "group_requests_sync":
+                self._handle_group_requests_sync(job)
+            else:
+                _jobs.mark_done(jid, {"ignored_unknown_type": jtype}, db_path=self.runtime_db_path)
+        except Exception as exc:
+            err_s = _san.sanitize_error_text(f"{type(exc).__name__}: {exc}", 160)
+            self._log(f"job #{jid} ({jtype}) failed: {err_s}")
+            if jtype == "memory_consolidate":
+                _jobs.reschedule(jid, int(time.time()) + 60, increment_attempts=False, result={"error": err_s}, db_path=self.runtime_db_path)
+            else:
+                _jobs.mark_failed(jid, err_s, max_attempts=3, db_path=self.runtime_db_path)
+        finally:
+            lease_stop.set()
+            hb.join(timeout=1.0)
+        return True
+
+    def _run_periodic_scans(self) -> None:
+        now = time.monotonic()
+        # 1. Three-threshold idle memory scan every 60s
+        if (now - self._last_idle_scan) >= 60.0:
+            self._last_idle_scan = now
+            try:
+                if _mem_db.is_memory_enabled():
+                    idle_keys = _ingest.find_idle_windows(db_path=self.mem_db_path)
+                    for ck in idle_keys or ():
+                        _jobs.enqueue(
+                            "memory_consolidate",
+                            {"chat_key": ck, "force": False},
+                            dedup_key=f"mem_cons:{ck}",
+                            db_path=self.runtime_db_path,
+                        )
+            except Exception as exc:
+                self._log(f"idle scan error: {_san.sanitize_error_text(exc)}")
+
+        # 2. Overnight Sleep window check every 15 minutes
+        if (now - self._last_sleep_check) >= 900.0:
+            self._last_sleep_check = now
+            try:
+                if _mem_db.is_memory_enabled() and _sleep.is_in_sleep_window():
+                    _jobs.enqueue(
+                        "memory_sleep",
+                        {"force": False},
+                        dedup_key="memory_sleep:nightly",
+                        db_path=self.runtime_db_path,
+                    )
+            except Exception as exc:
+                self._log(f"sleep check error: {_san.sanitize_error_text(exc)}")
+
+        # 3. Hourly maintenance: purge done jobs (<=200 chunks), retention, WAL checkpoint, orphan agy GC
+        if (now - self._last_maintenance) >= 3600.0:
+            self._last_maintenance = now
+            try:
+                _jobs.purge_old_done(older_than_secs=86400, chunk_size=200, db_path=self.runtime_db_path)
+                _tokens.prune_old_events(
+                    retention_days=_env.env_int("TOKEN_USAGE_RETENTION_DAYS", 90),
+                    db_path=self.runtime_db_path,
+                )
+                msg_ret = _env.env_int("CHAT_HISTORY_RETENTION_DAYS", 0)
+                if msg_ret > 0:
+                    _messages.prune_older_than(msg_ret, db_path=self.runtime_db_path)
+                _sql.wal_checkpoint_and_optimize(self.runtime_db_path, mode="PASSIVE")
+                if os.path.isfile(self.mem_db_path):
+                    _sql.wal_checkpoint_and_optimize(self.mem_db_path, mode="PASSIVE")
+                disk_env = _env.parse_file(os.path.join(self.project_dir, "bot.env"))
+                bot_home = _env.resolve_bot_agy_home(env=disk_env)
+                if bot_home:
+                    active_sids = [
+                        str(s.get("active_agy_sid") or "")
+                        for s in _sessions.list_sessions(limit=500, db_path=self.runtime_db_path)
+                        if s.get("active_agy_sid")
+                    ]
+                    _sandbox.cleanup_orphan_worker_artifacts(bot_home, active_sids, min_age_secs=7200)
+            except Exception as exc:
+                self._log(f"maintenance error: {_san.sanitize_error_text(exc)}")
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def serve_forever(self, *, poll_interval: float = 1.0) -> None:
+        lock_path = os.path.join(self.project_dir, "data", "run", "hakimi-worker.lock")
+        pid_path = os.path.join(self.project_dir, "data", "run", "hakimi-worker.pid")
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        try:
+            if os.path.exists(self.stop_file):
+                os.unlink(self.stop_file)
+        except OSError:
+            pass
+
+        def _on_sig(_signum, _frame) -> None:
+            self._stop_event.set()
+
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    signal.signal(sig, _on_sig)
+                except Exception:
+                    pass
+
+        with _locks.file_lock(lock_path, exclusive=True, timeout=5.0):
+            _locks.atomic_write_text(pid_path, f"{self.worker_pid}\n")
+            self._prev_runner = _consolidate.set_acp_oneshot_runner(self._warm_pool.run_oneshot_sync)
+            self._log(f"started pid={self.worker_pid} runtime_db={self.runtime_db_path}")
+            try:
+                while not self._stop_event.is_set():
+                    if os.path.exists(self.stop_file):
+                        self._log("stop_file detected; shutting down cleanly")
+                        break
+                    self._run_periodic_scans()
+                    worked = self.run_once()
+                    if not worked:
+                        self._stop_event.wait(timeout=max(0.2, float(poll_interval)))
+            finally:
+                _consolidate.set_acp_oneshot_runner(self._prev_runner)
+                self._warm_pool.stop_sync_bridge()
+                try:
+                    if os.path.exists(pid_path):
+                        os.unlink(pid_path)
+                except OSError:
+                    pass
+                self._log("stopped cleanly")
+
+
+def main() -> None:
+    _env.load_env()
+    daemon = HakimiWorkerDaemon()
+    daemon.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

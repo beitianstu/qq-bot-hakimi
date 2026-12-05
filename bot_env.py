@@ -1155,4 +1155,17 @@ def resolve_cc_connect_bin(project_dir=_SCRIPT_DIR):
     return candidates[0]
 
 
+def resolve_internal_ipc_secret(fallback_napcat=True):
+    """Return dedicated INTERNAL_IPC_SECRET for internal HMAC channels (never written to NapCat).
+
+    Falls back to NAPCAT_TOKEN only when INTERNAL_IPC_SECRET is unset and ``fallback_napcat`` is True.
+    """
+    sec = str(os.environ.get("INTERNAL_IPC_SECRET") or "").strip()
+    if sec:
+        return sec
+    if fallback_napcat:
+        return str(os.environ.get("NAPCAT_TOKEN") or "").strip()
+    return ""
+
+
 LOADED = load()

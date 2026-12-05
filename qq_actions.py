@@ -90,7 +90,6 @@ _QQ_CDN_HOST_SUFFIXES = (
     ".qq.com",
     ".qq.com.cn",
     ".gtimg.cn",
-    ".myqcloud.com",
 )
 
 # Friendly emoji aliases -> NapCat/QQ system face IDs for set_msg_emoji_like
@@ -1623,7 +1622,7 @@ def _is_confined_local_image_path(fs_path, allowed_dirs=None, project_dir=_SCRIP
         ds = str(raw_d or "").strip().replace("\\", "/")
         if not ds or ds.startswith("/") or ".." in ds.split("/"):
             continue
-        if not bot_permissions._is_safe_local_dir(ds):
+        if not bot_permissions.is_safe_local_dir(ds, project_dir=proj_real):
             continue
         root_cand = os.path.realpath(os.path.join(proj_real, ds))
         try:
@@ -1799,12 +1798,14 @@ def filter_outbound_onebot_send(
         new_obj["params"] = new_params
         return new_obj, False, notes
 
-    # Case 2: Segment array (e.g. cc-connect SendImage or FOLLOW_REPEAT)
-    if isinstance(msg, list):
+    # Case 2: Segment array OR single-segment dict (normalize dict -> [dict], fail-closed)
+    if isinstance(msg, (list, dict)):
+        was_single_dict = isinstance(msg, dict)
+        msg_list = [msg] if was_single_dict else msg
         filtered = []
         at_used = 0
-        changed = False
-        for seg in msg:
+        changed = was_single_dict
+        for seg in msg_list:
             if not isinstance(seg, dict):
                 continue
             st = str(seg.get("type") or "").strip().lower()
@@ -1941,4 +1942,7 @@ def filter_outbound_onebot_send(
         new_obj["params"] = new_params
         return new_obj, False, notes
 
+    # Fail-closed on unexpected message payload types (neither str, list, nor dict)
+    if msg is not None:
+        return obj, True, ["blocked:invalid_message_type"]
     return obj, False, notes

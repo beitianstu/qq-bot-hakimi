@@ -614,6 +614,33 @@ def _record_memory_token_usage(
         pass
 
 
+# Low-level ACP oneshot transport seam (registered by hakimi-worker warm ACP pool).
+# Kept strictly BELOW _call_agy_json_acp() so production callers pass llm_fn=None
+# and preserve 100% of backoff, daily token budget, [JSON Schema], format retry,
+# token usage accounting, and exact DLQ poison classification.
+_ACP_ONESHOT_RUNNER_LOCK = threading.Lock()
+_ACP_ONESHOT_RUNNER: Any = None
+
+
+def set_acp_oneshot_runner(runner: Any) -> Any:
+    """Register (or clear with None) a low-level ACP oneshot transport callable.
+
+    Signature: ``runner(prompt_blocks, *, cwd, agy_bin, agent, model, thought_level,
+    timeout, on_proc_start=None, on_proc_exit=None) -> (resp_text, usage_dict, err_str)``.
+    Returns the previous runner for easy test teardown.
+    """
+    global _ACP_ONESHOT_RUNNER
+    with _ACP_ONESHOT_RUNNER_LOCK:
+        prev = _ACP_ONESHOT_RUNNER
+        _ACP_ONESHOT_RUNNER = runner
+        return prev
+
+
+def get_acp_oneshot_runner() -> Any:
+    with _ACP_ONESHOT_RUNNER_LOCK:
+        return _ACP_ONESHOT_RUNNER
+
+
 def _call_agy_json_acp(
     prompt: str,
     schema_str: str,
@@ -659,21 +686,33 @@ def _call_agy_json_acp(
         with _active_procs_lock:
             _active_procs.discard(p)
 
+    runner = get_acp_oneshot_runner()
     retry_hint = ""
     for attempt in (1, 2):
         cur_prompt = (acp_prompt + retry_hint) if retry_hint else acp_prompt
         t0 = time.monotonic()
-        resp_text, u_dict, err_str = agy_oneshot.run_oneshot(
-            [{"type": "text", "text": cur_prompt}],
-            cwd=cwd,
-            agy_bin=resolved_bin,
-            agent=_MEMORY_AGENT_NAME,
-            model=resolved_model,
-            thought_level=thought_level or None,
-            timeout=timeout_val,
-            on_proc_start=_on_proc_start,
-            on_proc_exit=_on_proc_exit,
-        )
+        if callable(runner):
+            resp_text, u_dict, err_str = runner(
+                [{"type": "text", "text": cur_prompt}],
+                cwd=cwd,
+                agy_bin=resolved_bin,
+                agent=_MEMORY_AGENT_NAME,
+                model=resolved_model,
+                thought_level=thought_level or None,
+                timeout=timeout_val,
+            )
+        else:
+            resp_text, u_dict, err_str = agy_oneshot.run_oneshot(
+                [{"type": "text", "text": cur_prompt}],
+                cwd=cwd,
+                agy_bin=resolved_bin,
+                agent=_MEMORY_AGENT_NAME,
+                model=resolved_model,
+                thought_level=thought_level or None,
+                timeout=timeout_val,
+                on_proc_start=_on_proc_start,
+                on_proc_exit=_on_proc_exit,
+            )
         dur_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
         _record_memory_token_usage(
             u_dict,
@@ -1254,7 +1293,7 @@ def build_consolidation_prompt(
         "7. 防回灌与披露规范：每条 op 尽量附带 `pragmatic_mode`（如实陈述=`literal_assertion`、明确更正=`explicit_correction`；玩笑/反讽/假设/敷衍请标 `joke_sarcasm`/`hypothetical`/`polite_ack`）与 `evidence_spans`（引用原文 `[#id]` 与短摘录 `quote`）；若用户明确辟谣“根本没这回事/记错了”，用 `end` 并设 `retract_false_claim=true`（仅生活变化如“戒奶茶了”用普通 `end` 勿设该项）。过敏/硬雷区标 `disclosure_policy=\"implicit_only\"`，私密脆弱往事标 `on_request_only`。\n"
         f"{handoff_rule}\n"
         "9. `relations` 仅记对话明确体现的两人关系（真实数字 QQ，`src_uid != dst_uid`，不含机器人），否则 `[]`。\n"
-        "10. `profile_updates` 仅在整体印象或熟悉度实质演变时输出，否则 `[]`。\n"
+        "10. `profile_updates` 仅在整体印象或熟悉度实质演变时输出，否则 `[]`；严禁将 `implicit_only` / `on_request_only` 隐私/雷区事实或未经证实的推测折入画像 `summary`。\n"
         f"{profile_scope_rule}\n\n"
         "【已有画像参考】\n"
         f"{profiles_block}\n\n"
@@ -2093,6 +2132,7 @@ def apply_consolidation_result(
     result: dict[str, Any],
     now_ts: int | None = None,
     allowed_group_uids: set[str] | None = None,
+    preloaded_causal_context: tuple[list[tuple[int, str]], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Apply an adjudicator result atomically inside an active SQLite write transaction.
 
@@ -2240,9 +2280,12 @@ def apply_consolidation_result(
                 messages_by_id[int(_m["id"])] = _m
             except (TypeError, ValueError):
                 pass
-    recent_recalled, recent_external_msgs = _load_recent_causal_context(
-        conn, chat_key, window_latest_ts, messages or []
-    )
+    if preloaded_causal_context is not None:
+        recent_recalled, recent_external_msgs = preloaded_causal_context
+    else:
+        recent_recalled, recent_external_msgs = _load_recent_causal_context(
+            conn, chat_key, window_latest_ts, messages or []
+        )
     session_day_token = f"{chat_key}:{window_latest_date}"
 
     def _check_firewall_or_reject(
@@ -4546,6 +4589,21 @@ def consolidate_window(
         snap_msg_ids = [int(m["id"]) for m in snap["messages"]]
         min_required_pending = max(1, int(len(snap_msg_ids) * 0.8))
 
+        # Offload read-heavy queries (_collect_allowed_group_uids & _load_recent_causal_context)
+        # onto a read_conn BEFORE acquiring write_tx so SQLite write-lock hold stays <5ms.
+        # Note: USER_MEMORY_DELETE_GENERATION + check_tombstone_block() remain strictly inside write_tx.
+        snap_ts_vals = [db.parse_ts(m.get("ts"), 0) for m in snap["messages"] if isinstance(m, dict)]
+        snap_latest_ts = max([t for t in snap_ts_vals if t > 0], default=commit_now)
+        with db.read_conn(db_path) as rconn:
+            preloaded_group_uids = (
+                _collect_allowed_group_uids(rconn, ck, group_id, snap["messages"], snap["ref_map"])
+                if is_group
+                else None
+            )
+            preloaded_causal = _load_recent_causal_context(
+                rconn, ck, snap_latest_ts, snap["messages"]
+            )
+
         with db.write_tx(db_path) as conn:
             # A deleted user may have appeared in a message, profile, or reference
             # anywhere in the prompt, including a third-party mention in a group.
@@ -4563,11 +4621,6 @@ def consolidate_window(
                 return {"consolidated": False, "reason": "already_consolidated", "chat_key": ck}
 
             remaining_msgs = [m for m in snap["messages"] if int(m["id"]) in still_pending_ids]
-            allowed_group_uids = (
-                _collect_allowed_group_uids(conn, ck, group_id, snap["messages"], snap["ref_map"])
-                if is_group
-                else None
-            )
             stats = apply_consolidation_result(
                 conn,
                 ck,
@@ -4579,7 +4632,8 @@ def consolidate_window(
                 snap["ref_map"],
                 result,  # type: ignore[arg-type]
                 now_ts=commit_now,
-                allowed_group_uids=allowed_group_uids,
+                allowed_group_uids=preloaded_group_uids,
+                preloaded_causal_context=preloaded_causal,
             )
             _clear_failure_backoff(conn, ck)
 
