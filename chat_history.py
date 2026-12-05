@@ -340,7 +340,10 @@ def render_onebot_message(segments, member_map=None, bot_qq_id="", _depth=0):
                 summary = str(cdata.get("summary") or "").strip()
                 parts.append(summary if summary else "[图片]")
             elif ctype == "face":
-                parts.append("[表情]")
+                from hakimi.qq.onebot import QQ_FACE_ALIASES as _FACE_ALIASES
+                fid = str(cdata.get("id") or "").strip()
+                alias = _FACE_ALIASES.get(fid, "")
+                parts.append(f"[表情:{alias}]" if alias else "[表情]")
             elif ctype == "record":
                 parts.append("[语音]")
             elif ctype == "video":
@@ -395,10 +398,13 @@ def render_onebot_message(segments, member_map=None, bot_qq_id="", _depth=0):
             summary = str(dt.get("summary") or "").strip()
             parts.append(summary if summary else "[商城表情]")
         elif st == "face":
+            from hakimi.qq.onebot import QQ_FACE_ALIASES as _FACE_ALIASES
             raw_face = dt.get("raw")
             face_text = ""
             if isinstance(raw_face, dict):
-                face_text = str(raw_face.get("faceText") or "").strip()
+                face_text = str(raw_face.get("faceText") or "").strip().lstrip("/")
+            if not face_text:
+                face_text = _FACE_ALIASES.get(str(dt.get("id") or "").strip(), "")
             parts.append(f"[表情:{face_text}]" if face_text else "[表情]")
         elif st == "record":
             parts.append("[语音]")
