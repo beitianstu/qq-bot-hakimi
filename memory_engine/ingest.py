@@ -17,7 +17,7 @@ from . import db, quality_gate, tokenizer
 # Constants & High-Signal Personal/Life Trigger Cues
 # ---------------------------------------------------------------------------
 
-MAX_STORED_MESSAGE_CHARS = 1000
+MAX_STORED_MESSAGE_CHARS = 2000
 MAX_RAW_INGEST_INPUT_CHARS = 16000
 MAX_SENDER_NAME_CHARS = 80
 HIGH_SIGNAL_COOLDOWN_SECS = 45.0
@@ -129,6 +129,7 @@ def clean_message_for_storage(text: str, role: str = "user") -> str:
         if not dir_re.sub("", cleaned).strip():
             return ""
     cleaned = quality_gate.neutralize_prompt_text(cleaned).strip()
+    cleaned = quality_gate.redact_sensitive_text(cleaned).strip()
     if not cleaned:
         return ""
     if len(cleaned) > MAX_STORED_MESSAGE_CHARS:
@@ -468,32 +469,53 @@ def find_idle_windows(
     idle_mins: float | None = None,
     now_ts: int | None = None,
     min_chars: int = 12,
+    max_pending_msgs: int | None = None,
+    max_window_age_mins: float | None = None,
 ) -> list[str]:
-    """Return sorted chat_keys whose undistilled messages have been idle long enough to flush."""
+    """Return sorted chat_keys ready to flush via triple-bound trigger.
+
+    A chat flushes when ANY of the three bounds is met (and substantive content exists):
+      1. Idle for >= `idle_mins` (default 10m)
+      2. Pending undistilled count >= `max_pending_msgs` (default 20, prevents active-group starvation)
+      3. Oldest pending message age >= `max_window_age_mins` (default 20m)
+    """
     eff_idle_mins = (
         db.get_env_float("MEMORY_IDLE_FLUSH_MINS", 10.0)
         if idle_mins is None
         else float(idle_mins)
     )
     eff_idle_mins = max(0.0, eff_idle_mins)
+    eff_max_msgs = (
+        db.get_env_int("MEMORY_FLUSH_MAX_MSGS", 20)
+        if max_pending_msgs is None
+        else int(max_pending_msgs)
+    )
+    eff_max_age_mins = (
+        db.get_env_float("MEMORY_FLUSH_MAX_AGE_MINS", 20.0)
+        if max_window_age_mins is None
+        else float(max_window_age_mins)
+    )
     now = (
         db.now_ts()
         if now_ts is None
         else (db.parse_ts(now_ts, db.now_ts()) or db.now_ts())
     )
     cutoff_ts = now - int(eff_idle_mins * 60)
+    age_cutoff_ts = now - int(max(0.0, eff_max_age_mins) * 60) if eff_max_age_mins > 0 else -1
     min_char_threshold = max(0, int(min_chars or 0))
 
     ready: set[str] = set()
     with db.read_conn(db_path) as conn:
         candidates = conn.execute(
-            "SELECT chat_key, scope, MAX(ts) AS max_ts "
+            "SELECT chat_key, scope, MAX(ts) AS max_ts, MIN(ts) AS min_ts, COUNT(*) AS cnt "
             "FROM raw_messages "
             "WHERE distilled = 0 "
             "GROUP BY chat_key, scope "
             "HAVING MAX(ts) <= ? "
+            "   OR (? > 0 AND COUNT(*) >= ?) "
+            "   OR (? >= 0 AND MIN(ts) <= ?) "
             "ORDER BY chat_key ASC",
-            (cutoff_ts,),
+            (cutoff_ts, eff_max_msgs, eff_max_msgs, age_cutoff_ts, age_cutoff_ts),
         ).fetchall()
 
         for cand in candidates:

@@ -68,7 +68,7 @@ MEMORY_DIR = (
 MEMORY_DB_PATH = _db.default_db_path()
 EXTRACTOR_CWD = _db.default_extractor_cwd()
 MEMORY_MODEL = os.environ.get("MEMORY_MODEL", "gemini-4-neon").strip() or "gemini-4-neon"
-MEMORY_EFFORT = os.environ.get("MEMORY_EFFORT", "medium").strip() or "medium"
+MEMORY_EFFORT = os.environ.get("MEMORY_EFFORT", "low").strip() or "low"
 MEMORY_ENABLED = _db.is_memory_enabled()
 MEMORY_MAX_CONCURRENT_JOBS = _db.get_env_int("MEMORY_MAX_CONCURRENT_JOBS", 2)
 
@@ -262,6 +262,7 @@ def build_prompt_memory_blocks(
     current_user_text: str = "",
     is_lurking: bool = False,
     prompt_mode: str = "",
+    recent_context: str = "",
 ) -> dict:
     """Assemble continuity (first turn only) + L0 hot profiles + L2 hybrid recall.
 
@@ -362,6 +363,8 @@ def build_prompt_memory_blocks(
                 rec_kwargs["is_lurking"] = bool(is_lurking)
             if _fn_accepts_kw(_retrieve.build_recall_blocks, "prompt_mode"):
                 rec_kwargs["prompt_mode"] = str(prompt_mode or "")
+            if recent_context and _fn_accepts_kw(_retrieve.build_recall_blocks, "recent_context"):
+                rec_kwargs["recent_context"] = str(recent_context)
             recall = _retrieve.build_recall_blocks(**rec_kwargs)
         except Exception as exc:
             _log_err("build_recall_blocks", exc)

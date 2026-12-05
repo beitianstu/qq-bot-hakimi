@@ -382,9 +382,13 @@ def json_dumps_compact(obj) -> str:
 # SQLite Schema (8 Core Tables + meta_kv)
 # ---------------------------------------------------------------------------
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 USER_MEMORY_DELETE_GENERATION = "user_memory_delete_generation"
 USER_DELETED_WATERMARK_PREFIX = "deleted_user_ts:"
+RAW_DISTILLED_PENDING = 0
+RAW_DISTILLED_DONE = 1
+RAW_DISTILLED_WEBUI_CLEARED = 2
+RAW_DISTILLED_DLQ = 3
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -476,7 +480,10 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         root_lineage_id TEXT NOT NULL DEFAULT '',
         wiki_version INTEGER NOT NULL DEFAULT 1,
         conflict_group_id TEXT NOT NULL DEFAULT '',
-        confidence REAL NOT NULL DEFAULT 0.8
+        confidence REAL NOT NULL DEFAULT 0.8,
+        disclosure_policy TEXT NOT NULL DEFAULT 'normal',
+        evidence_origin TEXT NOT NULL DEFAULT 'legacy_v3',
+        distinct_sessions_json TEXT NOT NULL DEFAULT '[]'
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_memories_scope_status_owner ON memories(scope, status, owner_uid)",
@@ -567,6 +574,21 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_wiki_versions_status ON wiki_versions(status, version DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS memory_tombstones (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope TEXT NOT NULL,
+        owner_uid TEXT NOT NULL DEFAULT '',
+        group_id TEXT NOT NULL DEFAULT '',
+        fact_key TEXT NOT NULL DEFAULT '',
+        normalized_text TEXT NOT NULL,
+        retracted_at_ts INTEGER NOT NULL,
+        cause_event_uid TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_tombstones_scope_owner ON memory_tombstones(scope, owner_uid, group_id, retracted_at_ts DESC)",
 )
 
 
@@ -642,6 +664,7 @@ def _apply_pragmas(conn: sqlite3.Connection, retries: int = 5) -> None:
     conn.execute("PRAGMA journal_size_limit=2097152;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA secure_delete=ON;")
 
 
 def checkpoint_wal(db_path: str | None = None, mode: str = "TRUNCATE") -> dict:
@@ -778,7 +801,7 @@ def _ensure_schema(conn: sqlite3.Connection, retries: int = 5) -> None:
                             "UPDATE memories SET status = 'ended', ended_at = ? WHERE id = ?",
                             (parse_ts(last_entry.get("ts"), int(row["updated_at"])), row["id"]),
                         )
-            # Schema v3 additive migrations (idempotent for live v2 DBs)
+            # Schema v3 & v4 additive migrations (idempotent for live v2/v3 DBs)
             raw_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_messages)")}
             for col_name, col_ddl in (
                 ("event_uid", "TEXT NOT NULL DEFAULT ''"),
@@ -797,9 +820,17 @@ def _ensure_schema(conn: sqlite3.Connection, retries: int = 5) -> None:
                 ("wiki_version", "INTEGER NOT NULL DEFAULT 1"),
                 ("conflict_group_id", "TEXT NOT NULL DEFAULT ''"),
                 ("confidence", "REAL NOT NULL DEFAULT 0.8"),
+                ("disclosure_policy", "TEXT NOT NULL DEFAULT 'normal'"),
+                ("evidence_origin", "TEXT NOT NULL DEFAULT 'legacy_v3'"),
+                ("distinct_sessions_json", "TEXT NOT NULL DEFAULT '[]'"),
             ):
                 if col_name not in memory_cols:
                     conn.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_ddl}")
+            if not get_meta(conn, "mig:backfill_raw_event_uid"):
+                conn.execute(
+                    "UPDATE raw_messages SET event_uid = 'legacy_raw:' || id WHERE event_uid = ''"
+                )
+                set_meta(conn, "mig:backfill_raw_event_uid", "1")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_wiki_status ON memories(status, wiki_version)"
             )
@@ -1887,6 +1918,10 @@ def rollback_wiki_version(
 
 __all__ = [
     "PROJECT_DIR",
+    "RAW_DISTILLED_DLQ",
+    "RAW_DISTILLED_DONE",
+    "RAW_DISTILLED_PENDING",
+    "RAW_DISTILLED_WEBUI_CLEARED",
     "SCHEMA_VERSION",
     "TZ_CN",
     "VALID_PROVENANCES",

@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 
 from . import (
+    anti_feedback,
     consolidate,
     continuity,
     db,
@@ -19,6 +20,7 @@ from . import (
 )
 
 __all__ = [
+    "anti_feedback",
     "consolidate",
     "continuity",
     "db",

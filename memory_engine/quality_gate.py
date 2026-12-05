@@ -140,6 +140,88 @@ def is_sensitive(text: str) -> bool:
     return bool(SENSITIVE_MEMORY_RE.search(str(text)))
 
 
+# Pre-L0 redaction patterns: scrub hard secrets & high-risk PII before raw ledger storage,
+# while intentionally preserving ordinary URLs, English prose, and non-Luhn IDs.
+_REDACT_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_REDACT_EXPLICIT_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"sk-[A-Za-z0-9_-]{10,}|"
+    r"ghp_[A-Za-z0-9]{20,}|"
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)?|"
+    r"Bearer\s+(?:(?=[A-Za-z0-9_./+-]*[\d_./+-])[A-Za-z0-9_./+-]{10,}|[A-Za-z0-9_./+-]{20,})"
+    r")",
+    re.IGNORECASE,
+)
+_REDACT_CRED_ASSIGN_RE = re.compile(
+    r"((?:(?<![A-Za-z])(?:token|password|passwd|api[_\s-]?key|secret)(?![A-Za-z])|密码|口令|密钥))"
+    r"(?:"
+    r"(\s*[:=：是为]\s*)[`\"']?(?:(?=[A-Za-z0-9_./+@!#$*-]*[\d_./+@!#$*-])[A-Za-z0-9_./+@!#$*-]{6,}|[A-Za-z0-9_./+@!#$*-]{10,})[`\"']?"
+    r"|(\s+)[`\"']?(?=[A-Za-z0-9_./+@!#$*-]{8,})(?=[A-Za-z0-9_./+@!#$*-]*[A-Za-z])(?=[A-Za-z0-9_./+@!#$*-]*\d)[A-Za-z0-9_./+@!#$*-]{8,}[`\"']?"
+    r")",
+    re.IGNORECASE,
+)
+_REDACT_CN_ID_RE = re.compile(
+    r"(?<!\d)[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![\dXx])"
+)
+_REDACT_CARD_CAND_RE = re.compile(r"(?<!\d)[34569]\d{15,18}(?!\d)")
+_REDACT_CN_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+
+
+def _luhn_valid(digits: str) -> bool:
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return False
+    total = 0
+    rev = digits[::-1]
+    for i, ch in enumerate(rev):
+        d = ord(ch) - 48
+        if i % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return (total % 10) == 0
+
+
+def _redact_non_url_segment(seg: str) -> str:
+    if not seg:
+        return seg
+    out = _REDACT_EXPLICIT_SECRET_RE.sub("[REDACTED:SECRET]", seg)
+    out = _REDACT_CRED_ASSIGN_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2) or m.group(3) or ''}[REDACTED:SECRET]",
+        out,
+    )
+    out = _REDACT_CN_ID_RE.sub("[REDACTED:ID]", out)
+    out = _REDACT_CARD_CAND_RE.sub(
+        lambda m: "[REDACTED:CARD]" if _luhn_valid(m.group(0)) else m.group(0),
+        out,
+    )
+    out = _REDACT_CN_PHONE_RE.sub("[REDACTED:PHONE]", out)
+    return out
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Scrub hard secrets and high-risk PII in-place before raw chat persistence.
+
+    Exempts `http(s)://...` URLs from phone/card/prose scrubbing (while still masking
+    explicit API tokens if embedded in a URL), requires Luhn+BIN checks for bank cards,
+    and avoids redacting ordinary English prose like 'token consumption' or 'password strength'.
+    """
+    if not text:
+        return ""
+    s = str(text)
+    parts: list[str] = []
+    pos = 0
+    for m in _REDACT_URL_RE.finditer(s):
+        if m.start() > pos:
+            parts.append(_redact_non_url_segment(s[pos : m.start()]))
+        # Preserve URL structure while still redacting explicit API tokens if leaked in query params
+        parts.append(_REDACT_EXPLICIT_SECRET_RE.sub("[REDACTED:SECRET]", m.group(0)))
+        pos = m.end()
+    if pos < len(s):
+        parts.append(_redact_non_url_segment(s[pos:]))
+    return "".join(parts)
+
+
 def find_sensitive_matches(text: str) -> list[str]:
     """Return deduplicated list of sensitive substrings found in text (preserving order)."""
     if not text:

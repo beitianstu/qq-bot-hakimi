@@ -442,6 +442,14 @@ def _invoke_llm(
             return None
 
     if llm_fn is None:
+        daily_budget = db.get_env_int("MEMORY_DAILY_TOKEN_BUDGET", 0)
+        if daily_budget > 0:
+            try:
+                import token_usage as _tu
+                if _tu.get_daily_source_tokens(("memory_extract", "memory_sleep")) >= daily_budget:
+                    return None
+            except Exception:
+                pass
         try:
             if __package__:
                 from . import consolidate as _consolidate
