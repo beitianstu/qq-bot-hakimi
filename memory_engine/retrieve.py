@@ -3356,7 +3356,8 @@ def build_profile_preview_block(
         mem_rows_by_id: dict[str, sqlite3.Row] = {}
         for sc_chunk in _iter_chunks(allowed_scopes):
             fetched = conn.execute(
-                f"SELECT id, scope, kind, category, text, occurred_at, importance, proof_count, updated_at "
+                f"SELECT id, scope, kind, category, text, occurred_at, importance, proof_count, updated_at, "
+                f"       COALESCE(disclosure_policy, 'normal') AS disclosure_policy "
                 f"FROM memories "
                 f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
                 f"  AND owner_uid = ? "
@@ -3398,6 +3399,11 @@ def build_profile_preview_block(
                 m_text = _sanitize_prompt_singleline(row["text"])
                 if not m_text:
                     continue
+                _dp = str(row["disclosure_policy"] or "normal").strip().lower() if "disclosure_policy" in row.keys() else "normal"
+                if _dp == "implicit_only":
+                    m_text = f"{m_text}（隐式遵守·勿主动提及）"
+                elif _dp == "on_request_only":
+                    m_text = f"{m_text}（仅被问及时提及）"
                 anchor = format_time_anchor(row["kind"], row["occurred_at"], now_dt=now_dt)
                 time_tag = f"[{anchor}]" if anchor else ""
                 prefix = f"{scope_tag}{time_tag}"
@@ -3409,6 +3415,11 @@ def build_profile_preview_block(
                 m_text = _sanitize_prompt_singleline(row["text"])
                 if not m_text:
                     continue
+                _dp = str(row["disclosure_policy"] or "normal").strip().lower() if "disclosure_policy" in row.keys() else "normal"
+                if _dp == "implicit_only":
+                    m_text = f"{m_text}（隐式遵守·勿主动提及）"
+                elif _dp == "on_request_only":
+                    m_text = f"{m_text}（仅被问及时提及）"
                 anchor = format_time_anchor(row["kind"], row["occurred_at"], now_dt=now_dt)
                 time_tag = f"[{anchor}]" if anchor else ""
                 prefix = f"{scope_tag}[梗]{time_tag}"
@@ -3691,7 +3702,8 @@ def query_wiki_page(
                 conn,
                 columns_sql=(
                     "id, scope, owner_uid, group_id, kind, category, text, "
-                    "occurred_at, importance, confidence, proof_count, updated_at"
+                    "occurred_at, importance, confidence, proof_count, updated_at, "
+                    "COALESCE(disclosure_policy, 'normal') AS disclosure_policy"
                 ),
                 is_group=is_group,
                 group_id=group_id,
@@ -3746,6 +3758,11 @@ def query_wiki_page(
         if not clean_txt:
             continue
         clean_txt = _text_sanitize.neutralize_untrusted_delimiters(clean_txt)
+        _wk_dp = str(row.get("disclosure_policy") or "normal").strip().lower()
+        if _wk_dp == "implicit_only":
+            clean_txt = f"{clean_txt}（隐式遵守·勿主动提及）"
+        elif _wk_dp == "on_request_only":
+            clean_txt = f"{clean_txt}（仅被问及时提及）"
         owner = _sanitize_prompt_singleline(row.get("owner_name") or row.get("owner_uid") or "")
         owner = _text_sanitize.neutralize_untrusted_delimiters(owner)
         anchor = format_time_anchor(str(row.get("kind") or "stable"), str(row.get("occurred_at") or ""), now_dt=now_dt)

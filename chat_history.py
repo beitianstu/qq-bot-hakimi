@@ -518,8 +518,8 @@ def _redact_history_text(text):
     if not s:
         return ""
     try:
-        from memory_engine import quality_gate as _qg
-        return _qg.redact_sensitive_text(s)
+        from hakimi.infra import sanitize as _san
+        return _san.redact_sensitive_text(s)
     except Exception:
         return s
 
@@ -588,10 +588,10 @@ def upsert_records(records, db_path=None):
                                 WHERE chat_key = ?
                                   AND is_bot = 1
                                   AND message_id LIKE 'out:%'
-                                  AND abs(ts - ?) <= 10
+                                  AND ts BETWEEN ? AND ?
                                   AND text = ?
                                 """,
-                                (r["chat_key"], ts_val, redacted_texts[idx]),
+                                (r["chat_key"], ts_val - 10, ts_val + 10, redacted_texts[idx]),
                             )
 
                 conn.execute("COMMIT")

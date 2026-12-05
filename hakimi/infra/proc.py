@@ -1,0 +1,279 @@
+"""Layer 0 cross-platform process supervision, tree cleanup & usage normalization.
+
+Python 3.9+ stdlib only. Handles Windows .cmd/.bat (agy.cmd) and UTF-8 PowerShell.
+"""
+from __future__ import annotations
+
+import math
+import os
+import signal
+import subprocess
+import time
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+
+def _windows_no_window_flags() -> int:
+    if os.name != "nt":
+        return 0
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+
+
+def isolated_popen_kwargs(*, detached: bool = False, extra_win_flags: int = 0) -> Dict[str, Any]:
+    """Return platform-appropriate Popen kwargs so a child owns its own process group."""
+    if os.name == "nt":
+        new_grp = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+        det_flag = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008)) if detached else 0
+        return {"creationflags": _windows_no_window_flags() | new_grp | det_flag | int(extra_win_flags)}
+    return {"start_new_session": True}
+
+
+def wrap_windows_batch_cmd(cmd: Sequence[str]) -> List[str]:
+    """Wrap .cmd/.bat executables with ``COMSPEC /d /c`` on Windows (safe for asyncio exec)."""
+    argv = [str(x) for x in cmd]
+    if os.name == "nt" and argv and argv[0].lower().endswith((".cmd", ".bat")):
+        comspec = os.environ.get("COMSPEC") or "cmd.exe"
+        return [comspec, "/d", "/c", *argv]
+    return argv
+
+
+def kill_process_tree(
+    proc: Any,
+    *,
+    graceful_timeout: float = 1.5,
+    kill_timeout: float = 2.0,
+) -> None:
+    """Terminate/kill ``proc`` and its entire process group/tree safely and reap zombies."""
+    pid = getattr(proc, "pid", None)
+    if not pid:
+        return
+
+    poll_fn = getattr(proc, "poll", None)
+    is_running = (lambda: poll_fn() is None) if callable(poll_fn) else (lambda: getattr(proc, "returncode", None) is None)
+
+    if os.name != "nt":
+        own_pgid = False
+        try:
+            child_pgid = os.getpgid(pid)
+            own_pgid = child_pgid == pid and child_pgid != os.getpgrp()
+        except OSError:
+            own_pgid = False
+
+        if is_running():
+            if own_pgid:
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                except (ProcessLookupError, OSError):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+            else:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            if callable(poll_fn):
+                try:
+                    proc.wait(timeout=max(0.05, float(graceful_timeout)))
+                except Exception:
+                    pass
+            if is_running():
+                sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+                if own_pgid:
+                    try:
+                        os.killpg(pid, sigkill)
+                    except (ProcessLookupError, OSError):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                else:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                if callable(poll_fn):
+                    try:
+                        proc.wait(timeout=max(0.1, float(kill_timeout)))
+                    except Exception:
+                        pass
+
+        if own_pgid:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, OSError):
+                return
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(pid, 0)
+                except (ProcessLookupError, OSError):
+                    return
+                time.sleep(0.03)
+            try:
+                os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except OSError:
+                pass
+        return
+
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            creationflags=_windows_no_window_flags(),
+        )
+    except Exception:
+        if is_running():
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        if is_running():
+            proc.kill()
+        if callable(poll_fn):
+            proc.wait(timeout=max(0.1, float(kill_timeout)))
+    except Exception:
+        pass
+
+
+def safe_close_pipe(
+    stream: Any,
+    reader_thread: Any = None,
+    *,
+    join_timeout: float = 0.0,
+) -> bool:
+    """Close ``stream`` ONLY if ``reader_thread`` is not blocked reading it."""
+    if stream is None:
+        return True
+    if reader_thread is not None:
+        if join_timeout > 0.0 and getattr(reader_thread, "is_alive", lambda: False)():
+            try:
+                reader_thread.join(timeout=float(join_timeout))
+            except Exception:
+                pass
+        if getattr(reader_thread, "is_alive", lambda: False)():
+            return False
+    try:
+        stream.close()
+        return True
+    except Exception:
+        return False
+
+
+def posix_ps_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    env["LC_ALL"] = "C"
+    env["TZ"] = "UTC"
+    return env
+
+
+def run_powershell_utf8(
+    command: str,
+    *,
+    timeout: float = 10.0,
+    creationflags: Optional[int] = None,
+) -> subprocess.CompletedProcess:
+    wrapped = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+        + str(command or "")
+    )
+    flags = _windows_no_window_flags() if creationflags is None else int(creationflags)
+    run_kwargs: Dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+    }
+    if os.name == "nt" or flags:
+        run_kwargs["creationflags"] = flags
+    return subprocess.run(["powershell", "-NoProfile", "-Command", wrapped], **run_kwargs)
+
+
+def get_process_rss_mb(pid: int) -> float:
+    """Best-effort RSS in MiB for ``pid`` (returns 0.0 on failure)."""
+    try:
+        pid_i = int(pid)
+        if pid_i <= 0:
+            return 0.0
+    except (TypeError, ValueError):
+        return 0.0
+    if os.name != "nt":
+        proc_status = f"/proc/{pid_i}/status"
+        if os.path.isfile(proc_status):
+            try:
+                with open(proc_status, "r", encoding="utf-8", errors="replace") as f:
+                    for ln in f:
+                        if ln.startswith("VmRSS:"):
+                            parts = ln.split()
+                            if len(parts) >= 2:
+                                return round(int(parts[1]) / 1024.0, 1)
+            except Exception:
+                pass
+        try:
+            res = subprocess.run(
+                ["ps", "-o", "rss=", "-p", str(pid_i)],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                env=posix_ps_env(),
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return round(int(res.stdout.strip()) / 1024.0, 1)
+        except Exception:
+            pass
+        return 0.0
+    try:
+        res = run_powershell_utf8(
+            f"(Get-Process -Id {pid_i} -ErrorAction SilentlyContinue).WorkingSet64",
+            timeout=2.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return round(int(res.stdout.strip()) / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
+    """Normalize ACP / Gemini / OpenAI token usage payloads into canonical snake_case ints."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+
+    def _pick(*keys: str) -> Tuple[int, bool]:
+        for k in keys:
+            if k in raw and raw[k] is not None and not isinstance(raw[k], bool):
+                try:
+                    fval = float(raw[k])
+                    if not math.isfinite(fval):
+                        continue
+                    n = int(fval)
+                    return (n if n >= 0 else 0), True
+                except (TypeError, ValueError, OverflowError):
+                    continue
+        return 0, False
+
+    inp, has_inp = _pick("inputTokens", "input_tokens", "promptTokenCount", "prompt_tokens")
+    cached_read, has_cr = _pick("cachedReadTokens", "cache_read_tokens", "cached_read_tokens", "cachedContentTokenCount")
+    cached_write, has_cw = _pick("cachedWriteTokens", "cache_write_tokens", "cached_write_tokens")
+    out, has_out = _pick("outputTokens", "output_tokens", "candidatesTokenCount", "completion_tokens")
+    thought, has_th = _pick("thoughtTokens", "thinking_tokens", "thought_tokens", "thoughtsTokenCount")
+    total, has_tot = _pick("totalTokens", "total_tokens", "totalTokenCount")
+
+    if not any((has_inp, has_cr, has_cw, has_out, has_th, has_tot)):
+        return None
+    summed = inp + cached_read + cached_write + out + thought
+    if total <= 0:
+        total = summed
+    return {
+        "input_tokens": inp,
+        "cached_read_tokens": cached_read,
+        "cached_write_tokens": cached_write,
+        "output_tokens": out,
+        "thought_tokens": thought,
+        "total_tokens": total,
+    }
