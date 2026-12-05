@@ -140,6 +140,65 @@ def is_sensitive(text: str) -> bool:
     return bool(SENSITIVE_MEMORY_RE.search(str(text)))
 
 
+# Pre-L0 redaction patterns: scrub hard secrets & high-risk PII before raw ledger storage,
+# while intentionally preserving ordinary URLs and normal QQ numbers/chat utility.
+_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Known API keys / tokens / JWTs / Bearer credentials
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:"
+            r"sk-[A-Za-z0-9_-]{10,}|"
+            r"ghp_[A-Za-z0-9]{20,}|"
+            r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)?|"
+            r"Bearer\s+(?:(?=[A-Za-z0-9_./+-]*[\d_./+-])[A-Za-z0-9_./+-]{10,}|[A-Za-z0-9_./+-]{20,})"
+            r")",
+            re.IGNORECASE,
+        ),
+        "[REDACTED:SECRET]",
+    ),
+    # Explicit credential assignments (preserve key label, mask the secret value)
+    (
+        re.compile(
+            r"((?:(?<![A-Za-z])(?:token|password|passwd|api[_\s-]?key|secret)(?![A-Za-z])|密码|口令|密钥)"
+            r"(?:\s*[:=：是为]\s*|\s+))"
+            r"[`\"']?(?:(?=[A-Za-z0-9_./+@!#$*-]*[\d_./+@!#$*-])[A-Za-z0-9_./+@!#$*-]{6,}|[A-Za-z0-9_./+@!#$*-]{8,})[`\"']?",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED:SECRET]",
+    ),
+    # Strict 18-char Chinese national ID (valid region + YYYYMMDD + 4-char suffix)
+    (
+        re.compile(r"(?<!\d)[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![\dXx])"),
+        "[REDACTED:ID]",
+    ),
+    # 16-19 digit bank card numbers
+    (
+        re.compile(r"(?<!\d)\d{16,19}(?!\d)"),
+        "[REDACTED:CARD]",
+    ),
+    # 11-digit Chinese mobile numbers
+    (
+        re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+        "[REDACTED:PHONE]",
+    ),
+)
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Scrub hard secrets and high-risk PII in-place before raw chat persistence.
+
+    Unlike ``is_sensitive`` (which blocks URLs and local paths from long-term memories),
+    this Pre-L0 redactor keeps normal URLs and chat text usable while masking credentials,
+    API keys, JWTs, national IDs, bank cards, and mobile phone numbers.
+    """
+    if not text:
+        return ""
+    out = str(text)
+    for pat, repl in _REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
 def find_sensitive_matches(text: str) -> list[str]:
     """Return deduplicated list of sensitive substrings found in text (preserving order)."""
     if not text:

@@ -226,6 +226,7 @@ def _connect(db_path=None):
     conn.execute("PRAGMA busy_timeout=5000")
     try:
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA secure_delete=ON")
     except sqlite3.DatabaseError:
         pass
     conn.execute("PRAGMA temp_store=MEMORY")
@@ -511,6 +512,18 @@ def onebot_msg_to_record(msg_obj, chat_key, bot_qq_id="", member_map=None, sourc
 # Database Persistence & Non-Blocking Background Writer
 # ---------------------------------------------------------------------------
 
+def _redact_history_text(text):
+    """Best-effort Pre-L0 credential/PII redaction before persisting to chat_history.db."""
+    s = str(text or "")
+    if not s:
+        return ""
+    try:
+        from memory_engine import quality_gate as _qg
+        return _qg.redact_sensitive_text(s)
+    except Exception:
+        return s
+
+
 def upsert_records(records, db_path=None):
     """Synchronously upsert a list of normalized message records into SQLite."""
     if not HISTORY_ENABLED or not records:
@@ -537,6 +550,7 @@ def upsert_records(records, db_path=None):
         has_image = CASE WHEN excluded.has_image = 1 THEN 1 ELSE messages.has_image END,
         image_urls = CASE WHEN excluded.image_urls != '' THEN excluded.image_urls ELSE messages.image_urls END
     """
+    redacted_texts = [_redact_history_text(r.get("text")) for r in valid]
     params = [
         (
             r["chat_key"],
@@ -547,12 +561,12 @@ def upsert_records(records, db_path=None):
             _sanitize_sender_name(r.get("sender_name"), max_len=80),
             int(r.get("is_bot") or 0),
             str(r.get("reply_to_id") or ""),
-            str(r.get("text") or ""),
+            redacted_texts[idx],
             int(r.get("has_image") or 0),
             str(r.get("image_urls") or ""),
             str(r.get("source") or "live"),
         )
-        for r in valid
+        for idx, r in enumerate(valid)
     ]
 
     with _upsert_lock:
@@ -564,7 +578,7 @@ def upsert_records(records, db_path=None):
                 conn.executemany(sql, params)
 
                 # Clean up any temporary synthetic outbound rows superseded by real NapCat bot messages
-                for r in valid:
+                for idx, r in enumerate(valid):
                     if r.get("is_bot") and _MSG_ID_RE.match(str(r["message_id"])):
                         ts_val = int(r.get("ts") or 0)
                         if ts_val > 0:
@@ -577,7 +591,7 @@ def upsert_records(records, db_path=None):
                                   AND abs(ts - ?) <= 10
                                   AND text = ?
                                 """,
-                                (r["chat_key"], ts_val, str(r.get("text") or "")),
+                                (r["chat_key"], ts_val, redacted_texts[idx]),
                             )
 
                 conn.execute("COMMIT")

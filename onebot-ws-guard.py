@@ -1805,6 +1805,7 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
 
     msg = obj.get("message")
     text_parts = []
+    mem_cue_parts = []
     has_image = False
     has_media = False
     has_reply = False
@@ -1838,7 +1839,15 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
             elif st == "image":
                 has_image = True
                 has_media = True
+            elif st == "face":
+                face_id = str(dt.get("id") or "").strip()
+                if face_id == "277":  # QQ doge / 狗头 (key sarcasm cue)
+                    mem_cue_parts.append("[表情:狗头]")
+                elif face_id:
+                    mem_cue_parts.append(f"[表情:{face_id}]")
             elif st == "mface":
+                if dt.get("summary"):
+                    mem_cue_parts.append(str(dt.get("summary")).strip())
                 if sticker_vision_on:
                     if dt.get("url"):
                         has_image = True
@@ -1846,12 +1855,15 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
                     elif dt.get("summary"):
                         text_parts.append(str(dt.get("summary")))
             elif st == "forward":
+                mem_cue_parts.append("[合并转发]")
                 if forward_read_on:
                     has_forward = True
             elif st in ("record", "file"):
                 has_media = True
     elif isinstance(msg, str):
         text_parts.append(msg)
+        if "[CQ:face,id=277" in msg:
+            mem_cue_parts.append("[表情:狗头]")
         if BOT_QQ_ID and (
             f"[CQ:at,qq={BOT_QQ_ID}]" in msg or f"[CQ:at,qq={BOT_QQ_ID}," in msg
         ):
@@ -1868,6 +1880,10 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
 
     plain = re.sub(r"\[CQ:[^\]]+\]", "", "".join(text_parts)).strip()
     res["plain_text"] = plain
+    if plain and mem_cue_parts:
+        res["memory_text"] = f"{plain} {' '.join(mem_cue_parts[:3])}".strip()
+    else:
+        res["memory_text"] = plain
     res["has_forward"] = has_forward
     res["has_reply"] = has_reply
     res["has_image"] = has_image
@@ -3058,7 +3074,8 @@ class GuardBridge:
         Offloaded to a bounded background worker thread so SQLite write locks
         never freeze the asyncio OneBot WebSocket event loop.
         """
-        if not info or not info.get("plain_text"):
+        mem_text = str(info.get("memory_text") or info.get("plain_text") or "").strip()
+        if not info or not mem_text:
             return
         extraction_on = _plugin_enabled("memory_extraction")
         if not (
@@ -3069,7 +3086,7 @@ class GuardBridge:
             return
         payload = {
             "group_id": str(info.get("group_id") or ""),
-            "plain_text": str(info.get("plain_text") or ""),
+            "plain_text": mem_text,
             "user_id": str(info.get("user_id") or ""),
             "sender_name": str(info.get("sender_name") or ""),
             "auto_consolidate": bool(extraction_on),

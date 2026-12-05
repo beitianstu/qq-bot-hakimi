@@ -53,7 +53,7 @@ try:
 except Exception:
     _token_usage = None
 
-from . import db, embedder, quality_gate, tokenizer  # noqa: E402
+from . import anti_feedback, db, embedder, quality_gate, tokenizer  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Configuration & Concurrency State
@@ -157,6 +157,39 @@ CONSOLIDATION_JSON_SCHEMA = json.dumps(
                         },
                         "importance": {"type": "integer"},
                         "occurred_at": {"type": "string"},
+                        "pragmatic_mode": {
+                            "type": "string",
+                            "enum": [
+                                "literal_assertion",
+                                "explicit_correction",
+                                "joke_sarcasm",
+                                "hypothetical",
+                                "roleplay",
+                                "quote_of_other",
+                                "emotional_vent",
+                                "polite_ack",
+                            ],
+                        },
+                        "polarity": {
+                            "type": "string",
+                            "enum": ["affirmative", "negative", "avoid", "allergy"],
+                        },
+                        "disclosure_policy": {
+                            "type": "string",
+                            "enum": ["normal", "implicit_only", "on_request_only"],
+                        },
+                        "evidence_spans": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "msg_id": {"type": "integer"},
+                                    "quote": {"type": "string"},
+                                },
+                                "required": ["msg_id"],
+                            },
+                        },
+                        "retract_false_claim": {"type": "boolean"},
                     },
                     "required": ["op"],
                 },
@@ -990,8 +1023,9 @@ def _effective_date(occurred_at: Any, fallback_ts: Any = 0) -> str:
 
 
 def _format_messages_for_prompt(messages: list[dict[str, Any]]) -> str:
+    folded = anti_feedback.collapse_repeat_chain_messages(messages)
     lines: list[str] = []
-    for m in messages:
+    for m in folded:
         if not isinstance(m, dict):
             continue
         ts_label = db.now_str(m.get("ts")) or "未知时间"
@@ -999,6 +1033,8 @@ def _format_messages_for_prompt(messages: list[dict[str, Any]]) -> str:
         text = quality_gate.sanitize_prompt_singleline(str(m.get("text") or ""), max_len=600)
         if not text:
             continue
+        mid = m.get("id")
+        id_prefix = f"[#{mid}] " if mid is not None else ""
         if role == "assistant":
             speaker = "哈基米(bot)"
         else:
@@ -1007,7 +1043,7 @@ def _format_messages_for_prompt(messages: list[dict[str, Any]]) -> str:
             if not name:
                 name = "群友"
             speaker = f"{name}({uid})" if uid else name
-        lines.append(f"[{ts_label}] {speaker}: {text}")
+        lines.append(f"{id_prefix}[{ts_label}] {speaker}: {text}")
     return "\n".join(lines) if lines else "(无消息)"
 
 
@@ -1219,6 +1255,7 @@ def build_consolidation_prompt(
         "4. `fact_key` 仅用于严格单值可变属性（`对象.方面`，如 `居住.城市`、`职业.公司`、`职业.岗位`、`情感.状态`、`学历.学校`），禁用泛化尾词（内容/其他/情况/记录/信息/杂项/other/info/misc）；多值属性、一次性事件或梗留空 `\"\"`。\n"
         "5. 外号/别名/称呼记为该用户稳定事实：`kind=\"stable\"`、`category=\"称呼\"`、`importance>=3`、`fact_key=\"\"`，有由来写入 text。\n"
         "6. 用户亲自参与、与哈基米有记忆点的互动梗记为该用户 `kind=\"joke\"`（`importance` 2~3），写清用户行为与梗的由来。\n"
+        "7. 防回灌与极性规范：每条 op 尽量附带 `pragmatic_mode`（如实陈述=`literal_assertion`、明确更正=`explicit_correction`；玩笑/反讽/假设/顺口敷衍请如实标 `joke_sarcasm`/`hypothetical`/`polite_ack` 勿当硬事实）、`evidence_spans`（引用原文 `[#id]` 与短摘录 `quote`）及 `polarity`（过敏=`allergy`、忌口/不喜欢/戒掉=`avoid`、否定=`negative`、正向=`affirmative`）；若用户明确辟谣“根本没这回事/记错了”，用 `end` 并设 `retract_false_claim=true`（仅生活状态变化如“戒奶茶了”用普通 `end` 勿设该项）。过敏/硬雷区可标 `disclosure_policy=\"implicit_only\"`，私密脆弱往事标 `on_request_only`。\n"
         f"{handoff_rule}\n"
         "9. `relations` 仅记对话明确体现的两人关系（真实数字 QQ，`src_uid != dst_uid`，不含机器人），否则 `[]`。\n"
         "10. `profile_updates` 仅在整体印象或熟悉度实质演变时输出，否则 `[]`。\n"
@@ -1395,6 +1432,12 @@ def _row_to_memory_dict(row: sqlite3.Row) -> dict[str, Any]:
         "wiki_version": int(row["wiki_version"] or 1) if "wiki_version" in keys else 1,
         "conflict_group_id": str(row["conflict_group_id"] or "") if "conflict_group_id" in keys else "",
         "confidence": float(row["confidence"] if ("confidence" in keys and row["confidence"] is not None) else 0.8),
+        "polarity": str(row["polarity"] or "affirmative") if "polarity" in keys else "affirmative",
+        "disclosure_policy": str(row["disclosure_policy"] or "normal") if "disclosure_policy" in keys else "normal",
+        "evidence_origin": str(row["evidence_origin"] or "legacy_v3") if "evidence_origin" in keys else "legacy_v3",
+        "valid_from": int(row["valid_from"] or 0) if "valid_from" in keys else 0,
+        "valid_until": int(row["valid_until"] or 0) if "valid_until" in keys else 0,
+        "distinct_sessions_json": str(row["distinct_sessions_json"] or "[]") if "distinct_sessions_json" in keys else "[]",
     }
 
 
@@ -1406,7 +1449,8 @@ def _fetch_memory_by_id(conn: sqlite3.Connection, mem_id: str) -> dict[str, Any]
         "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
         "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, "
         "status, history_json, created_at, updated_at, "
-        "source_event_ids_json, provenance, root_lineage_id, wiki_version, conflict_group_id, confidence "
+        "source_event_ids_json, provenance, root_lineage_id, wiki_version, conflict_group_id, confidence, "
+        "polarity, disclosure_policy, evidence_origin, valid_from, valid_until, distinct_sessions_json "
         "FROM memories WHERE id = ?",
         (mid,),
     ).fetchone()
@@ -1427,7 +1471,8 @@ def _get_active_for(
         "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
         "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, "
         "status, history_json, created_at, updated_at, "
-        "source_event_ids_json, provenance, root_lineage_id, wiki_version, conflict_group_id, confidence "
+        "source_event_ids_json, provenance, root_lineage_id, wiki_version, conflict_group_id, confidence, "
+        "polarity, disclosure_policy, evidence_origin, valid_from, valid_until, distinct_sessions_json "
         "FROM memories WHERE scope = ? AND owner_uid = ? AND status = 'active' "
         "ORDER BY updated_at DESC",
         (scope, owner_uid),
@@ -1531,6 +1576,8 @@ def _reinforce_memory_row(
     *,
     source_event_ids: list[str] | None = None,
     incoming_lineage_id: str = "",
+    session_token: str = "",
+    independent_for_boost: bool = True,
 ) -> dict[str, Any]:
     mem_id = live["id"]
     old_kws = db.json_loads_safe(live.get("keywords_json"), [])
@@ -1546,10 +1593,30 @@ def _reinforce_memory_row(
     new_set = set(new_events)
     same_lineage = bool(old_lineage and in_lineage and old_lineage == in_lineage)
     overlapping_events = bool(old_set and new_set and (old_set & new_set))
-    if same_lineage or overlapping_events:
-        new_proof = int(live.get("proof_count") or 1)
-    else:
+    can_boost = (not same_lineage) and (not overlapping_events) and bool(independent_for_boost)
+    if can_boost:
         new_proof = int(live.get("proof_count") or 1) + 1
+    else:
+        new_proof = int(live.get("proof_count") or 1)
+
+    old_sessions = [
+        str(s).strip()
+        for s in db.json_loads_safe(live.get("distinct_sessions_json"), [])
+        if str(s).strip()
+    ]
+    if can_boost and session_token and session_token not in old_sessions:
+        old_sessions.append(session_token)
+        if len(old_sessions) > 20:
+            old_sessions = old_sessions[-20:]
+    sessions_json = db.json_dumps_compact(old_sessions)
+    new_conf = float(live.get("confidence") if live.get("confidence") is not None else 0.8)
+    if can_boost and old_sessions:
+        capped = anti_feedback.compute_capped_confidence(
+            str(live.get("evidence_origin") or "user_spontaneous"),
+            str(live.get("provenance") or "user_stated"),
+            old_sessions,
+        )
+        new_conf = max(new_conf, capped)
 
     union_events = sorted(old_set | new_set)
     src_json = db.json_dumps_compact(union_events)
@@ -1558,9 +1625,9 @@ def _reinforce_memory_row(
 
     conn.execute(
         "UPDATE memories SET proof_count = ?, last_mentioned_ts = ?, keywords_json = ?, "
-        "source_event_ids_json = ?, updated_at = ? "
+        "source_event_ids_json = ?, distinct_sessions_json = ?, confidence = ?, updated_at = ? "
         "WHERE id = ?",
-        (new_proof, new_last_mentioned, kw_json, src_json, now, mem_id),
+        (new_proof, new_last_mentioned, kw_json, src_json, sessions_json, new_conf, now, mem_id),
     )
     tokens_str = tokenizer.tokenize_for_fts(live["text"], merged_kws)
     db.sync_memory_fts(
@@ -1579,6 +1646,8 @@ def _reinforce_memory_row(
     updated["last_mentioned_ts"] = new_last_mentioned
     updated["keywords_json"] = kw_json
     updated["source_event_ids_json"] = src_json
+    updated["distinct_sessions_json"] = sessions_json
+    updated["confidence"] = new_conf
     updated["updated_at"] = now
     _cache_upsert(active_cache, updated)
     return updated
@@ -1606,6 +1675,12 @@ def _insert_memory_row(
     provenance: str = "user_stated",
     root_lineage_id: str = "",
     confidence: float | None = None,
+    polarity: str = "",
+    disclosure_policy: str = "",
+    evidence_origin: str = "user_spontaneous",
+    valid_from: int = 0,
+    valid_until: int = 0,
+    session_token: str = "",
 ) -> dict[str, Any]:
     mem_id = db.new_memory_id()
     kw_json = db.json_dumps_compact(keywords)
@@ -1617,12 +1692,27 @@ def _insert_memory_row(
     if prov not in db.VALID_PROVENANCES:
         prov = "user_stated"
     lin_id = str(root_lineage_id or "").strip() or mem_id
+    pol = anti_feedback.normalize_polarity(polarity, text=text)
+    disc = anti_feedback.normalize_disclosure_policy(disclosure_policy, text=text, polarity=pol)
+    ev_origin = str(evidence_origin or "user_spontaneous").strip().lower() or "user_spontaneous"
+    sessions_list = [session_token] if session_token else ([source_window_id] if source_window_id else [])
+    sessions_json = db.json_dumps_compact(sessions_list)
     if confidence is None:
-        conf_val = 0.85 if prov == "tool_verified" else (0.55 if prov == "model_inferred" else 0.80)
+        if prov == "tool_verified":
+            conf_val = 0.85
+        elif prov == "model_inferred":
+            conf_val = anti_feedback.compute_capped_confidence("model_inferred", prov, sessions_list)
+        else:
+            conf_val = anti_feedback.compute_capped_confidence(ev_origin, prov, sessions_list)
     else:
         conf_val = max(0.0, min(1.0, float(confidence)))
-        if prov == "model_inferred":
-            conf_val = min(conf_val, 0.55)
+        tier_cap = anti_feedback.TIER_CAPS.get(
+            "model_inferred" if prov == "model_inferred" else ev_origin,
+            1.0,
+        )
+        conf_val = min(conf_val, tier_cap)
+    eff_valid_from = int(valid_from or last_mentioned_ts or now)
+    eff_valid_until = int(valid_until or 0)
     active_wiki_ver = db.get_active_wiki_version(conn)
     conn.execute(
         "INSERT INTO memories("
@@ -1630,8 +1720,9 @@ def _insert_memory_row(
         "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, "
         "last_recalled_ts, status, superseded_by, history_json, source_window_id, "
         "embedding, created_at, updated_at, "
-        "source_event_ids_json, provenance, root_lineage_id, wiki_version, conflict_group_id, confidence"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, 'active', '', ?, ?, NULL, ?, ?, ?, ?, ?, ?, '', ?)",
+        "source_event_ids_json, provenance, root_lineage_id, wiki_version, conflict_group_id, confidence, "
+        "polarity, disclosure_policy, evidence_origin, valid_from, valid_until, distinct_sessions_json"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, 'active', '', ?, ?, NULL, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
         (
             mem_id,
             scope,
@@ -1654,6 +1745,12 @@ def _insert_memory_row(
             lin_id,
             active_wiki_ver,
             conf_val,
+            pol,
+            disc,
+            ev_origin,
+            eff_valid_from,
+            eff_valid_until,
+            sessions_json,
         ),
     )
     tokens_str = tokenizer.tokenize_for_fts(text, keywords)
@@ -1691,6 +1788,12 @@ def _insert_memory_row(
         "wiki_version": active_wiki_ver,
         "conflict_group_id": "",
         "confidence": conf_val,
+        "polarity": pol,
+        "disclosure_policy": disc,
+        "evidence_origin": ev_origin,
+        "valid_from": eff_valid_from,
+        "valid_until": eff_valid_until,
+        "distinct_sessions_json": sessions_json,
     }
     _cache_upsert(active_cache, new_row)
     return new_row
@@ -1857,6 +1960,136 @@ def _collect_allowed_group_uids(
     return allowed
 
 
+def _load_recent_causal_context(
+    conn: sqlite3.Connection,
+    chat_key: str,
+    window_latest_ts: int,
+    window_messages: list[dict[str, Any]],
+    lookback_secs: int = 86400,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Load recent recalled memory texts and prior chat utterances for causal taint checks."""
+    cutoff = max(0, int(window_latest_ts or db.now_ts()) - int(lookback_secs))
+    recalled_texts: list[str] = []
+    seen_recalled: set[str] = set()
+    try:
+        trace_rows = conn.execute(
+            "SELECT selected_json FROM recall_traces "
+            "WHERE chat_key = ? AND created_at >= ? "
+            "ORDER BY created_at DESC LIMIT 20",
+            (chat_key, cutoff),
+        ).fetchall()
+        for tr in trace_rows:
+            items = db.json_loads_safe(tr["selected_json"], [])
+            if not isinstance(items, list):
+                continue
+            for it in items:
+                txt = str(it.get("text") or "").strip() if isinstance(it, dict) else ""
+                if txt and txt not in seen_recalled:
+                    seen_recalled.add(txt)
+                    recalled_texts.append(txt)
+    except sqlite3.Error:
+        pass
+
+    ext_msgs: list[dict[str, Any]] = []
+    seen_msg_ids: set[int] = set()
+    for m in window_messages or ():
+        if not isinstance(m, dict):
+            continue
+        mid = int(m.get("id") or 0)
+        if mid > 0:
+            seen_msg_ids.add(mid)
+        ext_msgs.append(m)
+    try:
+        hist_rows = conn.execute(
+            "SELECT id, role, sender_uid, text, ts FROM raw_messages "
+            "WHERE chat_key = ? AND ts >= ? "
+            "ORDER BY id DESC LIMIT 40",
+            (chat_key, cutoff),
+        ).fetchall()
+        for hr in hist_rows:
+            hid = int(hr["id"] or 0)
+            if hid in seen_msg_ids:
+                continue
+            seen_msg_ids.add(hid)
+            ext_msgs.append(dict(hr))
+    except sqlite3.Error:
+        pass
+    return recalled_texts, ext_msgs
+
+
+def _evaluate_op_firewall(
+    conn: sqlite3.Connection,
+    *,
+    op: dict[str, Any],
+    op_name: str,
+    target_scope: str,
+    owner_uid: str,
+    group_id: str,
+    kind: str,
+    fact_key: str,
+    text: str,
+    messages_by_id: dict[int, dict[str, Any]],
+    window_messages: list[dict[str, Any]],
+    recent_recalled_texts: list[str],
+    recent_external_msgs: list[dict[str, Any]],
+    window_latest_ts: int,
+    bot_qq: str,
+) -> dict[str, Any]:
+    """Run deterministic anti-feedback firewall (pragmatic + spans + causal taint + tombstone)."""
+    pm = anti_feedback.normalize_pragmatic_mode(op.get("pragmatic_mode"))
+    if anti_feedback.is_pragmatic_blocked(pm, kind):
+        return {"blocked": True, "reason": f"pragmatic_{pm}"}
+
+    span_info = anti_feedback.verify_evidence_spans(
+        op.get("evidence_spans"),
+        messages_by_id,
+        owner_uid,
+        bot_qq=bot_qq,
+    )
+    if span_info["provided"] and not span_info["verified"]:
+        return {"blocked": True, "reason": "unverified_evidence_spans"}
+
+    if span_info["has_sarcasm_cue"] and str(kind or "").lower() != "joke" and pm != "explicit_correction":
+        return {"blocked": True, "reason": "sarcasm_cue_detected"}
+
+    causal = anti_feedback.classify_causal_origin(
+        candidate_text=text,
+        owner_uid=owner_uid,
+        pragmatic_mode=pm,
+        cited_msgs=span_info["cited_msgs"],
+        window_messages=window_messages,
+        recent_recalled_texts=recent_recalled_texts,
+        recent_external_msgs=recent_external_msgs,
+        kind=kind,
+    )
+    if causal["tainted_echo"]:
+        return {"blocked": True, "reason": f"causal_taint_{causal['reason']}"}
+
+    ev_ts = int(span_info["max_ts"] or window_latest_ts or 0)
+    tomb = anti_feedback.check_tombstone_block(
+        conn,
+        scope=target_scope,
+        owner_uid=owner_uid,
+        group_id=group_id,
+        fact_key=fact_key,
+        text=text,
+        event_ts=ev_ts,
+        evidence_origin=causal["origin"],
+        pragmatic_mode=pm,
+    )
+    if tomb is not None:
+        return {"blocked": True, "reason": str(tomb["reason"]), "tombstone_id": tomb["tombstone_id"]}
+
+    return {
+        "blocked": False,
+        "reason": causal["reason"],
+        "origin": causal["origin"],
+        "independent_for_boost": bool(causal["independent_for_boost"]),
+        "span_event_ids": span_info["event_ids"],
+        "event_ts": ev_ts,
+    }
+
+
 def apply_consolidation_result(
     conn: sqlite3.Connection,
     chat_key: str,
@@ -2007,8 +2240,20 @@ def apply_consolidation_result(
         )
 
     # ------------------------------------------------------------------
-    # Step B: Apply ops[] with live active_cache & temporal/scope guards
+    # Step B: Apply ops[] with live active_cache & temporal/scope/firewall guards
     # ------------------------------------------------------------------
+    messages_by_id: dict[int, dict[str, Any]] = {}
+    for _m in messages or ():
+        if isinstance(_m, dict) and _m.get("id") is not None:
+            try:
+                messages_by_id[int(_m["id"])] = _m
+            except (TypeError, ValueError):
+                pass
+    recent_recalled_texts, recent_external_msgs = _load_recent_causal_context(
+        conn, chat_key, window_latest_ts, messages or []
+    )
+    session_day_token = f"{chat_key}:{window_latest_date}"
+
     active_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
     reinforced_ids: set[str] = set()
     safe_ref_map = ref_map if isinstance(ref_map, dict) else {}
@@ -2138,7 +2383,41 @@ def apply_consolidation_result(
                 stats["rejected"] += 1
                 continue
 
-            op_evts = _normalize_event_id_list(op.get("source_event_ids")) or user_event_ids
+            fw = _evaluate_op_firewall(
+                conn,
+                op=op,
+                op_name="reinforce",
+                target_scope=live["scope"],
+                owner_uid=live["owner_uid"],
+                group_id=live["group_id"],
+                kind=live["kind"],
+                fact_key=live["fact_key"],
+                text=live["text"],
+                messages_by_id=messages_by_id,
+                window_messages=messages or [],
+                recent_recalled_texts=recent_recalled_texts,
+                recent_external_msgs=recent_external_msgs,
+                window_latest_ts=window_latest_ts,
+                bot_qq=bot_qq,
+            )
+            if fw["blocked"]:
+                db.log_audit(
+                    conn,
+                    "quality_gate",
+                    chat_key,
+                    "reject_" + str(fw["reason"]),
+                    live["id"],
+                    {"op": "reinforce", "target_ref": target_ref, "window_id": window_id},
+                    created_at=now,
+                )
+                stats["rejected"] += 1
+                continue
+
+            op_evts = (
+                fw["span_event_ids"]
+                or _normalize_event_id_list(op.get("source_event_ids"))
+                or user_event_ids
+            )
             updated = _reinforce_memory_row(
                 conn,
                 active_cache,
@@ -2148,6 +2427,8 @@ def apply_consolidation_result(
                 now,
                 source_event_ids=op_evts,
                 incoming_lineage_id=str(op.get("root_lineage_id") or ""),
+                session_token=session_day_token,
+                independent_for_boost=fw["independent_for_boost"],
             )
             reinforced_ids.add(live["id"])
             db.log_audit(
@@ -2263,13 +2544,33 @@ def apply_consolidation_result(
 
             hist_json = _append_history(
                 live.get("history_json"),
-                {"action": "end", "window_id": window_id, "ts": now},
+                {
+                    "action": "end",
+                    "retract_false_claim": bool(op.get("retract_false_claim")),
+                    "window_id": window_id,
+                    "ts": now,
+                },
             )
             conn.execute(
-                "UPDATE memories SET status = 'ended', ended_at = ?, history_json = ?, updated_at = ? "
+                "UPDATE memories SET status = 'ended', ended_at = ?, valid_until = ?, "
+                "history_json = ?, updated_at = ? "
                 "WHERE id = ?",
-                (window_latest_ts, hist_json, now, live["id"]),
+                (window_latest_ts, window_latest_ts, hist_json, now, live["id"]),
             )
+            tombstone_id = 0
+            if op.get("retract_false_claim") is True:
+                tombstone_id = anti_feedback.record_false_claim_tombstone(
+                    conn,
+                    scope=live["scope"],
+                    owner_uid=live["owner_uid"],
+                    group_id=live["group_id"],
+                    fact_key=live["fact_key"],
+                    text=live["text"],
+                    retracted_at_ts=window_latest_ts,
+                    cause_event_uid=(user_event_ids[-1] if user_event_ids else ""),
+                    reason="user_denied_false_claim",
+                    now=now,
+                )
             # Retain the index entry for explicit historical queries.
             _cache_remove(active_cache, live["scope"], live["owner_uid"], live["id"])
             db.log_audit(
@@ -2278,7 +2579,11 @@ def apply_consolidation_result(
                 chat_key,
                 "end",
                 live["id"],
-                {"window_id": window_id, "target_ref": target_ref},
+                {
+                    "window_id": window_id,
+                    "target_ref": target_ref,
+                    "tombstone_id": tombstone_id,
+                },
                 created_at=now,
             )
             stats["ended"] += 1
@@ -2415,7 +2720,40 @@ def apply_consolidation_result(
                 if assistant_only_window:
                     stats["rejected"] += 1
                     continue
-                op_evts = _normalize_event_id_list(op.get("source_event_ids")) or user_event_ids
+                fw_eq = _evaluate_op_firewall(
+                    conn,
+                    op=op,
+                    op_name="reinforce",
+                    target_scope=live["scope"],
+                    owner_uid=live["owner_uid"],
+                    group_id=live["group_id"],
+                    kind=live["kind"],
+                    fact_key=live["fact_key"],
+                    text=live["text"],
+                    messages_by_id=messages_by_id,
+                    window_messages=messages or [],
+                    recent_recalled_texts=recent_recalled_texts,
+                    recent_external_msgs=recent_external_msgs,
+                    window_latest_ts=window_latest_ts,
+                    bot_qq=bot_qq,
+                )
+                if fw_eq["blocked"]:
+                    db.log_audit(
+                        conn,
+                        "quality_gate",
+                        chat_key,
+                        "reject_" + str(fw_eq["reason"]),
+                        live["id"],
+                        {"op": "supersede", "target_ref": target_ref, "window_id": window_id},
+                        created_at=now,
+                    )
+                    stats["rejected"] += 1
+                    continue
+                op_evts = (
+                    fw_eq["span_event_ids"]
+                    or _normalize_event_id_list(op.get("source_event_ids"))
+                    or user_event_ids
+                )
                 updated = _reinforce_memory_row(
                     conn,
                     active_cache,
@@ -2425,6 +2763,8 @@ def apply_consolidation_result(
                     now,
                     source_event_ids=op_evts,
                     incoming_lineage_id=str(op.get("root_lineage_id") or ""),
+                    session_token=session_day_token,
+                    independent_for_boost=fw_eq["independent_for_boost"],
                 )
                 reinforced_ids.add(live["id"])
                 db.log_audit(
@@ -2548,7 +2888,41 @@ def apply_consolidation_result(
             new_imp = _clamp_importance(op.get("importance"), default=int(live.get("importance") or 3))
             new_kws = _clean_keywords(op.get("keywords"), fallback_text=new_text)
 
-            op_evts = _normalize_event_id_list(op.get("source_event_ids")) or user_event_ids
+            fw = _evaluate_op_firewall(
+                conn,
+                op=op,
+                op_name="supersede",
+                target_scope=target_scope,
+                owner_uid=live["owner_uid"],
+                group_id=live["group_id"],
+                kind=new_kind,
+                fact_key=norm_fk,
+                text=new_text,
+                messages_by_id=messages_by_id,
+                window_messages=messages or [],
+                recent_recalled_texts=recent_recalled_texts,
+                recent_external_msgs=recent_external_msgs,
+                window_latest_ts=window_latest_ts,
+                bot_qq=bot_qq,
+            )
+            if fw["blocked"]:
+                db.log_audit(
+                    conn,
+                    "quality_gate",
+                    chat_key,
+                    "reject_" + str(fw["reason"]),
+                    live["id"],
+                    {"op": "supersede", "target_ref": target_ref, "window_id": window_id},
+                    created_at=now,
+                )
+                stats["rejected"] += 1
+                continue
+
+            op_evts = (
+                fw["span_event_ids"]
+                or _normalize_event_id_list(op.get("source_event_ids"))
+                or user_event_ids
+            )
             new_row = _insert_memory_row(
                 conn,
                 active_cache,
@@ -2576,6 +2950,11 @@ def apply_consolidation_result(
                 source_event_ids=op_evts,
                 provenance=str(op.get("provenance") or "user_stated"),
                 root_lineage_id=str(op.get("root_lineage_id") or live.get("root_lineage_id") or live["id"]),
+                polarity=str(op.get("polarity") or ""),
+                disclosure_policy=str(op.get("disclosure_policy") or ""),
+                evidence_origin=str(fw["origin"]),
+                valid_from=int(fw["event_ts"] or window_latest_ts),
+                session_token=session_day_token,
             )
             _mark_superseded_row(conn, active_cache, live, new_row["id"], window_id, now)
             for extra_old in extra_to_supersede:
@@ -2736,7 +3115,40 @@ def apply_consolidation_result(
             if matched is not None and matched["status"] == "active":
                 if matched["id"] in reinforced_ids:
                     continue
-                op_evts = _normalize_event_id_list(op.get("source_event_ids")) or user_event_ids
+                fw_dup = _evaluate_op_firewall(
+                    conn,
+                    op=op,
+                    op_name="reinforce",
+                    target_scope=matched["scope"],
+                    owner_uid=matched["owner_uid"],
+                    group_id=matched["group_id"],
+                    kind=matched["kind"],
+                    fact_key=matched["fact_key"],
+                    text=matched["text"],
+                    messages_by_id=messages_by_id,
+                    window_messages=messages or [],
+                    recent_recalled_texts=recent_recalled_texts,
+                    recent_external_msgs=recent_external_msgs,
+                    window_latest_ts=window_latest_ts,
+                    bot_qq=bot_qq,
+                )
+                if fw_dup["blocked"]:
+                    db.log_audit(
+                        conn,
+                        "quality_gate",
+                        chat_key,
+                        "reject_" + str(fw_dup["reason"]),
+                        matched["id"],
+                        {"op": "add_auto_reinforce", "window_id": window_id},
+                        created_at=now,
+                    )
+                    stats["rejected"] += 1
+                    continue
+                op_evts = (
+                    fw_dup["span_event_ids"]
+                    or _normalize_event_id_list(op.get("source_event_ids"))
+                    or user_event_ids
+                )
                 updated = _reinforce_memory_row(
                     conn,
                     active_cache,
@@ -2746,6 +3158,8 @@ def apply_consolidation_result(
                     now,
                     source_event_ids=op_evts,
                     incoming_lineage_id=str(op.get("root_lineage_id") or ""),
+                    session_token=session_day_token,
+                    independent_for_boost=fw_dup["independent_for_boost"],
                 )
                 reinforced_ids.add(matched["id"])
                 db.log_audit(
@@ -2815,6 +3229,43 @@ def apply_consolidation_result(
         new_cat = _resolve_category(op.get("category"), fallback="其他")
         new_imp = _clamp_importance(op.get("importance"), default=3)
         new_kws = _clean_keywords(op.get("keywords"), fallback_text=new_text)
+
+        fw = _evaluate_op_firewall(
+            conn,
+            op=op,
+            op_name="add",
+            target_scope=target_scope,
+            owner_uid=owner_uid,
+            group_id=row_group_id,
+            kind=new_kind,
+            fact_key=norm_fk,
+            text=new_text,
+            messages_by_id=messages_by_id,
+            window_messages=messages or [],
+            recent_recalled_texts=recent_recalled_texts,
+            recent_external_msgs=recent_external_msgs,
+            window_latest_ts=window_latest_ts,
+            bot_qq=bot_qq,
+        )
+        if fw["blocked"]:
+            db.log_audit(
+                conn,
+                "quality_gate",
+                chat_key,
+                "reject_" + str(fw["reason"]),
+                "",
+                {
+                    "op": "add",
+                    "scope": target_scope,
+                    "owner_uid": owner_uid,
+                    "window_id": window_id,
+                    "text": new_text[:80],
+                },
+                created_at=now,
+            )
+            stats["rejected"] += 1
+            continue
+
         init_history = (
             [
                 {
@@ -2828,7 +3279,11 @@ def apply_consolidation_result(
             else []
         )
 
-        op_evts = _normalize_event_id_list(op.get("source_event_ids")) or user_event_ids
+        op_evts = (
+            fw["span_event_ids"]
+            or _normalize_event_id_list(op.get("source_event_ids"))
+            or user_event_ids
+        )
         new_row = _insert_memory_row(
             conn,
             active_cache,
@@ -2849,6 +3304,11 @@ def apply_consolidation_result(
             source_event_ids=op_evts,
             provenance=str(op.get("provenance") or "user_stated"),
             root_lineage_id=str(op.get("root_lineage_id") or ""),
+            polarity=str(op.get("polarity") or ""),
+            disclosure_policy=str(op.get("disclosure_policy") or ""),
+            evidence_origin=str(fw["origin"]),
+            valid_from=int(fw["event_ts"] or window_latest_ts),
+            session_token=session_day_token,
         )
         stats["new_memory_ids"].append(new_row["id"])
 
@@ -3924,9 +4384,10 @@ def consolidate_window(
                     "next_retry_ts": fail_state["next_retry_ts"],
                 }
 
-            # Halve batch size on backoff retry (30 -> 15) to recover from prompt-size timeouts
-            if fail_state["count"] >= 1 and eff_max_messages > 15:
-                eff_max_messages = max(15, eff_max_messages // 2)
+            # Progressive batch halving on repeated failures (30 -> 15 -> 7 -> 3 -> 1)
+            # to recover from prompt-size timeouts and bisect deterministic poison-pill rows.
+            if fail_state["count"] >= 1 and eff_max_messages > 1:
+                eff_max_messages = max(1, eff_max_messages // (2 ** min(5, fail_state["count"])))
 
             snap = _snapshot_window_context(
                 conn,
@@ -3940,6 +4401,21 @@ def consolidate_window(
 
         if snap is None:
             return {"consolidated": False, "reason": "no_pending", "chat_key": ck}
+
+        # Optional daily token budget circuit breaker for background LLM calls
+        daily_budget = db.get_env_int("MEMORY_DAILY_TOKEN_BUDGET", 0)
+        if llm_fn is None and daily_budget > 0 and _token_usage is not None:
+            used_today = _token_usage.get_daily_source_tokens(
+                ("memory_extract", "memory_sleep")
+            )
+            if used_today >= daily_budget:
+                return {
+                    "consolidated": False,
+                    "reason": "daily_budget_exceeded",
+                    "chat_key": ck,
+                    "used_today": used_today,
+                    "budget": daily_budget,
+                }
 
         prompt = build_consolidation_prompt(
             ck,
@@ -3983,6 +4459,40 @@ def consolidate_window(
             elif not err_detail:
                 err_detail["error"] = "invalid_payload"
             err_detail["snap_messages"] = len(snap["messages"])
+            # Poison-pill DLQ: once bisected to 1 message after >=3 prior failures, quarantine
+            # that single row (`distilled = 3`) so the chat cursor is never permanently blocked.
+            if len(snap["messages"]) == 1 and fail_state["count"] >= 3:
+                poison_id = int(snap["messages"][0]["id"])
+                dlq_win = f"dlq_{fail_now}"
+                try:
+                    with db.write_tx(db_path) as dconn:
+                        dconn.execute(
+                            "UPDATE raw_messages SET distilled = ?, window_id = ? "
+                            "WHERE id = ? AND distilled = 0",
+                            (db.RAW_DISTILLED_DLQ, dlq_win, poison_id),
+                        )
+                        _clear_failure_backoff(dconn, ck)
+                        db.log_audit(
+                            dconn,
+                            "consolidate",
+                            ck,
+                            "dlq_quarantine",
+                            str(poison_id),
+                            {
+                                "window_id": dlq_win,
+                                "fail_count": fail_state["count"] + 1,
+                                "error": str(err_detail.get("error") or "invalid_payload"),
+                            },
+                            created_at=fail_now,
+                        )
+                    return {
+                        "consolidated": False,
+                        "reason": "dlq_quarantined",
+                        "chat_key": ck,
+                        "quarantined_msg_id": poison_id,
+                    }
+                except Exception:
+                    pass
             _record_failure_backoff(db_path, ck, fail_now, err_detail)
             return {"consolidated": False, "reason": "llm_failed", "chat_key": ck}
 

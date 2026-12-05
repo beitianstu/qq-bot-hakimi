@@ -6912,6 +6912,15 @@ def main():
 
         # Inject session continuity (first turn only) + L0/L2 long-term memories (strictly public-only in groups!)
         dm_group_names = get_group_name_map() if (is_global_admin and not is_qq_group) else None
+        _recent_ctx_parts: list[str] = []
+        _quoted_txt = str(meta.get("quoted_text") or "").strip()
+        if _quoted_txt:
+            _recent_ctx_parts.append(_quoted_txt[:120])
+        for _rl in (meta.get("recent_lines") or ())[-2:]:
+            _rls = str(_rl or "").strip()
+            if _rls:
+                _recent_ctx_parts.append(_rls[:80])
+        _recent_ctx = " ".join(_recent_ctx_parts)[:240]
         mem_blocks = user_memory.build_prompt_memory_blocks(
             sender_id="" if is_join_event else sender_id,
             sender_name="" if is_join_event else sender_name,
@@ -6928,6 +6937,7 @@ def main():
             current_user_text="" if is_join_event else clean_body,
             is_lurking=buffer_ambient,
             prompt_mode="v4" if v4_mode else ("v2" if v2_mode else ("lean" if lean else "full")),
+            recent_context="" if is_join_event else _recent_ctx,
         )
         if router_thread is not None:
             router_thread.join(timeout=skill_cards.DEFAULT_ROUTER_TIMEOUT + 0.05)

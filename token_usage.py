@@ -1795,3 +1795,36 @@ def get_chat_detail(
         }
     finally:
         conn.close()
+
+
+def get_daily_source_tokens(
+    sources: list[str] | tuple[str, ...],
+    day_key: str | None = None,
+    db_path: str | None = None,
+) -> int:
+    """Return today's total_tokens across the given `sources` (0 if DB/rows absent)."""
+    clean_sources = [str(s).strip() for s in (sources or ()) if str(s).strip()]
+    if not clean_sources:
+        return 0
+    resolved = _resolve_db_path(db_path)
+    if resolved != ":memory:" and not os.path.isfile(resolved):
+        return 0
+    dk = str(day_key or "").strip() or _ts_to_local_keys(time.time())[0]
+    conn = None
+    try:
+        conn = _open_conn(resolved, readonly=True)
+        ph = ",".join("?" for _ in clean_sources)
+        row = conn.execute(
+            f"SELECT COALESCE(SUM(total_tokens), 0) FROM token_events "
+            f"WHERE day_key = ? AND source IN ({ph})",
+            (dk, *clean_sources),
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass

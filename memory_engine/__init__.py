@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 
 from . import (
+    anti_feedback,
     consolidate,
     continuity,
     db,
@@ -19,6 +20,7 @@ from . import (
 )
 
 __all__ = [
+    "anti_feedback",
     "consolidate",
     "continuity",
     "db",
@@ -29,13 +31,14 @@ __all__ = [
     "retrieve",
     "sleep",
     "tokenizer",
+    "wiki_export",
 ]
 
 
 def __getattr__(name: str):
-    # Lazy-load CLI utility module so `python3 -m memory_engine.migrate_v1` emits no RuntimeWarning.
-    if name == "migrate_v1":
-        mod = importlib.import_module(".migrate_v1", __name__)
-        globals()["migrate_v1"] = mod
+    # Lazy-load CLI / optional utility modules so `python3 -m ...` emits no RuntimeWarning.
+    if name in ("migrate_v1", "wiki_export"):
+        mod = importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
         return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
