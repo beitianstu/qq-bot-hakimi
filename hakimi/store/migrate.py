@@ -70,12 +70,14 @@ def migrate_legacy_to_runtime_db(
     def _copy_table(src_db: str, table: str, cols: List[str], *, insert_or: str = "IGNORE") -> None:
         if not os.path.isfile(src_db):
             return
+        with _rdb.read_conn(rt_path) as dconn:
+            dst_cols = {str(r[1]) for r in dconn.execute(f"PRAGMA table_info({table})").fetchall()}
         with _sql.read_conn(src_db) as sconn:
             if not _table_exists(sconn, table):
                 return
             src_total = _table_count(sconn, table)
             src_cols = [str(r[1]) for r in sconn.execute(f"PRAGMA table_info({table})").fetchall()]
-            use_cols = [c for c in cols if c in src_cols]
+            use_cols = [c for c in cols if c in src_cols and c in dst_cols]
             if not use_cols:
                 return
             col_sql = ", ".join(use_cols)
@@ -121,7 +123,7 @@ def migrate_legacy_to_runtime_db(
     _copy_table(
         os.path.join(data_abs, "group_requests.db"),
         "group_requests",
-        ["flag", "sub_type", "group_id", "group_name", "user_id", "user_name",
+        ["id", "flag", "sub_type", "group_id", "group_name", "user_id", "user_name",
          "invitor_id", "invitor_name", "comment", "qq_level", "is_ignored",
          "status", "decision_source", "operator_id", "reject_reason",
          "error_msg", "source", "raw_json", "created_at", "updated_at", "handled_at"],
@@ -129,7 +131,7 @@ def migrate_legacy_to_runtime_db(
     _copy_table(
         os.path.join(data_abs, "group_requests.db"),
         "request_events",
-        ["event_type", "request_id", "flag", "group_id", "payload_json", "created_at"],
+        ["id", "seq", "event_type", "request_id", "flag", "group_id", "payload_json", "created_at"],
     )
 
     # Migrate agy_session_alias.json -> sessions

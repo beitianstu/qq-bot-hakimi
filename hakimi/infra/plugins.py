@@ -72,7 +72,7 @@ def enabled_third_party_plugin_paths() -> List[str]:
             continue
         if not _bplug.is_enabled(p.id, config=cfg):
             continue
-        fp = getattr(p, "source_path", "") or getattr(p, "file_path", "")
+        fp = getattr(p, "source_file", "") or getattr(p, "source_path", "") or getattr(p, "file_path", "")
         if fp and os.path.isfile(fp):
             out.append(os.path.abspath(fp))
     return out

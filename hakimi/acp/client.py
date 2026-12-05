@@ -67,7 +67,7 @@ class ACPClient:
         self._reader_task: Optional[asyncio.Task] = None
         self._stderr_task: Optional[asyncio.Task] = None
         self._stderr_tail: str = ""
-        self._write_lock = asyncio.Lock()
+        self._write_lock: Optional[asyncio.Lock] = None
         self._req_id = 0
         self._pending: Dict[int, asyncio.Future] = {}
 
@@ -151,6 +151,8 @@ class ACPClient:
         if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
             raise ConnectionError("acp_stdin_closed")
         data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        if self._write_lock is None:
+            self._write_lock = asyncio.Lock()
         async with self._write_lock:
             self.proc.stdin.write(data)
             await self.proc.stdin.drain()

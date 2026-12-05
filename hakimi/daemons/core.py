@@ -35,6 +35,7 @@ from hakimi.acp import sandbox as _acp_sandbox
 from hakimi.infra import env as _env
 from hakimi.infra import locks as _locks
 from hakimi.infra import permissions as _perm
+from hakimi.infra import plugin_host as _plugin_host
 from hakimi.infra import plugins as _plugins
 from hakimi.infra import sanitize as _san
 from hakimi.qq import actions as _qq_actions_eng
@@ -102,6 +103,23 @@ class EventBus:
         with self._lock:
             self._subs.discard(q)
 
+    def close(self) -> None:
+        """Wake all active SSE subscribers immediately by pushing ``None`` sentinel."""
+        with self._lock:
+            subs = list(self._subs)
+        for q in subs:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+
     def publish(self, event_type: str, data: Dict[str, Any]) -> None:
         with self._lock:
             self._seq += 1
@@ -159,6 +177,7 @@ def ensure_core_token(token_path: str, *, explicit_token: str = "") -> str:
 
 class _ControlHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    block_on_close = False
     allow_reuse_address = True
 
 
@@ -222,6 +241,8 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                 while not daemon.stopping:
                     try:
                         ev = q.get(timeout=SSE_PING_SECS)
+                        if ev is None:
+                            break
                         frame = (
                             f"id: {ev['id']}\n"
                             f"event: {ev['type']}\n"
@@ -361,11 +382,16 @@ class HakimiCoreDaemon:
         self.bot_qq_id = str(env.get("BOT_QQ_ID") or os.environ.get("BOT_QQ_ID") or "").strip()
         self.chat_cwd = os.path.join(self.project_dir, "chat-sandbox")
         self.admin_cwd = os.path.join(self.project_dir, "workspace")
-        self.agy_bin = agy_bin or _env.resolve_agy_bin(env)
-        self.gemini_dir = gemini_dir or _env.resolve_bot_agy_home(env)
+        self.agy_bin = agy_bin or _env.resolve_agy_bin(env=env)
+        self.gemini_dir = gemini_dir or _env.resolve_bot_agy_home(env=env)
 
         self.napcat_http = _onebot.NapCatHTTPClient(
-            base_url=napcat_http_url or env.get("NAPCAT_API_URL", "http://127.0.0.1:3000"),
+            base_url=(
+                napcat_http_url
+                or env.get("NAPCAT_HTTP_URL")
+                or env.get("NAPCAT_API_URL")
+                or "http://127.0.0.1:3000"
+            ),
             token=napcat_token if napcat_token else env.get("NAPCAT_TOKEN", ""),
         )
         self.ws_client = _onebot.NapCatWSClient(
@@ -384,6 +410,7 @@ class HakimiCoreDaemon:
         )
         self.coordinator = _qq_sched.ChatTurnCoordinator()
         self.media_helper = _media_helper.MediaHelperClient(project_dir=self.project_dir)
+        self.plugin_host = _plugin_host.PluginHostClient(project_dir=self.project_dir)
         self.acp_pool = _acp_pool.ACPSessionPool(
             chat_cwd=self.chat_cwd,
             admin_cwd=self.admin_cwd,
@@ -566,7 +593,8 @@ class HakimiCoreDaemon:
             is_group=is_group,
             group_id=gid,
             user_id=uid,
-            actor_role="global_admin",
+            actor_role="admin",
+            is_global_admin=True,
             reply_to_id=str(body.get("reply_to_id") or ""),
         )
 
@@ -646,7 +674,8 @@ class HakimiCoreDaemon:
                 is_group=is_group,
                 group_id=group_id,
                 user_id=user_id,
-                actor_role="global_admin",
+                actor_role="admin",
+                is_global_admin=True,
             )
 
         if cmd == "/stop":
@@ -660,10 +689,11 @@ class HakimiCoreDaemon:
             return True
 
         if cmd in ("/compact", "/compress"):
-            sess = _store_sess.get_session(chat_key, db_path=self.runtime_db_path) or {}
+            sess = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
             gen = int(sess.get("session_generation") or 0)
-            latest_id = _store_msgs.get_latest_row_id(chat_key, db_path=self.runtime_db_path)
-            _store_jobs.enqueue(
+            latest_id = await asyncio.to_thread(_store_msgs.get_latest_row_id, chat_key, db_path=self.runtime_db_path)
+            await asyncio.to_thread(
+                _store_jobs.enqueue,
                 "rollover_summary",
                 {
                     "chat_key": chat_key,
@@ -679,8 +709,8 @@ class HakimiCoreDaemon:
             return True
 
         if cmd == "/status":
-            snap = self.get_status_snapshot()
-            sess = _store_sess.get_session(chat_key, db_path=self.runtime_db_path) or {}
+            snap = await asyncio.to_thread(self.get_status_snapshot)
+            sess = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
             txt = (
                 f"哈基米状态（native）：\n"
                 f"- 运行时长：{snap['uptime_secs']}s | WS：{'在线' if snap['napcat_ws_connected'] else '离线'}\n"
@@ -691,7 +721,7 @@ class HakimiCoreDaemon:
             return True
 
         if cmd == "/model":
-            sess = _store_sess.get_session(chat_key, db_path=self.runtime_db_path) or {}
+            sess = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
             if not args:
                 await _reply(
                     f"当前会话模型：{sess.get('model') or '默认'} / 思考深度：{sess.get('thought_level') or '默认'}\n"
@@ -700,7 +730,8 @@ class HakimiCoreDaemon:
                 return True
             new_model = args[0].strip()[:64]
             new_thought = args[1].strip()[:24] if len(args) > 1 else str(sess.get("thought_level") or "")
-            _store_sess.upsert_session(
+            await asyncio.to_thread(
+                _store_sess.upsert_session,
                 chat_key,
                 model=new_model,
                 thought_level=new_thought,
@@ -723,7 +754,15 @@ class HakimiCoreDaemon:
         if post_type == "request":
             if _group_requests is not None and str(event.get("request_type") or "") == "group":
                 try:
-                    await asyncio.to_thread(_group_requests.handle_ws_request_event, event)
+                    env_req = _env.parse_file(os.path.join(self.project_dir, "bot.env"))
+                    admin_ids_req = _env.split_csv(env_req.get("ADMIN_QQ_IDS", ""))
+                    await asyncio.to_thread(
+                        _group_requests.handle_ws_request_event,
+                        event,
+                        napcat_call=self.actions.napcat_tuple_call,
+                        admin_qq_ids=admin_ids_req,
+                        db_path=self.runtime_db_path,
+                    )
                     self.event_bus.publish("request", {"group_id": str(event.get("group_id") or "")})
                 except Exception as exc:
                     _log(f"group_request error: {_san.sanitize_error_text(exc)}")
@@ -744,10 +783,11 @@ class HakimiCoreDaemon:
         admin_ids = set(_env.split_csv(env.get("ADMIN_QQ_IDS", "")))
         is_global_admin = user_id in admin_ids
 
-        # Group whitelist & group enabled check
+        # Group whitelist (aligned to bot.env.example: GROUP_WHITELIST_ENABLED + GROUP_WHITELIST_IDS)
         if is_group:
-            wl = set(_env.split_csv(env.get("GROUP_WHITELIST", "")))
-            if wl and group_id not in wl:
+            wl_enabled = _env.coerce_bool(env.get("GROUP_WHITELIST_ENABLED", "0"), False)
+            wl_ids = set(_env.split_csv(env.get("GROUP_WHITELIST_IDS") or env.get("GROUP_WHITELIST") or ""))
+            if (wl_enabled and group_id not in wl_ids) or (not wl_enabled and env.get("GROUP_WHITELIST") and group_id not in wl_ids):
                 return
             if not _perm.is_group_enabled(group_id):
                 return
@@ -775,12 +815,13 @@ class HakimiCoreDaemon:
                     fut.set_result("deny")
                     return
 
-        # 2. Archive verbatim rendered message to runtime.db:messages (Pre-L0 redacted inside store)
+        # 2. Archive verbatim rendered message to runtime.db:messages (off event loop; Pre-L0 redacted)
         mid = str(event.get("message_id") or f"in:{int(time.time() * 1000)}")
         ev_ts = int(event.get("time") or time.time())
         if texts["rendered_text"]:
             try:
-                _store_msgs.upsert_messages(
+                await asyncio.to_thread(
+                    _store_msgs.upsert_messages,
                     [{
                         "chat_key": chat_key,
                         "message_id": mid,
@@ -835,7 +876,8 @@ class HakimiCoreDaemon:
                     event_uid=f"{chat_key}:{mid}",
                 )
                 if isinstance(rec_res, dict) and rec_res.get("should_consolidate"):
-                    _store_jobs.enqueue(
+                    await asyncio.to_thread(
+                        _store_jobs.enqueue,
                         "memory_consolidate",
                         {"chat_key": chat_key, "source": "inbound_threshold"},
                         dedup_key=f"mem_cons:{chat_key}",
@@ -844,16 +886,21 @@ class HakimiCoreDaemon:
             except Exception as exc:
                 _log(f"memory ingest error ({chat_key}): {_san.sanitize_error_text(exc)}")
 
-        # 5. Group repeat-chain fast path (zero LLM cost)
+        # 5. Group repeat-chain fast path (zero LLM cost, enforces repeat_follow permission)
         if is_group:
-            lcfg = _qq_sched.resolve_group_listening_config(group_id)
-            if lcfg.get("repeat_enabled", True):
+            lcfg = _qq_sched.resolve_group_listening_config(group_id, env=env)
+            if lcfg.get("repeat_enabled", True) and _perm.is_allowed(
+                "repeat_follow", actor_role="autonomous", group_id=group_id, is_dm=False
+            ):
                 rep_msg = self.coordinator.check_repeat_chain(
                     group_id,
                     user_id,
                     event.get("message") or event.get("raw_message") or "",
                     bot_qq_id=self.bot_qq_id,
                     enabled=True,
+                    min_count=int(lcfg.get("repeat_min_count", 2) or 2),
+                    window_secs=float(lcfg.get("repeat_window_secs", 60.0) or 60.0),
+                    cooldown_secs=float(lcfg.get("repeat_cooldown_secs", 120.0) or 120.0),
                 )
                 if rep_msg is not None:
                     await asyncio.to_thread(
@@ -863,13 +910,17 @@ class HakimiCoreDaemon:
                         is_group=True,
                         group_id=group_id,
                         user_id=user_id,
-                        actor_role="member",
+                        actor_role="autonomous",
+                        is_repeat_follow=True,
                         counter_metric="repeat_replies",
                     )
                     return
 
-            # 6. Group dispatch decision (direct / ambient / drop)
-            bot_names = tuple(_env.split_csv(env.get("BOT_NAMES", "哈基米,hajimi")) or ["哈基米", "hajimi"])
+            # 6. Group dispatch decision (direct / ambient / drop) using BOT_CALL_NAMES
+            bot_names = tuple(
+                _env.split_csv(env.get("BOT_CALL_NAMES") or env.get("BOT_NAMES") or "哈基米,hajimi")
+                or ["哈基米", "hajimi"]
+            )
             action, _reason = self.coordinator.decide_group_dispatch(
                 group_id=group_id,
                 user_id=user_id,
@@ -908,10 +959,20 @@ class HakimiCoreDaemon:
         sub = str(event.get("sub_type") or "").strip().lower()
 
         if ntype == "group_increase" and _group_requests is not None:
-            try:
-                await asyncio.to_thread(_group_requests.handle_ws_group_increase, event)
-            except Exception:
-                pass
+            gid = str(event.get("group_id") or "").strip()
+            uid = str(event.get("user_id") or "").strip()
+            op = str(event.get("operator_id") or "").strip()
+            if gid and uid:
+                try:
+                    await asyncio.to_thread(
+                        _group_requests.mark_external_group_increase,
+                        gid,
+                        uid,
+                        operator_id=op,
+                        db_path=self.runtime_db_path,
+                    )
+                except Exception:
+                    pass
             return
 
         if ntype == "notify" and sub == "poke":
@@ -922,11 +983,14 @@ class HakimiCoreDaemon:
             gid = str(event.get("group_id") or "").strip()
             is_group = bool(gid)
             ck = f"g:{gid}" if is_group else f"dm:{user_id}"
+            env_p = _env.parse_file(os.path.join(self.project_dir, "bot.env"))
+            cooldown = 15.0
             if is_group:
-                lcfg = _qq_sched.resolve_group_listening_config(gid)
-                if not lcfg.get("poke_wakeup", True):
+                lcfg = _qq_sched.resolve_group_listening_config(gid, env=env_p)
+                if not lcfg.get("poke_listen", True):
                     return
-            ok, _ = self.coordinator.record_poke(ck, user_id)
+                cooldown = float(lcfg.get("poke_cooldown_secs", 15.0) or 15.0)
+            ok, _ = self.coordinator.record_poke(ck, user_id, cooldown_secs=cooldown)
             if not ok or self.coordinator.is_busy(ck):
                 return
             fake_ev = {
@@ -1008,22 +1072,25 @@ class HakimiCoreDaemon:
         is_global_admin = user_id in admin_ids
         is_admin_dm = (not is_group) and is_global_admin
 
-        # Resolve actor_role (fail-closed)
-        if is_global_admin:
-            actor_role = "global_admin"
+        # Resolve canonical actor_role in ("admin", "member", "autonomous") per bot_permissions.py
+        if is_ambient:
+            actor_role = "autonomous"
+        elif is_global_admin:
+            actor_role = "admin"
         elif is_group:
             g_admins = set(_perm.get_group_admins(group_id))
-            actor_role = "group_admin" if user_id in g_admins else "member"
+            actor_role = "admin" if user_id in g_admins else "member"
         else:
             actor_role = "member"
 
-        sess_row = _store_sess.get_session(chat_key, db_path=self.runtime_db_path) or {}
+        sess_row = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
         model = str(sess_row.get("model") or env.get("AGY_CHAT_MODEL") or "").strip()
         thought_level = str(
             sess_row.get("thought_level")
             or (env.get("AGY_TASK_THOUGHT_LEVEL") if is_admin_dm else env.get("AGY_THOUGHT_LEVEL"))
             or ""
         ).strip()
+        has_pending_summary = bool(str(sess_row.get("pending_summary") or "").strip())
 
         prepared = await _qq_prompt.build_turn_prompt(
             event=event,
@@ -1035,25 +1102,31 @@ class HakimiCoreDaemon:
             bot_qq_id=self.bot_qq_id,
             napcat=self.napcat_http,
             actor_role=actor_role,
+            is_global_admin=is_global_admin,
             is_admin_dm=is_admin_dm,
             is_ambient=is_ambient,
             is_poke=is_poke,
             session_id=str(sess_row.get("active_agy_sid") or ""),
+            env=env,
             runtime_db_path=self.runtime_db_path,
             mem_db_path=self.mem_db_path,
             normalize_image_fn=self.media_helper.normalize_image,
             trace_id=trace_id,
         )
 
-        # Persist untrusted_taint before invoking ACP (fail-closed across restarts)
+        # Persist untrusted_taint before invoking ACP (off event loop, fail-closed across restarts)
         if prepared.tainted:
-            _store_sess.set_untrusted_taint(chat_key, prepared.taint_reasons, db_path=self.runtime_db_path)
+            await asyncio.to_thread(
+                _store_sess.set_untrusted_taint, chat_key, prepared.taint_reasons, db_path=self.runtime_db_path
+            )
 
+        # Rotate session cleanly when Turn-20 pre-rollover pending_summary is ready (P0-9)
         acp_cli, sid, is_new = await self.acp_pool.acquire_session(
             chat_key,
             privileged=is_admin_dm,
             model=model,
             thought_level=thought_level,
+            force_new=has_pending_summary,
         )
         turn_timeout = float(env.get("ADMIN_DM_TIMEOUT_SECS", "360") if is_admin_dm else env.get("GROUP_TURN_TIMEOUT_SECS", "120"))
 
@@ -1072,10 +1145,11 @@ class HakimiCoreDaemon:
                 await self.acp_pool.mark_tainted_and_recycle(chat_key)
             return
 
-        # Record exact token usage in runtime.db:token_events
+        # Record exact token usage in runtime.db:token_events (off event loop)
         if usage:
             try:
-                _store_tokens.record_usage(
+                await asyncio.to_thread(
+                    _store_tokens.record_usage,
                     usage=usage,
                     session_key=chat_key,
                     chat_type="group" if is_group else "dm",
@@ -1095,7 +1169,7 @@ class HakimiCoreDaemon:
             except Exception:
                 pass
 
-        # Execute [[QQ:...]] directives & send filtered outbound reply
+        # Execute [[QQ:...]] directives & send filtered outbound reply (passing raw image bytes!)
         t_post = time.perf_counter()
         out_res = await self.actions.process_model_reply(
             raw_reply=reply_text,
@@ -1104,25 +1178,53 @@ class HakimiCoreDaemon:
             group_id=group_id,
             user_id=user_id,
             actor_role=actor_role,
+            is_global_admin=is_global_admin,
             reply_to_id=str(event.get("message_id") or "") if (is_group and not is_ambient) else "",
-            inbound_image_urls=list(texts.get("image_urls") or []),
+            inbound_images=prepared.downloaded_images,
         )
         post_ms = int((time.perf_counter() - t_post) * 1000)
 
+        # Record assistant reply into memory.db:raw_messages for v2.1 causal anti-feedback tracking
+        clean_sent = str(out_res.get("clean_text") or "").strip()
+        if (
+            out_res.get("sent")
+            and clean_sent
+            and _env.coerce_bool(env.get("USER_MEMORY_ENABLED", "1"), True)
+            and _plugins.is_enabled("memory_extraction")
+        ):
+            try:
+                await asyncio.to_thread(
+                    _mem_ingest.record_message,
+                    chat_key=chat_key,
+                    role="assistant",
+                    text=clean_sent,
+                    sender_uid=self.bot_qq_id or "bot",
+                    sender_name="哈基米",
+                    is_group=is_group,
+                    group_id=group_id if is_group else "",
+                    ts=int(time.time()),
+                    db_path=self.mem_db_path,
+                    event_uid=f"{chat_key}:out:{out_res.get('message_id') or trace_id}",
+                )
+            except Exception:
+                pass
+
         # Update turn counter & trigger Turn-20 async pre-rollover summary in hakimi-worker
-        cur_sess = _store_sess.get_session(chat_key, db_path=self.runtime_db_path) or {}
-        next_turns = int(cur_sess.get("turns_since_rollover") or 0) + 1
-        updated_sess = _store_sess.upsert_session(
+        cur_sess = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
+        next_turns = 1 if is_new else (int(cur_sess.get("turns_since_rollover") or 0) + 1)
+        updated_sess = await asyncio.to_thread(
+            _store_sess.upsert_session,
             chat_key,
             turns_since_rollover=next_turns,
             rollover_due=(next_turns >= ROLLOVER_TURN_THRESHOLD),
-            clear_pending_summary=bool(is_new),
+            clear_pending_summary=bool(is_new and has_pending_summary),
             db_path=self.runtime_db_path,
         )
         if next_turns >= ROLLOVER_TURN_THRESHOLD:
             gen = int(updated_sess.get("session_generation") or 0)
-            latest_id = _store_msgs.get_latest_row_id(chat_key, db_path=self.runtime_db_path)
-            _store_jobs.enqueue(
+            latest_id = await asyncio.to_thread(_store_msgs.get_latest_row_id, chat_key, db_path=self.runtime_db_path)
+            await asyncio.to_thread(
+                _store_jobs.enqueue,
                 "rollover_summary",
                 {
                     "chat_key": chat_key,
@@ -1182,7 +1284,7 @@ class HakimiCoreDaemon:
             await self._stop_ev.wait()
         finally:
             self._stopping = True
-            self.stop_control_api()
+            self.event_bus.close()
             await self.ws_client.stop()
             for t in list(tasks) + list(self._turn_tasks):
                 if not t.done():
@@ -1190,6 +1292,8 @@ class HakimiCoreDaemon:
             await asyncio.gather(*tasks, *self._turn_tasks, return_exceptions=True)
             await self.acp_pool.stop_all()
             await self.media_helper.stop()
+            await self.plugin_host.stop()
+            await asyncio.to_thread(self.stop_control_api)
             self.napcat_http.close()
             _log("shutdown complete")
 

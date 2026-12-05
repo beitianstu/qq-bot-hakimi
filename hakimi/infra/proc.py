@@ -36,16 +36,88 @@ def wrap_windows_batch_cmd(cmd: Sequence[str]) -> List[str]:
     return argv
 
 
+def _pid_exists_posix(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        wpid, _ = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def kill_process_tree(
     proc: Any,
     *,
     graceful_timeout: float = 1.5,
     kill_timeout: float = 2.0,
-) -> None:
-    """Terminate/kill ``proc`` and its entire process group/tree safely and reap zombies."""
-    pid = getattr(proc, "pid", None)
-    if not pid:
-        return
+) -> bool:
+    """Terminate/kill ``proc`` (Process object OR raw int PID) and its process group/tree.
+
+    Returns True if the target process is confirmed dead.
+    """
+    is_raw_pid = isinstance(proc, int) and not isinstance(proc, bool)
+    pid = int(proc) if is_raw_pid else getattr(proc, "pid", None)
+    if not pid or pid <= 0:
+        return True
+
+    if is_raw_pid:
+        if os.name != "nt":
+            own_pgid = False
+            try:
+                child_pgid = os.getpgid(pid)
+                own_pgid = child_pgid == pid and child_pgid != os.getpgrp()
+            except OSError:
+                own_pgid = False
+
+            def _send(sig: int) -> None:
+                if own_pgid:
+                    try:
+                        os.killpg(pid, sig)
+                        return
+                    except (ProcessLookupError, OSError):
+                        pass
+                try:
+                    os.kill(pid, sig)
+                except (ProcessLookupError, OSError):
+                    pass
+
+            if _pid_exists_posix(pid):
+                _send(signal.SIGTERM)
+                deadline = time.monotonic() + max(0.05, float(graceful_timeout))
+                while time.monotonic() < deadline and _pid_exists_posix(pid):
+                    time.sleep(0.05)
+            if _pid_exists_posix(pid):
+                _send(getattr(signal, "SIGKILL", signal.SIGTERM))
+                deadline = time.monotonic() + max(0.1, float(kill_timeout))
+                while time.monotonic() < deadline and _pid_exists_posix(pid):
+                    time.sleep(0.05)
+            return not _pid_exists_posix(pid)
+
+        # Windows raw PID tree kill
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=max(1.0, float(kill_timeout) + 2.0),
+                creationflags=_windows_no_window_flags(),
+            )
+        except Exception:
+            pass
+        return True
 
     poll_fn = getattr(proc, "poll", None)
     is_running = (lambda: poll_fn() is None) if callable(poll_fn) else (lambda: getattr(proc, "returncode", None) is None)

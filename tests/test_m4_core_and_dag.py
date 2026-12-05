@@ -180,10 +180,13 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
                 f"CORE_ENGINE=native\n"
                 f"BOT_QQ_ID=990001\n"
                 f"ADMIN_QQ_IDS=880001\n"
-                f"NAPCAT_API_URL={self.napcat.url}\n"
+            "NAPCAT_HTTP_URL=" + self.napcat.url + "\n"
                 f"USER_MEMORY_ENABLED=1\n"
                 f"AGY_CHAT_MODEL=gemini-4-neon\n"
                 f"AGY_THOUGHT_LEVEL=medium\n"
+                f"BOT_CALL_NAMES=哈基米,小咪\n"
+                f"GROUP_WHITELIST_ENABLED=1\n"
+                f"GROUP_WHITELIST_IDS=50001\n"
             )
 
         # Mock ACP executable
@@ -215,7 +218,13 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
                             send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
                         elif m == "session/prompt":
                             sid = p.get("sessionId")
-                            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "收到啦哈哈"}}}})
+                            blocks = p.get("prompt") or []
+                            txt = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+                            if "TRIGGER_POKE" in txt:
+                                reply_str = "[[QQ:poke qq=70001]] 戳回去！"
+                            else:
+                                reply_str = "收到啦哈哈"
+                            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply_str}}}})
                             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 40, "outputTokens": 12, "totalTokens": 52}}})
                         elif m == "session/close":
                             send({"jsonrpc": "2.0", "id": mid, "result": {"closed": True}})
@@ -381,11 +390,184 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
                 self.assertEqual(first["data"]["seq"], 4)  # oldest 4 dropped
                 bus.unsubscribe(q1)
                 bus.unsubscribe(q2)
+
+                # 8. P0-8 Whitelist blocks unlisted group 99999
+                before_sent = len(self.napcat.sent)
+                await daemon.handle_onebot_event({
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": 99999,
+                    "user_id": 70001,
+                    "message_id": 9201,
+                    "time": int(time.time()),
+                    "sender": {"nickname": "路人"},
+                    "message": [{"type": "at", "data": {"qq": "990001"}}, {"type": "text", "data": {"text": " hi"}}],
+                })
+                if daemon._turn_tasks:
+                    await asyncio.gather(*list(daemon._turn_tasks))
+                self.assertEqual(len(self.napcat.sent), before_sent)
+
+                # 9. P0-2 [[QQ:poke]] directive via 3-tuple adapter + P0-9 rollover force_new + P1-7 assistant raw_messages
+                store_sess.stage_pending_summary_cas(
+                    "g:50001",
+                    expected_generation=int((store_sess.get_session("g:50001", db_path=self.rt_db) or {}).get("session_generation") or 0),
+                    summary="前情提要：聊过法拉利",
+                    cutoff_row_id=1,
+                    cutoff_ts=int(time.time()),
+                    db_path=self.rt_db,
+                )
+                old_sid = (store_sess.get_session("g:50001", db_path=self.rt_db) or {}).get("active_agy_sid")
+                await daemon.handle_onebot_event({
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": 50001,
+                    "user_id": 880001,
+                    "message_id": 9202,
+                    "time": int(time.time()),
+                    "sender": {"nickname": "管理员"},
+                    "message": "小咪 TRIGGER_POKE",
+                })
+                if daemon._turn_tasks:
+                    await asyncio.gather(*list(daemon._turn_tasks))
+                new_sess = store_sess.get_session("g:50001", db_path=self.rt_db) or {}
+                self.assertNotEqual(new_sess.get("active_agy_sid"), old_sid)
+                self.assertEqual(new_sess.get("pending_summary"), "")
+                self.assertTrue(any(ep == "group_poke" for ep, _ in self.napcat.sent), self.napcat.sent)
+                with mem_db.read_conn(self.mem_db) as mconn:
+                    asst_rows = mconn.execute(
+                        "SELECT text FROM raw_messages WHERE chat_key = 'g:50001' AND role = 'assistant'"
+                    ).fetchall()
+                    self.assertGreaterEqual(len(asst_rows), 1)
+
+                # 10. P0-7 Repeat chain triggers cleanly without unhashable list TypeError
+                rep_before = len(self.napcat.sent)
+                for idx, uid in enumerate((70011, 70012)):
+                    await daemon.handle_onebot_event({
+                        "post_type": "message",
+                        "message_type": "group",
+                        "group_id": 50001,
+                        "user_id": uid,
+                        "message_id": 9300 + idx,
+                        "time": int(time.time()),
+                        "sender": {"nickname": f"群友{idx}"},
+                        "message": [{"type": "text", "data": {"text": "好耶好耶"}}],
+                    })
+                self.assertGreater(len(self.napcat.sent), rep_before)
+
+                # 11. P0-11 group_requests + group_increase work end-to-end
+                await daemon.handle_onebot_event({
+                    "post_type": "request",
+                    "request_type": "group",
+                    "sub_type": "add",
+                    "group_id": 50001,
+                    "user_id": 77001,
+                    "flag": "req_flag_99",
+                    "comment": "申请加群",
+                    "time": int(time.time()),
+                })
+                await daemon.handle_onebot_event({
+                    "post_type": "notice",
+                    "notice_type": "group_increase",
+                    "group_id": 50001,
+                    "user_id": 77001,
+                    "operator_id": 880001,
+                    "time": int(time.time()),
+                })
+
+                # 12. P1-1 Open SSE stream does NOT block daemon shutdown (completes < 3s)
+                sse_opened = threading.Event()
+
+                def _sse_reader():
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/core/events/stream",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    try:
+                        with opener.open(req, timeout=10.0) as resp:
+                            resp.readline()
+                            sse_opened.set()
+                            while resp.read(64):
+                                pass
+                    except Exception:
+                        pass
+
+                sse_t = threading.Thread(target=_sse_reader, daemon=True)
+                sse_t.start()
+                self.assertTrue(sse_opened.wait(timeout=3.0))
+                t_stop = time.monotonic()
+                daemon.request_shutdown("test_sse_shutdown")
+                await asyncio.wait_for(run_task, timeout=4.0)
+                self.assertLess(time.monotonic() - t_stop, 4.0)
+                sse_t.join(timeout=2.0)
             finally:
-                daemon.request_shutdown("test_done")
-                await asyncio.wait_for(run_task, timeout=10.0)
+                if not run_task.done():
+                    daemon.request_shutdown("test_done")
+                    await asyncio.wait_for(run_task, timeout=10.0)
 
         asyncio.run(_run())
+
+    def test_p0_constructor_defaults_queue_coalesce_image_unpack_and_pid_kill(self):
+        from unittest import mock
+        import subprocess
+        from hakimi.infra import proc as infra_proc
+        from hakimi.qq import prompt as qq_prompt
+        from hakimi.qq import scheduler as qq_sched
+
+        # P0-1: Constructor with ZERO agy_bin/gemini_dir overrides must NOT raise TypeError
+        with open(os.path.join(self.proj_dir, "bot.env"), "a", encoding="utf-8") as f:
+            f.write(f"AGY_BIN={self.mock_bin}\nBOT_AGY_HOME={self.home_dir}\n")
+        d = hakimi_core.HakimiCoreDaemon(
+            project_dir=self.proj_dir,
+            runtime_db_path=self.rt_db,
+            mem_db_path=self.mem_db,
+            enable_ws=False,
+            enable_control_api=False,
+        )
+        self.assertEqual(d.agy_bin, self.mock_bin)
+        self.assertEqual(d.gemini_dir, self.home_dir)
+        self.assertEqual(d.napcat_http.base_url, self.napcat.url)
+        d.napcat_http.close()
+
+        # P0-6: Busy queue overflow + coalesce returns valid OneBot event dict without TypeError/IndexError
+        coord = qq_sched.ChatTurnCoordinator(max_queue_per_chat=2)
+        for i in range(3):
+            coord.enqueue_while_busy(
+                "g:100",
+                {
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": 100,
+                    "user_id": 1000 + i,
+                    "sender": {"nickname": f"U{i}"},
+                    "message": [{"type": "text", "data": {"text": f"msg-{i}"}}],
+                },
+                priority=1,
+                meta={"is_ambient": i == 0},
+            )
+        merged_ev, merged_meta = coord.pop_coalesced_pending("g:100", bot_qq_id="990001")
+        self.assertIsInstance(merged_ev, dict)
+        self.assertEqual(merged_meta["coalesced_count"], 2)
+        self.assertFalse(merged_meta["is_ambient"])
+
+        # P0-4: _fetch_and_normalize_images unpacks 3-tuple (raw, mime, err) properly
+        with mock.patch("hakimi.infra.http.download_public_bytes", return_value=(b"\x89PNG\r\n\x1a\n1234", "image/png", "")):
+            blocks, raw_imgs = asyncio.run(qq_prompt._fetch_and_normalize_images(["https://example.qpic.cn/a.png"]))
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(len(raw_imgs), 1)
+        self.assertEqual(blocks[0]["type"], "image")
+
+        # P0-10: kill_process_tree accepts raw int PID and kills real child process
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            dead = infra_proc.kill_process_tree(sleeper.pid, graceful_timeout=1.5, kill_timeout=1.5)
+            sleeper.wait(timeout=3.0)
+            self.assertTrue(dead)
+            self.assertIsNotNone(sleeper.poll())
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+                sleeper.wait(timeout=2.0)
 
 
 if __name__ == "__main__":

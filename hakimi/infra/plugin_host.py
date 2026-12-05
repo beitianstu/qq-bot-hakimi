@@ -89,9 +89,14 @@ class PluginHostClient:
         self._hook_timeout = max(0.2, float(hook_timeout))
         self._project_dir = project_dir
         self._proc: Optional[asyncio.subprocess.Process] = None
-        self._lock = asyncio.Lock()
+        self._lock: Optional[asyncio.Lock] = None
         self._req_id = 0
         self._consecutive_failures = 0
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
     def active_paths(self) -> List[str]:
         if self._explicit_paths is not None:
@@ -126,7 +131,7 @@ class PluginHostClient:
         paths = self.active_paths()
         if not paths:
             return payload, False
-        async with self._lock:
+        async with self._get_lock():
             try:
                 await self._ensure_started(paths)
                 assert self._proc and self._proc.stdin and self._proc.stdout
@@ -170,7 +175,7 @@ class PluginHostClient:
                 pass
 
     async def stop(self) -> None:
-        async with self._lock:
+        async with self._get_lock():
             await self._stop_locked()
 
 

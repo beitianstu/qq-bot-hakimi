@@ -335,6 +335,7 @@ def _parse_int_param(val, default, min_val=None, max_val=None):
 
 class HajimiHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    block_on_close = False
     allow_reuse_address = (os.name != "nt")
 
     def __init__(
@@ -839,6 +840,11 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         if getattr(self, "_invalidate_overview_before_ok", False):
             services.invalidate_overview_cache()
             self._invalidate_overview_before_ok = False
+            try:
+                if services.control_client.is_native_engine(stores.parse_bot_env()):
+                    services.control_client.reload_core()
+            except Exception:
+                pass
         self._send_json(status_code, {"ok": True, "data": data})
 
     def _send_error_json(self, message, status_code=HTTPStatus.BAD_REQUEST, extra=None):

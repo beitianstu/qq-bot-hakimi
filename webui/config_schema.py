@@ -44,6 +44,10 @@ _CHAT_MODEL_OPTIONS = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]
 HOT_RELOAD_ENV_KEYS = frozenset({"AGY_CHAT_MODEL"})
 # Architecture/transport switches synced from disk & excluded from portable workbench presets.
 ARCH_SYNC_ENV_KEYS = (
+    "CORE_ENGINE",
+    "CORE_API_PORT",
+    "CORE_API_TOKEN",
+    "RUNTIME_DB_PATH",
     "BOT_AGY_HOME",
     "MEMORY_AGY_TRANSPORT",
     "BOT_LEAN_AGENT",

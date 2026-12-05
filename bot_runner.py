@@ -599,7 +599,7 @@ def parse_config_toml(config_path):
 _mask_secret = bot_env.mask_secret
 
 
-def validate_config(project_dir, check_cc_bin=True):
+def validate_config(project_dir, check_cc_bin=True, native_mode=False):
     """Validate bot.env, config.toml consistency and cc-connect binary.
 
     Returns: (ok: bool, problems: list[str], info: dict)
@@ -617,15 +617,17 @@ def validate_config(project_dir, check_cc_bin=True):
 
     if not info["env_exists"]:
         problems.append(f"找不到 {p['env']}（请先运行 setup_wizard.py 生成配置）")
-    if not info["config_exists"]:
+    if not native_mode and not info["config_exists"]:
         problems.append(f"找不到 {p['config']}（请先运行 setup_wizard.py 生成配置）")
 
-    if info["env_exists"] and info["config_exists"]:
+    if info["env_exists"]:
         env = parse_bot_env(p["env"])
-        toml = parse_config_toml(p["config"])
         info["env"] = env
-        info["toml"] = toml
-        problems.extend(bot_env.check_config_consistency(env, toml))
+        if info["config_exists"]:
+            toml = parse_config_toml(p["config"])
+            info["toml"] = toml
+            if not native_mode:
+                problems.extend(bot_env.check_config_consistency(env, toml))
 
     cc_bin = bot_env.resolve_cc_connect_bin(p["root"])
     cc_ok = _is_executable(cc_bin)
@@ -1663,7 +1665,7 @@ def cmd_start(project_dir, extra_args=None):
     """Run bot engine in foreground with runtime log rotation, exponential backoff & lifecycle lock."""
     p = _paths(project_dir)
     if _core_engine(p["root"]) == "native":
-        ok, problems, _info = validate_config(p["root"], check_cc_bin=False)
+        ok, problems, _info = validate_config(p["root"], check_cc_bin=False, native_mode=True)
         if not ok:
             _print_validation_errors(problems)
             return 1
@@ -1782,7 +1784,7 @@ def _cmd_start_bg_locked(project_dir):
     """Start bot daemons detached in the background (caller holds lifecycle/bot lock)."""
     p = _paths(project_dir)
     if _core_engine(p["root"]) == "native":
-        ok, problems, _info = validate_config(p["root"], check_cc_bin=False)
+        ok, problems, _info = validate_config(p["root"], check_cc_bin=False, native_mode=True)
         if not ok:
             _print_validation_errors(problems)
             return 1
@@ -2093,7 +2095,7 @@ def cmd_restart(project_dir):
     try:
         with file_lock.file_lock(p["lifecycle_lock"], exclusive=True, timeout=20.0):
             is_native = _core_engine(p["root"]) == "native"
-            ok, problems, _ = validate_config(p["root"], check_cc_bin=not is_native)
+            ok, problems, _ = validate_config(p["root"], check_cc_bin=not is_native, native_mode=is_native)
             if not ok:
                 print("配置校验未通过，拒绝重启（避免停机后无法启动）：", file=sys.stderr)
                 for item in problems:

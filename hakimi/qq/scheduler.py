@@ -1,22 +1,25 @@
 """Single-authority per-chat turn scheduler, ambient gate & repeat-chain coordinator.
 
 Replaces the split ws-guard + cc-connect busy state machine with ONE in-process
-authority: per-``chat_key`` ``asyncio.Lock`` + ``bot_core.chat_scheduler`` priority queue
-& event coalescing + ambient pacing + repeat-chain fast path.
+authority: per-``chat_key`` ``asyncio.Lock`` + native typed pending queue & OneBot
+event coalescing + ambient pacing aligned to ``bot.env`` / ``bot_permissions`` +
+repeat-chain fast path.
 """
 from __future__ import annotations
 
 import asyncio
 import collections
+import dataclasses
 import datetime
 import random
 import time
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from bot_core import chat_scheduler as _cs
 from hakimi.infra import env as _env
 from hakimi.infra import permissions as _perm
 import repeat_chain as _rc
+
+from . import onebot as _onebot
 
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
 
@@ -25,23 +28,104 @@ def _today_cn() -> str:
     return datetime.datetime.now(TZ_CN).strftime("%Y-%m-%d")
 
 
+@dataclasses.dataclass
+class _PendingItem:
+    priority: int
+    ts: float
+    event: Dict[str, Any]
+    meta: Dict[str, Any]
+
+
+def coalesce_pending_events(
+    items: List[_PendingItem],
+    *,
+    bot_qq_id: str = "",
+    max_images: int = 4,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Coalesce queued OneBot v11 events into a single synthetic OneBot v11 event dict."""
+    if len(items) == 1:
+        return dict(items[0].event), dict(items[0].meta)
+
+    latest = dict(items[-1].event)
+    merged_segs: List[Dict[str, Any]] = []
+    seen_reply = False
+    seen_at_bot = False
+    img_count = 0
+    fwd_count = 0
+
+    for idx, it in enumerate(items):
+        ev = it.event
+        raw_msg = ev.get("message")
+        if raw_msg is None:
+            raw_msg = ev.get("raw_message", "")
+        segs = _onebot._normalize_segments(raw_msg)
+        sender_name = _onebot.extract_sender_name(ev)
+        has_text_or_face = False
+        prefix_added = False
+        for seg in segs:
+            st = str(seg.get("type") or "").strip().lower()
+            dt = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+            if st == "reply":
+                if not seen_reply and str(dt.get("id") or "").strip():
+                    merged_segs.insert(0, seg)
+                    seen_reply = True
+            elif st == "at":
+                qq = str(dt.get("qq") or "").strip()
+                if bot_qq_id and qq == str(bot_qq_id):
+                    if not seen_at_bot:
+                        merged_segs.append(seg)
+                        seen_at_bot = True
+                else:
+                    merged_segs.append(seg)
+            elif st == "image":
+                if img_count < max_images:
+                    merged_segs.append(seg)
+                    img_count += 1
+            elif st == "forward":
+                if fwd_count < 2:
+                    merged_segs.append(seg)
+                    fwd_count += 1
+            elif st in ("text", "face", "mface"):
+                if not prefix_added and len(items) > 1:
+                    sep = "\n" if idx > 0 and merged_segs else ""
+                    merged_segs.append({"type": "text", "data": {"text": f"{sep}{sender_name}: "}})
+                    prefix_added = True
+                merged_segs.append(seg)
+                has_text_or_face = True
+        if not has_text_or_face and seen_at_bot and idx == len(items) - 1 and not any(
+            s.get("type") == "text" and str((s.get("data") or {}).get("text") or "").strip()
+            for s in merged_segs
+        ):
+            merged_segs.append({"type": "text", "data": {"text": "[只@了你]"}})
+
+    latest["message"] = merged_segs
+    latest["time"] = int(time.time())
+    merged_meta = dict(items[-1].meta)
+    # Direct priority wins over ambient if any coalesced item was direct
+    if any(not bool(it.meta.get("is_ambient", False)) for it in items):
+        merged_meta["is_ambient"] = False
+    merged_meta["coalesced_count"] = len(items)
+    return latest, merged_meta
+
+
 class ChatTurnCoordinator:
     """Authoritative concurrency, ambient gate, coalescing & cancellation manager."""
 
     def __init__(self, *, max_queue_per_chat: int = 8) -> None:
         self._locks: Dict[str, asyncio.Lock] = {}
         self._active_tasks: Dict[str, asyncio.Task] = {}
-        self._queues: Dict[str, Deque[_cs.QueuedEvent]] = {}
+        self._queues: Dict[str, Deque[_PendingItem]] = {}
         self._max_queue = max(2, int(max_queue_per_chat))
 
         # Ambient pacing & repeat-chain state (per group_id)
         self._ambient_last_ts: Dict[str, float] = {}
         self._ambient_gap_msgs: Dict[str, int] = {}
+        self._ambient_window_ts: Dict[str, Deque[float]] = {}
         self._ambient_daily: Dict[Tuple[str, str], int] = {}
-        self._repeat_windows: Dict[str, Deque[Tuple[float, str, Any]]] = {}
-        self._repeat_last_sent: Dict[Tuple[str, Any], float] = {}
+        self._repeat_windows: Dict[str, Deque[Tuple[float, str, Tuple[Any, ...]]]] = {}
+        self._repeat_last_sent: Dict[Tuple[str, Tuple[Any, ...]], float] = {}
 
-        # Poke/join burst coalescing
+        # Poke burst coalescing
         self._poke_counts: Dict[Tuple[str, str], Tuple[float, int]] = {}
 
     def get_lock(self, chat_key: str) -> asyncio.Lock:
@@ -82,12 +166,11 @@ class ChatTurnCoordinator:
         if q is None:
             q = collections.deque()
             self._queues[chat_key] = q
-        item = _cs.QueuedEvent((int(priority), time.time(), event), meta=meta or {})
+        item = _PendingItem(priority=int(priority), ts=time.time(), event=dict(event), meta=dict(meta or {}))
         if len(q) >= self._max_queue:
-            # Drop oldest lower-priority entry if possible
             dropped = False
             for idx in range(len(q)):
-                if int(q[idx][0]) >= int(priority):
+                if q[idx].priority >= item.priority:
                     del q[idx]
                     dropped = True
                     break
@@ -96,20 +179,16 @@ class ChatTurnCoordinator:
         q.append(item)
         return True
 
-    def pop_coalesced_pending(self, chat_key: str, *, bot_qq_id: str = "") -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
-        """Drain queued events for ``chat_key`` and coalesce into one follow-up event."""
+    def pop_coalesced_pending(
+        self, chat_key: str, *, bot_qq_id: str = ""
+    ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+        """Drain queued events for ``chat_key`` and coalesce into one follow-up OneBot event."""
         q = self._queues.get(chat_key)
         if not q:
             return None
         items = list(q)
         q.clear()
-        if len(items) == 1:
-            return items[0][2], dict(items[0].meta)
-        batch = [("", it[2]) for it in items]
-        _, coalesced = _cs.coalesce_onebot_events(batch, bot_qq_id=bot_qq_id)
-        merged_meta = dict(items[-1].meta)
-        merged_meta["coalesced_count"] = len(batch)
-        return coalesced, merged_meta
+        return coalesce_pending_events(items, bot_qq_id=bot_qq_id)
 
     def check_repeat_chain(
         self,
@@ -123,37 +202,36 @@ class ChatTurnCoordinator:
         window_secs: float = 60.0,
         cooldown_secs: float = 120.0,
     ) -> Optional[Any]:
-        """Track group message streaks and return the repeatable message payload when triggered."""
+        """Track group message streaks and return the repeatable segment payload when triggered."""
         if not enabled or not group_id or not user_id or user_id == bot_qq_id:
             return None
         sig = _rc.signature(message)
         if sig is None:
             return None
+        sig_key, seg_payload = sig
         now = time.time()
         win = self._repeat_windows.setdefault(group_id, collections.deque(maxlen=20))
         while win and (now - win[0][0]) > max(5.0, float(window_secs)):
             win.popleft()
-        win.append((now, str(user_id), sig))
+        win.append((now, str(user_id), sig_key))
 
-        # Count distinct consecutive users matching ``sig`` at tail
         users_seen = set()
-        for ts, uid, s in reversed(win):
-            if s != sig:
+        for _ts, uid, sk in reversed(win):
+            if sk != sig_key:
                 break
             users_seen.add(uid)
         if len(users_seen) < max(2, int(min_count)):
             return None
 
-        cd_key = (group_id, sig)
+        cd_key = (group_id, sig_key)
         last_sent = self._repeat_last_sent.get(cd_key, 0.0)
         if (now - last_sent) < max(10.0, float(cooldown_secs)):
             return None
         self._repeat_last_sent[cd_key] = now
-        # Bound cache size
         if len(self._repeat_last_sent) > 256:
             cutoff = now - max(60.0, float(cooldown_secs))
             self._repeat_last_sent = {k: v for k, v in self._repeat_last_sent.items() if v >= cutoff}
-        return message
+        return seg_payload
 
     def decide_group_dispatch(
         self,
@@ -164,10 +242,7 @@ class ChatTurnCoordinator:
         bot_names: Tuple[str, ...] = ("哈基米", "hajimi"),
         listening_cfg: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, str]:
-        """Decide whether a group message should trigger a turn.
-
-        Returns ``(action, reason)`` where ``action`` is ``"direct"``, ``"ambient"``, or ``"drop"``.
-        """
+        """Decide whether a group message should trigger a turn (``direct`` / ``ambient`` / ``drop``)."""
         cfg = listening_cfg or {}
         plain = str(texts.get("plain_text") or "").strip()
         mentioned_bot = bool(texts.get("mentioned_bot"))
@@ -178,7 +253,6 @@ class ChatTurnCoordinator:
         if not is_meaningful:
             return "drop", "not_meaningful"
 
-        # Direct triggers: @bot or reply to bot
         if mentioned_bot:
             self._ambient_gap_msgs[group_id] = 0
             return "direct", "mention"
@@ -186,7 +260,6 @@ class ChatTurnCoordinator:
             self._ambient_gap_msgs[group_id] = 0
             return "direct", "reply_to_bot"
 
-        # Name wakeup (if enabled and not explicitly @ing someone else)
         name_wake = bool(cfg.get("name_wakeup", True))
         low = plain.lower()
         if name_wake and plain and not mentioned_other:
@@ -196,8 +269,7 @@ class ChatTurnCoordinator:
                     self._ambient_gap_msgs[group_id] = 0
                     return "direct", "name_wakeup"
 
-        # Ambient check
-        ambient_on = bool(cfg.get("ambient_enabled", False))
+        ambient_on = bool(cfg.get("ambient_listen", True))
         if not ambient_on:
             return "drop", "ambient_disabled"
         if mentioned_other:
@@ -205,33 +277,40 @@ class ChatTurnCoordinator:
 
         gap = self._ambient_gap_msgs.get(group_id, 0) + 1
         self._ambient_gap_msgs[group_id] = gap
-        min_gap = max(1, int(cfg.get("ambient_min_gap_msgs", 4) or 4))
+        min_gap = max(1, int(cfg.get("ambient_min_gap_msgs", 3) or 3))
         if gap < min_gap:
             return "drop", "ambient_min_gap"
 
         now = time.time()
-        cooldown = max(5.0, float(cfg.get("ambient_cooldown_secs", 45) or 45))
+        cooldown = max(5.0, float(cfg.get("ambient_min_gap_secs", 45) or 45))
         if (now - self._ambient_last_ts.get(group_id, 0.0)) < cooldown:
             return "drop", "ambient_cooldown"
 
-        daily_limit = max(0, int(cfg.get("ambient_daily_limit", 40) or 40))
+        # Rolling 10-minute window budget (AMBIENT_MAX_PER_WINDOW)
+        max_per_win = max(0, int(cfg.get("ambient_max_per_window", 4) or 4))
+        if max_per_win > 0:
+            w_dq = self._ambient_window_ts.setdefault(group_id, collections.deque(maxlen=32))
+            while w_dq and (now - w_dq[0]) > 600.0:
+                w_dq.popleft()
+            if len(w_dq) >= max_per_win:
+                return "drop", "ambient_window_limit"
+
+        daily_limit = max(0, int(cfg.get("ambient_daily_limit", 60) or 60))
         day_key = _today_cn()
         if daily_limit > 0 and self._ambient_daily.get((group_id, day_key), 0) >= daily_limit:
             return "drop", "ambient_daily_limit"
 
-        # Signal quality filter for ambient messages
         if len(plain) < 4 and not texts.get("has_image") and not texts.get("has_forward"):
             return "drop", "ambient_too_short"
 
-        prob = float(cfg.get("ambient_prob", 0.25) or 0.25)
-        prob = max(0.0, min(1.0, prob))
+        prob = max(0.0, min(1.0, float(cfg.get("ambient_prob", 0.35) or 0.35)))
         if random.random() > prob:
             return "drop", "ambient_prob_skip"
 
         self._ambient_last_ts[group_id] = now
         self._ambient_gap_msgs[group_id] = 0
+        self._ambient_window_ts.setdefault(group_id, collections.deque(maxlen=32)).append(now)
         self._ambient_daily[(group_id, day_key)] = self._ambient_daily.get((group_id, day_key), 0) + 1
-        # Prune old day entries
         if len(self._ambient_daily) > 128:
             self._ambient_daily = {k: v for k, v in self._ambient_daily.items() if k[1] == day_key}
         return "ambient", "ambient_pass"
@@ -257,26 +336,38 @@ class ChatTurnCoordinator:
         }
 
 
-def resolve_group_listening_config(group_id: str, policy: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Resolve effective listening settings for ``group_id`` from permissions policy + env defaults."""
-    env = _env.parse_file()
+def resolve_group_listening_config(
+    group_id: str,
+    *,
+    env: Optional[Dict[str, Any]] = None,
+    policy: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve effective listening settings for ``group_id`` aligned to ``bot.env`` & ``bot_permissions``."""
+    e = env if isinstance(env, dict) else _env.parse_file()
     defaults: Dict[str, Any] = {
-        "ambient_enabled": _env.coerce_bool(env.get("GROUP_AMBIENT_ENABLED", "0"), False),
-        "ambient_prob": float(env.get("GROUP_AMBIENT_PROB", "0.25") or 0.25),
-        "ambient_cooldown_secs": float(env.get("GROUP_AMBIENT_COOLDOWN_SECS", "45") or 45),
-        "ambient_min_gap_msgs": int(env.get("GROUP_AMBIENT_MIN_GAP_MSGS", "4") or 4),
-        "ambient_daily_limit": int(env.get("GROUP_AMBIENT_DAILY_LIMIT", "40") or 40),
-        "name_wakeup": _env.coerce_bool(env.get("GROUP_NAME_WAKEUP", "1"), True),
-        "poke_wakeup": _env.coerce_bool(env.get("GROUP_POKE_WAKEUP", "1"), True),
-        "repeat_enabled": _env.coerce_bool(env.get("REPEAT_ENABLED", "1"), True),
+        "ambient_listen": _env.coerce_bool(e.get("GUARD_AMBIENT_LISTEN", "1"), True),
+        "ambient_min_gap_secs": _env.safe_float(e.get("AMBIENT_MIN_GAP_SECS"), 45.0, min_val=5.0),
+        "ambient_max_per_window": _env.safe_int(e.get("AMBIENT_MAX_PER_WINDOW"), 4, min_val=0),
+        "ambient_min_gap_msgs": _env.safe_int(e.get("GUARD_AMBIENT_MIN_MSGS"), 3, min_val=1),
+        "ambient_prob": _env.safe_float(e.get("GUARD_AMBIENT_PROB"), 0.35, min_val=0.0, max_val=1.0),
+        "ambient_daily_limit": _env.safe_int(e.get("GUARD_AMBIENT_DAILY_LIMIT"), 60, min_val=0),
+        "name_wakeup": _env.coerce_bool(e.get("GROUP_NAME_WAKEUP", "1"), True),
+        "poke_listen": _env.coerce_bool(e.get("GUARD_POKE_LISTEN", "1"), True),
+        "poke_cooldown_secs": _env.safe_float(e.get("GUARD_POKE_COOLDOWN_SECS"), 15.0, min_val=3.0),
+        "repeat_enabled": _env.coerce_bool(e.get("REPEAT_ENABLED", "1"), True),
+        "repeat_min_count": _env.safe_int(e.get("REPEAT_MIN_COUNT"), 2, min_val=2),
+        "repeat_window_secs": _env.safe_float(e.get("REPEAT_WINDOW_SECS"), 60.0, min_val=5.0),
+        "repeat_cooldown_secs": _env.safe_float(e.get("REPEAT_COOLDOWN_SECS"), 120.0, min_val=10.0),
     }
     try:
-        pol = policy if isinstance(policy, dict) else _perm.load_policy_snapshot()
-        g_entry = (pol.get("groups") or {}).get(str(group_id)) or {}
-        if isinstance(g_entry.get("listening"), dict):
-            for k, v in g_entry["listening"].items():
+        res = _perm.resolve_group_listening(group_id, policy=policy, env_overrides=e)
+        vals = res.get("effective_values") or res.get("values") if isinstance(res, dict) else None
+        if isinstance(vals, dict):
+            for k, v in vals.items():
                 if v is not None:
                     defaults[k] = v
+            if "ambient_gap_secs" in vals and vals["ambient_gap_secs"] is not None:
+                defaults["ambient_min_gap_secs"] = float(vals["ambient_gap_secs"])
     except Exception:
         pass
     return defaults

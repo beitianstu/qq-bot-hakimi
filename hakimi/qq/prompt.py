@@ -36,6 +36,7 @@ NormalizeImageFn = Callable[[bytes], Awaitable[Dict[str, Any]]]
 @dataclasses.dataclass
 class PreparedTurn:
     blocks: List[Dict[str, Any]]
+    downloaded_images: List[bytes]
     tainted: bool
     taint_reasons: List[str]
     allow_web_search: bool
@@ -46,24 +47,6 @@ class PreparedTurn:
     is_admin_dm: bool
     plain_text: str
     memory_text: str
-
-
-def render_sandbox_gemini_md(
-    workspace_text: str,
-    *,
-    prompt_mode: str = "v4",
-    enabled_plugins: Optional[Dict[str, bool]] = None,
-) -> str:
-    """Compile sandbox ``GEMINI.md`` constitution (cleanly hosted in Layer 2B)."""
-    mode = str(prompt_mode or "v4").strip().lower()
-    if mode in ("v4", "v4_lean", "lean"):
-        return _prompt_spec.render_v4_constitution(
-            workspace_text=workspace_text,
-            enabled=enabled_plugins,
-        )
-    if mode == "v2":
-        return _prompt_spec.render_v2_constitution(workspace_text=workspace_text)
-    return workspace_text
 
 
 def _build_recent_context(rows: List[Dict[str, Any]], *, limit: int = 12) -> List[Dict[str, Any]]:
@@ -201,12 +184,16 @@ async def _fetch_and_normalize_images(
     *,
     normalize_image_fn: Optional[NormalizeImageFn] = None,
     max_images: int = 4,
-) -> List[Dict[str, Any]]:
-    """Download public QQ CDN images with IP-pinned SSRF guard and normalize via MediaHelper."""
+) -> Tuple[List[Dict[str, Any]], List[bytes]]:
+    """Download public QQ CDN images with IP-pinned SSRF guard and normalize via MediaHelper.
+
+    Returns ``(acp_image_blocks, raw_downloaded_bytes_list)``.
+    """
     blocks: List[Dict[str, Any]] = []
+    raw_list: List[bytes] = []
     for url in (image_urls or [])[:max_images]:
         try:
-            raw, mime = await asyncio.to_thread(
+            raw, mime, _err = await asyncio.to_thread(
                 _http.download_public_bytes,
                 url,
                 timeout=6.0,
@@ -217,6 +204,7 @@ async def _fetch_and_normalize_images(
             continue
         if not raw:
             continue
+        raw_list.append(raw)
         if normalize_image_fn is not None:
             try:
                 norm = await normalize_image_fn(raw)
@@ -234,7 +222,7 @@ async def _fetch_and_normalize_images(
             "mimeType": mime or "image/jpeg",
             "data": base64.b64encode(raw).decode("ascii"),
         })
-    return blocks
+    return blocks, raw_list
 
 
 async def build_turn_prompt(
@@ -248,10 +236,12 @@ async def build_turn_prompt(
     bot_qq_id: str,
     napcat: _onebot.NapCatHTTPClient,
     actor_role: str = "member",
+    is_global_admin: Optional[bool] = None,
     is_admin_dm: bool = False,
     is_ambient: bool = False,
     is_poke: bool = False,
     session_id: str = "",
+    env: Optional[Dict[str, Any]] = None,
     runtime_db_path: Optional[str] = None,
     mem_db_path: Optional[str] = None,
     normalize_image_fn: Optional[NormalizeImageFn] = None,
@@ -263,19 +253,19 @@ async def build_turn_prompt(
     plain_text = str(texts.get("plain_text") or "").strip()
     memory_text = str(texts.get("memory_text") or plain_text).strip()
 
-    env = _env.parse_file()
+    eff_env = env if isinstance(env, dict) else _env.parse_file()
     policy = _perm.load_policy_snapshot()
     enabled_flags = dict(_plugins.builtin_flags_snapshot())
-    history_count = max(5, min(40, int(env.get("GROUP_HISTORY_COUNT", "20") or 20)))
-    admin_ids = set(_env.split_csv(env.get("ADMIN_QQ_IDS", "")))
+    history_count = max(5, min(40, int(eff_env.get("GROUP_HISTORY_COUNT", "20") or 20)))
+    admin_ids = set(_env.split_csv(eff_env.get("ADMIN_QQ_IDS", "")))
+    eff_is_global_admin = bool(user_id in admin_ids) if is_global_admin is None else bool(is_global_admin)
     mem_recall_on = bool(enabled_flags.get("memory_recall", True)) and _env.coerce_bool(
-        env.get("USER_MEMORY_ENABLED", "1"), True
+        eff_env.get("USER_MEMORY_ENABLED", "1"), True
     )
     vision_on = bool(enabled_flags.get("multimodal_vision", True))
 
-    # Fast local seed for recent_context (<0.5ms) so history fetch & memory recall run in parallel
-    cached_recent = _store_msgs.get_recent(chat_key, limit=12, db_path=runtime_db_path)
-    recent_ctx_seed = _build_recent_context(cached_recent, limit=10)
+    # Fast local seed for recent_context (<0.5ms, offloaded to thread to never block loop)
+    cached_recent = await asyncio.to_thread(_store_msgs.get_recent, chat_key, limit=12, db_path=runtime_db_path)
     recent_ctx_str = _format_history_lines(cached_recent, include_msg_ids=False, max_items=10)
 
     # Stage 1: concurrent 4-way gather (history, images, forwards, memory recall)
@@ -292,16 +282,16 @@ async def build_turn_prompt(
             runtime_db_path=runtime_db_path,
         )
 
-    async def _do_images() -> List[Dict[str, Any]]:
+    async def _do_images() -> Tuple[List[Dict[str, Any]], List[bytes]]:
         if not vision_on or not texts.get("image_urls"):
-            return []
+            return [], []
         t0 = time.monotonic()
-        imgs = await _fetch_and_normalize_images(
+        imgs, raw_imgs = await _fetch_and_normalize_images(
             list(texts.get("image_urls") or []),
             normalize_image_fn=normalize_image_fn,
         )
         timer.record("vision_ms", time.monotonic() - t0)
-        return imgs
+        return imgs, raw_imgs
 
     async def _do_forwards() -> str:
         if not texts.get("forward_ids"):
@@ -347,7 +337,7 @@ async def build_turn_prompt(
             timer.record("memory_ms", time.monotonic() - t0)
             return "", False
 
-    history_rows, image_blocks, forward_text, (memory_block, has_public_mem) = await asyncio.gather(
+    history_rows, (image_blocks, downloaded_images), forward_text, (memory_block, has_public_mem) = await asyncio.gather(
         _do_history(),
         _do_images(),
         _do_forwards(),
@@ -366,6 +356,7 @@ async def build_turn_prompt(
             group_id=group_id if is_group else None,
             is_dm=not is_group,
             policy=policy,
+            is_global_admin=eff_is_global_admin,
         )
     )
 
@@ -383,10 +374,10 @@ async def build_turn_prompt(
         taint_reasons.append("user_public_memory")
     tainted = bool(taint_reasons)
 
-    # Check pending rollover handoff summary from runtime.db:sessions
+    # Check pending rollover handoff summary from runtime.db:sessions (off event loop)
     handoff_text = ""
     try:
-        sess_row = _store_sess.get_session(chat_key, db_path=runtime_db_path)
+        sess_row = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=runtime_db_path)
         if sess_row and str(sess_row.get("pending_summary") or "").strip():
             handoff_text = str(sess_row["pending_summary"]).strip()
     except Exception:
@@ -399,7 +390,7 @@ async def build_turn_prompt(
         mode_label=mode_label,
         sender_name=sender_name,
         sender_id=user_id,
-        is_admin=bool(user_id in admin_ids),
+        is_admin=eff_is_global_admin,
         allow_local_tools=bool(is_admin_dm),
         web_search_denied=not allow_web,
     )
@@ -408,7 +399,7 @@ async def build_turn_prompt(
         group_id=group_id if is_group else None,
         is_dm=not is_group,
         policy=policy,
-        is_global_admin=bool(user_id in admin_ids),
+        is_global_admin=eff_is_global_admin,
     )
 
     # Optional V4 skill card routing (with <data src=chat> fence)
@@ -431,11 +422,11 @@ async def build_turn_prompt(
             allowed_caps=allowed_caps,
             enabled_plugins=enabled_flags,
         )
-        rendered_cards = [
-            _skill_cards.render_card_body(cid)
-            for cid in card_ids
-            if _skill_cards.render_card_body(cid)
-        ]
+        rendered_cards = []
+        for cid in card_ids:
+            body = _skill_cards.render_card_body(cid, allowed_caps, enabled_plugins=enabled_flags)
+            if body:
+                rendered_cards.append(body)
         skill_block = "\n\n".join(rendered_cards).strip()
     except Exception:
         skill_block = ""
@@ -484,6 +475,7 @@ async def build_turn_prompt(
 
     return PreparedTurn(
         blocks=blocks,
+        downloaded_images=downloaded_images,
         tainted=tainted,
         taint_reasons=taint_reasons,
         allow_web_search=allow_web,

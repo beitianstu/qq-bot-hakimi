@@ -15,7 +15,7 @@ import asyncio
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from hakimi.infra import env as _env
 from hakimi.infra import proc as _proc
@@ -61,10 +61,15 @@ class ACPSessionPool:
         self.runtime_db_path = runtime_db_path
         self.on_admin_permission = on_admin_permission
 
-        self._lock = asyncio.Lock()
+        self._lock: Optional[asyncio.Lock] = None
         self._chat_slots: List[_PooledSlot] = []
         self._admin_slot: Optional[_PooledSlot] = None
         self._chat_to_slot: Dict[str, _PooledSlot] = {}
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
     async def _spawn_slot(self, *, privileged: bool) -> _PooledSlot:
         cli = _client.ACPClient(
@@ -91,7 +96,7 @@ class ACPSessionPool:
 
         Returns ``(acp_client, agy_sid, is_new_session)``.
         """
-        async with self._lock:
+        async with self._get_lock():
             slot = self._chat_to_slot.get(chat_key)
             if slot is not None and (not slot.cli.is_alive or slot.tainted or slot.privileged != privileged):
                 self._chat_to_slot.pop(chat_key, None)
@@ -163,7 +168,7 @@ class ACPSessionPool:
 
     async def mark_tainted_and_recycle(self, chat_key: str) -> None:
         """Tear down a tainted/compromised sandbox child cleanly (fail-closed)."""
-        async with self._lock:
+        async with self._get_lock():
             slot = self._chat_to_slot.pop(chat_key, None)
             if slot is None:
                 return
@@ -178,7 +183,7 @@ class ACPSessionPool:
 
     async def reset_session(self, chat_key: str) -> None:
         """Close active session for ``chat_key`` (/new or /reset) and clean disk artifacts."""
-        async with self._lock:
+        async with self._get_lock():
             slot = self._chat_to_slot.pop(chat_key, None)
             if slot is not None:
                 old_sid = slot.chat_sids.pop(chat_key, "")
@@ -203,7 +208,7 @@ class ACPSessionPool:
         """Close sessions idle beyond ``idle_evict_secs`` and stop empty processes."""
         now = time.monotonic()
         evicted = 0
-        async with self._lock:
+        async with self._get_lock():
             all_slots = list(self._chat_slots) + ([self._admin_slot] if self._admin_slot else [])
             for slot in all_slots:
                 for ck, ts in list(slot.chat_last_used.items()):
@@ -233,7 +238,7 @@ class ACPSessionPool:
         return {"chat_procs": chat_procs, "admin_proc": admin_proc, "active_chats": len(self._chat_to_slot)}
 
     async def stop_all(self) -> None:
-        async with self._lock:
+        async with self._get_lock():
             slots = list(self._chat_slots)
             if self._admin_slot is not None:
                 slots.append(self._admin_slot)
@@ -274,6 +279,7 @@ class WarmWorkerACPPool:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._sem: Optional[asyncio.Semaphore] = None
         self._clients: List[_client.ACPClient] = []
+        self._live_clients: Set[_client.ACPClient] = set()
         self._clients_lock: Optional[asyncio.Lock] = None
         self._bg_thread: Optional[threading.Thread] = None
         self._sync_ready = threading.Event()
@@ -285,6 +291,12 @@ class WarmWorkerACPPool:
             self._clients_lock = asyncio.Lock()
         _sandbox.ensure_worker_agent_file(self.worker_cwd)
 
+    async def _stop_client(self, cli: _client.ACPClient) -> None:
+        try:
+            await cli.stop()
+        finally:
+            self._live_clients.discard(cli)
+
     async def _acquire_client(self) -> _client.ACPClient:
         await self._ensure_init_async()
         assert self._clients_lock is not None
@@ -295,7 +307,7 @@ class WarmWorkerACPPool:
                     rss = _proc.get_process_rss_mb(cli.pid)
                     if rss <= 0.0 or rss < self.max_rss_mb:
                         return cli
-                await cli.stop()
+                await self._stop_client(cli)
         cli = _client.ACPClient(
             cwd=self.worker_cwd,
             agy_bin=self.agy_bin,
@@ -303,23 +315,28 @@ class WarmWorkerACPPool:
             gemini_dir=self.gemini_dir,
             privileged=False,
         )
-        await cli.start()
+        self._live_clients.add(cli)
+        try:
+            await cli.start()
+        except BaseException:
+            await self._stop_client(cli)
+            raise
         return cli
 
     async def _release_client(self, cli: _client.ACPClient, *, healthy: bool) -> None:
         assert self._clients_lock is not None
         if not healthy or not cli.is_alive or cli._completed_jobs >= self.max_jobs_per_proc:
-            await cli.stop()
+            await self._stop_client(cli)
             return
         rss = _proc.get_process_rss_mb(cli.pid)
         if rss > 0.0 and rss >= self.max_rss_mb:
-            await cli.stop()
+            await self._stop_client(cli)
             return
         async with self._clients_lock:
             if len(self._clients) < self.pool_size:
                 self._clients.append(cli)
                 return
-        await cli.stop()
+        await self._stop_client(cli)
 
     async def run_oneshot_async(
         self,
@@ -360,13 +377,24 @@ class WarmWorkerACPPool:
                 return "", None, _san.sanitize_error_text(str(exc) or type(exc).__name__, 120)
             finally:
                 if cli is not None:
-                    closed_ok = False
-                    if sid and cli.is_alive:
-                        closed_ok = await cli.close_session(sid)
-                    await self._release_client(cli, healthy=healthy and closed_ok)
-                    # Clean all 4 disk artifacts AFTER session/close OK (or process exit)
-                    if sid and self.gemini_dir and (closed_ok or not cli.is_alive):
-                        _sandbox.cleanup_session_artifacts(self.gemini_dir, sid, cli.owned_sids)
+                    async def _cleanup() -> None:
+                        closed_ok = False
+                        if sid and cli.is_alive:
+                            try:
+                                closed_ok = await cli.close_session(sid)
+                            except Exception:
+                                closed_ok = False
+                        await self._release_client(cli, healthy=healthy and closed_ok)
+                        if sid and self.gemini_dir and (closed_ok or not cli.is_alive):
+                            _sandbox.cleanup_session_artifacts(self.gemini_dir, sid, cli.owned_sids)
+
+                    try:
+                        await asyncio.shield(_cleanup())
+                    except Exception:
+                        try:
+                            await self._stop_client(cli)
+                        except Exception:
+                            pass
 
     def start_sync_bridge(self) -> None:
         """Start a dedicated background event loop thread so sync code can invoke ``run_oneshot_sync``."""
@@ -423,21 +451,29 @@ class WarmWorkerACPPool:
             return "", None, _san.sanitize_error_text(str(exc) or type(exc).__name__, 120)
 
     async def stop_all(self) -> None:
-        if self._clients_lock is None:
-            return
-        async with self._clients_lock:
-            clis = list(self._clients)
-            self._clients.clear()
+        if self._clients_lock is not None:
+            async with self._clients_lock:
+                self._clients.clear()
+        clis = list(self._live_clients)
         for cli in clis:
-            await cli.stop()
+            try:
+                await self._stop_client(cli)
+            except Exception:
+                pass
 
     def stop_sync_bridge(self) -> None:
-        if self._loop is not None and self._loop.is_running():
+        loop = self._loop
+        if loop is not None and loop.is_running():
             try:
-                fut = asyncio.run_coroutine_threadsafe(self.stop_all(), self._loop)
+                fut = asyncio.run_coroutine_threadsafe(self.stop_all(), loop)
                 fut.result(timeout=5.0)
             except Exception:
                 pass
-            self._loop.call_soon_threadsafe(self._loop.stop)
+            loop.call_soon_threadsafe(loop.stop)
         if self._bg_thread is not None and self._bg_thread.is_alive():
             self._bg_thread.join(timeout=3.0)
+        self._loop = None
+        self._bg_thread = None
+        self._sem = None
+        self._clients_lock = None
+        self._sync_ready.clear()

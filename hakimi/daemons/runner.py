@@ -225,17 +225,45 @@ def _build_daemon_env(project_dir: str) -> Dict[str, str]:
     return env
 
 
+def _ensure_legacy_migrated(project_dir: str) -> None:
+    """Idempotently migrate legacy SQLite/JSON stores into ``runtime.db`` on first native boot."""
+    p = native_paths(project_dir)
+    data_dir = p["data_dir"]
+    legacy_present = any(
+        os.path.isfile(os.path.join(data_dir, fn))
+        for fn in ("chat_history.db", "token_usage.db", "group_requests.db")
+    )
+    if not legacy_present:
+        return
+    rt_path = os.path.join(data_dir, "runtime.db")
+    try:
+        from hakimi.store import migrate as _mig
+        from hakimi.store import runtime_db as _rdb
+        if os.path.isfile(rt_path):
+            with _rdb.read_conn(rt_path) as conn:
+                row = conn.execute("SELECT value FROM meta_kv WHERE key = 'migrated_from_legacy'").fetchone()
+                if row and str(row[0] or "").strip():
+                    return
+        res = _mig.migrate_legacy_to_runtime_db(data_dir, runtime_db_path=rt_path, create_backup=True)
+        if not res.get("ok"):
+            print(f"[runner] runtime.db 迁移告警：{res.get('errors')}", file=sys.stderr)
+    except Exception as exc:
+        print(f"[runner] runtime.db 迁移跳过（{_san.sanitize_error_text(exc)}）", file=sys.stderr)
+
+
 def start_native_bot(project_dir: str, *, foreground: bool = False) -> int:
     """Start ``hakimi-worker`` + ``hakimi-core`` (2 bot daemons; ``webui`` is the 3rd)."""
     p = native_paths(project_dir)
     os.makedirs(p["run_dir"], exist_ok=True)
     os.makedirs(p["data_dir"], exist_ok=True)
+    _ensure_legacy_migrated(p["root"])
 
     py_bin = _env.resolve_python_bin(p["root"])
     env = _build_daemon_env(p["root"])
     core_port = int(env.get("CORE_API_PORT") or 9820)
 
     # 1. Start hakimi-worker if not already running
+    spawned_worker = False
     worker_pid = _is_role_alive(p["pid_worker"], role_substr="hakimi.daemons.worker")
     if not worker_pid:
         try:
@@ -250,13 +278,23 @@ def start_native_bot(project_dir: str, *, foreground: bool = False) -> int:
             log_path=p["worker_log"],
         )
         worker_pid = wproc.pid
+        spawned_worker = True
         _write_pid_file(p["pid_worker"], worker_pid, role="hakimi-worker", project_dir=p["root"])
 
     # 2. Start hakimi-core (foreground or detached)
     if foreground:
         print(f"启动 hakimi-core（前台模式）| hakimi-worker PID {worker_pid}")
-        rc = subprocess.call([py_bin, "-m", "hakimi.daemons.core"], cwd=p["root"], env=env)
-        return int(rc)
+        try:
+            rc = subprocess.call([py_bin, "-m", "hakimi.daemons.core"], cwd=p["root"], env=env)
+            return int(rc)
+        finally:
+            if spawned_worker:
+                _stop_single_daemon(
+                    p["pid_worker"],
+                    role_substr="hakimi.daemons.worker",
+                    stop_file=p["stop_worker"],
+                    timeout=8.0,
+                )
 
     core_pid = _is_role_alive(p["pid_core"], role_substr="hakimi.daemons.core")
     if core_pid:
@@ -283,6 +321,13 @@ def start_native_bot(project_dir: str, *, foreground: bool = False) -> int:
         if cproc.poll() is not None:
             print(f"hakimi-core 启动后立即退出（code={cproc.returncode}），请查看日志：{p['core_log']}", file=sys.stderr)
             _remove_pid_file(p["pid_core"], expected_pid=cproc.pid)
+            if spawned_worker:
+                _stop_single_daemon(
+                    p["pid_worker"],
+                    role_substr="hakimi.daemons.worker",
+                    stop_file=p["stop_worker"],
+                    timeout=8.0,
+                )
             return 1
         if _tcp_open("127.0.0.1", core_port, timeout=0.3):
             ready = True
@@ -291,6 +336,13 @@ def start_native_bot(project_dir: str, *, foreground: bool = False) -> int:
 
     if not ready and cproc.poll() is not None:
         _remove_pid_file(p["pid_core"], expected_pid=cproc.pid)
+        if spawned_worker:
+            _stop_single_daemon(
+                p["pid_worker"],
+                role_substr="hakimi.daemons.worker",
+                stop_file=p["stop_worker"],
+                timeout=8.0,
+            )
         return 1
 
     print("机器人（Architecture B · native）已在后台启动！")
@@ -321,8 +373,9 @@ def _stop_single_daemon(
             graceful_hook()
         except Exception:
             pass
-    _proc.kill_process_tree(pid, graceful_timeout=min(8.0, timeout), kill_timeout=3.0)
-    _remove_pid_file(pid_path, expected_pid=pid)
+    dead = _proc.kill_process_tree(pid, graceful_timeout=min(8.0, timeout), kill_timeout=3.0)
+    if dead or not _locks.is_pid_alive(pid):
+        _remove_pid_file(pid_path, expected_pid=pid)
     try:
         if os.path.exists(stop_file):
             os.remove(stop_file)

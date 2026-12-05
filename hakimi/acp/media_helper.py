@@ -14,7 +14,7 @@ import io
 import json
 import sys
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from hakimi.infra import env as _env
 from hakimi.infra import proc as _proc
@@ -113,13 +113,21 @@ class MediaHelperClient:
     ) -> None:
         self._idle_secs = max(5.0, float(idle_secs))
         self._op_timeout = max(1.0, float(op_timeout))
-        self._sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+        self._max_concurrency = max(1, int(max_concurrency))
+        self._sem: Optional[asyncio.Semaphore] = None
         self._project_dir = project_dir
-        self._io_lock = asyncio.Lock()
+        self._io_lock: Optional[asyncio.Lock] = None
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._req_id = 0
         self._last_used = 0.0
         self._idle_task: Optional[asyncio.Task] = None
+
+    def _ensure_primitives(self) -> Tuple[asyncio.Semaphore, asyncio.Lock]:
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(self._max_concurrency)
+        if self._io_lock is None:
+            self._io_lock = asyncio.Lock()
+        return self._sem, self._io_lock
 
     @property
     def is_running(self) -> bool:
@@ -167,8 +175,9 @@ class MediaHelperClient:
         self, raw_bytes: bytes, *, max_dim: int = 1280, quality: int = 82
     ) -> Dict[str, Any]:
         """Decode & resize ``raw_bytes`` in the isolated subprocess (10s hard timeout)."""
-        async with self._sem:
-            async with self._io_lock:
+        sem, io_lock = self._ensure_primitives()
+        async with sem:
+            async with io_lock:
                 try:
                     await self._ensure_started()
                     assert self._proc and self._proc.stdin and self._proc.stdout
@@ -215,7 +224,8 @@ class MediaHelperClient:
         if self._idle_task and not self._idle_task.done():
             self._idle_task.cancel()
         self._idle_task = None
-        async with self._io_lock:
+        _, io_lock = self._ensure_primitives()
+        async with io_lock:
             await self._stop_locked()
 
 

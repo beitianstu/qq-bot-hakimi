@@ -8,7 +8,6 @@ __all__ = [
     "jobs",
     "messages",
     "migrate",
-    "requests",
     "runtime_db",
     "sessions",
     "stickers",

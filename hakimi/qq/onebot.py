@@ -277,7 +277,11 @@ class NapCatHTTPClient:
         *,
         timeout: float = 6.0,
     ) -> None:
-        self.base_url = (base_url or _env.get_str("NAPCAT_API_URL", "http://127.0.0.1:3000")).rstrip("/")
+        self.base_url = (
+            base_url
+            or _env.get_str("NAPCAT_HTTP_URL", "")
+            or _env.get_str("NAPCAT_API_URL", "http://127.0.0.1:3000")
+        ).rstrip("/")
         self.token = token if token else _env.get_str("NAPCAT_TOKEN", "")
         self.timeout = max(1.0, float(timeout))
         self._pool = _http.KeepAliveHTTPPool(max_per_origin=4)
@@ -448,12 +452,25 @@ class NapCatWSClient:
         self.ping_interval = max(5.0, float(ping_interval))
         self.read_timeout = max(10.0, float(read_timeout))
 
-        self._stop_ev = asyncio.Event()
+        self._stop_ev: Optional[asyncio.Event] = None
+        self._stop_requested = False
         self._connected = False
         self._last_event_ts = 0.0
         self._reconnect_count = 0
         self._writer: Optional[asyncio.StreamWriter] = None
-        self._write_lock = asyncio.Lock()
+        self._write_lock: Optional[asyncio.Lock] = None
+
+    def _get_stop_ev(self) -> asyncio.Event:
+        if self._stop_ev is None:
+            self._stop_ev = asyncio.Event()
+            if self._stop_requested:
+                self._stop_ev.set()
+        return self._stop_ev
+
+    def _get_write_lock(self) -> asyncio.Lock:
+        if self._write_lock is None:
+            self._write_lock = asyncio.Lock()
+        return self._write_lock
 
     @property
     def connected(self) -> bool:
@@ -471,7 +488,7 @@ class NapCatWSClient:
         w = self._writer
         if w is None or w.is_closing():
             return
-        async with self._write_lock:
+        async with self._get_write_lock():
             w.write(_encode_ws_frame(opcode, payload, mask=True))
             await w.drain()
 
@@ -533,8 +550,9 @@ class NapCatWSClient:
         return reader, writer
 
     async def run_forever(self) -> None:
+        stop_ev = self._get_stop_ev()
         backoff = 1.0
-        while not self._stop_ev.is_set():
+        while not stop_ev.is_set():
             reader: Optional[asyncio.StreamReader] = None
             writer: Optional[asyncio.StreamWriter] = None
             ping_task: Optional[asyncio.Task] = None
@@ -548,7 +566,7 @@ class NapCatWSClient:
                     await self.on_connect()
 
                 async def _ping_loop() -> None:
-                    while not self._stop_ev.is_set():
+                    while not stop_ev.is_set():
                         await asyncio.sleep(self.ping_interval)
                         if not self._connected:
                             return
@@ -558,7 +576,7 @@ class NapCatWSClient:
                 frag_chunks: List[bytes] = []
                 frag_op = 0
 
-                while not self._stop_ev.is_set():
+                while not stop_ev.is_set():
                     fin, opcode, payload = await _read_ws_frame(reader, self.read_timeout)
                     if opcode == 0x8:  # CLOSE
                         reason = "server_close"
@@ -621,17 +639,19 @@ class NapCatWSClient:
                     except Exception:
                         pass
 
-            if self._stop_ev.is_set():
+            if stop_ev.is_set():
                 break
             self._reconnect_count += 1
             try:
-                await asyncio.wait_for(self._stop_ev.wait(), timeout=backoff)
+                await asyncio.wait_for(stop_ev.wait(), timeout=backoff)
                 break
             except asyncio.TimeoutError:
                 backoff = min(30.0, backoff * 2.0)
 
     async def stop(self) -> None:
-        self._stop_ev.set()
+        self._stop_requested = True
+        if self._stop_ev is not None:
+            self._stop_ev.set()
         try:
             await self._send_frame(0x8, b"")
         except Exception:

@@ -168,6 +168,7 @@ class HakimiWorkerDaemon:
         stop_file: Optional[str] = None,
     ) -> None:
         self.project_dir = os.path.abspath(project_dir)
+        disk_env = _env.parse_file(os.path.join(self.project_dir, "bot.env"))
         self.runtime_db_path = _rdb.init_db(runtime_db_path or _env.resolve_runtime_db_path(self.project_dir))
         self.mem_db_path = mem_db_path or _mem_db.default_db_path()
         self.stop_file = stop_file or os.path.join(self.project_dir, "data", "run", "worker.stop")
@@ -175,7 +176,9 @@ class HakimiWorkerDaemon:
         self._stop_event = threading.Event()
         self._warm_pool = warm_pool or _acp_pool.WarmWorkerACPPool(
             worker_cwd=os.path.join(self.project_dir, "data", "memory_extractor_cwd"),
-            pool_size=max(1, min(2, _env.env_int("WORKER_ACP_POOL_SIZE", 1))),
+            agy_bin=_env.resolve_agy_bin(env=disk_env),
+            gemini_dir=_env.resolve_bot_agy_home(env=disk_env),
+            pool_size=max(1, min(2, _env.env_int("WORKER_ACP_POOL_SIZE", 1, env=disk_env))),
         )
         self._last_idle_scan = 0.0
         self._last_sleep_check = 0.0
@@ -195,7 +198,7 @@ class HakimiWorkerDaemon:
         p = job.get("payload") or {}
         ck = str(p.get("chat_key") or "").strip()
         expected_gen = int(p.get("session_generation") or 0)
-        if not ck or expected_gen <= 0:
+        if not ck or expected_gen < 0:
             _jobs.mark_done(jid, {"skipped": "invalid_payload"}, db_path=self.runtime_db_path)
             return
         recent = _messages.get_recent(ck, limit=40, db_path=self.runtime_db_path)
@@ -242,28 +245,46 @@ class HakimiWorkerDaemon:
     def _handle_memory_sleep(self, job: Dict[str, Any]) -> None:
         jid = int(job["id"])
         p = job.get("payload") or {}
+        llm_arg = False if p.get("skip_llm") else None
         res = _sleep.run_sleep_cycle(
             db_path=self.mem_db_path,
-            llm_fn=None,
+            llm_fn=llm_arg,
             force=bool(p.get("force", False)),
         )
         _jobs.mark_done(jid, res if isinstance(res, dict) else {"ok": True}, db_path=self.runtime_db_path)
 
     def _handle_sticker_annotate(self, job: Dict[str, Any]) -> None:
         jid = int(job["id"])
-        batch = _stickers.list_unannotated(limit=4, lease_secs=120, db_path=self.runtime_db_path)
-        if not batch:
-            _jobs.mark_done(jid, {"annotated": 0}, db_path=self.runtime_db_path)
-            return
-        # Delegate to sticker_library batch annotation if available; fallback no-op cleanly
-        annotated = 0
+        p = job.get("payload") or {}
+        max_items = max(1, min(12, int(p.get("max_items") or 6)))
+        result: Dict[str, Any] = {"annotated": 0}
         try:
             import sticker_library as _sl  # local import keeps startup lean
-            if hasattr(_sl, "annotate_batch_with_runner"):
-                annotated = int(_sl.annotate_batch_with_runner(batch, self._warm_pool.run_oneshot_sync) or 0)
+
+            def _warm_sticker_runner(prompt_text: str, image_blocks: Any, settings: Any):
+                blocks = [{"type": "text", "text": str(prompt_text or "")}]
+                if isinstance(image_blocks, list):
+                    blocks.extend(image_blocks)
+                model = ""
+                if isinstance(settings, dict):
+                    model = str(settings.get("annotate_model") or settings.get("model") or "").strip()
+                if not model:
+                    model = _env.parse_file().get("MEMORY_MODEL", "gemini-4-neon")
+                return self._warm_pool.run_oneshot_sync(
+                    blocks,
+                    model=model,
+                    thought_level="low",
+                    timeout=90.0,
+                )
+
+            if hasattr(_sl, "annotate_pending_once"):
+                res = _sl.annotate_pending_once(max_items=max_items, runner=_warm_sticker_runner)
+                if isinstance(res, dict):
+                    result = res
         except Exception as exc:
             self._log(f"sticker_annotate error: {_san.sanitize_error_text(exc)}")
-        _jobs.mark_done(jid, {"annotated": annotated, "leased": len(batch)}, db_path=self.runtime_db_path)
+            result = {"annotated": 0, "error": _san.sanitize_error_text(exc, 120)}
+        _jobs.mark_done(jid, result, db_path=self.runtime_db_path)
 
     def _handle_group_requests_sync(self, job: Dict[str, Any]) -> None:
         jid = int(job["id"])
@@ -370,7 +391,8 @@ class HakimiWorkerDaemon:
                 _sql.wal_checkpoint_and_optimize(self.runtime_db_path, mode="PASSIVE")
                 if os.path.isfile(self.mem_db_path):
                     _sql.wal_checkpoint_and_optimize(self.mem_db_path, mode="PASSIVE")
-                bot_home = _env.resolve_bot_agy_home()
+                disk_env = _env.parse_file(os.path.join(self.project_dir, "bot.env"))
+                bot_home = _env.resolve_bot_agy_home(env=disk_env)
                 if bot_home:
                     active_sids = [
                         str(s.get("active_agy_sid") or "")

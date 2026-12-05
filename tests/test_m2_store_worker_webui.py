@@ -339,6 +339,38 @@ class TestHakimiWorkerDLQBridge(unittest.TestCase):
         deleted = store_jobs.purge_old_done(older_than_secs=60, chunk_size=200, db_path=self.rt_db)
         self.assertGreaterEqual(deleted, 2)
 
+    def test_sleep_skip_llm_and_rollover_generation_zero(self):
+        from hakimi.store import sessions as store_sessions
+        # 1. memory_sleep with skip_llm=True passes llm_fn=False
+        store_jobs.enqueue("memory_sleep", {"force": True, "skip_llm": True}, db_path=self.rt_db)
+        sleep_job = store_jobs.claim_next(os.getpid(), job_types=("memory_sleep",), db_path=self.rt_db)
+        self.assertIsNotNone(sleep_job)
+        fake_pool = mock.MagicMock()
+        worker = hakimi_worker.HakimiWorkerDaemon(
+            project_dir=self._tmp.name,
+            runtime_db_path=self.rt_db,
+            mem_db_path=self.mem_db,
+            warm_pool=fake_pool,
+        )
+        with mock.patch("memory_engine.sleep.run_sleep_cycle", return_value={"ok": True}) as m_sleep:
+            worker._handle_memory_sleep(sleep_job)
+            m_sleep.assert_called_once()
+            self.assertIs(m_sleep.call_args.kwargs.get("llm_fn"), False)
+
+        # 2. rollover_summary stages pending_summary when session_generation matches CAS
+        sess_init = store_sessions.upsert_session("g:777", active_agy_sid="sid-0", db_path=self.rt_db)
+        gen = int(sess_init["session_generation"])
+        store_messages.upsert_messages(
+            [{"chat_key": "g:777", "message_id": "m1", "ts": int(time.time()), "user_id": "101", "sender_name": "A", "text": "聊了聊游戏"}],
+            db_path=self.rt_db,
+        )
+        fake_pool.run_oneshot_sync.return_value = ("聊过游戏话题", {"total_tokens": 12}, "")
+        store_jobs.enqueue("rollover_summary", {"chat_key": "g:777", "session_generation": gen}, db_path=self.rt_db)
+        roll_job = store_jobs.claim_next(os.getpid(), job_types=("rollover_summary",), db_path=self.rt_db)
+        worker._handle_rollover_summary(roll_job)
+        sess = store_sessions.get_session("g:777", db_path=self.rt_db)
+        self.assertIn("聊过游戏话题", sess.get("pending_summary") or "")
+
 
 class TestWebUIDLQAndDMRedact(unittest.TestCase):
     def setUp(self):
