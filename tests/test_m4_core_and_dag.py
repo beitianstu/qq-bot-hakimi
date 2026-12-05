@@ -753,6 +753,141 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
         self.assertNotIn("[CQ:", captured[0])
         self.assertIn("这是一段很长的回复", captured[0])
 
+    def test_third_party_botplugin_hooks_and_usage_before_drop(self):
+        """Canonical BotPlugin subclass hooks execute in PluginHostClient and token usage records before drop."""
+        from hakimi.infra import plugin_host as infra_phost
+        from hakimi.store import runtime_db as rdb
+
+        plugin_code = (
+            "from bot_plugins import BotPlugin\n"
+            "\n"
+            "class CustomAuditPlugin(BotPlugin):\n"
+            "    id = 'custom_audit_plug'\n"
+            "    name = 'Custom Audit'\n"
+            "    builtin = False\n"
+            "    settings_schema = (\n"
+            "        {'key': 'suffix', 'type': 'str', 'default': '[DEFAULT_TAG]'},\n"
+            "        {'key': 'note', 'type': 'str', 'default': '[PLUGIN_SECTION_OK]'},\n"
+            "    )\n"
+            "    def on_ws_inbound(self, event, ctx, settings):\n"
+            "        if 'DROP_INBOUND' in str(event.get('message', '')):\n"
+            "            return {'drop': True}\n"
+            "        ev = dict(event)\n"
+            "        ev['message'] = str(ev.get('message', '')) + ' [INBOUND_OK]'\n"
+            "        return {'event': ev}\n"
+            "    def on_prompt_sections(self, ctx, settings):\n"
+            "        return [str(settings.get('note') or '')]\n"
+            "    def on_response_postprocess(self, text, ctx, settings):\n"
+            "        if ctx.get('user_text') == 'DROP_REPLY' or 'DROP_ME' in str(ctx.get('sender_id', '')):\n"
+            "            return text, True\n"
+            "        return text + ' ' + str(settings.get('suffix') or '')\n"
+        )
+        plug_path = os.path.join(self.proj_dir, "custom_audit_plug.py")
+        with open(plug_path, "w", encoding="utf-8") as f:
+            f.write(plugin_code)
+
+        async def _run():
+            # Direct PluginHostClient verification with BotPlugin subclass + custom settings_map
+            host = infra_phost.PluginHostClient(
+                plugin_paths=[plug_path],
+                hook_timeout=5.0,
+                project_dir=_ROOT,
+            )
+            try:
+                ev_out, dropped = await host.run_hook(
+                    "on_ws_inbound",
+                    {"message": "hello"},
+                    {"is_group": True},
+                    settings_map={"custom_audit_plug": {"suffix": "[CUSTOM_SFX]", "note": "[CUSTOM_NOTE]"}},
+                )
+                self.assertFalse(dropped)
+                self.assertIn("[INBOUND_OK]", ev_out["message"])
+
+                _, dropped_in = await host.run_hook("on_ws_inbound", {"message": "DROP_INBOUND"}, {})
+                self.assertTrue(dropped_in)
+
+                secs, drop_p = await host.run_hook(
+                    "on_prompt_sections",
+                    [],
+                    {"user_text": "hello"},
+                    settings_map={"custom_audit_plug": {"note": "[CUSTOM_NOTE]"}},
+                )
+                self.assertFalse(drop_p)
+                self.assertIn("[CUSTOM_NOTE]", secs)
+
+                rep_out, drop_r = await host.run_hook(
+                    "on_response_postprocess",
+                    "原始回复",
+                    {"sender_id": "1001"},
+                    settings_map={"custom_audit_plug": {"suffix": "[CUSTOM_SFX]"}},
+                )
+                self.assertFalse(drop_r)
+                self.assertEqual(rep_out, "原始回复 [CUSTOM_SFX]")
+            finally:
+                await host.stop()
+
+            # End-to-end inside HakimiCoreDaemon: rewrite reply AND verify token_events logged before postprocess drop
+            daemon = hakimi_core.HakimiCoreDaemon(
+                project_dir=self.proj_dir,
+                runtime_db_path=self.rt_db,
+                mem_db_path=self.mem_db,
+                agy_bin=self.mock_bin,
+                gemini_dir=self.home_dir,
+                enable_ws=False,
+                enable_control_api=False,
+            )
+            daemon.plugin_host = infra_phost.PluginHostClient(
+                plugin_paths=[plug_path],
+                hook_timeout=5.0,
+                project_dir=_ROOT,
+            )
+            try:
+                self.napcat.sent.clear()
+                # Normal turn: inbound rewrites, prompt section injected, reply gets [DEFAULT_TAG]
+                await daemon.handle_onebot_event({
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": 50001,
+                    "user_id": 880001,
+                    "message_id": 9801,
+                    "time": int(time.time()),
+                    "sender": {"nickname": "管理员"},
+                    "message": "小咪 测试插件",
+                })
+                if daemon._turn_tasks:
+                    await asyncio.gather(*list(daemon._turn_tasks))
+                sent_texts = [str(p.get("message") or "") for ep, p in self.napcat.sent if ep == "send_group_msg"]
+                self.assertTrue(any("[DEFAULT_TAG]" in s for s in sent_texts), sent_texts)
+
+                # Dropped reply turn: token_events MUST still increment even though reply is dropped by plugin!
+                with rdb.read_conn(self.rt_db) as conn:
+                    tok_before = conn.execute("SELECT COUNT(*) FROM token_events").fetchone()[0]
+                self.napcat.sent.clear()
+                await daemon.handle_onebot_event({
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": 50001,
+                    "user_id": "DROP_ME_99",
+                    "message_id": 9802,
+                    "time": int(time.time()),
+                    "sender": {"nickname": "测试号"},
+                    "message": "小咪 触发丢弃",
+                })
+                if daemon._turn_tasks:
+                    await asyncio.gather(*list(daemon._turn_tasks))
+                with rdb.read_conn(self.rt_db) as conn:
+                    tok_after = conn.execute("SELECT COUNT(*) FROM token_events").fetchone()[0]
+                self.assertGreater(tok_after, tok_before)
+                sent_after_drop = [ep for ep, _ in self.napcat.sent if ep == "send_group_msg"]
+                self.assertEqual(sent_after_drop, [])
+            finally:
+                await daemon.acp_pool.stop_all()
+                await daemon.media_helper.stop()
+                await daemon.plugin_host.stop()
+                daemon.napcat_http.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

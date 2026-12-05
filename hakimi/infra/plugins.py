@@ -78,6 +78,19 @@ def enabled_third_party_plugin_paths() -> List[str]:
     return out
 
 
+def enabled_third_party_settings() -> dict:
+    """Return ``{plugin_id: settings_dict}`` for enabled non-builtin plugins."""
+    cfg = _bplug.load_config()
+    out: dict = {}
+    for p in _bplug.list_plugins():
+        if getattr(p, "builtin", True):
+            continue
+        if not _bplug.is_enabled(p.id, config=cfg):
+            continue
+        out[str(p.id)] = _bplug.get_settings(p.id, config=cfg)
+    return out
+
+
 def is_enabled(plugin_id: str, *, config: Optional[dict] = None) -> bool:
     return bool(_bplug.is_enabled(plugin_id, config=config))
 

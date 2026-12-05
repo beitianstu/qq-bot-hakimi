@@ -793,12 +793,19 @@ class HakimiCoreDaemon:
             if not _perm.is_group_enabled(group_id):
                 return
 
-        # Optional third-party plugin ws_inbound hook (0 processes when no custom plugins enabled)
+        # Optional third-party plugin on_ws_inbound hook (0 processes when no custom plugins enabled)
         if self.plugin_host.active_paths():
             event_mod, drop_ev = await self.plugin_host.run_hook(
-                "ws_inbound",
+                "on_ws_inbound",
                 event,
-                {"chat_key": chat_key, "is_group": is_group, "group_id": group_id, "user_id": user_id},
+                {
+                    "chat_key": chat_key,
+                    "is_group": is_group,
+                    "is_dm": not is_group,
+                    "group_id": group_id,
+                    "sender_id": user_id,
+                    "user_id": user_id,
+                },
             )
             if drop_ev:
                 return
@@ -1155,18 +1162,34 @@ class HakimiCoreDaemon:
             trace_id=trace_id,
         )
 
-        # Optional third-party plugin before_prompt hook
+        # Optional third-party plugin on_prompt_sections hook
         blocks = list(prepared.blocks)
         if self.plugin_host.active_paths() and blocks and blocks[0].get("type") == "text":
-            mod_txt, drop_turn = await self.plugin_host.run_hook(
-                "before_prompt",
-                blocks[0]["text"],
-                {"chat_key": chat_key, "is_group": is_group, "actor_role": actor_role},
+            extra_secs, drop_turn = await self.plugin_host.run_hook(
+                "on_prompt_sections",
+                [],
+                {
+                    "chat_key": chat_key,
+                    "is_group": is_group,
+                    "is_dm": not is_group,
+                    "is_admin": is_global_admin,
+                    "group_id": group_id,
+                    "sender_id": user_id,
+                    "actor_role": actor_role,
+                    "user_text": str(texts.get("plain_text") or ""),
+                    "directly_addressed": bool(not is_ambient),
+                    "is_lurking": bool(is_ambient),
+                },
             )
             if drop_turn:
                 return
-            if isinstance(mod_txt, str) and mod_txt:
-                blocks[0] = {"type": "text", "text": mod_txt}
+            if isinstance(extra_secs, list):
+                clean_secs = [str(s).strip() for s in extra_secs if isinstance(s, str) and str(s).strip()]
+                if clean_secs:
+                    blocks[0] = {
+                        "type": "text",
+                        "text": blocks[0]["text"] + "\n\n" + "\n".join(clean_secs),
+                    }
 
         # Persist untrusted_taint before invoking ACP (off event loop, fail-closed across restarts)
         if prepared.tainted:
@@ -1199,19 +1222,7 @@ class HakimiCoreDaemon:
                 await self.acp_pool.mark_tainted_and_recycle(chat_key)
             return
 
-        # Optional third-party plugin after_reply hook
-        if self.plugin_host.active_paths():
-            mod_reply, drop_reply = await self.plugin_host.run_hook(
-                "after_reply",
-                reply_text,
-                {"chat_key": chat_key, "is_group": is_group, "actor_role": actor_role},
-            )
-            if drop_reply:
-                return
-            if isinstance(mod_reply, str):
-                reply_text = mod_reply
-
-        # Record exact token usage in runtime.db:token_events (off event loop)
+        # Record exact token usage BEFORE any plugin postprocess/drop so spent tokens are always accounted for
         if usage:
             try:
                 await asyncio.to_thread(
@@ -1234,6 +1245,26 @@ class HakimiCoreDaemon:
                 )
             except Exception:
                 pass
+
+        # Optional third-party plugin on_response_postprocess hook
+        if self.plugin_host.active_paths():
+            mod_reply, drop_reply = await self.plugin_host.run_hook(
+                "on_response_postprocess",
+                reply_text,
+                {
+                    "chat_key": chat_key,
+                    "is_group": is_group,
+                    "is_dm": not is_group,
+                    "is_admin": is_global_admin,
+                    "group_id": group_id,
+                    "sender_id": user_id,
+                    "actor_role": actor_role,
+                },
+            )
+            if drop_reply:
+                return
+            if isinstance(mod_reply, str):
+                reply_text = mod_reply
 
         # Execute [[QQ:...]] directives & send filtered outbound reply (passing raw image bytes!)
         t_post = time.perf_counter()
