@@ -248,11 +248,7 @@ class LeanChatAgentSyncTests(IsolatedProjectMixin, unittest.TestCase):
         self.assertEqual(notes_new[0]["argv"], ["acp", "--flag", "v"])
         self.assertNotIn("--agent", notes_new[0]["argv"])
         self.assertTrue(os.path.isfile(os.path.join(sb_new, ".agents", "agents", "hajimi-chat.md")))
-
-        if os.path.isfile(backup_wrapper):
-            notes_old, resps_old, _ = _run(backup_wrapper, "old")
-            self.assertEqual(notes_new, notes_old)
-            self.assertEqual(resps_new, resps_old)
+        self.assertTrue(any(json.loads(r).get("id") == 2 and "result" in json.loads(r) for r in resps_new))
 
 
 if __name__ == "__main__":

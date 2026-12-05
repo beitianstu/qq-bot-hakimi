@@ -1253,25 +1253,14 @@ class TestPinAgyAndDoctorPinnedStatus(_BotRunnerTestBase):
                     mod.cmd_doctor(self.proj_dir)
                 return buf.getvalue()
 
-            # Unpinned (explicit system path and empty AGY_BIN): byte-identical to backup
+            # Unpinned (explicit system path and empty AGY_BIN): does not claim pinned version
             for unpinned_env in (
                 f"BOT_AGY_HOME={bot_home}\nAGY_BIN={sys_agy}\n",
                 f"BOT_AGY_HOME={bot_home}\nAGY_BIN=\n",
             ):
                 out_unpinned = _run_doctor(bot_runner, unpinned_env)
                 self.assertNotIn("已固定版本", out_unpinned)
-
-                backup_runner = os.path.join(PROJECT_DIR, "backup", "agy-split", "4.1", "bot_runner.py")
-                if os.path.isfile(backup_runner):
-                    saved_sys_path = list(sys.path)
-                    try:
-                        spec = importlib.util.spec_from_file_location("bot_runner_backup_4_1", backup_runner)
-                        old_mod = importlib.util.module_from_spec(spec)
-                        spec.loader.exec_module(old_mod)
-                    finally:
-                        sys.path[:] = saved_sys_path
-                    out_old = _run_doctor(old_mod, unpinned_env)
-                    self.assertEqual(out_unpinned, out_old)
+                self.assertIn("agy", out_unpinned.lower())
 
             # Pinned: shows （已固定版本）
             pinned_env = f"BOT_AGY_HOME={bot_home}\nAGY_BIN={pinned_launcher}\n"

@@ -112,6 +112,12 @@ def _invalidate_module_caches():
                     fn()
                 except Exception:
                     pass
+    bp = sys.modules.get("build_packages")
+    if bp is not None:
+        if hasattr(bp, "_FORBIDDEN_STRINGS_CACHE"):
+            bp._FORBIDDEN_STRINGS_CACHE = None
+        if hasattr(bp, "_BINARY_FORBIDDEN_BYTES_CACHE"):
+            bp._BINARY_FORBIDDEN_BYTES_CACHE = None
     ws = sys.modules.get("webui.services")
     if ws is not None:
         for attr in ("_overview_cache", "_proc_cache", "_docker_cache", "_group_cache", "_friend_cache", "_bot_role_cache", "_analytics_cache"):
@@ -153,6 +159,11 @@ def isolated_project_env(tmp_dir=None, stub_services=False, extra_env=None):
         "BOT_AGY_HOME": "",
         "BOT_SILENCE_JUDGE_MODE": "off",
         "MEMORY_AGY_TRANSPORT": "print",
+        "MEMORY_DAILY_TOKEN_BUDGET": "0",
+        "MEMORY_FLUSH_MAX_MSGS": "",
+        "MEMORY_FLUSH_MAX_AGE_MINS": "",
+        "INTERNAL_IPC_SECRET": "",
+        "RUNTIME_DB_PATH": os.path.join(paths["data_dir"], "runtime.db"),
     }
     if extra_env:
         env_overrides.update(extra_env)

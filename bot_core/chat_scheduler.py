@@ -32,6 +32,45 @@ MAX_COALESCE_MESSAGES = 6
 MAX_COALESCE_IMAGES = 4
 DM_DEBOUNCE_MAX_TOTAL_SECS = 3.5
 
+
+class QueuedEvent(tuple):
+    """Immutable tuple-compatible queued event carrying attached metadata directly.
+
+    Eliminates ``id(item)`` side-table leaks and CPython address-reuse pollution
+    while staying 100% compatible with legacy ``(raw, role)`` / ``(raw, role, True, info)``
+    tuple unpacking.
+    """
+
+    def __new__(
+        cls,
+        raw: str,
+        role: str = "member",
+        is_soft: bool = False,
+        soft_info: Any = None,
+        *,
+        meta: dict[str, Any] | None = None,
+    ):
+        tup = (raw, role, True, soft_info) if is_soft else (raw, role)
+        inst = super().__new__(cls, tup)
+        inst.meta = dict(meta or {})
+        return inst
+
+    @property
+    def raw(self) -> str:
+        return self[0]
+
+    @property
+    def role(self) -> str:
+        return self[1]
+
+    @property
+    def is_soft(self) -> bool:
+        return len(self) >= 4 and bool(self[2])
+
+    @property
+    def soft_info(self) -> Any:
+        return self[3] if len(self) >= 4 else None
+
 _CQ_ANY_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,([^\]]*))?\]")
 _POKE_MARKER_RE = re.compile(r"^\s*\[QQ戳一戳通知\s+([^\]]+)\]\s*$")
 _JOIN_MARKER_RE = re.compile(r"^\s*\[QQ进群通知\s+([^\]]+)\]\s*$")
@@ -261,7 +300,7 @@ def coalesce_onebot_events(
     merged_mids: list[str] = []
     latest_mid = ""
     latest_real_mid = ""
-    latest_ref_mid = ""
+    first_ref_mid = ""
     max_ts = 0
     any_addr = False
     any_soft = False
@@ -270,6 +309,7 @@ def coalesce_onebot_events(
     reply_seg: dict[str, Any] | None = None
     forward_ids: list[str] = []
     forward_segs: list[dict[str, Any]] = []
+    seen_fwd_seg_ids: set[str] = set()
     media_segs: list[dict[str, Any]] = []
     seen_img_keys: set[str] = set()
     img_count = 0
@@ -287,9 +327,10 @@ def coalesce_onebot_events(
                 merged_mids.append(mid)
             if not meta.get("is_poke") and not meta.get("is_join"):
                 latest_real_mid = mid
+        # Preserve the FIRST real ref_mid (before this burst) as causal anchor!
         ref = str(meta.get("ref_mid") or "").strip()
-        if ref:
-            latest_ref_mid = ref
+        if ref and not first_ref_mid:
+            first_ref_mid = ref
         try:
             t_i = int(meta.get("ts") or obj.get("time") or 0)
             if t_i > max_ts:
@@ -354,17 +395,22 @@ def coalesce_onebot_events(
                     other_at_segs.append(seg)
             elif st == "reply":
                 rid = str(dt.get("id") or "").strip()
-                if rid and not reply_id:
-                    reply_id = rid
-                    reply_seg = seg
+                if rid:
+                    if not reply_id:
+                        reply_id = rid
+                    if reply_seg is None:
+                        reply_seg = seg
             elif st == "forward":
                 fid = str(
                     dt.get("id") or dt.get("res_id") or dt.get("resid") or dt.get("message_id") or ""
                 ).strip()
-                if fid and fid not in forward_ids and len(forward_ids) < 3:
-                    forward_ids.append(fid)
-                    forward_segs.append(seg)
-                    any_non_bare_content = True
+                if fid:
+                    if fid not in forward_ids and len(forward_ids) < 3:
+                        forward_ids.append(fid)
+                    if fid not in seen_fwd_seg_ids and len(forward_segs) < 3:
+                        seen_fwd_seg_ids.add(fid)
+                        forward_segs.append(seg)
+                        any_non_bare_content = True
             elif st == "image":
                 ikey = _image_dedup_key(seg)
                 if ikey and ikey in seen_img_keys:
@@ -375,6 +421,9 @@ def coalesce_onebot_events(
                     media_segs.append(seg)
                     img_count += 1
                     any_non_bare_content = True
+            elif st in ("face", "mface"):
+                media_segs.append(seg)
+                any_non_bare_content = True
             elif st in ("record", "file"):
                 media_segs.append(seg)
                 any_non_bare_content = True
@@ -393,9 +442,16 @@ def coalesce_onebot_events(
     out_segs.extend(media_segs)
     out_segs.extend(forward_segs)
 
+    # Only keep bare_mention=True if EVERY item in the burst was a bare mention
+    is_bare_only = bool(
+        all(m.get("bare_mention") for _, m in parsed) and not any_non_bare_content
+    )
+
     merged_text = "\n".join(text_lines).strip()
     if merged_text:
         out_segs.append({"type": "text", "data": {"text": merged_text}})
+    elif is_bare_only:
+        out_segs.append({"type": "text", "data": {"text": "[只@了你]"}})
 
     if max_ts > 0:
         base_obj["time"] = max_ts
@@ -407,18 +463,13 @@ def coalesce_onebot_events(
         except (TypeError, ValueError):
             base_obj["message_id"] = chosen_mid
     base_obj["message"] = out_segs
-    base_obj["raw_message"] = merged_text
-
-    # Only keep bare_mention=True if EVERY item in the burst was a bare mention
-    is_bare_only = bool(
-        all(m.get("bare_mention") for _, m in parsed) and not any_non_bare_content
-    )
+    base_obj["raw_message"] = merged_text if merged_text else ("[只@了你]" if is_bare_only else "")
 
     merged_meta: dict[str, Any] = dict(parsed[-1][1])
     merged_meta.update(
         {
             "mid": chosen_mid,
-            "ref_mid": latest_ref_mid,
+            "ref_mid": first_ref_mid,
             "mids": merged_mids[-turn_envelope.MAX_MERGED_MIDS :],
             "ts": max_ts or int(time.time()),
             "addr": any_addr,
@@ -470,8 +521,7 @@ class ChatScheduler:
         )
         self.latest_ambient: dict[str, tuple] = {}
 
-        # Internal state
-        self._item_meta: dict[int, dict[str, Any]] = {}
+        # Internal state (no id(item) side-table; metadata travels on QueuedEvent)
         self._seen_inbound_mids: dict[str, collections.OrderedDict] = {}
         self._last_real_mid: dict[str, str] = {}
         self.pending_debounce: dict[str, dict[str, Any]] = {}
@@ -571,15 +621,17 @@ class ChatScheduler:
             if was_priority:
                 self.last_priority_sender[chat_key] = dict(entry)
 
-    def should_accept_done(self, chat_key: str, tid: Any = 0) -> bool:
+    def should_accept_done(self, chat_key: str, tid: Any = 0, *, strict: bool = False) -> bool:
         """Verify Turn-ID on UDP done signal; reject stale/mismatched tid."""
         try:
             got_tid = int(tid or 0)
         except (TypeError, ValueError):
             got_tid = 0
-        if got_tid <= 0:
-            return True
         active_tid = int(self.active_turn_tid.get(chat_key, 0) or 0)
+        if got_tid <= 0:
+            if strict and active_tid > 0:
+                return False
+            return True
         if active_tid > 0 and got_tid != active_tid:
             return False
         return True
@@ -657,9 +709,8 @@ class ChatScheduler:
     # ------------------------------------------------------------------
 
     def get_item_meta(self, item: Any) -> dict[str, Any]:
-        cached = self._item_meta.get(id(item))
-        if cached is not None:
-            return cached
+        if isinstance(item, QueuedEvent):
+            return dict(item.meta)
         if isinstance(item, tuple):
             if len(item) >= 4:
                 return _infer_meta_from_raw(item[0], role=item[1], is_soft=bool(item[2]), soft_info=item[3])
@@ -699,12 +750,32 @@ class ChatScheduler:
                 evict_idx = 0
             evicted = pq[evict_idx]
             del pq[evict_idx]
-            evicted_meta = self._item_meta.pop(id(evicted), None) or self.get_item_meta(evicted)
+            evicted_meta = self.get_item_meta(evicted)
 
         stored_meta = dict(meta or {})
         stored_meta.setdefault("enqueued_ts", cur)
-        pq.append(item)
-        self._item_meta[id(item)] = stored_meta
+        if isinstance(item, QueuedEvent):
+            merged = dict(item.meta)
+            merged.update(stored_meta)
+            q_item = QueuedEvent(
+                item.raw,
+                item.role,
+                is_soft=item.is_soft,
+                soft_info=item.soft_info,
+                meta=merged,
+            )
+        elif isinstance(item, tuple):
+            if len(item) >= 4:
+                q_item = QueuedEvent(
+                    item[0], item[1], is_soft=bool(item[2]), soft_info=item[3], meta=stored_meta
+                )
+            elif len(item) >= 2:
+                q_item = QueuedEvent(item[0], item[1], meta=stored_meta)
+            else:
+                q_item = QueuedEvent(str(item[0]) if item else "", "member", meta=stored_meta)
+        else:
+            q_item = QueuedEvent(str(item), "member", meta=stored_meta)
+        pq.append(q_item)
         return evicted_meta
 
     def _can_coalesce_pair(
@@ -748,7 +819,7 @@ class ChatScheduler:
 
         while pq:
             item = pq.popleft()
-            meta = self._item_meta.pop(id(item), None)
+            meta = dict(item.meta) if isinstance(item, QueuedEvent) else None
             is_soft_queued = False
             soft_info = None
             if isinstance(item, tuple):
@@ -764,7 +835,7 @@ class ChatScheduler:
             else:
                 raw, role = str(item), "member"
 
-            if meta is None:
+            if not meta:
                 meta = _infer_meta_from_raw(raw, role=role, is_soft=is_soft_queued, soft_info=soft_info)
             if is_soft_queued:
                 role = "autonomous"
@@ -797,7 +868,7 @@ class ChatScheduler:
                 else (nxt[1] if isinstance(nxt, tuple) and len(nxt) >= 2 else "member")
             )
             nxt_raw = nxt[0] if isinstance(nxt, tuple) else str(nxt)
-            nxt_meta = self._item_meta.get(id(nxt))
+            nxt_meta = dict(nxt.meta) if isinstance(nxt, QueuedEvent) and nxt.meta else None
             if nxt_meta is None:
                 nxt_meta = _infer_meta_from_raw(
                     nxt_raw,
@@ -812,7 +883,6 @@ class ChatScheduler:
                 if eff_soft:
                     break
             pq.popleft()
-            self._item_meta.pop(id(nxt), None)
             batch.append((nxt_raw, nxt_meta))
             # If head was soft-call and next from the SAME user explicitly addressed bot, promote role
             if eff_soft and not nxt_is_soft and nxt_role in ("admin", "member"):
@@ -966,6 +1036,7 @@ class ChatScheduler:
         *,
         record_skipped_fn: Callable[[Any], None] | None = None,
         now: float | None = None,
+        bot_qq_id: str = "",
     ) -> list[str]:
         """Reset transient busy state on WS reconnect while preserving fresh priority queues.
 
@@ -985,7 +1056,7 @@ class ChatScheduler:
                 continue
             age = max(0.0, cur - float(slot.get("first_ts") or cur))
             if age <= self.reconnect_preserve_secs:
-                raw, meta = coalesce_onebot_events(slot["items"])
+                raw, meta = coalesce_onebot_events(slot["items"], bot_qq_id=bot_qq_id)
                 self.enqueue_priority(ck, (raw, slot["role"]), meta=meta, now=slot.get("first_ts"))
 
         for _amb in self.latest_ambient.values():
@@ -1002,13 +1073,10 @@ class ChatScheduler:
             kept = collections.deque()
             while pq:
                 item = pq.popleft()
-                meta = self._item_meta.pop(id(item), None)
-                if meta is None:
-                    meta = self.get_item_meta(item)
+                meta = self.get_item_meta(item)
                 enq = float(meta.get("enqueued_ts") or cur)
                 if self.reconnect_preserve_secs > 0 and (cur - enq) <= self.reconnect_preserve_secs:
                     kept.append(item)
-                    self._item_meta[id(item)] = meta
                 else:
                     if record_skipped_fn is not None and isinstance(meta.get("info"), dict):
                         record_skipped_fn(meta["info"])

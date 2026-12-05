@@ -954,6 +954,46 @@ def _now_iso():
 _to_bool = bot_env.coerce_bool
 
 
+def is_safe_local_dir(raw_dir, project_dir=None):
+    """Return True iff `raw_dir` is a clean relative subdirectory confined within `project_dir`."""
+    s = str(raw_dir or "").strip()
+    if not s or "\x00" in s or ":" in s:
+        return False
+    raw_posix = s.replace("\\", "/")
+    if raw_posix.startswith("/") or raw_posix.startswith("."):
+        return False
+    raw_parts = [p for p in raw_posix.split("/") if p != ""]
+    if not raw_parts or any(p in (".", "..") for p in raw_parts):
+        return False
+    norm = posixpath.normpath(raw_posix).strip("/")
+    if not norm or norm in (".", "..") or norm.startswith("/") or norm.startswith("."):
+        return False
+    parts = norm.split("/")
+    if any(not p or p in (".", "..") for p in parts):
+        return False
+    if not _SAFE_REL_DIR_RE.match(norm):
+        return False
+    top = parts[0].lower()
+    if top in _FORBIDDEN_LOCAL_DIRS:
+        return False
+    proj_real = os.path.realpath(project_dir or _SCRIPT_DIR)
+    proj_real_nc = os.path.normcase(proj_real)
+    cand_real = os.path.realpath(os.path.join(proj_real, *parts))
+    cand_real_nc = os.path.normcase(cand_real)
+    try:
+        if os.path.commonpath([proj_real_nc, cand_real_nc]) != proj_real_nc:
+            return False
+    except ValueError:
+        return False
+    if cand_real_nc == proj_real_nc:
+        return False
+    rel_after_real = os.path.relpath(cand_real, proj_real).replace("\\", "/")
+    top_real = rel_after_real.split("/", 1)[0].lower()
+    if not top_real or top_real in (".", "..") or top_real in _FORBIDDEN_LOCAL_DIRS:
+        return False
+    return True
+
+
 def _sanitize_local_dirs(raw):
     if isinstance(raw, str):
         items = [x.strip() for x in raw.split(",") if x.strip()]
@@ -962,48 +1002,20 @@ def _sanitize_local_dirs(raw):
     else:
         return list(DEFAULT_LIMITS["allowed_local_image_dirs"])
 
-    proj_real = os.path.realpath(_SCRIPT_DIR)
-    proj_real_nc = os.path.normcase(proj_real)
     cleaned = []
     seen = set()
     for item in items:
         s = str(item or "").strip()
-        if not s or "\x00" in s or ":" in s:
+        if not is_safe_local_dir(s):
             continue
-        raw_posix = s.replace("\\", "/")
-        if raw_posix.startswith("/") or raw_posix.startswith("."):
-            continue
-        raw_parts = [p for p in raw_posix.split("/") if p != ""]
-        if not raw_parts or any(p in (".", "..") for p in raw_parts):
-            continue
-        norm = posixpath.normpath(raw_posix).strip("/")
-        if not norm or norm in (".", "..") or norm.startswith("/") or norm.startswith("."):
-            continue
-        parts = norm.split("/")
-        if any(not p or p in (".", "..") for p in parts):
-            continue
-        if not _SAFE_REL_DIR_RE.match(norm):
-            continue
-        top = parts[0].lower()
-        if top in _FORBIDDEN_LOCAL_DIRS:
-            continue
-        cand_real = os.path.realpath(os.path.join(proj_real, *parts))
-        cand_real_nc = os.path.normcase(cand_real)
-        try:
-            if os.path.commonpath([proj_real_nc, cand_real_nc]) != proj_real_nc:
-                continue
-        except ValueError:
-            continue
-        if cand_real_nc == proj_real_nc:
-            continue
-        rel_after_real = os.path.relpath(cand_real, proj_real).replace("\\", "/")
-        top_real = rel_after_real.split("/", 1)[0].lower()
-        if not top_real or top_real in (".", "..") or top_real in _FORBIDDEN_LOCAL_DIRS:
-            continue
+        norm = posixpath.normpath(s.replace("\\", "/")).strip("/")
         if norm not in seen:
             seen.add(norm)
             cleaned.append(norm)
     return cleaned or list(DEFAULT_LIMITS["allowed_local_image_dirs"])
+
+
+_is_safe_local_dir = is_safe_local_dir
 
 
 def _safe_int_coercion(raw_val):

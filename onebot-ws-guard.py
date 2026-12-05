@@ -29,6 +29,7 @@ Solves cc-connect v1.5.3 busy-queue deadlock & group spam when `require_mention 
 import asyncio
 import base64
 import collections
+import concurrent.futures
 import copy
 import hashlib
 import hmac
@@ -312,12 +313,41 @@ _UDP_MAX_SKEW_SECS = 5.0
 _UDP_MAX_DATAGRAM_BYTES = 8192
 
 
+def _internal_ipc_secret() -> str:
+    """Secret for internal HMAC channels (prefers INTERNAL_IPC_SECRET over NAPCAT_TOKEN)."""
+    sec = str(os.environ.get("INTERNAL_IPC_SECRET") or "").strip()
+    if sec:
+        return sec
+    return str(GUARD_WS_TOKEN or NAPCAT_TOKEN or "").strip()
+
+
 def _expected_ws_auth_token() -> str:
     return str(GUARD_WS_TOKEN or NAPCAT_TOKEN or "").strip()
 
 
 def _udp_hmac_secret() -> str:
-    return str(GUARD_WS_TOKEN or NAPCAT_TOKEN or "").strip()
+    return _internal_ipc_secret()
+
+
+_GROUP_REQ_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="group-req"
+)
+_KNOWN_GO_INTERNAL_COMMANDS = frozenset({
+    "/status", "/help", "/new", "/reset", "/list", "/switch",
+    "/model", "/stop", "/cron", "/timer", "/clear", "/mode", "!shell",
+})
+
+
+async def _apply_ws_inbound_hooks_async(obj: dict, raw: str, ctx: dict):
+    if bot_plugins is None or not _has_active_ws_hook("on_ws_inbound"):
+        return obj, raw, False
+    return await asyncio.to_thread(_apply_ws_inbound_hooks, obj, raw, ctx)
+
+
+async def _apply_ws_outbound_hooks_async(obj: dict, raw: str, ctx: dict):
+    if bot_plugins is None or not _has_active_ws_hook("on_ws_outbound"):
+        return obj, raw, False
+    return await asyncio.to_thread(_apply_ws_outbound_hooks, obj, raw, ctx)
 
 
 _sign_udp_payload = onebot_common.sign_udp_payload
@@ -880,6 +910,9 @@ class AsyncWS:
     async def send_pong(self, payload: bytes = b""):
         await self.send_frame(0xA, payload)
 
+    async def send_ping(self, payload: bytes = b""):
+        await self.send_frame(0x9, payload)
+
     async def close(self):
         if self.closed:
             return
@@ -890,82 +923,90 @@ class AsyncWS:
         except Exception:
             pass
 
-    async def recv_text(self) -> str:
-        fragments = []
-        total_bytes = 0
-        while True:
-            try:
-                hdr = await self.reader.readexactly(2)
-            except (asyncio.IncompleteReadError, ConnectionError, OSError):
-                raise WSClosed()
-            b1, b2 = hdr[0], hdr[1]
-            fin = bool(b1 & 0x80)
-            rsv = b1 & 0x70
-            opcode = b1 & 0x0F
-            masked = bool(b2 & 0x80)
-            length = b2 & 0x7F
-
-            # RFC 6455 protocol & DoS validation BEFORE reading payload
-            if rsv != 0:
-                await self.close()
-                raise WSClosed()
-            if (not self.is_client) and (not masked):
-                await self.close()
-                raise WSClosed()
-            if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
-                await self.close()
-                raise WSClosed()
-            if opcode >= 0x8:  # control frames MUST be unfragmented and <= 125 bytes
-                if (not fin) or length > 125:
-                    await self.close()
-                    raise WSClosed()
-
-            try:
-                if length == 126:
-                    length = struct.unpack("!H", await self.reader.readexactly(2))[0]
-                elif length == 127:
-                    length = struct.unpack("!Q", await self.reader.readexactly(8))[0]
-            except (asyncio.IncompleteReadError, ConnectionError, OSError):
-                raise WSClosed()
-
-            if length > MAX_WS_FRAME_BYTES:
-                await self.close()
-                raise WSClosed()
-            if opcode in (0x0, 0x1, 0x2):
-                if opcode == 0x0 and not fragments:
-                    await self.close()
-                    raise WSClosed()
-                if opcode in (0x1, 0x2) and fragments:
-                    await self.close()
-                    raise WSClosed()
-                if total_bytes + length > MAX_WS_MESSAGE_BYTES:
-                    await self.close()
-                    raise WSClosed()
-
-            try:
-                mask = await self.reader.readexactly(4) if masked else None
-                payload = await self.reader.readexactly(length) if length else b""
-            except (asyncio.IncompleteReadError, ConnectionError, OSError):
-                raise WSClosed()
-
-            if masked and mask:
-                payload = _xor_mask(payload, mask)
-
-            if opcode == 0x8:  # close
-                raise WSClosed()
-            if opcode == 0x9:  # ping
+    async def recv_text(self, timeout: float = None) -> str:
+        async def _recv_inner() -> str:
+            fragments = []
+            total_bytes = 0
+            while True:
                 try:
-                    await self.send_pong(payload)
-                except Exception:
-                    pass
-                continue
-            if opcode == 0xA:  # pong
-                continue
-            if opcode in (0x1, 0x2, 0x0):
-                fragments.append(payload)
-                total_bytes += len(payload)
-                if fin:
-                    return b"".join(fragments).decode("utf-8", errors="replace")
+                    hdr = await self.reader.readexactly(2)
+                except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                    raise WSClosed()
+                b1, b2 = hdr[0], hdr[1]
+                fin = bool(b1 & 0x80)
+                rsv = b1 & 0x70
+                opcode = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                length = b2 & 0x7F
+
+                # RFC 6455 protocol & DoS validation BEFORE reading payload
+                if rsv != 0:
+                    await self.close()
+                    raise WSClosed()
+                if (not self.is_client) and (not masked):
+                    await self.close()
+                    raise WSClosed()
+                if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+                    await self.close()
+                    raise WSClosed()
+                if opcode >= 0x8:  # control frames MUST be unfragmented and <= 125 bytes
+                    if (not fin) or length > 125:
+                        await self.close()
+                        raise WSClosed()
+
+                try:
+                    if length == 126:
+                        length = struct.unpack("!H", await self.reader.readexactly(2))[0]
+                    elif length == 127:
+                        length = struct.unpack("!Q", await self.reader.readexactly(8))[0]
+                except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                    raise WSClosed()
+
+                if length > MAX_WS_FRAME_BYTES:
+                    await self.close()
+                    raise WSClosed()
+                if opcode in (0x0, 0x1, 0x2):
+                    if opcode == 0x0 and not fragments:
+                        await self.close()
+                        raise WSClosed()
+                    if opcode in (0x1, 0x2) and fragments:
+                        await self.close()
+                        raise WSClosed()
+                    if total_bytes + length > MAX_WS_MESSAGE_BYTES:
+                        await self.close()
+                        raise WSClosed()
+
+                try:
+                    mask = await self.reader.readexactly(4) if masked else None
+                    payload = await self.reader.readexactly(length) if length else b""
+                except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                    raise WSClosed()
+
+                if masked and mask:
+                    payload = _xor_mask(payload, mask)
+
+                if opcode == 0x8:  # close
+                    raise WSClosed()
+                if opcode == 0x9:  # ping
+                    try:
+                        await self.send_pong(payload)
+                    except Exception:
+                        pass
+                    continue
+                if opcode == 0xA:  # pong
+                    continue
+                if opcode in (0x1, 0x2, 0x0):
+                    fragments.append(payload)
+                    total_bytes += len(payload)
+                    if fin:
+                        return b"".join(fragments).decode("utf-8", errors="replace")
+
+        if timeout is not None and timeout > 0:
+            try:
+                return await asyncio.wait_for(_recv_inner(), timeout=timeout)
+            except asyncio.TimeoutError:
+                raise
+        return await _recv_inner()
 
 
 async def ws_client_connect(url: str, token: str = "") -> AsyncWS:
@@ -1032,7 +1073,8 @@ async def _send_http_error(writer: asyncio.StreamWriter, status: str):
         pass
 
 
-async def ws_server_handshake(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> AsyncWS:
+async def ws_server_handshake_prepare(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> str:
+    """Validate HTTP WS upgrade request and return Sec-WebSocket-Key WITHOUT sending 101 yet."""
     try:
         req_line = await reader.readline()
     except ValueError:
@@ -1110,7 +1152,10 @@ async def ws_server_handshake(reader: asyncio.StreamReader, writer: asyncio.Stre
     if not ws_key or any(ch in ws_key for ch in ("\r", "\n", " ")):
         await _send_http_error(writer, "400 Bad Request")
         raise WSClosed()
+    return ws_key
 
+
+async def ws_server_handshake_finish(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, ws_key: str) -> AsyncWS:
     accept = base64.b64encode(
         hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
     ).decode("ascii")
@@ -1124,6 +1169,11 @@ async def ws_server_handshake(reader: asyncio.StreamReader, writer: asyncio.Stre
     writer.write(resp)
     await writer.drain()
     return AsyncWS(reader, writer, is_client=False)
+
+
+async def ws_server_handshake(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> AsyncWS:
+    ws_key = await ws_server_handshake_prepare(reader, writer)
+    return await ws_server_handshake_finish(reader, writer, ws_key)
 
 
 # ---------------------------------------------------------------------------
@@ -1401,7 +1451,7 @@ def annotate_inbound_reply_forward(
         chat_type="group" if is_group else "private",
         chat_id=chat_id if is_group else sender_id,
         sender_id=sender_id,
-        secret=NAPCAT_TOKEN,
+        secret=_internal_ipc_secret(),
     )
     if not marker:
         if plain:
@@ -1455,7 +1505,7 @@ def annotate_inbound_bare_mention(obj: dict, raw: str) -> str:
 
     if NAPCAT_TOKEN:
         marker = onebot_common.make_bare_mention_marker(
-            secret=NAPCAT_TOKEN,
+            secret=_internal_ipc_secret(),
             chat_type="group" if is_group else "private",
             chat_id=chat_id,
             sender_id=sender_id,
@@ -2021,8 +2071,9 @@ class GuardBridge:
             active_conv_min_gap=ACTIVE_CONV_MIN_GAP_SECS,
             group_cfg_fn=_group_listen_ov,
         )
-        # Delayed release tasks
+        # Delayed release & active busy-TTL expiry tasks
         self.release_tasks = {}
+        self.busy_expiry_tasks = {}
         # Ambient trailing dispatch tasks: chat_key -> asyncio.Task (and monotonic due ts)
         self.trailing_tasks = {}
         self._trailing_due = {}
@@ -2078,11 +2129,14 @@ class GuardBridge:
             log(f"Ignored group join request g:{gid} u:{uid} (group disabled)")
             return
         try:
-            res = await asyncio.to_thread(
-                group_requests.handle_ws_request_event,
-                obj,
-                napcat_call=_napcat_http_post,
-                admin_qq_ids=ADMIN_QQ_IDS,
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(
+                _GROUP_REQ_EXECUTOR,
+                lambda: group_requests.handle_ws_request_event(
+                    obj,
+                    napcat_call=_napcat_http_post,
+                    admin_qq_ids=ADMIN_QQ_IDS,
+                ),
             )
             if isinstance(res, dict):
                 req_obj = res.get("request") if isinstance(res.get("request"), dict) else {}
@@ -2233,7 +2287,7 @@ class GuardBridge:
                 chat_type="group" if is_group else "private",
                 chat_id=gid if is_group else actor_id,
                 sender_id=actor_id,
-                secret=NAPCAT_TOKEN,
+                secret=_internal_ipc_secret(),
             )
             if is_group and bot_id:
                 segments = [
@@ -2275,7 +2329,7 @@ class GuardBridge:
                 "is_admin": eff_admin,
                 "bot_qq_id": bot_id,
             }
-            synth_obj, synth_raw, should_drop = _apply_ws_inbound_hooks(synth_obj, synth_raw, in_ctx)
+            synth_obj, synth_raw, should_drop = await _apply_ws_inbound_hooks_async(synth_obj, synth_raw, in_ctx)
             if should_drop:
                 return False
             # Re-check whitelist/enabled/admin if an inbound hook modified group_id or user_id
@@ -2535,7 +2589,7 @@ class GuardBridge:
                 sub_type=sub_type,
                 ts=now_ts,
                 chat_id=gid,
-                secret=NAPCAT_TOKEN,
+                secret=_internal_ipc_secret(),
             )
             if not wire_text:
                 return False
@@ -2579,7 +2633,7 @@ class GuardBridge:
                 "is_admin": False,
                 "bot_qq_id": bot_id,
             }
-            synth_obj, synth_raw, should_drop = _apply_ws_inbound_hooks(
+            synth_obj, synth_raw, should_drop = await _apply_ws_inbound_hooks_async(
                 synth_obj, synth_raw, in_ctx
             )
             if should_drop:
@@ -2830,12 +2884,40 @@ class GuardBridge:
         )
         # A new turn starts: any prompt left from an earlier turn is stale
         self.awaiting_permission.pop(chat_key, None)
+        self._schedule_busy_expiry(chat_key, tid)
+
+    def _schedule_busy_expiry(self, chat_key: str, tid: int):
+        prev = self.busy_expiry_tasks.pop(chat_key, None)
+        if prev and not prev.done():
+            prev.cancel()
+        ttl = self.scheduler.dm_busy_ttl_secs if chat_key.startswith("dm:") else self.scheduler.busy_ttl_secs
+        if ttl <= 0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _expire():
+            try:
+                await asyncio.sleep(ttl + 0.05)
+                if self.scheduler.active_turn_tid.get(chat_key) != tid and tid > 0:
+                    return
+                if not self.scheduler.is_chat_busy(chat_key):
+                    await self.drain_next(chat_key)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        self.busy_expiry_tasks[chat_key] = loop.create_task(_expire())
 
     def _build_wire_raw_with_envelope(
         self, chat_key: str, raw: str, tid: int, turn_meta: dict
     ) -> str:
         """Attach HMAC-signed `[QQ回合工单 ...]` turn envelope to non-command QQ events."""
-        if not NAPCAT_TOKEN:
+        ipc_sec = _internal_ipc_secret()
+        if not ipc_sec:
             return raw
         if turn_meta.get("is_cmd"):
             return raw
@@ -2855,7 +2937,7 @@ class GuardBridge:
         if not chat_id or not sender_id:
             return raw
         env = turn_envelope.build_turn_envelope(
-            secret=NAPCAT_TOKEN,
+            secret=ipc_sec,
             chat_type="group" if is_group else "private",
             chat_id=chat_id,
             sender_id=sender_id,
@@ -2867,7 +2949,7 @@ class GuardBridge:
             mids=turn_meta.get("mids") or (),
             reply_id=str(turn_meta.get("reply_id") or ""),
             forward_ids=turn_meta.get("forward_ids") or (),
-            ts=turn_meta.get("ts"),
+            ts=int(time.time()),
         )
         if not env:
             return raw
@@ -2885,12 +2967,37 @@ class GuardBridge:
         is_global_admin: bool = False,
         turn_meta: dict = None,
     ) -> bool:
-        """Mark chat busy, attach Turn Envelope, and forward raw event to cc-connect; roll back on failure."""
+        """Mark chat busy, refresh timestamp + Turn Envelope, and forward raw event to cc-connect."""
         meta = dict(turn_meta) if isinstance(turn_meta, dict) else {}
         if not meta:
             meta = chat_scheduler._infer_meta_from_raw(raw, role=actor_role)
             if chat_key.startswith("g:") and not meta.get("ref_mid"):
                 meta["ref_mid"] = self.scheduler.get_last_real_mid(chat_key)
+
+        # Refresh obj["time"] at dispatch time so queued/reconnected events are never
+        # silently dropped by cc-connect's IsOldMessage(StartTime - 2s) check!
+        now_i = int(time.time())
+        try:
+            parsed_ev = json.loads(raw)
+            if isinstance(parsed_ev, dict) and parsed_ev.get("post_type") == "message":
+                old_t = int(parsed_ev.get("time") or 0)
+                if old_t < now_i - 1:
+                    parsed_ev["time"] = now_i
+                    raw = json.dumps(parsed_ev, ensure_ascii=False)
+        except Exception:
+            pass
+        meta["ts"] = now_i
+
+        # Known Go-internal commands (/status, /help, /new, etc.) are handled inside cc-connect
+        # without ever reaching wrapper (no UDP done); exempt ONLY that known whitelist from busy-gate!
+        plain_cmd = str(meta.get("plain_text") or "").strip()
+        cmd_word = plain_cmd.lower().split(None, 1)[0] if plain_cmd[:1] in ("/", "!") else ""
+        if meta.get("is_cmd") and cmd_word in _KNOWN_GO_INTERNAL_COMMANDS:
+            try:
+                await self.client_ws.send_text(raw)
+                return True
+            except Exception:
+                return False
 
         tid = self.scheduler.next_tid()
         wire_raw = self._build_wire_raw_with_envelope(chat_key, raw, tid, meta)
@@ -3509,7 +3616,7 @@ class GuardBridge:
                 "is_admin": uid in ADMIN_QQ_IDS,
                 "bot_qq_id": BOT_QQ_ID,
             }
-            obj, raw, should_drop = _apply_ws_inbound_hooks(obj, raw, in_ctx)
+            obj, raw, should_drop = await _apply_ws_inbound_hooks_async(obj, raw, in_ctx)
             if should_drop:
                 return
             # Re-verify user_id / bot-sender if hook modified user_id
@@ -3687,7 +3794,7 @@ class GuardBridge:
                 "is_admin": eff_admin,
                 "bot_qq_id": BOT_QQ_ID,
             }
-            obj, raw, should_drop = _apply_ws_inbound_hooks(obj, raw, in_ctx)
+            obj, raw, should_drop = await _apply_ws_inbound_hooks_async(obj, raw, in_ctx)
             if should_drop:
                 return
             # Re-run group whitelist, group-enabled, bot-sender, and admin checks if hook mutated IDs
@@ -4036,7 +4143,7 @@ class GuardBridge:
                         is_dm_out = True
             role_out = self.active_turn_role.get(
                 ck,
-                "admin" if (is_dm_out and ck[3:] in ADMIN_QQ_IDS) else "member",
+                "admin" if (is_dm_out and ck[3:] in ADMIN_QQ_IDS) else ("member" if is_dm_out else "autonomous"),
             )
             if is_dm_out:
                 gadmin_out = bool(ck[3:] in ADMIN_QQ_IDS and role_out == "admin")
@@ -4066,7 +4173,7 @@ class GuardBridge:
                 "bot_qq_id": BOT_QQ_ID,
             }
             orig_gid = outbound_gid
-            obj, raw, drop_by_plugin = _apply_ws_outbound_hooks(obj, raw, out_ctx)
+            obj, raw, drop_by_plugin = await _apply_ws_outbound_hooks_async(obj, raw, out_ctx)
             if drop_by_plugin:
                 log(f"Dropped outbound message by plugin hook ({send_chat_key or action})")
                 await self.ack_dropped_send(echo)
@@ -4130,7 +4237,7 @@ class GuardBridge:
             # Offload to worker thread when message contains CQ codes or list segments that may
             # trigger DNS/HTTP image proxying so the asyncio WS loop never blocks.
             _out_msg = params.get("message")
-            _needs_thread = isinstance(_out_msg, list) or (isinstance(_out_msg, str) and "[CQ:" in _out_msg)
+            _needs_thread = isinstance(_out_msg, (list, dict)) or (isinstance(_out_msg, str) and "[CQ:" in _out_msg)
             if _needs_thread:
                 filtered_obj, drop_send, guard_notes = await asyncio.to_thread(
                     qq_actions.filter_outbound_onebot_send,
@@ -4227,7 +4334,7 @@ class GuardBridge:
 
     async def handle_client_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
-            cws = await asyncio.wait_for(ws_server_handshake(reader, writer), timeout=15.0)
+            ws_key = await asyncio.wait_for(ws_server_handshake_prepare(reader, writer), timeout=15.0)
         except Exception as e:
             log(f"Client WS handshake failed: {e}")
             try:
@@ -4237,13 +4344,32 @@ class GuardBridge:
                 pass
             return
 
+        # Connect upstream NapCat WS BEFORE sending 101 Switching Protocols!
+        # Returning HTTP 503 preserves cc-connect's exponential reconnect backoff.
         try:
             uws = await asyncio.wait_for(
                 ws_client_connect(UPSTREAM_WS_URL, token=NAPCAT_TOKEN), timeout=15.0
             )
         except Exception as e:
             log(f"Failed to connect upstream NapCat WS ({UPSTREAM_WS_URL}): {e}")
-            await cws.close()
+            await _send_http_error(writer, "503 Service Unavailable")
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+
+        try:
+            cws = await asyncio.wait_for(ws_server_handshake_finish(reader, writer, ws_key), timeout=10.0)
+        except Exception as e:
+            log(f"Client WS 101 finish failed: {e}")
+            await uws.close()
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
             return
 
         log("cc-connect connected to ws-guard")
@@ -4262,6 +4388,10 @@ class GuardBridge:
             if t and not t.done():
                 t.cancel()
         self.release_tasks.clear()
+        for t in self.busy_expiry_tasks.values():
+            if t and not t.done():
+                t.cancel()
+        self.busy_expiry_tasks.clear()
         for t in self.trailing_tasks.values():
             if t and not t.done():
                 t.cancel()
@@ -4279,7 +4409,9 @@ class GuardBridge:
         self.active_send_counts.clear()
         self.forward_fallbacks.clear()
         self.scheduler.reconnect_preserve_secs = RECONNECT_PRESERVE_SECS
-        ready_chats = self.scheduler.on_ws_reconnect(record_skipped_fn=self.record_skipped)
+        ready_chats = self.scheduler.on_ws_reconnect(
+            record_skipped_fn=self.record_skipped, bot_qq_id=BOT_QQ_ID
+        )
         self.client_ws = cws
         self.upstream_ws = uws
         log(f"Connected upstream to NapCat WS ({UPSTREAM_WS_URL})")
@@ -4291,7 +4423,11 @@ class GuardBridge:
         async def pump_upstream():
             try:
                 while True:
-                    msg = await uws.recv_text()
+                    try:
+                        msg = await uws.recv_text(timeout=45.0)
+                    except asyncio.TimeoutError:
+                        await uws.send_ping(b"hb")
+                        continue
                     await self.handle_upstream_message(msg)
             except WSClosed:
                 pass

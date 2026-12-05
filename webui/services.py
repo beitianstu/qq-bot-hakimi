@@ -1256,8 +1256,35 @@ def control_napcat_container(action):
         _napcat_container_lock.release()
 
 
+def _build_docker_cli_env():
+    """Return a minimal scrubbed environment for Docker CLI (never leaks bot.env secrets)."""
+    base = bot_env.build_sandbox_subprocess_env()
+    for k, v in os.environ.items():
+        ku = str(k).upper()
+        if ku.startswith(("DOCKER_", "COMPOSE_", "BUILDKIT_", "XDG_")) or ku in (
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "SSH_AUTH_SOCK",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "SYSTEMROOT",
+            "COMSPEC",
+        ):
+            base[k] = v
+    return base
+
+
 def _control_napcat_container_locked(act):
-    env = bot_env.build_subprocess_env()
+    env = _build_docker_cli_env()
     cflags = bot_env.subprocess_creationflags()
 
     try:
@@ -3735,7 +3762,13 @@ def _run_bot_runner(subcommand, timeout=30.0):
     # Sync all managed bot.env schema keys from disk so commenting/removing any key
     # in bot.env never inherits stale values captured when WebUI first started.
     disk_env = stores.parse_bot_env()
-    managed_sync_keys = {item["key"] for item in getattr(stores, "ENV_SCHEMA", ()) if isinstance(item, dict) and item.get("key")}
+    managed_sync_keys = set(getattr(stores, "_SCHEMA_BY_KEY", {}).keys())
+    if not managed_sync_keys:
+        for _grp in getattr(stores, "CONFIG_SCHEMA", ()):
+            if isinstance(_grp, dict):
+                for _item in _grp.get("fields") or ():
+                    if isinstance(_item, dict) and _item.get("key"):
+                        managed_sync_keys.add(_item["key"])
     managed_sync_keys.update(getattr(stores, "ARCH_SYNC_ENV_KEYS", ()))
     for _sync_key in managed_sync_keys:
         if bot_env.is_dangerous_env_key(_sync_key):
