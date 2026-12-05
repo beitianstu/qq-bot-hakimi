@@ -271,7 +271,7 @@ def resolve_group_listening_config(group_id: str, policy: Optional[Dict[str, Any
         "repeat_enabled": _env.coerce_bool(env.get("REPEAT_ENABLED", "1"), True),
     }
     try:
-        pol = policy if isinstance(policy, dict) else _perm.load_policy()
+        pol = policy if isinstance(policy, dict) else _perm.load_policy_snapshot()
         g_entry = (pol.get("groups") or {}).get(str(group_id)) or {}
         if isinstance(g_entry.get("listening"), dict):
             for k, v in g_entry["listening"].items():

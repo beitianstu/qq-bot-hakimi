@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import napcat_api, stores
+from . import control_client, napcat_api, stores
 import bot_env  # noqa: E402
 from bot_core import sqlite_util as _sqlite_util  # noqa: E402
 import file_lock  # noqa: E402
@@ -1591,6 +1591,55 @@ def list_sessions():
     admin_ids = set(stores._split_csv(env.get("ADMIN_QQ_IDS", "")))
     group_map = napcat_get_group_list().get("group_map", {})
     mem_names = stores._memory_user_map()
+
+    if control_client.is_native_engine(env):
+        ok, data = control_client.list_sessions(env)
+        rows = data.get("sessions") if (ok and isinstance(data, dict) and isinstance(data.get("sessions"), list)) else None
+        source = "hakimi-core" if rows is not None else "runtime-db"
+        if rows is None:
+            try:
+                from hakimi.store import sessions as _rt_sess
+                rows = _rt_sess.list_sessions()
+            except Exception:
+                rows = []
+        enriched = []
+        for r in rows or []:
+            ck = str(r.get("chat_key") or "")
+            is_grp = ck.startswith("g:")
+            tid = ck[2:] if is_grp else (ck[3:] if ck.startswith("dm:") else ck)
+            disp = (group_map.get(tid) or f"QQ 群 {tid}") if is_grp else (mem_names.get(tid) or f"QQ {tid}")
+            upd_ts = int(r.get("updated_at") or 0)
+            upd_iso = datetime.datetime.fromtimestamp(upd_ts).astimezone().isoformat(timespec="seconds") if upd_ts > 0 else ""
+            enriched.append({
+                "id": ck,
+                "name": disp,
+                "session_key": ck,
+                "chat_key": ck,
+                "platform": "qq",
+                "is_group": is_grp,
+                "target_id": tid,
+                "is_admin": (not is_grp) and (tid in admin_ids),
+                "display_name": disp,
+                "agent_type": "acp-native",
+                "agent_session_id": str(r.get("active_agy_sid") or ""),
+                "model": str(r.get("model") or ""),
+                "thought_level": str(r.get("thought_level") or ""),
+                "turns_since_rollover": int(r.get("turns_since_rollover") or 0),
+                "active": True,
+                "live": bool(ok and r.get("active_agy_sid")),
+                "history_count": int(r.get("turns_since_rollover") or 0),
+                "updated_at": upd_iso,
+                "last_message": "",
+            })
+        enriched.sort(key=lambda s: (1 if s["live"] else 0, s["updated_at"]), reverse=True)
+        return {
+            "sessions": enriched,
+            "source": source,
+            "total": len(enriched),
+            "live_count": sum(1 for s in enriched if s["live"]),
+            "active_count": len(enriched),
+        }
+
     aliases = _read_session_aliases_readonly()
     disk = _load_disk_session_store()
     disk_agent_sids = {}
@@ -1827,6 +1876,18 @@ def delete_session(session_id):
     sid = str(session_id or "").strip()
     if not sid or "/" in sid or ".." in sid:
         raise ServiceError("无效的会话 ID")
+    env = stores.parse_bot_env()
+    if control_client.is_native_engine(env):
+        ok, data = control_client.delete_session(sid, env=env)
+        if ok:
+            return {"deleted": True, "session_id": sid, "detail": data}
+        try:
+            from hakimi.store import sessions as _rt_sess
+            if _rt_sess.delete_session(sid):
+                return {"deleted": True, "session_id": sid, "detail": {"source": "runtime-db"}}
+        except Exception:
+            pass
+        raise ServiceError(f"删除会话失败：{data}", status_code=502)
     _, _, proj, _ = _cc_cfg()
     ok, data, status = _cc_call(
         f"/api/v1/projects/{urllib.parse.quote(proj, safe='')}/sessions/{urllib.parse.quote(sid, safe='')}",
@@ -1859,6 +1920,19 @@ def send_session_message(payload):
         target_id = tid
         if not chat_type:
             chat_type = "group" if is_grp else "private"
+
+    if channel != "napcat":
+        env = stores.parse_bot_env()
+        if control_client.is_native_engine(env):
+            ck = (
+                session_key
+                if session_key.startswith(("g:", "dm:"))
+                else (f"g:{target_id}" if (chat_type == "group" or session_key.startswith("qq:g:")) else f"dm:{target_id}")
+            )
+            ok, data = control_client.send_message({"chat_key": ck, "message": message}, env=env)
+            if not ok:
+                raise ServiceError(f"通过 hakimi-core 发送消息失败：{data}", status_code=502)
+            return {"sent": True, "channel": "hakimi-core", "target_id": target_id, "result": data}
 
     if channel == "napcat":
         if not target_id:
@@ -2361,14 +2435,38 @@ def _entry_sort_ts(entry):
     return 0.0
 
 
+def get_worker_jobs(status="", job_type="", limit=100):
+    """Fetch background ``worker_jobs`` via Control API or direct ``runtime.db`` read."""
+    env = stores.parse_bot_env()
+    if control_client.is_native_engine(env):
+        ok, data = control_client.get_jobs(status=status, job_type=job_type, limit=limit, env=env)
+        if ok and isinstance(data, dict):
+            return {
+                "source": "hakimi-core",
+                "summary": data.get("summary") or {},
+                "jobs": data.get("jobs") or [],
+            }
+    try:
+        from hakimi.store import jobs as _rt_jobs
+        return {
+            "source": "runtime-db",
+            "summary": _rt_jobs.queue_stats(),
+            "jobs": _rt_jobs.list_jobs(status=status, job_type=job_type, limit=limit),
+        }
+    except Exception:
+        return {"source": "unavailable", "summary": {}, "jobs": []}
+
+
 def tail_logs(source="all", lines=150, level="", query="", max_bytes=512 * 1024):
     src = str(source or "all").strip().lower()
-    if src not in ("all", "cc-connect", "ws-guard"):
+    if src not in ("all", "cc-connect", "ws-guard", "hakimi-core", "hakimi-worker"):
         src = "all"
     lim = min(max(int(lines or 150), 1), 2000)
     lvl_filter = str(level or "").strip().upper()
     q_low = str(query or "").strip().lower()
     read_bytes = max(1024, int(max_bytes or (512 * 1024)))
+    core_log_path = os.path.join(DATA_DIR, "hakimi-core.log")
+    worker_log_path = os.path.join(DATA_DIR, "hakimi-worker.log")
 
     entries = []
     if src in ("all", "cc-connect"):
@@ -2377,6 +2475,16 @@ def tail_logs(source="all", lines=150, level="", query="", max_bytes=512 * 1024)
     if src in ("all", "ws-guard"):
         for off, line in _read_tail_lines_with_offsets(WS_GUARD_LOG_PATH, max_lines=lim, max_bytes=read_bytes):
             entries.append(parse_ws_guard_log_line(line, offset=off))
+    if src in ("all", "hakimi-core") and os.path.isfile(core_log_path):
+        for off, line in _read_tail_lines_with_offsets(core_log_path, max_lines=lim, max_bytes=read_bytes):
+            ent = parse_ws_guard_log_line(line, offset=off)
+            ent["source"] = "hakimi-core"
+            entries.append(ent)
+    if src in ("all", "hakimi-worker") and os.path.isfile(worker_log_path):
+        for off, line in _read_tail_lines_with_offsets(worker_log_path, max_lines=lim, max_bytes=read_bytes):
+            ent = parse_ws_guard_log_line(line, offset=off)
+            ent["source"] = "hakimi-worker"
+            entries.append(ent)
 
     if src == "all":
         entries.sort(key=_entry_sort_ts)
@@ -3518,6 +3626,9 @@ def _compute_overview_locked():
     aliases_map = _read_session_aliases_readonly()
 
     runtime = {
+        "core_engine": "native" if control_client.is_native_engine(env) else "cc_connect",
+        "dlq_count": int(mem_stats.get("dlq_count") or 0),
+        "tombstones_count": int(mem_stats.get("tombstones_count") or 0),
         "thought_level": env.get("AGY_THOUGHT_LEVEL", "medium"),
         "lurk_thought_level": env.get("AGY_LURK_THOUGHT_LEVEL") or env.get("AGY_THOUGHT_LEVEL", "medium"),
         "task_thought_level": env.get("AGY_TASK_THOUGHT_LEVEL", "xhigh"),

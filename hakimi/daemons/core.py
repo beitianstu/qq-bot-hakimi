@@ -528,8 +528,10 @@ class HakimiCoreDaemon:
         if env.get("BOT_QQ_ID"):
             self.bot_qq_id = str(env["BOT_QQ_ID"]).strip()
             self.actions.bot_qq_id = self.bot_qq_id
-        _perm.load_policy(force=True)
-        _plugins.load_config(force=True)
+        _perm.invalidate_cache()
+        _perm.load_policy_snapshot(force=True)
+        _plugins.invalidate_cache()
+        _plugins.builtin_flags_snapshot(force=True)
         await asyncio.to_thread(self._sync_sandbox_files)
         self.event_bus.publish("status", {"reloaded": True})
         return {"reloaded": True, "ts": int(time.time())}
@@ -747,9 +749,7 @@ class HakimiCoreDaemon:
             wl = set(_env.split_csv(env.get("GROUP_WHITELIST", "")))
             if wl and group_id not in wl:
                 return
-            pol = _perm.load_policy()
-            g_pol = (pol.get("groups") or {}).get(group_id) or {}
-            if g_pol.get("enabled") is False:
+            if not _perm.is_group_enabled(group_id):
                 return
 
         texts = _onebot.extract_message_texts(
@@ -1012,8 +1012,7 @@ class HakimiCoreDaemon:
         if is_global_admin:
             actor_role = "global_admin"
         elif is_group:
-            pol = _perm.load_policy()
-            g_admins = set(str(x) for x in (((pol.get("groups") or {}).get(group_id) or {}).get("admins") or []))
+            g_admins = set(_perm.get_group_admins(group_id))
             actor_role = "group_admin" if user_id in g_admins else "member"
         else:
             actor_role = "member"
@@ -1135,7 +1134,7 @@ class HakimiCoreDaemon:
                 db_path=self.runtime_db_path,
             )
 
-        e2e_ms = e2e_timer.total_ms()
+        e2e_ms = e2e_timer.elapsed_ms()
         stage_summary = {
             **prepared.stage_ms,
             "llm_ms": llm_ms,

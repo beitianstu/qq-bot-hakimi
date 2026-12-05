@@ -104,6 +104,16 @@ def env_float(name: str, default: float = 0.0, *, min_val: Optional[float] = Non
     return safe_float(src.get(name), default, min_val=min_val, max_val=max_val)
 
 
+def get_str(name: str, default: str = "", *, env: Optional[Mapping[str, str]] = None) -> str:
+    src = os.environ if env is None else env
+    raw = src.get(name)
+    return str(raw).strip() if (raw is not None and str(raw).strip()) else str(default)
+
+
+def split_csv(raw: Any) -> list[str]:
+    return [x.strip() for x in str(raw or "").split(",") if x.strip()]
+
+
 def is_dangerous_env_key(key: str) -> bool:
     return str(key or "").strip().upper() in _DANGEROUS_KEYS
 

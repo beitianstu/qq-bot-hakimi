@@ -1,4 +1,7 @@
 """Compatibility re-export shim -> hakimi.infra.proc."""
+import os  # noqa: F401
+import subprocess  # noqa: F401
+
 from hakimi.infra.proc import (  # noqa: F401
     _windows_no_window_flags,
     get_process_rss_mb,

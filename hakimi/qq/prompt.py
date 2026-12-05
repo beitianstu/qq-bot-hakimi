@@ -264,14 +264,14 @@ async def build_turn_prompt(
     memory_text = str(texts.get("memory_text") or plain_text).strip()
 
     env = _env.parse_file()
-    policy = _perm.load_policy()
-    plugin_cfg = _plugins.load_config()
+    policy = _perm.load_policy_snapshot()
+    enabled_flags = dict(_plugins.builtin_flags_snapshot())
     history_count = max(5, min(40, int(env.get("GROUP_HISTORY_COUNT", "20") or 20)))
     admin_ids = set(_env.split_csv(env.get("ADMIN_QQ_IDS", "")))
-    mem_recall_on = _plugins.is_enabled("memory_recall", config=plugin_cfg) and _env.coerce_bool(
+    mem_recall_on = bool(enabled_flags.get("memory_recall", True)) and _env.coerce_bool(
         env.get("USER_MEMORY_ENABLED", "1"), True
     )
-    vision_on = _plugins.is_enabled("image_vision", config=plugin_cfg)
+    vision_on = bool(enabled_flags.get("multimodal_vision", True))
 
     # Fast local seed for recent_context (<0.5ms) so history fetch & memory recall run in parallel
     cached_recent = _store_msgs.get_recent(chat_key, limit=12, db_path=runtime_db_path)
@@ -295,12 +295,12 @@ async def build_turn_prompt(
     async def _do_images() -> List[Dict[str, Any]]:
         if not vision_on or not texts.get("image_urls"):
             return []
-        t0 = time.perf_counter()
+        t0 = time.monotonic()
         imgs = await _fetch_and_normalize_images(
             list(texts.get("image_urls") or []),
             normalize_image_fn=normalize_image_fn,
         )
-        timer.stage_ms["vision_ms"] = int((time.perf_counter() - t0) * 1000)
+        timer.record("vision_ms", time.monotonic() - t0)
         return imgs
 
     async def _do_forwards() -> str:
@@ -316,7 +316,7 @@ async def build_turn_prompt(
     async def _do_memory() -> Tuple[str, bool]:
         if not mem_recall_on:
             return "", False
-        t0 = time.perf_counter()
+        t0 = time.monotonic()
         try:
             res = await asyncio.to_thread(
                 _mem_retrieve.build_recall_blocks,
@@ -334,7 +334,7 @@ async def build_turn_prompt(
                 prompt_mode="v4",
                 recent_context=recent_ctx_str,
             )
-            timer.stage_ms["memory_ms"] = int((time.perf_counter() - t0) * 1000)
+            timer.record("memory_ms", time.monotonic() - t0)
             block = str((res or {}).get("combined_block") or "").strip()
             selected = (res or {}).get("selected") or []
             has_pub_mem = any(
@@ -344,7 +344,7 @@ async def build_turn_prompt(
             ) or bool(res.get("l0_block") and is_admin_dm)
             return block, has_pub_mem
         except Exception:
-            timer.stage_ms["memory_ms"] = int((time.perf_counter() - t0) * 1000)
+            timer.record("memory_ms", time.monotonic() - t0)
             return "", False
 
     history_rows, image_blocks, forward_text, (memory_block, has_public_mem) = await asyncio.gather(
@@ -353,20 +353,20 @@ async def build_turn_prompt(
         _do_forwards(),
         _do_memory(),
     )
-    timer.mark("pre_ms")
+    timer.record("pre_ms", timer.elapsed_ms() / 1000.0)
 
     recent_context = _build_recent_context(history_rows, limit=12)
     include_mids = _qq_actions.should_include_message_ids(
         actor_role, group_id=group_id if is_group else None, is_dm=not is_group, policy=policy
     )
     allow_web = bool(
-        _perm.check_capability(
+        _perm.is_allowed(
             "web_search",
             actor_role=actor_role,
             group_id=group_id if is_group else None,
             is_dm=not is_group,
             policy=policy,
-        ).get("allowed")
+        )
     )
 
     # Taint tracking (Plan M0/M4 security invariant: covers untrusted group/forwards/public memory)
@@ -420,10 +420,6 @@ async def build_turn_prompt(
             is_dm=not is_group,
             policy=policy,
         )
-        enabled_map = {
-            pid: _plugins.is_enabled(pid, config=plugin_cfg)
-            for pid in _plugins.list_builtin_ids()
-        } if hasattr(_plugins, "list_builtin_ids") else None
         card_ids = _skill_cards.select_cards_local(
             is_group=is_group,
             is_poke=is_poke,
@@ -433,7 +429,7 @@ async def build_turn_prompt(
             user_text=plain_text,
             has_images=bool(image_blocks),
             allowed_caps=allowed_caps,
-            enabled_plugins=enabled_map,
+            enabled_plugins=enabled_flags,
         )
         rendered_cards = [
             _skill_cards.render_card_body(cid)
@@ -491,7 +487,7 @@ async def build_turn_prompt(
         tainted=tainted,
         taint_reasons=taint_reasons,
         allow_web_search=allow_web,
-        stage_ms=dict(timer.stage_ms),
+        stage_ms={k: v for k, v in timer.snapshot().items() if isinstance(v, int)},
         recent_context=recent_context,
         sender_name=sender_name,
         actor_role=actor_role,

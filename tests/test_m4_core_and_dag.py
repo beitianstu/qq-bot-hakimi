@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""M4 Tests: hakimi-core E2E (group + DM sarcasm face cue, 5 admin commands, Control API,
+EventBus SSE) and automated AST import-DAG & Architecture B invariant verification.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import http.server
+import json
+import os
+import socketserver
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from hakimi.daemons import core as hakimi_core
+from hakimi.store import jobs as store_jobs
+from hakimi.store import messages as store_msgs
+from hakimi.store import runtime_db
+from hakimi.store import sessions as store_sess
+from memory_engine import db as mem_db
+
+
+class TestArchBDAGAndInvariants(unittest.TestCase):
+    """Automated AST static check enforcing Architecture B's strict 5-subpackage DAG."""
+
+    def _collect_imports(self, py_path: str) -> set[str]:
+        with open(py_path, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=py_path)
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mods.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module)
+        return mods
+
+    def test_strict_five_subpackage_dag_zero_inversions_and_zero_cycles(self):
+        hakimi_root = os.path.join(_ROOT, "hakimi")
+        allowed_subpkgs = {"infra", "store", "acp", "qq", "daemons"}
+        actual_subpkgs = {
+            d for d in os.listdir(hakimi_root)
+            if os.path.isdir(os.path.join(hakimi_root, d)) and not d.startswith("__")
+        }
+        self.assertEqual(actual_subpkgs, allowed_subpkgs)
+
+        # Strict forbidden dependency matrix per subpackage
+        forbidden = {
+            "infra": ("hakimi.store", "hakimi.acp", "hakimi.qq", "hakimi.daemons", "memory_engine", "webui"),
+            "store": ("hakimi.acp", "hakimi.qq", "hakimi.daemons", "memory_engine", "webui"),
+            "acp": ("hakimi.qq", "hakimi.daemons", "memory_engine", "webui"),
+            "qq": ("hakimi.acp", "hakimi.daemons", "webui"),
+            "daemons": ("webui",),
+        }
+
+        graph: dict[str, set[str]] = {}
+        for subpkg in allowed_subpkgs:
+            sub_dir = os.path.join(hakimi_root, subpkg)
+            for fname in sorted(os.listdir(sub_dir)):
+                if not fname.endswith(".py"):
+                    continue
+                fpath = os.path.join(sub_dir, fname)
+                mod_name = f"hakimi.{subpkg}" if fname == "__init__.py" else f"hakimi.{subpkg}.{fname[:-3]}"
+                imps = self._collect_imports(fpath)
+                graph[mod_name] = {m for m in imps if m.startswith("hakimi.")}
+                for bad_prefix in forbidden[subpkg]:
+                    for imp in imps:
+                        self.assertFalse(
+                            imp == bad_prefix or imp.startswith(bad_prefix + "."),
+                            f"Layer inversion: {mod_name} imports forbidden {imp}",
+                        )
+
+        # Verify memory_engine never imports hakimi.store/acp/qq/daemons or webui
+        mem_root = os.path.join(_ROOT, "memory_engine")
+        for fname in sorted(os.listdir(mem_root)):
+            if not fname.endswith(".py"):
+                continue
+            imps = self._collect_imports(os.path.join(mem_root, fname))
+            for bad in ("hakimi.store", "hakimi.acp", "hakimi.qq", "hakimi.daemons", "webui"):
+                for imp in imps:
+                    self.assertFalse(
+                        imp == bad or imp.startswith(bad + "."),
+                        f"memory_engine/{fname} imports forbidden {imp}",
+                    )
+
+        # Verify zero import cycles inside hakimi.* via DFS
+        visiting: set[str] = set()
+        visited: set[str] = set()
+
+        def _dfs(node: str, trail: list[str]) -> None:
+            if node in visited:
+                return
+            self.assertNotIn(node, visiting, f"Cycle detected: {' -> '.join(trail + [node])}")
+            visiting.add(node)
+            for dep in sorted(graph.get(node, ())):
+                if dep in graph:
+                    _dfs(dep, trail + [node])
+            visiting.remove(node)
+            visited.add(node)
+
+        for n in sorted(graph):
+            _dfs(n, [])
+
+
+class _MockNapCatServer:
+    """Minimal loopback HTTP mock for NapCat OneBot v11 actions."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict]] = []
+        self._msg_seq = 1000
+        parent = self
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                clen = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(clen).decode("utf-8")) if clen else {}
+                ep = self.path.lstrip("/")
+                parent.sent.append((ep, body))
+                parent._msg_seq += 1
+                if ep in ("get_group_msg_history", "get_friend_msg_history"):
+                    resp = {"status": "ok", "retcode": 0, "data": {"messages": []}}
+                elif ep == "get_status":
+                    resp = {"status": "ok", "retcode": 0, "data": {"online": True, "good": True}}
+                elif ep == "get_login_info":
+                    resp = {"status": "ok", "retcode": 0, "data": {"user_id": 990001, "nickname": "哈基米"}}
+                else:
+                    resp = {"status": "ok", "retcode": 0, "data": {"message_id": parent._msg_seq}}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        self._srv = _Srv(("127.0.0.1", 0), _H)
+        self.port = int(self._srv.server_address[1])
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.proj_dir = os.path.join(self._tmp.name, "proj")
+        os.makedirs(os.path.join(self.proj_dir, "data", "run"), exist_ok=True)
+        os.makedirs(os.path.join(self.proj_dir, "workspace"), exist_ok=True)
+        os.makedirs(os.path.join(self.proj_dir, "chat-sandbox"), exist_ok=True)
+        with open(os.path.join(self.proj_dir, "workspace", "GEMINI.md"), "w", encoding="utf-8") as f:
+            f.write("# 哈基米\n测试人设。\n")
+        self.rt_db = os.path.join(self.proj_dir, "data", "runtime.db")
+        self.mem_db = os.path.join(self.proj_dir, "data", "memory.db")
+        self.home_dir = os.path.join(self._tmp.name, "agy_home")
+        os.makedirs(self.home_dir, exist_ok=True)
+        self.napcat = _MockNapCatServer()
+
+        with open(os.path.join(self.proj_dir, "bot.env"), "w", encoding="utf-8") as f:
+            f.write(
+                f"CORE_ENGINE=native\n"
+                f"BOT_QQ_ID=990001\n"
+                f"ADMIN_QQ_IDS=880001\n"
+                f"NAPCAT_API_URL={self.napcat.url}\n"
+                f"USER_MEMORY_ENABLED=1\n"
+                f"AGY_CHAT_MODEL=gemini-4-neon\n"
+                f"AGY_THOUGHT_LEVEL=medium\n"
+            )
+
+        # Mock ACP executable
+        self.mock_script = os.path.join(self._tmp.name, "mock_acp.py")
+        with open(self.mock_script, "w", encoding="utf-8") as f:
+            f.write(
+                textwrap.dedent(
+                    """\
+                    import json, os, sys
+                    n = 0
+                    def send(o):
+                        sys.stdout.write(json.dumps(o, ensure_ascii=False) + "\\n")
+                        sys.stdout.flush()
+                    for line in sys.stdin:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        msg = json.loads(line)
+                        mid = msg.get("id")
+                        m = msg.get("method", "")
+                        p = msg.get("params") or {}
+                        if m == "initialize":
+                            send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+                        elif m == "session/new":
+                            n += 1
+                            sid = f"11111111-2222-4333-8444-{os.getpid()%100000000:08d}{n:04d}"
+                            send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+                        elif m == "session/set_config_option":
+                            send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+                        elif m == "session/prompt":
+                            sid = p.get("sessionId")
+                            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "收到啦哈哈"}}}})
+                            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 40, "outputTokens": 12, "totalTokens": 52}}})
+                        elif m == "session/close":
+                            send({"jsonrpc": "2.0", "id": mid, "result": {"closed": True}})
+                    """
+                )
+            )
+        self.mock_bin = os.path.join(self._tmp.name, "agy-mock")
+        with open(self.mock_bin, "w", encoding="utf-8") as f:
+            f.write(f'#!/bin/sh\nexec {sys.executable} {self.mock_script} "$@"\n')
+        os.chmod(self.mock_bin, 0o755)
+
+    def tearDown(self):
+        self.napcat.stop()
+        self._tmp.cleanup()
+
+    def _api_call(self, port: int, token: str, method: str, path: str, body=None):
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=5.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_core_e2e_sarcasm_cue_commands_control_api_and_sse(self):
+        async def _run():
+            daemon = hakimi_core.HakimiCoreDaemon(
+                project_dir=self.proj_dir,
+                runtime_db_path=self.rt_db,
+                mem_db_path=self.mem_db,
+                api_port=0,
+                napcat_http_url=self.napcat.url,
+                agy_bin=self.mock_bin,
+                gemini_dir=self.home_dir,
+                enable_ws=False,
+                enable_control_api=True,
+            )
+            run_task = asyncio.create_task(daemon.run())
+            try:
+                # Wait for Control API to bind
+                for _ in range(40):
+                    if daemon.api_port > 0 and daemon._http_server is not None:
+                        break
+                    await asyncio.sleep(0.05)
+                port = daemon.api_port
+                tok = daemon.api_token
+                self.assertGreater(port, 0)
+
+                # 1. Control API rejects missing Bearer token (401)
+                code401, _ = await asyncio.to_thread(self._api_call, port, "", "GET", "/api/core/status")
+                self.assertEqual(code401, 401)
+
+                # 2. Control API GET /api/core/status succeeds with valid Bearer token
+                code200, st = await asyncio.to_thread(self._api_call, port, tok, "GET", "/api/core/status")
+                self.assertEqual(code200, 200)
+                self.assertEqual(st["engine"], "native")
+
+                # 3. Group @bot event with QQ face 179 (狗头) -> single inbound memory write with [表情:狗头]
+                ev_group = {
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": 50001,
+                    "user_id": 70001,
+                    "message_id": 9001,
+                    "time": int(time.time()),
+                    "sender": {"nickname": "小明"},
+                    "message": [
+                        {"type": "at", "data": {"qq": "990001"}},
+                        {"type": "text", "data": {"text": " 我明天就买法拉利"}},
+                        {"type": "face", "data": {"id": "179"}},
+                    ],
+                }
+                await daemon.handle_onebot_event(ev_group)
+                # Wait for turn task completion
+                if daemon._turn_tasks:
+                    await asyncio.gather(*list(daemon._turn_tasks))
+
+                # Check memory.db raw_messages captured [表情:狗头] ONCE
+                with mem_db.read_conn(self.mem_db) as mconn:
+                    g_rows = mconn.execute(
+                        "SELECT text FROM raw_messages WHERE chat_key = 'g:50001' AND role = 'user'"
+                    ).fetchall()
+                    self.assertEqual(len(g_rows), 1)
+                    self.assertIn("[表情:狗头]", g_rows[0]["text"])
+
+                # Check runtime.db messages & token_events & untrusted_taint
+                rec_msgs = store_msgs.get_recent("g:50001", limit=10, db_path=self.rt_db)
+                self.assertGreaterEqual(len(rec_msgs), 2)  # inbound + bot reply
+                self.assertTrue(any("[表情:狗头]" in m["text"] for m in rec_msgs))
+                sess = store_sess.get_session("g:50001", db_path=self.rt_db)
+                self.assertIsNotNone(sess)
+                self.assertGreaterEqual(int(sess["turns_since_rollover"]), 1)
+                self.assertIn("group_chat", sess.get("untrusted_taint") or [])
+
+                # 4. DM event with [CQ:face,id=277] (狗头) -> raw_messages captures [表情:狗头]
+                ev_dm = {
+                    "post_type": "message",
+                    "message_type": "private",
+                    "user_id": 880001,
+                    "message_id": 9002,
+                    "time": int(time.time()),
+                    "sender": {"nickname": "管理员"},
+                    "message": "我其实是火星人 [CQ:face,id=277]",
+                }
+                await daemon.handle_onebot_event(ev_dm)
+                if daemon._turn_tasks:
+                    await asyncio.gather(*list(daemon._turn_tasks))
+                with mem_db.read_conn(self.mem_db) as mconn:
+                    dm_rows = mconn.execute(
+                        "SELECT text FROM raw_messages WHERE chat_key = 'dm:880001' AND role = 'user'"
+                    ).fetchall()
+                    self.assertEqual(len(dm_rows), 1)
+                    self.assertIn("[表情:狗头]", dm_rows[0]["text"])
+
+                # 5. Admin slash commands: /status, /model, /compact, /new, /stop
+                for cmd_txt in ("/status", "/model gemini-4-pro high", "/compact", "/new", "/stop"):
+                    await daemon.handle_onebot_event({
+                        "post_type": "message",
+                        "message_type": "private",
+                        "user_id": 880001,
+                        "message_id": 9100,
+                        "time": int(time.time()),
+                        "sender": {"nickname": "管理员"},
+                        "message": cmd_txt,
+                    })
+                jobs = store_jobs.list_jobs(job_type="rollover_summary", db_path=self.rt_db)
+                self.assertGreaterEqual(len(jobs), 1)
+
+                # 6. Control API /sessions, /jobs, /send, /reload
+                c_s, s_data = await asyncio.to_thread(self._api_call, port, tok, "GET", "/api/core/sessions")
+                self.assertEqual(c_s, 200)
+                self.assertGreaterEqual(len(s_data["sessions"]), 1)
+
+                c_j, j_data = await asyncio.to_thread(self._api_call, port, tok, "GET", "/api/core/jobs")
+                self.assertEqual(c_j, 200)
+                self.assertIn("summary", j_data)
+
+                c_send, send_data = await asyncio.to_thread(
+                    self._api_call, port, tok, "POST", "/api/core/send", {"chat_key": "g:50001", "message": "api ping"}
+                )
+                self.assertEqual(c_send, 200)
+                self.assertTrue(send_data["ok"])
+
+                # 7. EventBus SSE subscriber cap & drop-oldest non-blocking behavior
+                bus = hakimi_core.EventBus(max_subscribers=2, max_queue=8)
+                q1 = bus.subscribe()
+                q2 = bus.subscribe()
+                q3 = bus.subscribe()
+                self.assertIsNotNone(q1)
+                self.assertIsNotNone(q2)
+                self.assertIsNone(q3)
+                for i in range(12):
+                    bus.publish("turn", {"seq": i})
+                self.assertEqual(q1.qsize(), 8)
+                first = q1.get_nowait()
+                self.assertEqual(first["data"]["seq"], 4)  # oldest 4 dropped
+                bus.unsubscribe(q1)
+                bus.unsubscribe(q2)
+            finally:
+                daemon.request_shutdown("test_done")
+                await asyncio.wait_for(run_task, timeout=10.0)
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -280,7 +280,7 @@ class NapCatHTTPClient:
         self.base_url = (base_url or _env.get_str("NAPCAT_API_URL", "http://127.0.0.1:3000")).rstrip("/")
         self.token = token if token else _env.get_str("NAPCAT_TOKEN", "")
         self.timeout = max(1.0, float(timeout))
-        self._pool = _http.KeepAliveHTTPPool(max_per_host=4, default_timeout=self.timeout)
+        self._pool = _http.KeepAliveHTTPPool(max_per_origin=4)
 
     def _headers(self) -> Dict[str, str]:
         hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -300,17 +300,14 @@ class NapCatHTTPClient:
             return {"status": "failed", "retcode": -1, "message": "empty_action"}
         url = f"{self.base_url}/{ep}"
         try:
-            body = json.dumps(params or {}, ensure_ascii=False).encode("utf-8")
-            status, raw = self._pool.request(
-                "POST",
+            status, data = self._pool.post_json(
                 url,
-                body=body,
+                params or {},
                 headers=self._headers(),
                 timeout=timeout or self.timeout,
             )
-            if not raw:
+            if not data:
                 return {"status": "ok" if status < 400 else "failed", "retcode": 0 if status < 400 else status}
-            data = json.loads(raw.decode("utf-8", errors="replace"))
             return data if isinstance(data, dict) else {"status": "ok", "data": data}
         except Exception as exc:
             return {

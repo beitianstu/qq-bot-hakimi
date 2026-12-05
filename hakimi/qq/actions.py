@@ -116,7 +116,7 @@ class OutboundActionEngine:
         counter_metric: str = "bot_replies",
     ) -> Dict[str, Any]:
         """Filter ``message`` through ``qq_actions.filter_outbound_onebot_send`` and send via NapCat."""
-        policy = _perm.load_policy()
+        policy = _perm.load_policy_snapshot()
         env = _env.parse_file()
 
         # Optional long-message merged forward fallback for plain strings
@@ -198,7 +198,7 @@ class OutboundActionEngine:
         if _is_silent_reply(raw_reply):
             return {"silent": True, "sent": False, "clean_text": "", "actions": []}
 
-        policy = _perm.load_policy()
+        policy = _perm.load_policy_snapshot()
         env = _env.parse_file()
         admin_ids = set(_env.split_csv(env.get("ADMIN_QQ_IDS", "")))
         out = _qq_actions.process_model_output(

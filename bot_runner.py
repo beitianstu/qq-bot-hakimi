@@ -118,7 +118,17 @@ def _paths(project_dir):
         "stop_cc_sup": os.path.join(run_dir, "cc-supervisor.stop"),
         "webui_token": os.path.join(run_dir, "webui.token"),
         "lifecycle_lock": os.path.join(run_dir, "lifecycle.lock"),
+        "bot_lock": os.path.join(run_dir, "bot.lock"),
+        "webui_lock": os.path.join(run_dir, "webui.lock"),
     }
+
+
+def _core_engine(project_dir):
+    try:
+        from hakimi.daemons import runner as _native_runner
+        return _native_runner.resolve_core_engine(project_dir)
+    except Exception:
+        return "cc_connect"
 
 
 def _now_str():
@@ -1650,8 +1660,17 @@ def _detect_running_cc(project_dir):
 
 
 def cmd_start(project_dir, extra_args=None):
-    """Run cc-connect in foreground with runtime log rotation, exponential backoff & lifecycle lock."""
+    """Run bot engine in foreground with runtime log rotation, exponential backoff & lifecycle lock."""
     p = _paths(project_dir)
+    if _core_engine(p["root"]) == "native":
+        ok, problems, _info = validate_config(p["root"], check_cc_bin=False)
+        if not ok:
+            _print_validation_errors(problems)
+            return 1
+        sync_sandbox(p["root"], quiet=False)
+        from hakimi.daemons import runner as _native_runner
+        return _native_runner.start_native_bot(p["root"], foreground=True)
+
     my_pid = os.getpid()
 
     try:
@@ -1760,8 +1779,17 @@ def cmd_start(project_dir, extra_args=None):
 
 
 def _cmd_start_bg_locked(project_dir):
-    """Start ws-guard and cc-connect detached in the background (caller holds lifecycle.lock)."""
+    """Start bot daemons detached in the background (caller holds lifecycle/bot lock)."""
     p = _paths(project_dir)
+    if _core_engine(p["root"]) == "native":
+        ok, problems, _info = validate_config(p["root"], check_cc_bin=False)
+        if not ok:
+            _print_validation_errors(problems)
+            return 1
+        sync_sandbox(p["root"], quiet=False)
+        from hakimi.daemons import runner as _native_runner
+        return _native_runner.start_native_bot(p["root"], foreground=False)
+
     ok, problems, info = validate_config(p["root"], check_cc_bin=True)
     if not ok:
         _print_validation_errors(problems)
@@ -1883,9 +1911,22 @@ def cmd_start_bg(project_dir):
 
 
 def _cmd_stop_locked(project_dir):
-    """Cleanly stop start supervisor, cc-connect (+ orphans), ws-guard supervisor & worker (caller holds lifecycle.lock)."""
+    """Cleanly stop native daemons (hakimi-core/worker) AND legacy cc-connect/ws-guard."""
     p = _paths(project_dir)
     stopped_any = False
+
+    # 0. Stop native Architecture B daemons if running (ensures clean switch in both directions)
+    try:
+        from hakimi.daemons import runner as _native_runner
+        nat_res = _native_runner.stop_native_bot(p["root"], timeout=12.0)
+        if nat_res.get("core"):
+            print("hakimi-core 已停止")
+            stopped_any = True
+        if nat_res.get("worker"):
+            print("hakimi-worker 已停止")
+            stopped_any = True
+    except Exception:
+        pass
 
     # 1. Stop cc-connect supervisor first (wait longer than its 15s inner child stop)
     start_pid, start_meta = _is_managed_pid_alive(
@@ -2051,7 +2092,8 @@ def cmd_restart(project_dir):
     p = _paths(project_dir)
     try:
         with file_lock.file_lock(p["lifecycle_lock"], exclusive=True, timeout=20.0):
-            ok, problems, _ = validate_config(p["root"], check_cc_bin=True)
+            is_native = _core_engine(p["root"]) == "native"
+            ok, problems, _ = validate_config(p["root"], check_cc_bin=not is_native)
             if not ok:
                 print("配置校验未通过，拒绝重启（避免停机后无法启动）：", file=sys.stderr)
                 for item in problems:
@@ -2066,8 +2108,13 @@ def cmd_restart(project_dir):
 
 
 def cmd_restart_ws_guard(project_dir):
-    """Restart ONLY ws-guard worker; leave cc-connect completely untouched."""
+    """Restart ONLY ws-guard worker (or hot-reload hakimi-core in native mode)."""
     p = _paths(project_dir)
+    if _core_engine(p["root"]) == "native":
+        from hakimi.daemons import runner as _native_runner
+        ok, msg = _native_runner.reload_native_core(p["root"])
+        print(msg)
+        return 0 if ok else 1
     os.makedirs(p["run_dir"], exist_ok=True)
 
     try:
@@ -2362,10 +2409,10 @@ def cmd_webui(project_dir, action):
     act = (action or "status").strip().lower()
     if act in ("start", "stop", "restart", "open"):
         try:
-            with file_lock.file_lock(p["lifecycle_lock"], exclusive=True, timeout=15.0):
+            with file_lock.file_lock(p["webui_lock"], exclusive=True, timeout=15.0):
                 return _cmd_webui_locked(p["root"], act)
         except TimeoutError:
-            print("另一个启动/停止/重启操作正在进行中，等待锁超时，请稍后重试。", file=sys.stderr)
+            print("另一个 Web UI 启停操作正在进行中，等待锁超时，请稍后重试。", file=sys.stderr)
             return 1
     return _cmd_webui_locked(p["root"], act)
 
@@ -2576,6 +2623,17 @@ def collect_status(project_dir):
     napcat_http_port, napcat_ws_port, napcat_webui_port = _napcat_ports(p["root"], env_cfg)
     ws_guard_port = _parse_port_int(env_cfg.get("GUARD_LISTEN_PORT"), 3002)
     cc_mgmt_port = _parse_port_int((toml_cfg.get("[management]") or {}).get("port"), 9820)
+    core_api_port = _parse_port_int(env_cfg.get("CORE_API_PORT"), 9820)
+
+    try:
+        from hakimi.daemons import runner as _native_runner
+        nat = _native_runner.native_status(p["root"])
+    except Exception:
+        nat = {
+            "engine": "cc_connect",
+            "core": {"running": False, "pid": None, "api_port": core_api_port, "api_reachable": False},
+            "worker": {"running": False, "pid": None},
+        }
 
     ports = {
         "napcat_http": {"port": napcat_http_port, "reachable": _tcp_port_open("127.0.0.1", napcat_http_port)},
@@ -2583,13 +2641,17 @@ def collect_status(project_dir):
         "napcat_webui": {"port": napcat_webui_port, "reachable": _tcp_port_open("127.0.0.1", napcat_webui_port)},
         "ws_guard": {"port": ws_guard_port, "reachable": _tcp_port_open("127.0.0.1", ws_guard_port)},
         "cc_management": {"port": cc_mgmt_port, "reachable": _tcp_port_open("127.0.0.1", cc_mgmt_port)},
+        "core_api": {"port": core_api_port, "reachable": bool(nat["core"].get("api_reachable"))},
         "webui": {"port": webui_port, "reachable": _tcp_port_open(webui_disp_host, webui_port)},
     }
 
     return {
         "timestamp": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "project_dir": p["root"],
+        "core_engine": nat.get("engine", "cc_connect"),
         "processes": {
+            "hakimi_core": nat["core"],
+            "hakimi_worker": nat["worker"],
             "ws_guard": {
                 "running": bool(ws_worker_alive or ws_sup_alive),
                 "supervisor_running": ws_sup_alive,
@@ -2637,17 +2699,29 @@ def cmd_status(project_dir, as_json=False):
     print("==========================================")
     print("  QQ 机器人运行状态")
     print("==========================================")
-    print(f"项目目录: {st['project_dir']}")
+    print(f"项目目录: {st['project_dir']}  (引擎: {st.get('core_engine', 'cc_connect')})")
     print("")
     print("【核心进程】")
-    print(
-        f"  ws-guard   {_badge(ws['running'])}  "
-        f"守护 PID: {ws['supervisor_pid'] or '-'}  |  worker PID: {ws['worker_pid'] or '-'}"
-    )
-    print(
-        f"  cc-connect {_badge(cc['running'])}  "
-        f"进程 PID: {cc['pid'] or '-'}  |  守护 PID: {cc['supervisor_pid'] or '-'}"
-    )
+    hc = procs.get("hakimi_core") or {}
+    hw = procs.get("hakimi_worker") or {}
+    if st.get("core_engine") == "native" or hc.get("running") or hw.get("running"):
+        print(
+            f"  hakimi-core   {_badge(hc.get('running'))}  "
+            f"PID: {hc.get('pid') or '-'}  |  Control API: 127.0.0.1:{hc.get('api_port', 9820)}"
+        )
+        print(
+            f"  hakimi-worker {_badge(hw.get('running'))}  "
+            f"PID: {hw.get('pid') or '-'}"
+        )
+    if st.get("core_engine") != "native" or ws["running"] or cc["running"]:
+        print(
+            f"  ws-guard   {_badge(ws['running'])}  "
+            f"守护 PID: {ws['supervisor_pid'] or '-'}  |  worker PID: {ws['worker_pid'] or '-'}"
+        )
+        print(
+            f"  cc-connect {_badge(cc['running'])}  "
+            f"进程 PID: {cc['pid'] or '-'}  |  守护 PID: {cc['supervisor_pid'] or '-'}"
+        )
     print(
         f"  Web UI     {_badge(wu['running'])}  "
         f"进程 PID: {wu['pid'] or '-'}  |  地址: {wu['url']}"
