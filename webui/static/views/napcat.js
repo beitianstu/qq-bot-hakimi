@@ -1531,7 +1531,7 @@ export async function mount(container, ctx) {
     el.querySelectorAll('[data-adp-del]').forEach((btn) => btn.addEventListener('click', async () => {
       const { typeKey, idx, item } = findAdapter(btn.dataset.adpDel);
       if (!item) return;
-      const ok = await confirmModal({ title: `删除适配器「${item.name || typeKey}」？`, message: isCriticalBotAdapter(typeKey, item) ? `警告：该适配器为核心通信端口（:${item.port}），删除后 ws-guard / cc-connect 将断开！确定继续吗？` : '删除后该网络通道将立即停止监听，确定继续吗？', confirmText: '确认删除', cancelText: '取消', danger: true });
+      const ok = await confirmModal({ title: `删除适配器「${item.name || typeKey}」？`, message: isCriticalBotAdapter(typeKey, item) ? `警告：该适配器为核心通信端口（:${item.port}），删除后 hakimi-core 将断开！确定继续吗？` : '删除后该网络通道将立即停止监听，确定继续吗？', confirmText: '确认删除', cancelText: '取消', danger: true });
       if (!ok || destroyed) return;
       const nextCfg = deepClone(ob11Cfg);
       nextCfg.network[typeKey].splice(idx, 1);
@@ -2108,7 +2108,7 @@ export async function mount(container, ctx) {
             : `<span class="text-xs text-muted">关闭任意群开关也会自动开启白名单</span>`}
         </div>
       </div>
-      ${ui.wsGuardNeedsRestart && wlEnabled ? `<div class="napcat-wl-stale-banner"><span style="color:var(--amber);display:inline-flex;">${icon('alert', 14)}</span><span class="flex-1">ws-guard 正在运行旧代码，需无感重启一次即可启用白名单热更新。</span><button type="button" class="btn btn-amber btn-sm" id="napcat-wl-restart-guard" ${ui.wsGuardRestarting ? 'disabled' : ''}>${icon('rotate', 12)} ${ui.wsGuardRestarting ? '重启中...' : '立即重启 ws-guard'}</button></div>` : wlEnabled ? `<div class="napcat-wl-live-hint"><span class="status-dot online" style="width:6px;height:6px;"></span><span>热更新已就绪 · 切换任意群开关 1 秒内实时生效（私聊不受影响）</span></div>` : ''}
+      ${ui.wsGuardNeedsRestart && wlEnabled ? `<div class="napcat-wl-stale-banner"><span style="color:var(--amber);display:inline-flex;">${icon('alert', 14)}</span><span class="flex-1">hakimi-core 需热重载一次即可应用最新白名单配置。</span><button type="button" class="btn btn-amber btn-sm" id="napcat-wl-restart-guard" ${ui.wsGuardRestarting ? 'disabled' : ''}>${icon('rotate', 12)} ${ui.wsGuardRestarting ? '重载中...' : '立即热重载 hakimi-core'}</button></div>` : wlEnabled ? `<div class="napcat-wl-live-hint"><span class="status-dot online" style="width:6px;height:6px;"></span><span>热更新已就绪 · 切换任意群开关 1 秒内实时生效（私聊不受影响）</span></div>` : ''}
       ${ui.showManualAddGroup ? `<form class="napcat-wl-add-form" id="napcat-wl-add-form"><input type="text" class="input" id="napcat-wl-add-input" placeholder="输入纯数字 QQ 群号" inputmode="numeric" /><button type="submit" class="btn btn-primary btn-sm">加入白名单</button><button type="button" class="btn btn-ghost btn-sm" id="napcat-wl-add-cancel">取消</button></form>` : ''}
       ${wlEnabled && extraWlIds.length ? `<div class="napcat-wl-extra"><span class="text-xs text-muted">未在当前列表中的白名单群号：</span>${extraWlIds.map((gid) => `<span class="chip"><span class="mono">#${escapeHtml(gid)}</span><button type="button" class="chip-remove" data-remove-extra-wl="${escapeHtml(gid)}">×</button></span>`).join('')}</div>` : ''}
     `;
@@ -2492,15 +2492,15 @@ export async function mount(container, ctx) {
     ui.wsGuardRestarting = true;
     renderContactsResults();
     try {
-      const res = await apiPost('/api/control/restart-ws-guard', {});
+      const res = await apiPost('/api/control/reload-core', {});
       if (destroyed) return;
-      showToast(res?.message || '已触发 ws-guard 无感重启，约 3 秒后就绪', 'success');
-      await new Promise((r) => window.setTimeout(r, 3800));
+      showToast(res?.message || '已触发 hakimi-core 热重载', 'success');
+      await new Promise((r) => window.setTimeout(r, 1500));
       if (destroyed) return;
       await loadInfo({ silent: true, force: true });
       if (!destroyed) { renderContactsResults(); ctx.refreshGlobalStatus?.({ silent: true }); }
     } catch (err) {
-      if (!destroyed) showToast(`重启 ws-guard 失败: ${err?.message || String(err)}`, 'error');
+      if (!destroyed) showToast(`热重载 hakimi-core 失败: ${err?.message || String(err)}`, 'error');
     } finally {
       if (!destroyed) { ui.wsGuardRestarting = false; renderContactsResults(); }
     }

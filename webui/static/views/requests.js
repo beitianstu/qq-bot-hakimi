@@ -952,7 +952,8 @@ export async function mount(container, ctx = {}) {
           }
         }
         if (typeof data.napcat_online === 'boolean') napcatOnline = data.napcat_online;
-        if (typeof data.ws_guard_running === 'boolean') wsGuardRunning = data.ws_guard_running;
+        const coreRun = typeof data.hakimi_core_running === 'boolean' ? data.hakimi_core_running : data.ws_guard_running;
+        if (typeof coreRun === 'boolean') wsGuardRunning = coreRun;
         if (Number.isFinite(Number(data.latest_seq))) {
           latestSeq = Math.max(latestSeq, Number(data.latest_seq));
         }
@@ -1356,7 +1357,8 @@ export async function mount(container, ctx = {}) {
       }
       const prevOnline = napcatOnline;
       if (typeof data.napcat_online === 'boolean') napcatOnline = data.napcat_online;
-      if (typeof data.ws_guard_running === 'boolean') wsGuardRunning = data.ws_guard_running;
+      const coreRun = typeof data.hakimi_core_running === 'boolean' ? data.hakimi_core_running : data.ws_guard_running;
+      if (typeof coreRun === 'boolean') wsGuardRunning = coreRun;
       if (typeof data.policy_enabled === 'boolean') {
         basePolicy.enabled = data.policy_enabled;
         if (!isPolicyDirty()) draftPolicy.enabled = data.policy_enabled;
@@ -1506,7 +1508,7 @@ export async function mount(container, ctx = {}) {
         <div class="alert-banner alert-danger">
           <div class="row-sm" style="min-width:0;">
             <span class="text-danger">${reqIcon('alert', 16)}</span>
-            <span><strong>ws-guard 未运行</strong>：新的入群申请可能无法被实时捕获，自动审批引擎暂停工作。</span>
+            <span><strong>hakimi-core 未运行</strong>：新的入群申请可能无法被实时捕获，自动审批引擎暂停工作。</span>
           </div>
           ${!isStandalone ? `<button type="button" class="btn btn-secondary btn-xs" data-nav-target="overview">查看服务总览</button>` : ''}
         </div>

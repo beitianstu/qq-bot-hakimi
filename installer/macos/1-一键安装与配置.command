@@ -126,7 +126,8 @@ if [ "$is_writable" -eq 0 ] || [ "$is_volumes" -eq 1 ]; then
     fi
     xattr -dr com.apple.quarantine "$target_dir" 2>/dev/null || true
     chmod +x "$target_dir"/*.command "$target_dir"/*.sh 2>/dev/null || true
-    [ -f "$target_dir/.tools/cc-connect" ] && chmod +x "$target_dir/.tools/cc-connect" 2>/dev/null || true
+    [ -f "$target_dir/bot_runner.py" ] && chmod +x "$target_dir/bot_runner.py" 2>/dev/null || true
+    [ -f "$target_dir/setup_wizard.py" ] && chmod +x "$target_dir/setup_wizard.py" 2>/dev/null || true
     ok "已成功复制到：$target_dir"
     echo ""
     if ask_yes_no "是否立即切换到新目录继续安装？" "Y"; then
@@ -146,11 +147,8 @@ printf '%s[1/7] 清理 macOS 安全隔离标记并检查执行权限...%s\n' "$C
 xattr -dr com.apple.quarantine "$PROJECT_DIR" 2>/dev/null || true
 chmod +x "$PROJECT_DIR"/*.command "$PROJECT_DIR"/*.sh 2>/dev/null || true
 for bin_path in \
-  "$PROJECT_DIR/.tools/cc-connect" \
   "$PROJECT_DIR/bot_runner.py" \
-  "$PROJECT_DIR/setup_wizard.py" \
-  "$PROJECT_DIR/agy-acp-wrapper.py" \
-  "$PROJECT_DIR/onebot-ws-guard.py"; do
+  "$PROJECT_DIR/setup_wizard.py"; do
   [ -f "$bin_path" ] && chmod +x "$bin_path" 2>/dev/null || true
 done
 ok "权限与隔离标记处理完成"

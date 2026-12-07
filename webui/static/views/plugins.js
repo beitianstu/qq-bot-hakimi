@@ -1004,7 +1004,7 @@ export async function mount(container, ctx) {
               保存文件后点击页面右上角的<strong>「重新扫描」</strong>即可立即出现在此列表中，无需修改主程序代码或重启服务。
             </li>
             <li>
-              所有开关与参数微调均持久化至 <code>${escapeHtml(state.data?.file_path || 'data/bot_plugins.json')}</code>，保存后 wrapper 与 ws-guard 秒级热重载；涉及沙盒指令裁剪的插件会在同步 <code>chat-sandbox/GEMINI.md</code> 后于新会话自动生效。
+              所有开关与参数微调均持久化至 <code>${escapeHtml(state.data?.file_path || 'data/bot_plugins.json')}</code>，保存后 hakimi-core 秒级热重载；涉及沙盒指令裁剪的插件会在同步 <code>chat-sandbox/GEMINI.md</code> 后于新会话自动生效。
             </li>
           </ol>
         </div>

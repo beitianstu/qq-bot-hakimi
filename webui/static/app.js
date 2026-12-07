@@ -38,7 +38,7 @@ const NAV_GROUPS = [
         id: 'logs',
         label: '实时日志',
         title: '实时日志',
-        subtitle: '聚合 cc-connect、ws-guard 与 NapCat 的实时运行日志与事件筛选。',
+        subtitle: '聚合 hakimi-core、hakimi-worker、Supervisor 与 NapCat 的实时运行日志与事件筛选。',
         icon: 'terminal',
       },
     ],
@@ -129,7 +129,7 @@ const NAV_GROUPS = [
         id: 'runtime',
         label: '引擎与诊断',
         title: '引擎与诊断',
-        subtitle: '环境体检（doctor）、独立 BOT_AGY_HOME 与锁版、精简 Agent 映射与沉默判官观测。',
+        subtitle: '环境体检（doctor）、后台任务队列（hakimi-worker）、独立 BOT_AGY_HOME、精简 Agent 与沉默判官观测。',
         icon: 'cpu',
       },
     ],
@@ -394,18 +394,18 @@ function applyGlobalStatusUI(overview) {
 
   const services = overview.services || {};
   const napcat = services.napcat || overview.napcat || {};
-  const wsGuard = services.ws_guard || services.wsguard || overview.ws_guard || {};
-  const ccConnect = services.cc_connect || services.ccconnect || overview.cc_connect || {};
+  const core = services.hakimi_core || services.cc_connect || overview.cc_connect || {};
+  const worker = services.hakimi_worker || services.ws_guard || overview.ws_guard || {};
 
   const napcatState = getServiceState(napcat);
-  const wsState = getServiceState(wsGuard);
-  const ccState = getServiceState(ccConnect);
-  const upCount = [napcatState, wsState, ccState].filter((s) => s === 'online').length;
+  const coreState = getServiceState(core);
+  const workerState = getServiceState(worker);
+  const upCount = [napcatState, coreState, workerState].filter((s) => s === 'online').length;
 
   const napcatWebuiPort = napcat.webui_port || overview.ports?.napcat_webui || extractUrlPort(napcat.webui_url, 6099);
   const napcatWebuiUrl = safeLocalHttpUrl(napcat.webui_url, napcatWebuiPort, '/webui/');
-  const wsPort = wsGuard.listen_port || overview.ports?.ws_guard || 3002;
-  const ccPort = ccConnect.management_port || overview.ports?.cc_connect || 9820;
+  const corePort = core.listen_port || core.management_port || overview.ports?.hakimi_core || overview.ports?.cc_connect || 9820;
+  const workerJobs = worker.jobs || core.worker_jobs || {};
 
   const napcatLinkEl = document.getElementById('sidebar-napcat-link');
   if (napcatLinkEl) {
@@ -421,15 +421,25 @@ function applyGlobalStatusUI(overview) {
         ? `${napcat.nickname || 'QQ'}（${napcat.user_id || napcat.qq || '--'}）已登录`
         : napcatState === 'warn' ? 'NapCat 运行中，但 QQ 未登录' : 'NapCat 未连接',
     },
-    ws_guard: {
-      state: wsState,
-      text: wsState === 'online' ? '运行中' : '未运行',
-      tip: wsState === 'online' ? `PID ${wsGuard.pid || '--'} · 端口 ${wsPort}` : `端口 ${wsPort} 未监听`,
+    hakimi_core: {
+      state: coreState,
+      text: coreState === 'online'
+        ? (core.uptime_seconds != null ? formatDuration(core.uptime_seconds) : '运行中')
+        : coreState === 'warn' ? '异常' : '未运行',
+      tip: coreState === 'online'
+        ? `PID ${core.pid || '--'} · Control API :${corePort} · NapCat WS ${core.napcat_ws_connected ? '已连接' : '未连接'}`
+        : coreState === 'warn'
+          ? `PID ${core.pid || '--'} 存活，但 Control API :${corePort} 未就绪`
+          : `Control API :${corePort} 未监听`,
     },
-    cc_connect: {
-      state: ccState,
-      text: ccState === 'online' ? formatDuration(ccConnect.uptime_seconds ?? ccConnect.uptime_sec) : ccState === 'warn' ? '就绪中' : '未运行',
-      tip: ccState === 'online' ? `${ccConnect.version || ''} 已运行 ${formatDuration(ccConnect.uptime_seconds ?? ccConnect.uptime_sec)}` : `管理端口 ${ccPort}`,
+    hakimi_worker: {
+      state: workerState,
+      text: workerState === 'online'
+        ? (worker.uptime_seconds != null ? formatDuration(worker.uptime_seconds) : '运行中')
+        : workerState === 'warn' ? '异常' : '未运行',
+      tip: workerState === 'online'
+        ? `PID ${worker.pid || '--'} · 待处理 ${Number(workerJobs.pending || 0)} · 执行中 ${Number(workerJobs.running || 0)} · 已完成 ${Number(workerJobs.done || 0)}`
+        : '后台异步任务进程未运行',
     },
   };
 
@@ -445,7 +455,11 @@ function applyGlobalStatusUI(overview) {
 
   const sysDot = document.getElementById('system-dot');
   const sysTitle = document.getElementById('system-title');
-  const overall = upCount === 3 ? 'online' : upCount > 0 || napcatState === 'warn' || ccState === 'warn' ? 'warn' : 'offline';
+  const overall = upCount === 3
+    ? 'online'
+    : (upCount > 0 || napcatState === 'warn' || coreState === 'warn' || workerState === 'warn')
+      ? 'warn'
+      : 'offline';
   if (sysDot) sysDot.className = `status-dot ${overall}${overall === 'online' ? ' pulse' : ''}`;
   if (sysTitle) {
     sysTitle.textContent = overall === 'online' ? '全部服务运行正常' : overall === 'warn' ? `部分服务异常 · ${upCount}/3` : '机器人已停止';

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 停止 QQ 机器人全部后台服务（cc-connect / ws-guard / Web 控制台）
+# 停止 QQ 机器人全部后台服务（hakimi-supervisor / hakimi-core / hakimi-worker / Web 控制台）
 set -u
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:${PATH:-}:/usr/bin:/bin:/usr/sbin:/sbin"

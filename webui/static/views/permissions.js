@@ -39,12 +39,12 @@ const LISTENING_SECTIONS = [
   {
     id: 'gateway',
     title: '网关派发与唤醒冷却',
-    desc: '控制 ws-guard 向模型派发本群潜水消息的节流间隔、退避策略及戳一戳/迎新冷却。',
+    desc: '控制 hakimi-core 向模型派发本群潜水消息的节流间隔、退避策略及戳一戳/迎新冷却。',
   },
   {
     id: 'pacing',
     title: '主动冒泡与热聊续接节奏',
-    desc: '控制 wrapper 层在本群主动插话与刚发言后热聊追问的频率上限。',
+    desc: '控制 hakimi-core 在本群主动插话与刚发言后热聊追问的频率上限。',
   },
 ];
 

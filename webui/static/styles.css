@@ -1551,6 +1551,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 .log-src { font-size: 11px; font-weight: 500; padding: 0 6px; border-radius: 4px; background: var(--surface-2); color: var(--text-secondary); }
 .log-src.src-cc { color: var(--accent); background: var(--accent-soft); }
 .log-src.src-ws { color: var(--info); background: var(--info-soft); }
+.log-src.src-sup { color: var(--amber); background: var(--amber-soft); }
 .log-src.src-nc { color: var(--success); background: var(--success-soft); }
 .log-lvl { font-size: 11px; font-weight: 600; min-width: 40px; }
 .log-lvl.INFO { color: var(--info); }

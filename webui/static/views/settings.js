@@ -616,11 +616,11 @@ export async function mount(container, ctx) {
     }
 
     const isHotOnly = diff.scope === 'none';
-    const isWsOnly = diff.scope === 'ws-guard';
-    const primaryLabel = isHotOnly ? '保存并生效' : isWsOnly ? '保存并重启 ws-guard' : '保存并重启机器人';
+    const isCoreReloadOnly = diff.scope === 'ws-guard';
+    const primaryLabel = isHotOnly ? '保存并生效' : isCoreReloadOnly ? '保存并热重载 hakimi-core' : '保存并重启机器人';
     const scopeHint = isHotOnly
       ? '保存后下一条消息起生效，无需重启'
-      : isWsOnly ? '保存后无感重启 ws-guard 即可生效' : '需要重启机器人才能完全生效';
+      : isCoreReloadOnly ? '保存后热重载 hakimi-core 即可生效' : '需要重启机器人才能完全生效';
 
     root.innerHTML = `
       <div class="sticky-action-bar">
@@ -660,7 +660,7 @@ export async function mount(container, ctx) {
     });
     root.querySelector('#set-save-only-btn')?.addEventListener('click', () => saveChanges('none'));
     root.querySelector('#set-save-apply-btn')?.addEventListener('click', () => {
-      saveChanges(isHotOnly ? 'none' : isWsOnly ? 'ws-guard' : 'restart-bot');
+      saveChanges(isHotOnly ? 'none' : isCoreReloadOnly ? 'reload-core' : 'restart-bot');
     });
   }
 
@@ -696,8 +696,8 @@ export async function mount(container, ctx) {
       const ctrl = res?.control_result;
       if (ctrl && ctrl.ok === false) {
         showToast(`配置已保存，但重启失败: ${ctrl.error || ctrl.message}`, 'warning');
-      } else if (applyRestart === 'ws-guard') {
-        showToast(`已保存 ${totalCount} 项配置并无感重启 ws-guard`, 'success');
+      } else if (applyRestart === 'reload-core' || applyRestart === 'ws-guard') {
+        showToast(`已保存 ${totalCount} 项配置并热重载 hakimi-core`, 'success');
       } else if (applyRestart === 'restart-bot') {
         showToast(`已保存 ${totalCount} 项配置并平滑重启机器人`, 'success');
       } else {
@@ -1276,7 +1276,7 @@ export async function mount(container, ctx) {
             <button type="button" class="btn btn-primary btn-sm" data-goto-runtime="agy_home">前往引擎与诊断 →</button>
           </div>
           ${renderFieldsCard('机器人独立 agy 数据目录', '将机器人会话与配置和日常 ~/.gemini 隔离，不再混入个人会话列表或继承宿主全局 MCP', homeFields)}
-          ${renderFieldsCard('群聊精简 Agent（hajimi-chat）', '群聊与非管理员私聊使用精简系统前缀的自定义 Agent（仅保留 search_web），并由 wrapper 接管换会话压缩', leanFields)}
+          ${renderFieldsCard('群聊精简 Agent（hajimi-chat）', '群聊与非管理员私聊使用精简系统前缀的自定义 Agent（仅保留 search_web），并由 hakimi-core 接管换会话压缩', leanFields)}
           ${renderFieldsCard('高级', '独立数据目录、底层隔离与实验性运行参数', [...advFields, ...extraArch])}
         </div>
       `;
@@ -1426,7 +1426,7 @@ export async function mount(container, ctx) {
         const pEnv = filterWritableEnv(p.env || {});
         const pToml = p.toml || {};
         const needsFull = Object.keys(pToml).length > 0 || !Object.keys(pEnv).every(isWsGuardOnlyKey);
-        await saveChanges(needsFull ? 'restart-bot' : 'ws-guard', { env: pEnv, toml: pToml });
+        await saveChanges(needsFull ? 'restart-bot' : 'reload-core', { env: pEnv, toml: pToml });
       });
     });
 

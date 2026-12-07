@@ -40,7 +40,7 @@ function normalizeEntry(raw) {
   const fields = raw.fields && typeof raw.fields === 'object' ? raw.fields : {};
   return {
     id: raw.id || `${raw.source || 'log'}-${raw.ts || ''}-${Math.random().toString(36).slice(2, 7)}`,
-    source: String(raw.source || 'cc-connect'),
+    source: String(raw.source || 'hakimi-core'),
     time: String(raw.time || raw.ts || ''),
     level,
     msg: String(raw.msg || raw.raw || ''),
@@ -82,10 +82,10 @@ function matchesPreset(entry, preset) {
   const msg = `${entry.msg} ${entry.raw}`.toLowerCase();
   const f = entry.fields || {};
   if (preset === 'replied') {
-    return f.silent === 'false' || f.silent === false || (msg.includes('turn complete') && f.silent !== 'true' && f.silent !== true);
+    return f.sent === 'true' || f.sent === true || f.silent === 'false' || f.silent === false || (msg.includes('turn complete') && f.silent !== 'true' && f.silent !== true);
   }
   if (preset === 'silent') {
-    return f.silent === 'true' || f.silent === true || msg.includes('silent reply') || msg.includes('no_reply');
+    return f.sent === 'false' || f.sent === false || f.silent === 'true' || f.silent === true || msg.includes('silent reply') || msg.includes('no_reply');
   }
   if (preset === 'repeat') {
     return msg.includes('repeat') || 'repeat' in f || msg.includes('复读');
@@ -111,8 +111,10 @@ function matchesPreset(entry, preset) {
 }
 
 export async function mount(container, ctx) {
-  const initSource = ['all', 'cc-connect', 'ws-guard', 'napcat'].includes(ctx.params?.source)
-    ? ctx.params.source
+  const legacySourceMap = { 'cc-connect': 'hakimi-core', 'ws-guard': 'hakimi-core' };
+  const rawInitSource = legacySourceMap[ctx.params?.source] || ctx.params?.source;
+  const initSource = ['all', 'hakimi-core', 'hakimi-worker', 'supervisor', 'napcat'].includes(rawInitSource)
+    ? rawInitSource
     : 'all';
   let source = initSource;
   let level = 'ALL';
@@ -147,8 +149,9 @@ export async function mount(container, ctx) {
       <div class="toolbar-bar">
         <div class="tabs" id="logs-source-tabs">
           <button type="button" class="tab-btn ${source === 'all' ? 'active' : ''}" data-src="all">全部来源</button>
-          <button type="button" class="tab-btn ${source === 'cc-connect' ? 'active' : ''}" data-src="cc-connect">cc-connect</button>
-          <button type="button" class="tab-btn ${source === 'ws-guard' ? 'active' : ''}" data-src="ws-guard">ws-guard</button>
+          <button type="button" class="tab-btn ${source === 'hakimi-core' ? 'active' : ''}" data-src="hakimi-core">hakimi-core</button>
+          <button type="button" class="tab-btn ${source === 'hakimi-worker' ? 'active' : ''}" data-src="hakimi-worker">hakimi-worker</button>
+          <button type="button" class="tab-btn ${source === 'supervisor' ? 'active' : ''}" data-src="supervisor">Supervisor</button>
           <button type="button" class="tab-btn ${source === 'napcat' ? 'active' : ''}" data-src="napcat">NapCat 容器</button>
         </div>
         <div class="row" style="gap:14px;">
@@ -257,9 +260,9 @@ export async function mount(container, ctx) {
       const vs = String(v);
       let cls = 'log-kv';
       let extraAttr = '';
-      if (k === 'silent' && vs === 'false') cls += ' hl-good';
+      if ((k === 'silent' && vs === 'false') || (k === 'sent' && vs === 'true')) cls += ' hl-good';
       else if ((k === 'elapsed' || k === 'turn_duration' || k === 'duration') && parseDurationSecs(vs) >= 10) cls += ' hl-warn';
-      else if (k === 'session' || k === 'group' || k === 'group_id') {
+      else if (k === 'session' || k === 'chat' || k === 'group' || k === 'group_id') {
         cls += ' hl-link';
         extraAttr = `data-log-session="${escapeHtml(vs)}" title="点击跳转到会话"`;
       } else if (k === 'user_id' || k === 'sender_id') {
@@ -312,7 +315,13 @@ export async function mount(container, ctx) {
       }
       consoleEl.innerHTML = visible.map((e) => {
         const lvlCls = e.level === 'ERROR' ? 'lvl-error' : e.level === 'WARN' ? 'lvl-warn' : '';
-        const srcCls = e.source === 'cc-connect' ? 'src-cc' : e.source === 'ws-guard' ? 'src-ws' : 'src-nc';
+        const srcCls = (e.source === 'hakimi-core' || e.source === 'cc-connect')
+          ? 'src-cc'
+          : (e.source === 'hakimi-worker' || e.source === 'ws-guard')
+            ? 'src-ws'
+            : e.source === 'supervisor'
+              ? 'src-sup'
+              : 'src-nc';
         const shortTime = e.time.length > 19 ? e.time.slice(11, 19) : e.time;
         return `
           <div class="log-line ${lvlCls}">

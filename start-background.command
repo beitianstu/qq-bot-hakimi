@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 在后台启动 QQ 机器人（双击即可，转发至 bot_runner.py start-bg）。
-# 日志写到 data/cc-connect.log，停止用 ./stop.sh。
+# 日志写到 data/hakimi-supervisor.log、data/hakimi-core.log 与 data/hakimi-worker.log，停止用 ./stop.sh。
 # 用 Terminal.app 启动是有原因的：从 Claude 桌面应用（含它的终端面板）里启动的进程
-# 连不上 127.0.0.1，cc-connect 会报 "connect: bad file descriptor"。
+# 受沙箱网络限制可能连不上 127.0.0.1。
 set -euo pipefail
 
 export PATH="${PATH:-}:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"

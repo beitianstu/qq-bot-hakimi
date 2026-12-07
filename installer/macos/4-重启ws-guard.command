@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 仅重启 ws-guard 守护代理（cc-connect 保持在线并在十几秒内自动重连）
+# 通过 Control API 热重载 hakimi-core 配置与权限策略（不中断 QQ 在线连接）
 set -u
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:${PATH:-}:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -32,14 +32,17 @@ fi
 
 cd "$PROJECT_DIR"
 echo "=========================================="
-echo "  重启 onebot-ws-guard 守护代理"
+echo "  热重载 hakimi-core 配置与权限策略"
 echo "=========================================="
 "$PY" "$PROJECT_DIR/bot_runner.py" restart-ws-guard || true
 
-LOG_FILE="$PROJECT_DIR/data/ws-guard.log"
+LOG_FILE="$PROJECT_DIR/data/hakimi-core.log"
+if [ ! -f "$LOG_FILE" ] && [ -f "$PROJECT_DIR/data/ws-guard.log" ]; then
+  LOG_FILE="$PROJECT_DIR/data/ws-guard.log"
+fi
 if [ -f "$LOG_FILE" ]; then
   echo ""
-  echo "---------- 最近 ws-guard 日志（最后 20 行）----------"
+  echo "---------- 最近 $(basename "$LOG_FILE") 日志（最后 20 行）----------"
   tail -n 20 "$LOG_FILE" || true
   echo "----------------------------------------------------"
 fi

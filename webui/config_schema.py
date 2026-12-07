@@ -115,7 +115,7 @@ CONFIG_SCHEMA = [
                 "type": "boolean",
                 "default": "0",
                 "restart": "ws-guard",
-                "desc": "开启(1)后仅允许 GROUP_WHITELIST_IDS 里的群触发机器人，其余群消息由 ws-guard 静默拦截（私聊不受影响）。",
+                "desc": "开启(1)后仅允许 GROUP_WHITELIST_IDS 里的群触发机器人，其余群消息由 hakimi-core 静默拦截（私聊不受影响）。",
             },
             {
                 "key": "GROUP_WHITELIST_IDS",
@@ -219,18 +219,18 @@ CONFIG_SCHEMA = [
                 "type": "boolean",
                 "default": "1",
                 "restart": "ws-guard",
-                "desc": "开启(1)时未点名群消息会按节流派发给模型决定是否接梗；关闭(0)时仅响应 @、回复、点名词、软暗示词与复读（仍记录用户记忆），改动仅需无感重启 ws-guard。",
+                "desc": "开启(1)时未点名群消息会按节流派发给模型决定是否接梗；关闭(0)时仅响应 @、回复、点名词、软暗示词与复读（仍记录用户记忆），改动仅需热重载 hakimi-core。",
             },
             {
                 "key": "GUARD_AMBIENT_GAP_SECS",
-                "label": "ws-guard 被动监听派发间隔",
+                "label": "被动监听派发间隔",
                 "type": "number",
                 "default": "20",
                 "min": 0,
                 "max": 600,
                 "unit": "秒",
                 "restart": "ws-guard",
-                "desc": "ws-guard 网关层向 cc-connect 派发未点名群消息的最小间隔秒数（改动仅需无感重启 ws-guard）。",
+                "desc": "hakimi-core 调度器向模型派发未点名群消息的最小间隔秒数（改动仅需热重载 hakimi-core）。",
             },
             {
                 "key": "GUARD_AMBIENT_TRAILING",
@@ -360,7 +360,7 @@ CONFIG_SCHEMA = [
                 "type": "boolean",
                 "default": "1",
                 "restart": "ws-guard",
-                "desc": "开启(1)后，群聊或私聊中有人戳一戳（拍一拍）机器人时，ws-guard 会将该事件转达给机器人使其看见并回应；关闭(0)后忽略被戳通知（支持热加载，也可无感重启 ws-guard）。",
+                "desc": "开启(1)后，群聊或私聊中有人戳一戳（拍一拍）机器人时，hakimi-core 会将该事件转达给模型使其看见并回应；关闭(0)后忽略被戳通知（支持热重载）。",
             },
             {
                 "key": "GUARD_POKE_COOLDOWN_SECS",
@@ -381,7 +381,7 @@ CONFIG_SCHEMA = [
                 "type": "boolean",
                 "default": "1",
                 "restart": "ws-guard",
-                "desc": "开启(1)后，群里有新成员进群时，ws-guard 会将该事件合批转达给机器人使其看见并自然欢迎；关闭(0)后仍会写入群聊记录但不单独唤醒（支持热加载，也可无感重启 ws-guard）。",
+                "desc": "开启(1)后，群里有新成员进群时，hakimi-core 会将该事件合批转达给模型使其看见并自然欢迎；关闭(0)后仍会写入群聊记录但不单独唤醒（支持热重载）。",
             },
             {
                 "key": "GUARD_JOIN_BATCH_SECS",
@@ -585,7 +585,7 @@ CONFIG_SCHEMA = [
         "group": "repeat",
         "id": "repeat",
         "title": "群聊复读机制",
-        "desc": "多人连发相同文字或表情包时由模型决定是否原样跟风复读（ws-guard 与 wrapper 共同读取）",
+        "desc": "多人连发相同文字或表情包时由 hakimi-core 交由模型决定是否原样跟风复读",
         "fields": [
             {
                 "key": "REPEAT_ENABLED",
@@ -686,7 +686,7 @@ CONFIG_SCHEMA = [
         "group": "forward",
         "id": "forward",
         "title": "长消息合并转发",
-        "desc": "ws-guard 独立功能：过长回复自动改写成 QQ 合并转发卡片防刷屏，改动只需重启 ws-guard",
+        "desc": "hakimi-core 出站功能：过长回复自动改写成 QQ 合并转发卡片防刷屏，改动热重载即可生效",
         "fields": [
             {
                 "key": "FORWARD_LONG_MSG_GROUP",
@@ -1095,7 +1095,7 @@ CONFIG_SCHEMA = [
         "group": "connection",
         "id": "connection",
         "title": "连接、路径与底层开关",
-        "desc": "NapCat / ws-guard 本地端口、CLI 工作路径与 cc-connect 静默补丁开关",
+        "desc": "NapCat 连接地址、本地端口、CLI 工作路径与底层运行参数",
         "fields": [
             {
                 "key": "NAPCAT_HTTP_URL",
@@ -1109,34 +1109,34 @@ CONFIG_SCHEMA = [
                 "label": "NapCat WebSocket 地址",
                 "type": "text",
                 "restart": "full",
-                "desc": "ws-guard 上游连接的 NapCat OneBot WebSocket 地址。",
+                "desc": "hakimi-core 直连的 NapCat OneBot v11 WebSocket 地址。",
             },
             {
                 "key": "NAPCAT_TOKEN",
                 "label": "NapCat Access Token",
                 "type": "secret",
                 "restart": "full",
-                "desc": "NapCat 鉴权密钥。修改后需与 config.toml 同步（保存时可自动同步）。",
+                "desc": "NapCat 鉴权密钥（需与 NapCat OneBot 配置保持一致）。",
             },
             {
                 "key": "GUARD_LISTEN_PORT",
-                "label": "ws-guard WS 监听端口",
+                "label": "旧版兼容 WS 端口（留空/默认即可）",
                 "type": "number",
                 "min": 1024,
                 "max": 65535,
                 "step": 1,
                 "restart": "full",
-                "desc": "供 cc-connect 连接的本地代理端口（保存时可同步更新 config.toml ws_url，需完整重启生效）。",
+                "desc": "仅旧版代理模式使用；Native 模式下 hakimi-core 直连 NapCat 且使用 Control API（默认 :9820）。",
             },
             {
                 "key": "GUARD_UDP_PORT",
-                "label": "ws-guard UDP 通知端口",
+                "label": "旧版兼容 UDP 端口（留空/默认即可）",
                 "type": "number",
                 "min": 1024,
                 "max": 65535,
                 "step": 1,
                 "restart": "full",
-                "desc": "接收 agy-acp-wrapper 回合完成信号的本地 UDP 端口（wrapper 启动时读取，需完整重启生效）。",
+                "desc": "仅旧版兼容保留；Native 模式下由 hakimi-core 单进程内存调度，不再依赖本地 UDP 通知。",
             },
             {
                 "key": "GUARD_BUSY_TTL_SECS",
@@ -1233,7 +1233,7 @@ CONFIG_SCHEMA = [
                 "type": "boolean",
                 "default": "1",
                 "restart": "full",
-                "desc": "开启(1，默认)后，普通群聊与非管理员私聊启动 agy acp --agent hajimi-chat（大幅精简系统前缀并由 wrapper 接管换会话压缩）；管理员私聊始终不受影响。改完需要重启机器人。",
+                "desc": "开启(1，默认)后，普通群聊与非管理员私聊启动 agy acp --agent hajimi-chat（大幅精简系统前缀并由 hakimi-core 接管换会话压缩）；管理员私聊始终不受影响。改完需要重启机器人。",
             },
             {
                 "key": "BOT_LEAN_AGENT_ONLY",

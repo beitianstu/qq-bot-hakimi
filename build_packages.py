@@ -73,6 +73,9 @@ _TEMPLATE_DUMMY_VALUES = frozenset({
     "100000001",
     "1234567890",
     "2854196310",
+    "12345",
+    "200001",
+    "~/.gemini-hajimi",
     "root",
 })
 
@@ -158,6 +161,7 @@ def _load_forbidden_strings():
         "USER_MEMORY_DIR",
         "MEMORY_EXTRACTOR_CWD",
         "BOT_AGY_HOME",
+        "BOT_AGY_ADMIN_HOME",
     ):
         _add(env_data.get(path_key))
     agy_bin_val = str(env_data.get("AGY_BIN") or "").strip()
@@ -246,21 +250,30 @@ def _load_forbidden_strings():
 
     _DB_PRIVACY_COLS = frozenset({
         "group_id",
+        "source_group_id",
         "user_id",
         "sender_id",
+        "sender_uid",
         "owner_uid",
         "entity_id",
+        "target_id",
         "operator_id",
         "invitor_id",
         "chat_key",
         "session_key",
+        "profile_key",
+        "participant_uids_json",
+        "seen_groups_json",
         "scope",
     })
     _DB_EXACT_QQ_COLS = frozenset({
         "group_id",
+        "source_group_id",
         "user_id",
         "sender_id",
+        "sender_uid",
         "owner_uid",
+        "target_id",
         "operator_id",
         "invitor_id",
     })

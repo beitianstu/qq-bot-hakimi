@@ -21,22 +21,23 @@ const PLUGIN_PRESET_NAMES = {
 };
 
 const ACTION_META = {
-  'restart-ws-guard': { label: '无感重启 ws-guard' },
-  'reload-cc-connect': { label: '重载 cc-connect 配置' },
+  'reload-core': { label: '热重载 hakimi-core 配置' },
+  'restart-ws-guard': { label: '热重载 hakimi-core 配置' },
+  'reload-cc-connect': { label: '热重载 hakimi-core 配置' },
   'sync-sandbox': { label: '同步人设到沙盒' },
   'start-bot': { label: '启动机器人' },
   'restart-bot': {
     label: '重启机器人',
     confirm: true,
     title: '重启机器人？',
-    message: '将平滑重启 ws-guard 与 cc-connect 以完整应用最新配置，期间可能有数秒短暂中断。',
+    message: '将平滑重启 hakimi-core 与 hakimi-worker 以完整应用最新配置，期间可能有数秒短暂中断。',
   },
   'stop-bot': {
     label: '停止机器人',
     confirm: true,
     danger: true,
     title: '停止机器人？',
-    message: '将停止 cc-connect 与 ws-guard，机器人将不再响应 QQ 消息（NapCat 容器不受影响）。',
+    message: '将停止 hakimi-core 与 hakimi-worker，机器人将不再响应 QQ 消息（NapCat 容器不受影响）。',
   },
 };
 
@@ -181,7 +182,7 @@ export async function mount(container, ctx) {
       if (destroyed) return;
       showToast((res && res.message) || `${meta.label}已完成`, 'success');
       await fetchData({ silent: true, forceOverview: true, syncGlobal: true });
-      if (['restart-bot', 'start-bot', 'stop-bot', 'restart-ws-guard'].includes(action)) {
+      if (['restart-bot', 'start-bot', 'stop-bot', 'reload-core', 'restart-ws-guard'].includes(action)) {
         if (followTimer) clearTimeout(followTimer);
         followTimer = setTimeout(() => {
           if (!destroyed) {
@@ -228,8 +229,8 @@ export async function mount(container, ctx) {
     if (!overview) return;
     const services = overview.services || {};
     const napcat = services.napcat || {};
-    const ws = services.ws_guard || {};
-    const cc = services.cc_connect || {};
+    const core = services.hakimi_core || services.cc_connect || {};
+    const worker = services.hakimi_worker || services.ws_guard || {};
     const acp = services.acp || services.acp_wrappers || {};
     const health = overview.config_health || {};
     const mem = overview.memory_summary || {};
@@ -258,12 +259,19 @@ export async function mount(container, ctx) {
       : null;
 
     const napState = getSvcState(napcat);
-    const wsState = getSvcState(ws);
-    const ccState = getSvcState(cc);
-    const upCount = [napState, wsState, ccState].filter((s) => s === 'online').length;
-    const botRunning = wsState === 'online' || ccState === 'online';
-    const overall = upCount === 3 ? 'online' : upCount > 0 ? 'warn' : 'offline';
+    const coreState = getSvcState(core);
+    const workerState = getSvcState(worker);
+    const upCount = [napState, coreState, workerState].filter((s) => s === 'online').length;
+    const botRunning = coreState === 'online' || coreState === 'warn' || workerState === 'online';
+    const overall = upCount === 3 ? 'online' : (upCount > 0 || napState === 'warn' || coreState === 'warn' || workerState === 'warn') ? 'warn' : 'offline';
     const acpCount = Number(acp.count ?? acp.process_count ?? 0);
+    const acpActiveCount = Number(acp.active_count ?? acp.active_chats ?? 0);
+    const corePort = core.listen_port || core.management_port || overview.ports?.hakimi_core || overview.ports?.cc_connect || 9820;
+    const workerJobs = worker.jobs || core.worker_jobs || {};
+    const jobsPending = Number(workerJobs.pending || 0);
+    const jobsRunning = Number(workerJobs.running || 0);
+    const jobsDone = Number(workerJobs.done || 0);
+    const jobsFailed = Number(workerJobs.failed || 0);
 
     const problems = Array.isArray(health.problems) ? health.problems : [];
     const checks = Array.isArray(health.checks) ? health.checks : [];
@@ -292,7 +300,7 @@ export async function mount(container, ctx) {
     const stateText = overall === 'online' ? '运行正常' : overall === 'warn' ? `部分服务异常 · ${upCount}/3 在线` : '机器人已停止';
     const groupCount = napcat.group_count ?? napcat.groups_count;
     const friendCount = napcat.friend_count ?? napcat.friends_count;
-    const liveSessions = cc.live_sessions ?? cc.active_sessions ?? overview.sessions_summary?.live_count ?? 0;
+    const liveSessions = core.live_sessions ?? core.active_sessions ?? overview.sessions_summary?.live_count ?? 0;
 
     const node = ({ state, name, stateLabel, kvs, action }) => `
       <div class="pipeline-node ${state}">
@@ -364,7 +372,7 @@ export async function mount(container, ctx) {
             </div>
           </div>
           <div class="hero-side">
-            <div class="hero-stat"><span class="hero-stat-label">已运行</span><span class="hero-stat-value">${ccState === 'online' ? formatDuration(cc.uptime_seconds) : '--'}</span></div>
+            <div class="hero-stat"><span class="hero-stat-label">已运行</span><span class="hero-stat-value">${coreState === 'online' ? formatDuration(core.uptime_seconds) : '--'}</span></div>
             <div class="hero-stat"><span class="hero-stat-label">活跃会话</span><span class="hero-stat-value">${escapeHtml(liveSessions)}</span></div>
             <div class="hero-stat"><span class="hero-stat-label">配置体检</span><span class="hero-stat-value ${allHealthy ? '' : 'text-amber'}">${checks.length ? `${passedChecks}/${checks.length}` : (allHealthy ? '通过' : '异常')}</span></div>
           </div>
@@ -397,7 +405,7 @@ export async function mount(container, ctx) {
           <div class="section-head">
             <div>
               <h2 class="section-title">服务链路</h2>
-              <p class="section-desc">QQ 消息经 NapCat → ws-guard → cc-connect 交给 ACP 智能体处理。</p>
+              <p class="section-desc">QQ 消息经 NapCat → hakimi-core（异步调度与 ACP 池）处理，长期记忆等后台任务由 hakimi-worker 执行。</p>
             </div>
             <div class="row-sm wrap">
               <button type="button" class="link-btn" data-ov-nav="runtime" data-ov-tab="doctor">完整环境体检 ${createIcon('arrowRight', 13)}</button>
@@ -428,33 +436,33 @@ export async function mount(container, ctx) {
               action: `<button type="button" class="btn btn-ghost btn-sm" style="margin-left:-8px;" data-ov-nav="napcat">管理 QQ 连接 ${createIcon('arrowRight', 14)}</button>`,
             })}
             ${node({
-              state: wsState,
-              name: 'ws-guard',
-              stateLabel: wsState === 'online' ? '运行中' : wsState === 'warn' ? '异常' : '未运行',
+              state: coreState,
+              name: 'hakimi-core',
+              stateLabel: coreState === 'online' ? '运行中' : coreState === 'warn' ? '异常' : '未运行',
               kvs: [
-                ['PID / 端口', `${ws.pid || '--'} · ${ws.listen_port || 3002}`],
-                ['内存', ws.rss_mb != null ? `${Number(ws.rss_mb).toFixed(1)} MB` : '--'],
-                ['复读跟进', `${repeatTurns} 次`],
+                ['PID / 端口', `${core.pid || '--'} · ${corePort}`],
+                ['NapCat WS', coreState === 'online' ? (core.napcat_ws_connected ? '已连接' : '未连接') : '--'],
+                ['内存 / 活跃', `${core.rss_mb != null ? `${Number(core.rss_mb).toFixed(1)} MB` : '--'} · ${liveSessions} 会话`],
               ],
-              action: `<button type="button" class="btn btn-ghost btn-sm" style="margin-left:-8px;" data-ov-action="restart-ws-guard" ${dis}><span class="${spin('restart-ws-guard')}">${createIcon('zap', 14)}</span>无感重启</button>`,
+              action: `<button type="button" class="btn btn-ghost btn-sm" style="margin-left:-8px;" data-ov-action="reload-core" ${dis}><span class="${spin('reload-core')}">${createIcon('refresh', 14)}</span>热重载配置</button>`,
             })}
             ${node({
-              state: ccState,
-              name: 'cc-connect',
-              stateLabel: ccState === 'online' ? '运行中' : ccState === 'warn' ? '就绪中' : '未运行',
+              state: workerState,
+              name: 'hakimi-worker',
+              stateLabel: workerState === 'online' ? '运行中' : workerState === 'warn' ? '异常' : '未运行',
               kvs: [
-                ['版本', cc.version || '--'],
-                ['运行时长', formatDuration(cc.uptime_seconds)],
-                ['活跃会话', `${liveSessions} 个`],
+                ['PID / 内存', `${worker.pid || '--'} · ${worker.rss_mb != null ? `${Number(worker.rss_mb).toFixed(1)} MB` : '--'}`],
+                ['任务队列', `待跑 ${jobsPending} · 执行 ${jobsRunning}`],
+                ['历史任务', `完成 ${jobsDone} · 失败 ${jobsFailed}`],
               ],
-              action: `<button type="button" class="btn btn-ghost btn-sm" style="margin-left:-8px;" data-ov-action="reload-cc-connect" ${dis}><span class="${spin('reload-cc-connect')}">${createIcon('refresh', 14)}</span>重载配置</button>`,
+              action: `<button type="button" class="btn btn-ghost btn-sm" style="margin-left:-8px;" data-ov-nav="runtime" data-ov-tab="worker_jobs">后台任务队列 ${createIcon('arrowRight', 14)}</button>`,
             })}
             ${node({
               state: acpCount > 0 ? 'online' : '',
               name: 'ACP 与记忆',
               stateLabel: `${acpCount} 个进程`,
               kvs: [
-                ['ACP 内存', acp.total_rss_mb != null || acp.rss_mb != null ? `${Number(acp.total_rss_mb ?? acp.rss_mb).toFixed(1)} MB` : '--'],
+                ['活跃 / 复读', `${acpActiveCount} 路 · 复读 ${repeatTurns} 次`],
                 ['建档群友', `${mem.total_users ?? 0} 人`],
                 ['记忆条目', `${mem.total_facts ?? 0} 条`],
               ],

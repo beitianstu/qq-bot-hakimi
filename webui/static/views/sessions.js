@@ -97,7 +97,7 @@ export async function mount(container, ctx) {
   let sessionsLoadSeq = 0;
 
   let composerText = '';
-  let sendChannel = 'cc-connect';
+  let sendChannel = 'hakimi-core';
   let sending = false;
   let destroyed = false;
 
@@ -256,7 +256,7 @@ export async function mount(container, ctx) {
           <textarea id="sess-composer-input" rows="2" placeholder="${s.is_group ? '发送到群聊（发送前会二次确认）' : `发送给 ${escapeHtml(s.target_id || '对方')}`}"></textarea>
           <div class="composer-bar">
             <select class="composer-select" id="sess-send-channel" title="发送通道">
-              <option value="cc-connect" ${sendChannel === 'cc-connect' ? 'selected' : ''}>经 AI 处理（cc-connect 注入）</option>
+              <option value="hakimi-core" ${sendChannel === 'hakimi-core' ? 'selected' : ''}>经 AI 处理（hakimi-core 注入）</option>
               <option value="napcat" ${sendChannel === 'napcat' ? 'selected' : ''}>直接发到 QQ（NapCat）</option>
             </select>
             <div class="row-sm">
@@ -636,7 +636,7 @@ export async function mount(container, ctx) {
     if (s.is_group) {
       const ok = await confirmModal({
         title: `确认发送到群「${s.display_name}」？`,
-        message: `通道：${sendChannel === 'cc-connect' ? 'cc-connect 会话注入' : 'NapCat 直发 QQ'}\n内容：${text.slice(0, 120)}`,
+        message: `通道：${sendChannel === 'hakimi-core' ? 'hakimi-core 会话注入' : 'NapCat 直发 QQ'}\n内容：${text.slice(0, 120)}`,
         confirmText: '发送',
       });
       if (!ok || destroyed) return;
@@ -677,7 +677,7 @@ export async function mount(container, ctx) {
     if (!s) return;
     const ok = await confirmModal({
       title: `删除「${s.display_name}」的会话上下文？`,
-      message: '只删除 cc-connect 本地会话上下文，QQ 聊天记录与长期记忆不受影响。',
+      message: '只删除 hakimi-core 本地会话上下文，QQ 聊天记录与长期记忆不受影响。',
       confirmText: '删除',
       danger: true,
     });

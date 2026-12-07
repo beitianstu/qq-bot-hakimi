@@ -13,10 +13,26 @@ import {
 
 const TABS = [
   { id: 'doctor', label: '环境体检' },
+  { id: 'worker_jobs', label: '后台任务队列' },
   { id: 'agy_home', label: '独立目录与锁版' },
   { id: 'lean_agent', label: '精简 Agent 与映射' },
   { id: 'silence_judge', label: '沉默判官观测' },
 ];
+
+const JOB_STATUS_FILTERS = [
+  { val: '', label: '全部状态' },
+  { val: 'pending', label: '待处理' },
+  { val: 'running', label: '执行中' },
+  { val: 'done', label: '已完成' },
+  { val: 'failed', label: '失败 / DLQ' },
+];
+
+const JOB_STATUS_META = {
+  pending: { label: '待处理', cls: 'badge-info' },
+  running: { label: '执行中', cls: 'badge-accent' },
+  done: { label: '已完成', cls: 'badge-success' },
+  failed: { label: '失败', cls: 'badge-danger' },
+};
 
 const JUDGE_WINDOWS = [
   { val: '1', label: '24 小时' },
@@ -65,13 +81,17 @@ export async function mount(container, ctx) {
   const validTabs = new Set(TABS.map((t) => t.id));
   let activeTab = validTabs.has(ctx.params?.tab) ? ctx.params.tab : 'doctor';
   let judgeWindow = '7';
+  let jobStatusFilter = '';
 
   let doctorData = null;
   let runtimeData = null;
+  let jobsData = null;
   let loadingDoctor = false;
   let loadingRuntime = false;
+  let loadingJobs = false;
   let doctorErr = '';
   let runtimeErr = '';
+  let jobsErr = '';
   let busyOp = '';
   let pinResult = null;
   let loadSeq = 0;
@@ -114,6 +134,9 @@ export async function mount(container, ctx) {
     const aliasCnt = Number(runtimeData?.lean_agent?.alias_count || 0);
     const judgeTotal = Number(runtimeData?.silence_judge?.summary?.total || 0);
     const judgeBypassed = Number(runtimeData?.silence_judge?.summary?.active_bypassed || 0);
+    const jobsSum = jobsData?.summary || {};
+    const jobsFailed = Number(jobsSum.failed || 0);
+    const jobsActive = Number(jobsSum.pending || 0) + Number(jobsSum.running || 0);
 
     bar.innerHTML = `
       <div class="page-tabs" id="rt-tabs">
@@ -124,6 +147,14 @@ export async function mount(container, ctx) {
             : warnCnt > 0
               ? `<span class="count text-amber">${warnCnt} 提示</span>`
               : doctorData ? `<span class="count">${doctorData.pass_count}/${doctorData.total_count}</span>` : ''}
+        </button>
+        <button type="button" class="page-tab ${activeTab === 'worker_jobs' ? 'active' : ''}" data-rt-tab="worker_jobs">
+          后台任务队列
+          ${jobsFailed > 0
+            ? `<span class="count text-danger">${jobsFailed} 失败</span>`
+            : jobsActive > 0
+              ? `<span class="count">${jobsActive} 待跑</span>`
+              : Number(jobsSum.done || 0) > 0 ? `<span class="count">${Number(jobsSum.done)}</span>` : ''}
         </button>
         <button type="button" class="page-tab ${activeTab === 'agy_home' ? 'active' : ''}" data-rt-tab="agy_home">
           独立目录与锁版
@@ -220,7 +251,7 @@ export async function mount(container, ctx) {
           <div class="section-head">
             <div>
               <h2 class="section-title">9 项环境与运行检查</h2>
-              <p class="section-desc">覆盖 Python、Pillow、Antigravity CLI、cc-connect、配置一致性、沙盒同步、NapCat、进程与独立目录。</p>
+              <p class="section-desc">覆盖 Python、Pillow、Antigravity CLI、Native 引擎与数据库、配置校验、沙盒同步、NapCat、守护进程与独立目录。</p>
             </div>
           </div>
           <div class="card diag-list">
@@ -419,7 +450,7 @@ export async function mount(container, ctx) {
           <div class="section-head">
             <div>
               <h2 class="section-title">精简 Agent 与编译同步</h2>
-              <p class="section-desc">开启精简 Agent 后，普通群聊仅加载人设正文与 search_web（省约 67% 固定前缀），/compact 由 wrapper 无感换会话摘要完成。</p>
+              <p class="section-desc">开启精简 Agent 后，普通群聊仅加载人设正文与 search_web（省约 67% 固定前缀），/compact 由 hakimi-core 无感换会话摘要完成。</p>
             </div>
             <div class="row-sm wrap">
               <button type="button" class="btn btn-ghost btn-sm" data-diag-nav="persona" data-diag-tab="compiled">${createIcon('eye', 14)}查看编译产物</button>
@@ -440,7 +471,7 @@ export async function mount(container, ctx) {
           <div class="section-head">
             <div>
               <h2 class="section-title">持久化会话映射（agy_session_alias.json）</h2>
-              <p class="section-desc">当触发 /compact 换会话压缩时，cc-connect 会话 ID 会自动透明映射到新的底层 agy 会话，重启不丢失。</p>
+              <p class="section-desc">当触发 /compact 换会话压缩时，聊天会话 Key 会自动透明映射到新的底层 agy 会话，重启不丢失。</p>
             </div>
             <button type="button" class="link-btn" data-diag-nav="tokens" data-diag-tab="audit">查看请求构成审计 ${createIcon('arrowRight', 13)}</button>
           </div>
@@ -452,7 +483,7 @@ export async function mount(container, ctx) {
                     <th>所属会话</th>
                     <th style="width:110px;">Agent</th>
                     <th style="width:90px;text-align:right;">压缩次数</th>
-                    <th>cc-connect 会话 ID → 当前 agy 会话 ID</th>
+                    <th>聊天会话 Key → 当前 agy 会话 ID</th>
                     <th style="width:120px;text-align:right;">更新时间</th>
                   </tr>
                 </thead>
@@ -599,10 +630,129 @@ export async function mount(container, ctx) {
     `;
   }
 
+  function renderWorkerJobsTab() {
+    if (loadingJobs && !jobsData) {
+      return '<div class="loading-skeleton" style="height:300px;border-radius:12px;"></div>';
+    }
+    if (jobsErr && !jobsData) {
+      return `
+        <div class="card"><div class="empty-state">
+          <div class="empty-state-icon">${createIcon('alert', 20)}</div>
+          <div class="empty-state-title">拉取后台任务队列失败</div>
+          <div class="text-sm text-muted">${escapeHtml(jobsErr)}</div>
+          <button type="button" class="btn btn-primary btn-sm mt-8" id="rt-jobs-refresh-btn">重试</button>
+        </div></div>
+      `;
+    }
+    const sum = jobsData?.summary || {};
+    const jobs = Array.isArray(jobsData?.jobs) ? jobsData.jobs : [];
+    const src = String(jobsData?.source || 'runtime-db');
+    const pending = Number(sum.pending || 0);
+    const running = Number(sum.running || 0);
+    const done = Number(sum.done || 0);
+    const failed = Number(sum.failed || 0);
+
+    const summarizeJobDetail = (job) => {
+      const res = job?.result && typeof job.result === 'object' ? job.result : null;
+      const payload = job?.payload && typeof job.payload === 'object' ? job.payload : null;
+      const parts = [];
+      if (payload?.chat_key) parts.push(`会话 ${payload.chat_key}`);
+      if (payload?.source) parts.push(`触发 ${payload.source}`);
+      if (res?.error) parts.push(`错误: ${res.error}`);
+      else if (res?.reason) parts.push(`结果: ${res.reason}`);
+      else if (res?.consolidated === true) parts.push('已提炼记忆');
+      else if (job?.dedup_key) parts.push(job.dedup_key);
+      return parts.join(' · ') || '--';
+    };
+
+    return `
+      <div class="stack-lg">
+        <section class="kpi-strip">
+          <div class="kpi">
+            <span class="kpi-label">待处理</span>
+            <span class="kpi-value ${pending > 0 ? 'text-accent' : ''}">${pending.toLocaleString()}</span>
+            <span class="kpi-sub">排队等待 hakimi-worker 领取</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">执行中</span>
+            <span class="kpi-value ${running > 0 ? 'text-accent' : ''}">${running.toLocaleString()}</span>
+            <span class="kpi-sub">fast / slow 双通道并发</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">已完成</span>
+            <span class="kpi-value text-success">${done.toLocaleString()}</span>
+            <span class="kpi-sub">来源：${escapeHtml(src)}</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">失败 / DLQ</span>
+            <span class="kpi-value ${failed > 0 ? 'text-danger' : ''}">${failed.toLocaleString()}</span>
+            <span class="kpi-sub">超过重试上限的死信任务</span>
+          </div>
+        </section>
+
+        <section class="section">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">hakimi-worker 后台任务记录</h2>
+              <p class="section-desc">展示记忆提炼、Sleep 夜间维护与表情包标注等异步任务状态（来自 runtime.db:worker_jobs）。</p>
+            </div>
+            <div class="row-sm wrap">
+              <div class="filter-pills">
+                ${JOB_STATUS_FILTERS.map((f) => `
+                  <button type="button" class="pill-btn ${jobStatusFilter === f.val ? 'active' : ''}" data-job-status="${escapeHtml(f.val)}">${escapeHtml(f.label)}</button>
+                `).join('')}
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="rt-jobs-refresh-btn" ${loadingJobs ? 'disabled' : ''}>
+                <span class="${loadingJobs ? 'spin' : ''}">${createIcon('refresh', 13)}</span>刷新
+              </button>
+            </div>
+          </div>
+
+          ${jobs.length ? `
+            <div class="card table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:72px;">ID</th>
+                    <th style="width:160px;">任务类型</th>
+                    <th style="width:92px;">状态</th>
+                    <th>详情 / 摘要</th>
+                    <th style="width:76px;text-align:right;">重试</th>
+                    <th style="width:130px;text-align:right;">完成 / 创建时间</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${jobs.map((j) => {
+                    const meta = JOB_STATUS_META[j.status] || { label: String(j.status || '--'), cls: 'badge-muted' };
+                    const ts = j.finished_at || j.started_at || j.created_at;
+                    const detail = summarizeJobDetail(j);
+                    return `
+                      <tr>
+                        <td class="mono text-xs text-muted">#${escapeHtml(String(j.id ?? ''))}</td>
+                        <td class="mono text-xs font-semibold">${escapeHtml(String(j.job_type || '--'))}</td>
+                        <td><span class="badge badge-sm ${meta.cls}">${escapeHtml(meta.label)}</span></td>
+                        <td class="text-sm text-secondary" style="max-width:360px;">
+                          <div class="truncate" title="${escapeHtml(detail)}">${escapeHtml(detail)}</div>
+                        </td>
+                        <td class="tabular text-xs text-muted" style="text-align:right;">${escapeHtml(String(j.attempts ?? 0))}/${escapeHtml(String(j.max_attempts ?? 3))}</td>
+                        <td class="text-xs text-muted" style="text-align:right;">${ts ? escapeHtml(formatTime(ts)) : '--'}</td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : '<div class="card"><div class="empty-state" style="padding:36px 12px;"><div class="text-sm text-muted">当前筛选条件下暂无后台任务记录</div></div></div>'}
+        </section>
+      </div>
+    `;
+  }
+
   function renderBody() {
     const body = container.querySelector('#rt-body');
     if (!body) return;
     if (activeTab === 'doctor') body.innerHTML = renderDoctorTab();
+    else if (activeTab === 'worker_jobs') body.innerHTML = renderWorkerJobsTab();
     else if (activeTab === 'agy_home') body.innerHTML = renderAgyHomeTab();
     else if (activeTab === 'lean_agent') body.innerHTML = renderLeanAgentTab();
     else body.innerHTML = renderSilenceJudgeTab();
@@ -730,6 +880,41 @@ export async function mount(container, ctx) {
         await loadRuntimeOnly();
       });
     });
+
+    body.querySelectorAll('[data-job-status]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const next = btn.dataset.jobStatus || '';
+        if (next === jobStatusFilter) return;
+        jobStatusFilter = next;
+        await loadJobsOnly();
+      });
+    });
+
+    body.querySelector('#rt-jobs-refresh-btn')?.addEventListener('click', () => loadJobsOnly());
+  }
+
+  async function loadJobsOnly() {
+    const seq = ++loadSeq;
+    loadingJobs = true;
+    jobsErr = '';
+    if (activeTab === 'worker_jobs') renderBody();
+    try {
+      const qs = new URLSearchParams({ limit: '100' });
+      if (jobStatusFilter) qs.set('status', jobStatusFilter);
+      const res = await apiGet(`/api/core/jobs?${qs.toString()}`);
+      if (destroyed || seq !== loadSeq) return;
+      jobsData = res;
+    } catch (err) {
+      if (destroyed || seq !== loadSeq) return;
+      jobsErr = err.message;
+      showToast(`刷新后台任务队列失败：${err.message}`, 'error');
+    } finally {
+      if (!destroyed && seq === loadSeq) {
+        loadingJobs = false;
+        renderTopBar();
+        renderBody();
+      }
+    }
   }
 
   async function loadRuntimeOnly() {
@@ -757,23 +942,31 @@ export async function mount(container, ctx) {
     const seq = ++loadSeq;
     loadingDoctor = true;
     loadingRuntime = true;
+    loadingJobs = true;
     doctorErr = '';
     runtimeErr = '';
+    jobsErr = '';
     renderHeaderActions();
     try {
-      const [docRes, rtRes] = await Promise.allSettled([
+      const jobQs = new URLSearchParams({ limit: '100' });
+      if (jobStatusFilter) jobQs.set('status', jobStatusFilter);
+      const [docRes, rtRes, jobsRes] = await Promise.allSettled([
         apiGet(forceDoctor ? '/api/runtime/doctor?refresh=1' : '/api/runtime/doctor'),
         apiGet(`/api/runtime/status?days=${encodeURIComponent(judgeWindow)}`),
+        apiGet(`/api/core/jobs?${jobQs.toString()}`),
       ]);
       if (destroyed || seq !== loadSeq) return;
       if (docRes.status === 'fulfilled') doctorData = docRes.value;
       else doctorErr = docRes.reason?.message || '体检请求失败';
       if (rtRes.status === 'fulfilled') runtimeData = rtRes.value;
       else runtimeErr = rtRes.reason?.message || '运行架构请求失败';
+      if (jobsRes.status === 'fulfilled') jobsData = jobsRes.value;
+      else jobsErr = jobsRes.reason?.message || '后台任务请求失败';
     } finally {
       if (!destroyed && seq === loadSeq) {
         loadingDoctor = false;
         loadingRuntime = false;
+        loadingJobs = false;
         renderTopBar();
         renderHeaderActions();
         renderBody();

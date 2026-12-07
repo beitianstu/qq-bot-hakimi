@@ -1397,6 +1397,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 "latest_seq": latest_seq,
                 "napcat_online": bool(ctx.get("napcat_online")),
                 "ws_guard_running": bool(ctx.get("ws_guard_running")),
+                "hakimi_core_running": bool(ctx.get("ws_guard_running")),
                 "policy_enabled": bool(summary.get("policy_enabled", True)),
             }
             self._write_sse_raw(
@@ -1786,13 +1787,13 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 control_action = ""
                 if apply_restart == "auto":
                     if res.get("restart_scope") == "ws-guard":
-                        control_action = "restart-ws-guard"
+                        control_action = "reload-core"
                     elif res.get("restart_scope") == "full":
                         control_action = "restart-bot"
-                elif apply_restart in ("ws-guard", "restart-ws-guard"):
-                    control_action = "restart-ws-guard"
+                elif apply_restart in ("core", "reload-core", "ws-guard", "restart-ws-guard"):
+                    control_action = "reload-core"
                 elif apply_restart in ("reload", "reload-cc-connect"):
-                    control_action = "reload-cc-connect"
+                    control_action = "reload-core"
                 elif apply_restart in ("full", "restart-bot"):
                     control_action = "restart-bot"
 

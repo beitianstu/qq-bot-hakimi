@@ -270,7 +270,7 @@ export async function mount(container, ctx) {
       return;
     }
     const el = ctx.setActions(`
-      <button type="button" class="btn btn-secondary" id="tok-sync-btn" ${syncing ? 'disabled' : ''} title="从 cc-connect.log 增量同步历史轮次">
+      <button type="button" class="btn btn-secondary" id="tok-sync-btn" ${syncing ? 'disabled' : ''} title="从运行日志增量同步历史轮次">
         <span class="${syncing ? 'spin' : ''}">${createIcon('download', 15)}</span>同步日志
       </button>
     `);
@@ -922,7 +922,7 @@ export async function mount(container, ctx) {
         </div>
         <div class="row wrap">
           ${exactCalls > 0 || logCalls > 0 ? `
-            <span class="text-xs text-muted" title="精确分项来自 agy-acp-wrapper 与后台记忆提炼；日志回溯来自历史 cc-connect.log">
+            <span class="text-xs text-muted" title="精确分项来自 hakimi-core 与后台记忆提炼；日志回溯来自历史归档日志">
               ${exactCalls > 0 ? `精确记录 ${exactCalls.toLocaleString()}` : ''}${exactCalls > 0 && logCalls > 0 ? ' · ' : ''}${logCalls > 0 ? `日志回溯 ${logCalls.toLocaleString()}` : ''}
             </span>
           ` : ''}

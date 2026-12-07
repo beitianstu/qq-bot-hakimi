@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 只重启 ws-guard（改了 onebot-ws-guard.py 或 bot.env 里 ws-guard 的设置后用），cc-connect 不用动，会自动重连。
+# 通过 Control API 热重载 hakimi-core 配置与权限策略（不中断 QQ 在线连接）。
 # 双击，或在 Terminal.app 里运行 open restart-ws-guard.command 。
 # 不要从 Claude 桌面应用（含它的终端面板）里直接运行：从那里启动的进程连不上 127.0.0.1。
 set -euo pipefail
@@ -21,11 +21,14 @@ fi
 cd "$PROJECT_DIR"
 "$PY" "$PROJECT_DIR/bot_runner.py" restart-ws-guard
 
-sleep 4
-LOG_FILE="$PROJECT_DIR/data/ws-guard.log"
+sleep 2
+LOG_FILE="$PROJECT_DIR/data/hakimi-core.log"
+if [ ! -f "$LOG_FILE" ] && [ -f "$PROJECT_DIR/data/ws-guard.log" ]; then
+  LOG_FILE="$PROJECT_DIR/data/ws-guard.log"
+fi
 if [ -f "$LOG_FILE" ]; then
   echo ""
-  echo "ws-guard 日志最后几行："
+  echo "$(basename "$LOG_FILE") 最后几行："
   tail -n 6 "$LOG_FILE"
 fi
 echo ""

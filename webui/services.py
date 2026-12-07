@@ -2190,6 +2190,24 @@ def parse_native_log_line(source, raw_line, offset=0, *, default_date=""):
     gm = re.search(r"\b(g:\d+|dm:\d+|u:\d+)\b", msg)
     if gm:
         fields["chat"] = gm.group(1)
+    rm = re.search(r"\brole=([a-zA-Z0-9_-]+)\b", msg)
+    if rm:
+        fields["role"] = rm.group(1)
+    sm = re.search(r"\bsent=(True|False)\b", msg)
+    if sm:
+        sent_ok = sm.group(1) == "True"
+        fields["sent"] = "true" if sent_ok else "false"
+        fields["silent"] = "false" if sent_ok else "true"
+    tm = re.search(r"\btokens=(\d+)\b", msg)
+    if tm:
+        fields["tokens"] = tm.group(1)
+    em = re.search(r"['\"]?e2e_ms['\"]?\s*[:=]\s*(\d+)", msg)
+    if em:
+        e2e_ms = int(em.group(1))
+        fields["duration"] = f"{e2e_ms / 1000.0:.1f}s"
+    pm = re.search(r"\bpid=(\d+)\b", msg)
+    if pm:
+        fields["pid"] = pm.group(1)
 
     return {
         "id": entry_id,
@@ -2738,6 +2756,7 @@ def _build_group_requests_context(force_groups=False):
         "group_map": group_map,
         "role_map": role_map,
         "ws_guard_running": ws_guard_running,
+        "hakimi_core_running": ws_guard_running,
     }
 
 
@@ -2919,6 +2938,7 @@ def list_group_requests(
         "groups": groups,
         "napcat_online": ctx["napcat_online"],
         "ws_guard_running": ctx["ws_guard_running"],
+        "hakimi_core_running": ctx["ws_guard_running"],
         "latest_seq": int(res.get("latest_seq") or 0),
     }
 
@@ -3362,16 +3382,40 @@ def _compute_overview_locked():
     acp_count = acp_proc_count if acp_proc_count > 0 else (acp_active_chats if acp_active_chats > 0 else legacy_acp_count)
     acp_active_count = acp_active_chats if acp_active_chats > 0 else (legacy_acp_count if legacy_acp_count > 0 else acp_proc_count)
 
+    worker_jobs_stats = (
+        core_live.get("worker_jobs")
+        if (core_ok and isinstance(core_live.get("worker_jobs"), dict))
+        else {}
+    )
+    if not worker_jobs_stats:
+        try:
+            from hakimi.store import jobs as _rt_jobs
+
+            worker_jobs_stats = _rt_jobs.queue_stats(db_path=_resolve_analytics_runtime_db_path(env)) or {}
+        except Exception:
+            worker_jobs_stats = {}
+
     hakimi_core_service = {
         "ok": bool(core_ok),
         "running": core_running,
         "status": "running" if core_ok else ("degraded" if core_running else "stopped"),
         "pid": core_proc.get("pid") if core_proc else (core_live.get("pid") if core_ok else None),
         "rss_mb": core_proc.get("rss_mb", 0.0) if core_proc else 0.0,
+        "started": core_proc.get("started", "") if core_proc else "",
+        "version": "hakimi-core (native)",
+        "listen_port": core_port,
         "uptime_seconds": core_live.get("uptime_secs") if core_ok else (core_proc.get("uptime_seconds") if core_proc else None),
         "napcat_ws_connected": bool(core_live.get("napcat_ws_connected")) if core_ok else False,
+        "supervisor_pid": sup_proc.get("pid") if sup_proc else None,
+        "supervisor_alive": bool(sup_proc is not None and sup_proc.get("pid") is not None),
+        "sessions_count": sess_data["total"],
+        "active_sessions": sess_data["live_count"],
+        "live_sessions": sess_data["live_count"],
+        "acp_processes": acp_count,
         "acp_pool": acp_pool_info,
-        "worker_jobs": core_live.get("worker_jobs") if core_ok else {},
+        "worker_jobs": worker_jobs_stats,
+        "last_event": last_event,
+        "error": "" if core_ok else str(core_live.get("error") or ""),
     }
     hakimi_worker_service = {
         "ok": worker_running,
@@ -3379,7 +3423,9 @@ def _compute_overview_locked():
         "status": "running" if worker_running else "stopped",
         "pid": worker_proc.get("pid") if worker_proc else None,
         "rss_mb": worker_proc.get("rss_mb", 0.0) if worker_proc else 0.0,
+        "started": worker_proc.get("started", "") if worker_proc else "",
         "uptime_seconds": worker_proc.get("uptime_seconds") if worker_proc else None,
+        "jobs": worker_jobs_stats,
     }
 
     # Backwards-compatible summary cards mirroring live native health for WebUI JS views
@@ -3672,6 +3718,7 @@ def _compute_overview_locked():
 
     result = {
         "timestamp": _now_iso(),
+        "engine": "native" if control_client.is_native_engine(env) else "legacy",
         "overall": overall,
         "bot": {
             "qq": napcat_service["qq"],
@@ -3703,6 +3750,7 @@ def _compute_overview_locked():
             "napcat_http": http_port,
             "napcat_ws": ws_port,
             "napcat_webui": webui_meta["port"],
+            "hakimi_core": core_port,
             "ws_guard": core_port,
             "cc_connect": core_port,
         },
