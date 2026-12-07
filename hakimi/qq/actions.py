@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import os
 import re
 import secrets
 import threading
@@ -104,6 +105,8 @@ class OutboundActionEngine:
         bot_qq_id: str = "",
         bot_msg_ids: Optional[Union[BotMsgIdRing, Set[str]]] = None,
         runtime_db_path: Optional[str] = None,
+        project_dir: str = _env.PROJECT_DIR,
+        max_voice_concurrency: int = 2,
     ) -> None:
         self.napcat = napcat
         self.bot_qq_id = str(bot_qq_id or "").strip()
@@ -116,6 +119,8 @@ class OutboundActionEngine:
             self.bot_msg_ids = bot_msg_ids
         self._legacy_set_lock = threading.Lock()
         self.runtime_db_path = runtime_db_path
+        self.project_dir = os.path.abspath(os.path.expanduser(project_dir)) if project_dir else _env.PROJECT_DIR
+        self._voice_sem = threading.BoundedSemaphore(max(1, int(max_voice_concurrency)))
 
     def napcat_tuple_call(
         self,
@@ -502,6 +507,180 @@ class OutboundActionEngine:
             },
         )
 
+    def send_voice(
+        self,
+        *,
+        chat_key: Any = "",
+        is_group: Optional[bool] = None,
+        group_id: Any = "",
+        user_id: Any = "",
+        audio_bytes: Optional[bytes] = None,
+        audio_b64: Any = None,
+        file_path: Any = None,
+        transcript: str = "",
+        project_dir: str = "",
+        allowed_dirs: Optional[List[str]] = None,
+        counter_metric: str = "voice_sends",
+        timeout: float = 20.0,
+    ) -> Dict[str, Any]:
+        """Validate MP3/WAV audio (bytes / base64 / confined local file) and send as a QQ voice message."""
+        if isinstance(chat_key, bool) or isinstance(group_id, bool) or isinstance(user_id, bool):
+            return {"sent": False, "message_id": "", "error": "无效的发送目标参数", "status_code": 400}
+        ck_raw = str(chat_key or "").strip()
+        gid_raw = str(group_id or "").strip()
+        uid_raw = str(user_id or "").strip()
+
+        if ck_raw.startswith("qq:g:"):
+            ck_raw = f"g:{ck_raw[5:]}"
+        elif ck_raw.startswith("qq:"):
+            ck_raw = f"dm:{ck_raw[3:]}"
+
+        if ck_raw:
+            if ck_raw.startswith("g:"):
+                eff_is_group = True
+                eff_gid = ck_raw[2:].strip()
+                eff_uid = ""
+                if (is_group is False) or (gid_raw and gid_raw != eff_gid) or uid_raw:
+                    return {"sent": False, "message_id": "", "error": "发送目标参数冲突", "status_code": 400}
+            elif ck_raw.startswith("dm:"):
+                eff_is_group = False
+                eff_gid = ""
+                eff_uid = ck_raw[3:].strip()
+                if (is_group is True) or (uid_raw and uid_raw != eff_uid) or gid_raw:
+                    return {"sent": False, "message_id": "", "error": "发送目标参数冲突", "status_code": 400}
+            else:
+                return {"sent": False, "message_id": "", "error": "无效的 chat_key", "status_code": 400}
+        elif is_group is True:
+            if uid_raw:
+                return {"sent": False, "message_id": "", "error": "发送目标参数冲突", "status_code": 400}
+            eff_is_group, eff_gid, eff_uid = True, gid_raw, ""
+        elif is_group is False:
+            if gid_raw:
+                return {"sent": False, "message_id": "", "error": "发送目标参数冲突", "status_code": 400}
+            eff_is_group, eff_gid, eff_uid = False, "", uid_raw
+        elif gid_raw and uid_raw:
+            return {"sent": False, "message_id": "", "error": "group_id 与 user_id 不能同时指定", "status_code": 400}
+        elif gid_raw:
+            eff_is_group, eff_gid, eff_uid = True, gid_raw, ""
+        elif uid_raw:
+            eff_is_group, eff_gid, eff_uid = False, "", uid_raw
+        else:
+            return {"sent": False, "message_id": "", "error": "缺少目标群号或 QQ 号", "status_code": 400}
+
+        target_id = eff_gid if eff_is_group else eff_uid
+        if not _is_ascii_digits(target_id) or int(target_id) <= 0:
+            lbl = "目标群号" if eff_is_group else "目标 QQ 号"
+            return {"sent": False, "message_id": "", "error": f"无效的{lbl}", "status_code": 400}
+        eff_ck = f"g:{eff_gid}" if eff_is_group else f"dm:{eff_uid}"
+
+        if audio_b64 is not None and not isinstance(audio_b64, str):
+            return {"sent": False, "message_id": "", "error": "audio_b64 必须是字符串", "status_code": 400}
+        if file_path is not None and not isinstance(file_path, str):
+            return {"sent": False, "message_id": "", "error": "file_path 必须是字符串", "status_code": 400}
+        if audio_bytes is not None and not isinstance(audio_bytes, (bytes, bytearray)):
+            return {"sent": False, "message_id": "", "error": "audio_bytes 必须是字节串", "status_code": 400}
+
+        b64_s = (audio_b64 or "").strip() if isinstance(audio_b64, str) else ""
+        fp_s = (file_path or "").strip() if isinstance(file_path, str) else ""
+        has_bytes = audio_bytes is not None
+        active_sources = int(has_bytes) + int(bool(b64_s)) + int(bool(fp_s))
+        if active_sources == 0:
+            return {
+                "sent": False,
+                "message_id": "",
+                "chat_key": eff_ck,
+                "error": "缺少音频输入（请提供 audio_b64 或 file_path）",
+                "status_code": 400,
+            }
+        if active_sources > 1:
+            return {
+                "sent": False,
+                "message_id": "",
+                "chat_key": eff_ck,
+                "error": "音频输入源冲突（audio_bytes / audio_b64 / file_path 仅能三选一）",
+                "status_code": 400,
+            }
+
+        if not self._voice_sem.acquire(blocking=False):
+            return {
+                "sent": False,
+                "message_id": "",
+                "chat_key": eff_ck,
+                "error": "语音发送通道繁忙，请稍后重试",
+                "code": "voice_send_busy",
+                "status_code": 429,
+            }
+        try:
+            eff_proj = project_dir or self.project_dir or _env.PROJECT_DIR
+            eff_dirs = allowed_dirs
+            if eff_dirs is None and fp_s:
+                pol = _perm.load_policy_snapshot()
+                lim = _perm.get_limits(pol, group_id=eff_gid if eff_is_group else None)
+                eff_dirs = lim.get("allowed_local_image_dirs") or ["workspace"]
+
+            if has_bytes:
+                raw = bytes(audio_bytes) if isinstance(audio_bytes, bytearray) else audio_bytes
+                assert raw is not None
+                if not raw:
+                    return {"sent": False, "message_id": "", "chat_key": eff_ck, "error": "音频数据为空", "status_code": 400}
+                if len(raw) > _qq_actions.MAX_AUDIO_BYTES:
+                    return {"sent": False, "message_id": "", "chat_key": eff_ck, "error": "音频数据超过体积上限", "status_code": 413}
+            elif b64_s:
+                raw, err = _qq_actions.decode_audio_b64(b64_s)
+                if not raw:
+                    sc = 413 if "超过体积上限" in err else 400
+                    return {"sent": False, "message_id": "", "chat_key": eff_ck, "error": err, "status_code": sc}
+            else:
+                raw, err = _qq_actions.resolve_allowed_local_audio(fp_s, project_dir=eff_proj, allowed_dirs=eff_dirs)
+                if not raw:
+                    sc = 413 if "超过体积上限" in err else 400
+                    return {"sent": False, "message_id": "", "chat_key": eff_ck, "error": err, "status_code": sc}
+
+            fmt = _qq_actions.detect_audio_format(raw)
+            if not fmt:
+                return {
+                    "sent": False,
+                    "message_id": "",
+                    "chat_key": eff_ck,
+                    "error": "音频内容不是有效的 MP3 或 WAV 格式",
+                    "status_code": 400,
+                }
+
+            ok, data, send_err = _qq_actions.send_voice_bytes(
+                raw,
+                eff_is_group,
+                group_id=eff_gid,
+                dm_user_id=eff_uid,
+                call_api=self.napcat_tuple_call,
+                timeout=timeout,
+            )
+            if not ok:
+                return {
+                    "sent": False,
+                    "message_id": "",
+                    "chat_key": eff_ck,
+                    "format": fmt,
+                    "error": send_err or "NapCat 语音发送失败",
+                    "status_code": 502,
+                    "raw": data,
+                }
+            mid = _qq_actions._extract_sent_msg_id(data)
+            clean_tr = str(transcript or "").strip() if isinstance(transcript, str) else ""
+            archive_txt = f"[语音] {clean_tr}" if clean_tr else "[语音]"
+            self._record_bot_msg(eff_ck, mid, archive_txt)
+            _store_tokens.increment_counter(counter_metric, 1, db_path=self.runtime_db_path)
+            return {
+                "sent": True,
+                "message_id": mid,
+                "chat_key": eff_ck,
+                "format": fmt,
+                "bytes": len(raw),
+                "status_code": 200,
+                "raw": data,
+            }
+        finally:
+            self._voice_sem.release()
+
     def _plan_and_validate_reply(
         self,
         *,
@@ -628,7 +807,7 @@ class OutboundActionEngine:
             dm_user_id="" if is_group else user_id,
             bot_qq_id=self.bot_qq_id,
             admin_qq_ids=admin_ids,
-            project_dir=_env.PROJECT_DIR,
+            project_dir=self.project_dir,
             policy=policy,
             napcat_call=self.napcat_tuple_call,
             turn_images=inbound_images or [],

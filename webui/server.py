@@ -39,6 +39,7 @@ else:
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB safety limit
 MAX_STICKER_UPLOAD_BYTES = 18 * 1024 * 1024  # 18 MB limit for base64 sticker uploads
+MAX_VOICE_UPLOAD_BYTES = 24 * 1024 * 1024  # 24 MB limit for base64 MP3/WAV voice uploads
 MAX_SSE_CONNECTIONS = 16
 MAX_SSE_LINE_BYTES = 65536
 REQUEST_SOCKET_TIMEOUT = 30.0
@@ -149,6 +150,7 @@ def _build_csp_header():
         f"script-src {script_src}; "
         f"style-src 'self' 'unsafe-inline'; "
         f"img-src 'self' data: blob: https: http:; "
+        f"media-src 'self' data: blob:; "
         f"font-src 'self' data:; "
         f"connect-src 'self'; "
         f"frame-src 'self' http://127.0.0.1:* http://localhost:*; "
@@ -1667,14 +1669,18 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 return self._send_ok(services.send_session_message(body))
 
+            if method == "POST" and path == "/api/sessions/send-voice":
+                body = self._read_json_body(max_bytes=MAX_VOICE_UPLOAD_BYTES)
+                return self._send_ok(services.send_session_voice(body))
+
             if path.startswith("/api/sessions/"):
                 sid = urllib.parse.unquote(path[len("/api/sessions/"):]).strip("/")
-                if method == "GET" and sid not in ("archive", "send"):
+                if method == "GET" and sid not in ("archive", "send", "send-voice"):
                     limit = _parse_int_param(qs.get("limit", ["120"])[0], 120, min_val=1, max_val=1000)
                     hide_silent = _parse_bool_param(qs.get("hide_silent", [""])[0], False)
                     q = qs.get("q", [""])[0]
                     return self._send_ok(services.get_session_detail(sid, limit=limit, hide_silent=hide_silent, query=q))
-                if method == "DELETE" and sid not in ("archive", "send"):
+                if method == "DELETE" and sid not in ("archive", "send", "send-voice"):
                     return self._send_ok(services.delete_session(sid))
 
             if method == "GET" and path == "/api/napcat/group-history":

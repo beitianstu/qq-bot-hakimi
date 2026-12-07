@@ -504,13 +504,13 @@ def _v4_build_style_section(enabled: Dict[str, bool]) -> str:
     return "\n".join(lines) + "\n"
 
 _V4_INTERACTION_EXAMPLES: Tuple[str, ...] = (
-    "- 新人进群：欢迎新同学来玩呀 [[QQ:meme id=1]]",
+    '- 新人进群：欢迎新同学来玩呀 [[QQ:meme q="欢迎"]]',
     "- 群友戳了戳你：干嘛突然戳我 [[QQ:poke qq=200001]]",
 )
 
 
 def _v4_build_output_format_section(enabled: Dict[str, bool]) -> str:
-    """Concise V4 Hybrid Structured Outbound Protocol rules (~115 chars)."""
+    """Concise V4 Hybrid Structured Outbound Protocol rules (~130 chars)."""
     lookup_kinds: List[str] = []
     if enabled.get("memory_recall", True):
         lookup_kinds.append("wiki")
@@ -530,7 +530,7 @@ def _v4_build_output_format_section(enabled: Dict[str, bool]) -> str:
     ]
     if lookup_kinds:
         joined = "/".join(lookup_kinds)
-        lines.append(f"- 需先查资料再答时仅输出 `<lookup>[[QQ:{joined} ...]]</lookup>`。")
+        lines.append(f"- 日常回复一步直出；仅当确需深查且未调 MCP 工具时才输出 `<lookup>[[QQ:{joined} ...]]</lookup>`。")
     return "\n".join(lines) + "\n"
 
 
@@ -583,9 +583,15 @@ def _v4_build_honesty_section(enabled: Dict[str, bool]) -> str:
 def _v4_build_memory_section(enabled: Dict[str, bool]) -> str:
     lines = ["## 七、记忆与上下文"]
     if enabled.get("memory_recall", True):
-        lines.append("- `<data src=memory>` 里的长期记忆和目录索引像熟人一样自然带过，不提记忆库；需要查某个实体/主题详情时可用 `[[QQ:wiki q=\"关键词\"]]`；**私聊内容绝不带入群聊**。")
+        lines.append(
+            "- `<data src=memory>` 里的长期记忆与 `[近况]` 像熟人一样自然带过，不提记忆库；"
+            "仅当确需深查某人或老梗详细档案时才调 `qq_lookup(kind=\"memory\")` 或 `[[QQ:wiki q=\"关键词\"]]`；**私聊内容绝不带入群聊**。"
+        )
     if enabled.get("chat_history_lookup", True):
-        lines.append("- 记不清较早原话时，先用 `[[QQ:history ...]]` 翻查本会话原始记录后再答，不硬猜。")
+        lines.append(
+            "- `<data src=handoff>` 是前情摘要，近期原话已在 `<data src=history>`；"
+            "仅当被问及更早原话且上下文确无记录时，才调 `qq_lookup(kind=\"history\")` 或 `[[QQ:history ...]]` 翻查，不硬猜。"
+        )
     lines.append("- 群聊按增量给出，“你”是自己，成员 QQ 号见 `[成员]`；不重复自己刚说过的话。")
     return "\n".join(lines) + "\n"
 
@@ -707,7 +713,7 @@ def render_v4_constitution(
     return compiled
 
 
-_V4_NO_LOOKUP_DIRECTIVE = "⟦本轮禁止 <lookup>，请直接输出 <reply>...</reply> 或 <silent/>⟧"
+_V4_NO_LOOKUP_DIRECTIVE = "⟦本轮禁止 <lookup>，请直接输出 <reply>...</reply> 或 <silent/>（禁调 qq_lookup）⟧"
 
 
 def render_v4_status_header(
@@ -721,11 +727,13 @@ def render_v4_status_header(
     is_task: bool = False,
     allow_local_tools: bool = False,
     web_search_denied: bool = False,
+    meme_denied: bool = False,
+    poke_denied: bool = False,
     allow_lookup: bool = True,
 ) -> str:
     """Render a clean human-readable V4 status header without cryptic letter codes (<= 60 chars for status line).
 
-    When ``allow_lookup=False``, appends an explicit trusted directive forbidding ``<lookup>`` for this turn.
+    When ``allow_lookup=False``, appends an explicit trusted directive forbidding ``<lookup>`` and ``qq_lookup`` for this turn.
     """
     scene_prefix = "群" if is_group else "私"
     clean_mode = (mode_label or ("潜水" if is_group else "对话")).replace("⟦", "").replace("⟧", "").replace("｜", "")
@@ -735,9 +743,15 @@ def render_v4_status_header(
         clean_mode = "管戳"
     scene_part = f"{scene_prefix}·{clean_mode}" if clean_mode else scene_prefix
 
-    no_web_tag = "·禁搜" if web_search_denied else ""
+    deny_tags = ""
+    if web_search_denied:
+        deny_tags += "·禁搜"
+    if meme_denied:
+        deny_tags += "·禁表情"
+    if poke_denied:
+        deny_tags += "·禁戳"
     if is_join:
-        header = f"⟦{scene_part}｜新人事件{no_web_tag}⟧"
+        header = f"⟦{scene_part}｜新人事件{deny_tags}⟧"
         if len(header) > V2_STATUS_HEADER_MAX_CHARS:
             header = header[: V2_STATUS_HEADER_MAX_CHARS - 1] + "⟧"
         if not allow_lookup:
@@ -749,8 +763,8 @@ def render_v4_status_header(
         role_short += "·任务"
     if (not is_group) and allow_local_tools:
         role_short += "+T"
-    if no_web_tag:
-        role_short += no_web_tag
+    if deny_tags:
+        role_short += deny_tags
     uid = re.sub(r"[^0-9A-Za-z_-]", "", str(sender_id or ""))[:14] or "?"
 
     fixed_len = len(f"⟦{scene_part}｜({uid})·{role_short}⟧")

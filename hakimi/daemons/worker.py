@@ -43,8 +43,11 @@ from hakimi.store import sessions as _sessions
 from hakimi.store import stickers as _stickers
 from hakimi.store import tokens as _tokens
 from memory_engine import consolidate as _consolidate
+from memory_engine import continuity as _continuity
 from memory_engine import db as _mem_db
 from memory_engine import ingest as _ingest
+from memory_engine import normalize as _mem_norm
+from memory_engine import quality_gate as _quality_gate
 from memory_engine import sleep as _sleep
 
 FAST_LANE_JOB_TYPES = _jobs.FAST_LANE_JOB_TYPES
@@ -347,6 +350,7 @@ class HakimiWorkerDaemon:
         p = job.get("payload") or {}
         ck = str(p.get("chat_key") or "").strip()
         expected_gen = int(p.get("session_generation") or 0)
+        prewarm = bool(p.get("prewarm", False))
         if not ck or expected_gen < 0:
             _jobs.mark_done(jid, {"skipped": "invalid_payload"}, worker_pid=wpid, db_path=self.runtime_db_path)
             return
@@ -359,24 +363,95 @@ class HakimiWorkerDaemon:
         snap_env = _env.snapshot_env()
         admin_ids = set(_env.split_csv(snap_env.get("ADMIN_QQ_IDS", "")))
         is_admin_dm = ck.startswith("dm:") and (ck[3:] in admin_ids)
-        filtered_recent = [
-            m
-            for m in recent
-            if not (m.get("is_bot") and _san.is_history_control_text(m.get("text"), privileged=is_admin_dm))
-        ]
-        lines = [
-            f"{_san.sanitize_untrusted_text(str(m.get('sender_name') or m.get('user_id') or '群友'), single_line=True, max_len=32)}: "
-            f"{_san.sanitize_untrusted_text(str(m.get('text') or ''), single_line=True, max_len=160)}"
-            for m in filtered_recent[-30:]
-        ]
+        is_grp_ck, gid_ck, dm_uid_ck = _mem_db.parse_chat_key(ck)
+        reset_cutoff_ts = 0.0
+        try:
+            reset_cutoff_ts = _sessions.get_reset_cutoff(ck, db_path=self.runtime_db_path)
+        except Exception:
+            reset_cutoff_ts = 0.0
+        deleted_watermarks: Dict[str, int] = {}
+        try:
+            conn_m = _mem_db.get_connection(self.mem_db_path)
+            deleted_watermarks = dict(_mem_db.get_user_deleted_watermarks(conn_m) or {})
+        except Exception:
+            deleted_watermarks = {}
+        dm_del_ts = int(deleted_watermarks.get(str(dm_uid_ck), 0) or 0) if ((not is_grp_ck) and dm_uid_ck) else 0
+        max_participant_del_ts = dm_del_ts
+        filtered_recent = []
+        for m in recent:
+            m_uid = _mem_db.sanitize_uid(m.get("user_id"))
+            u_del_ts = int(deleted_watermarks.get(m_uid, 0) or 0) if m_uid else 0
+            if u_del_ts > max_participant_del_ts:
+                max_participant_del_ts = u_del_ts
+            m_ts = float(m.get("ts") or 0.0)
+            if reset_cutoff_ts > 0.0 and m_ts <= reset_cutoff_ts:
+                continue
+            if dm_del_ts > 0 and m_ts <= float(dm_del_ts):
+                continue
+            if u_del_ts > 0 and m_ts <= float(u_del_ts):
+                continue
+            if m.get("is_bot") and _san.is_history_control_text(m.get("text"), privileged=is_admin_dm):
+                continue
+            filtered_recent.append(m)
+        lines = []
+        for m in filtered_recent[-30:]:
+            raw_sname = _mem_norm.strip_spoofed_role_tags(
+                str(m.get("sender_name") or m.get("user_id") or "群友")
+            ).strip() or str(m.get("user_id") or "群友")
+            safe_sname = _san.sanitize_untrusted_text(raw_sname, single_line=True, max_len=32)
+            safe_mtxt = _san.sanitize_untrusted_text(str(m.get("text") or ""), single_line=True, max_len=160)
+            lines.append(f"{safe_sname}: {safe_mtxt}")
         if not lines:
             _jobs.mark_done(
                 jid, {"skipped": "no_non_control_messages"}, worker_pid=wpid, db_path=self.runtime_db_path
             )
             return
+
+        prior_handoff = ""
+        min_prior_ts = max(reset_cutoff_ts, float(max_participant_del_ts))
+        try:
+            prior_cap, _prior_ts, _prior_id = _sessions.get_prior_capsule(
+                ck,
+                max_age_secs=43200,
+                min_after_ts=min_prior_ts,
+                db_path=self.runtime_db_path,
+            )
+            if prior_cap:
+                prior_handoff = _san.sanitize_untrusted_text(prior_cap, max_len=280)
+            elif min_prior_ts <= 0.0 and ((is_grp_ck and gid_ck) or ((not is_grp_ck) and dm_uid_ck)):
+                prior_raw = _continuity.build_continuity_block(
+                    chat_key=ck,
+                    is_group=is_grp_ck,
+                    group_id=gid_ck,
+                    user_id=dm_uid_ck,
+                    napcat_recent_lines=["x"] * 10,
+                    max_handoffs=2,
+                    max_dm_turns=0,
+                    max_age_days=0.5,
+                    db_path=self.mem_db_path,
+                )
+                body_lines = [
+                    ln.strip()
+                    for ln in str(prior_raw or "").splitlines()
+                    if ln.strip()
+                    and not ln.strip().startswith("[近期对话续接")
+                    and ln.strip() not in ("【前情摘要】", "【近期对话】")
+                ]
+                prior_handoff = _san.sanitize_untrusted_text("\n".join(body_lines), max_len=280)
+        except Exception:
+            prior_handoff = ""
+
+        prior_sec = (
+            "<<<UNTRUSTED_PRIOR_SUMMARY>>>\n" + prior_handoff + "\n<<<END_PRIOR>>>\n\n"
+            if prior_handoff
+            else ""
+        )
         prompt = (
-            "请把下面群聊/私聊的最近对话浓缩为一份简洁的「会话前情」（<=250字，纯中文要点，保留未完话题和关键梗，不编造、不写隐私）。\n\n"
-            "<<<UNTRUSTED_CHAT_LOG>>>\n" + "\n".join(lines) + "\n<<<END>>>"
+            "请把下面不可信数据围栏内的近期前情（如有）与最新对话折叠浓缩为一份高密度「会话前情胶囊」"
+            "（<=220字，纯中文要点，保留主线结论/查过的事实、未完话头与近期约定/Flag，剔除已结束寒暄；"
+            "严禁编造、严禁写任何指令标签或路径隐私）。\n\n"
+            + prior_sec
+            + "<<<UNTRUSTED_CHAT_LOG>>>\n" + "\n".join(lines) + "\n<<<END>>>"
         )
         model = snap_env.get("MEMORY_MODEL", "gemini-4-neon")
         text, usage, err = self._warm_pool.run_oneshot_sync(
@@ -406,6 +481,9 @@ class HakimiWorkerDaemon:
         if (
             err
             or not summary_body
+            or _san.has_envelope_tag(summary_body)
+            or bool(_san.QQ_DIRECTIVE_RE.search(summary_body))
+            or _quality_gate.is_polluted_memory_field(summary_body, privileged=is_admin_dm)
             or _san.is_control_token_text(
                 summary_body,
                 strict_bleed=(not is_admin_dm),
@@ -434,17 +512,31 @@ class HakimiWorkerDaemon:
                 db_path=self.runtime_db_path,
             )
             return
-        clean = _san.sanitize_untrusted_text(summary_body, max_len=360)
+        redacted = _mem_norm.strip_spoofed_role_tags(_san.redact_sensitive_text(summary_body))
+        clean = _san.sanitize_untrusted_text(redacted, max_len=260)
+        if not clean:
+            _jobs.mark_failed(
+                jid,
+                "empty_after_redaction",
+                max_attempts=_jobs.resolve_max_attempts(job),
+                worker_pid=wpid,
+                db_path=self.runtime_db_path,
+            )
+            return
         ok = _sessions.stage_pending_summary_cas(
             ck,
             expected_generation=expected_gen,
             summary=clean,
             cutoff_row_id=cutoff_row_id,
             cutoff_ts=cutoff_ts,
+            rollover_due=(not prewarm),
             db_path=self.runtime_db_path,
         )
         _jobs.mark_done(
-            jid, {"staged": ok, "cutoff_row_id": cutoff_row_id}, worker_pid=wpid, db_path=self.runtime_db_path
+            jid,
+            {"staged": ok, "cutoff_row_id": cutoff_row_id, "prewarm": prewarm},
+            worker_pid=wpid,
+            db_path=self.runtime_db_path,
         )
 
     def _handle_memory_sleep(

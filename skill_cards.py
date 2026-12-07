@@ -377,34 +377,48 @@ def resolve_card_query(query: str) -> Optional[str]:
     return best_id
 
 
+_DIRECTORY_INLINE_HINTS: Dict[str, str] = {
+    "meme": '发表情包 `[[QQ:meme q="情绪或梗词"]]`（一步直出，勿重复描述画面）；暗收通用梗图 `[[QQ:meme_save img=序号]]`（禁收照片/截图）',
+    "poke": "回戳互动 `[[QQ:poke qq=目标QQ号]]`（克制不连戳）",
+    "react": "消息贴表情 `[[QQ:react msg_id=消息ID emoji=赞]]`",
+    "reply_at": "@群友 `[[QQ:at qq=目标QQ号]]`、引用 `[[QQ:reply msg_id=消息ID]]`、撤回自己 `[[QQ:recall target=last]]`",
+    "history": '低频翻查较早原话：调 `call_mcp_tool(ServerName="hakimi_ro", ToolName="qq_lookup", Arguments={"kind":"history","query":"关键词"})` 或 `<lookup>[[QQ:history q="关键词"]]</lookup>`',
+    "wiki": '低频查阅人物/老梗详情：调 `call_mcp_tool(ServerName="hakimi_ro", ToolName="qq_lookup", Arguments={"kind":"memory","query":"关键词"})` 或 `<lookup>[[QQ:wiki q="关键词"]]</lookup>`',
+    "image": "跟图 `[[QQ:sticker msg_id=消息ID]]` 或发可靠公网图 `[[QQ:image url=https://...]]`",
+    "admin_mod": "管理员专用（撤回他人、禁言、踢人、改名片、设精华、入群审批、@全体；系统按需加载）",
+}
+
+
 def render_directory(
     allowed_caps: Optional[Iterable[str]] = None,
     *,
     enabled_plugins: Optional[Dict[str, bool]] = None,
 ) -> str:
-    """Render compact (<280 tok) skill directory for V4 static S-layer or filtered view.
+    """Render compact (<320 tok) skill directory for V4 static S-layer or filtered view.
 
     When ``allowed_caps`` is None, lists all cards whose backing plugin is enabled
-    (used for the static S-layer constitution); per-turn card loading and action
-    execution always enforce ``bot_permissions.is_allowed()``.
+    with 1-line inline syntax so everyday turns require zero per-turn card bloat;
+    per-turn status flags and outbound action execution enforce ``bot_permissions.is_allowed()``.
     """
     lines: List[str] = []
     cap_set = set(allowed_caps) if allowed_caps is not None else None
     for card in SKILL_CARDS:
+        cid = card["card_id"]
         if not _plugin_enabled(card.get("plugin_id"), enabled_plugins):
             continue
         if cap_set is not None and not is_card_allowed(
-            card["card_id"], cap_set, enabled_plugins=enabled_plugins
+            cid, cap_set, enabled_plugins=enabled_plugins
         ):
             continue
-        lines.append(f"- `{card['card_id']}`：{card['brief']}")
+        desc = card["brief"] if cap_set is not None else _DIRECTORY_INLINE_HINTS.get(cid, card["brief"])
+        lines.append(f"- `{cid}`：{desc}")
     if not lines:
         return ""
     header = (
-        "## 六、可用技能目录（按需自动加载，缺卡片时可先只输出 `[[QQ:skill q=\"技能名\"]]` 内部调取）\n"
+        "## 六、可用技能目录（日常动作一步直出；日常闲聊严禁调 `qq_lookup`，缺详细语法时可查 `skill`）\n"
     )
     footer = (
-        "- 仅使用当前已加载卡片或已开放权限的 `[[QQ:...]]` 语法，绝不手写 `[CQ:...]`；未开放的能力直接礼貌说明无权限。\n"
+        "- 严禁使用状态栏标明禁止（如 `·禁表情`、`·禁戳`）或未授权的 `[[QQ:...]]` 动作，绝不手写 `[CQ:...]`。\n"
     )
     return header + "\n".join(lines) + "\n" + footer
 

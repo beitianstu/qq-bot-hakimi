@@ -10,9 +10,128 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import runtime_db as _rdb
+
+
+def _wm_key(chat_key: str) -> str:
+    return f"wm:{str(chat_key or '').strip()}"
+
+
+def _reset_key(chat_key: str) -> str:
+    return f"reset_ts:{str(chat_key or '').strip()}"
+
+
+def _prior_capsule_key(chat_key: str) -> str:
+    return f"prior_capsule:{str(chat_key or '').strip()}"
+
+
+def get_reset_cutoff(chat_key: str, *, db_path: Optional[str] = None) -> float:
+    """Return durable ``/new`` reset timestamp for ``chat_key`` from ``sync_state`` (survives watermarks & recycles)."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return 0.0
+    with _rdb.read_conn(db_path) as conn:
+        row = conn.execute("SELECT val FROM sync_state WHERE key = ?", (_reset_key(ck),)).fetchone()
+    if row is None or not row[0]:
+        return 0.0
+    try:
+        return max(0.0, float(str(row[0]).strip()))
+    except Exception:
+        return 0.0
+
+
+def get_prior_capsule(
+    chat_key: str,
+    *,
+    max_age_secs: int = 43200,
+    min_after_ts: float = 0.0,
+    db_path: Optional[str] = None,
+) -> Tuple[str, int, int]:
+    """Return last consumed rolling capsule ``(summary, cutoff_ts, cutoff_row_id)`` if within ``max_age_secs``."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return "", 0, 0
+    with _rdb.read_conn(db_path) as conn:
+        row = conn.execute("SELECT val FROM sync_state WHERE key = ?", (_prior_capsule_key(ck),)).fetchone()
+    if row is None or not row[0]:
+        return "", 0, 0
+    try:
+        arr = json.loads(str(row[0]))
+        if not isinstance(arr, list) or len(arr) < 2:
+            return "", 0, 0
+        txt = str(arr[0] or "").strip()
+        cut_ts = int(arr[1] or 0)
+        cut_id = int(arr[2] or 0) if len(arr) >= 3 else 0
+        if not txt or cut_ts <= 0:
+            return "", 0, 0
+        if max_age_secs > 0 and cut_ts < int(time.time()) - int(max_age_secs):
+            return "", 0, 0
+        if min_after_ts > 0.0 and float(cut_ts) <= float(min_after_ts):
+            return "", 0, 0
+        return txt, cut_ts, cut_id
+    except Exception:
+        return "", 0, 0
+
+
+def get_watermark(chat_key: str, *, db_path: Optional[str] = None) -> Tuple[str, float, str]:
+    """Return persisted ``(sid_or_reset_tag, watermark_ts, watermark_msg_id)`` from ``sync_state``."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return "", 0.0, ""
+    with _rdb.read_conn(db_path) as conn:
+        row = conn.execute("SELECT val FROM sync_state WHERE key = ?", (_wm_key(ck),)).fetchone()
+    if row is None or not row[0]:
+        return "", 0.0, ""
+    try:
+        arr = json.loads(str(row[0]))
+        if isinstance(arr, list) and len(arr) >= 3:
+            return str(arr[0] or "").strip(), max(0.0, float(arr[1] or 0.0)), str(arr[2] or "").strip()
+    except Exception:
+        pass
+    return "", 0.0, ""
+
+
+def set_watermark(
+    chat_key: str,
+    sid: str,
+    watermark_ts: float,
+    watermark_msg_id: str = "",
+    *,
+    db_path: Optional[str] = None,
+) -> None:
+    """Persist ``(sid, watermark_ts, watermark_msg_id)`` in existing ``sync_state`` table (zero DDL)."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return
+    payload = json.dumps(
+        [str(sid or "").strip(), max(0.0, float(watermark_ts or 0.0)), str(watermark_msg_id or "").strip()],
+        ensure_ascii=False,
+    )
+    with _rdb.write_tx(db_path) as conn:
+        conn.execute("INSERT OR REPLACE INTO sync_state(key, val) VALUES (?, ?)", (_wm_key(ck), payload))
+
+
+def clear_watermark(
+    chat_key: str,
+    *,
+    reset_cutoff_ts: Optional[float] = None,
+    db_path: Optional[str] = None,
+) -> None:
+    """Clear watermark for ``chat_key``, or stamp durable ``__reset__`` cutoff on explicit ``/new``."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return
+    with _rdb.write_tx(db_path) as conn:
+        if reset_cutoff_ts is not None and reset_cutoff_ts > 0.0:
+            cut_f = float(reset_cutoff_ts)
+            payload = json.dumps(["__reset__", cut_f, ""], ensure_ascii=False)
+            conn.execute("INSERT OR REPLACE INTO sync_state(key, val) VALUES (?, ?)", (_wm_key(ck), payload))
+            conn.execute("INSERT OR REPLACE INTO sync_state(key, val) VALUES (?, ?)", (_reset_key(ck), str(cut_f)))
+            conn.execute("DELETE FROM sync_state WHERE key = ?", (_prior_capsule_key(ck),))
+        else:
+            conn.execute("DELETE FROM sync_state WHERE key = ?", (_wm_key(ck),))
 
 
 def _row_to_dict(row: Any) -> Dict[str, Any]:
@@ -96,17 +215,42 @@ def upsert_session(
         if append_history_sid and append_history_sid not in hist:
             hist.append(str(append_history_sid))
             hist = hist[-30:]
-        new_sid = cur["active_agy_sid"] if active_agy_sid is None else str(active_agy_sid)
+        prev_sid = str(cur["active_agy_sid"] or "").strip()
+        new_sid = prev_sid if active_agy_sid is None else str(active_agy_sid)
         new_agent = cur["agent_name"] if agent_name is None else str(agent_name)
         new_model = cur["model"] if model is None else str(model)
         new_tl = cur["thought_level"] if thought_level is None else str(thought_level)
         new_turns = cur["turns_since_rollover"] if turns_since_rollover is None else max(0, int(turns_since_rollover))
         new_due = cur["rollover_due"] if rollover_due is None else bool(rollover_due)
         new_gen = int(cur["session_generation"] or 1) + (1 if bump_generation else 0)
-        new_summary = "" if clear_pending_summary else str(cur["pending_summary"] or "")
-        new_cut_id = 0 if clear_pending_summary else int(cur["summary_cutoff_row_id"] or 0)
-        new_cut_ts = 0 if clear_pending_summary else int(cur["summary_cutoff_ts"] or 0)
+        prev_pending = str(cur.get("pending_summary") or "").strip()
+        prev_cut_id = int(cur.get("summary_cutoff_row_id") or 0)
+        prev_cut_ts = int(cur.get("summary_cutoff_ts") or 0)
+        new_summary = "" if clear_pending_summary else prev_pending
+        new_cut_id = 0 if clear_pending_summary else prev_cut_id
+        new_cut_ts = 0 if clear_pending_summary else prev_cut_ts
         new_taint = [] if clear_taint else list(cur["untrusted_taint"])
+
+        if clear_taint:
+            conn.execute("DELETE FROM sync_state WHERE key = ?", (_prior_capsule_key(ck),))
+        elif clear_pending_summary and prev_pending:
+            cap_payload = json.dumps([prev_pending, prev_cut_ts or now, prev_cut_id], ensure_ascii=False)
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_state(key, val) VALUES (?, ?)",
+                (_prior_capsule_key(ck), cap_payload),
+            )
+
+        if bump_generation or (active_agy_sid is not None and (not new_sid or (prev_sid and new_sid != prev_sid))):
+            wm_row = conn.execute("SELECT val FROM sync_state WHERE key = ?", (_wm_key(ck),)).fetchone()
+            keep_reset_stamp = False
+            if wm_row and wm_row[0]:
+                try:
+                    parsed_wm = json.loads(str(wm_row[0]))
+                    keep_reset_stamp = isinstance(parsed_wm, list) and len(parsed_wm) >= 2 and parsed_wm[0] == "__reset__"
+                except Exception:
+                    keep_reset_stamp = False
+            if not keep_reset_stamp:
+                conn.execute("DELETE FROM sync_state WHERE key = ?", (_wm_key(ck),))
 
         conn.execute(
             "INSERT INTO sessions("
@@ -142,16 +286,18 @@ def stage_pending_summary_cas(
     summary: str,
     cutoff_row_id: int,
     cutoff_ts: int,
+    rollover_due: bool = True,
     db_path: Optional[str] = None,
 ) -> bool:
-    """Atomically store Turn-20 rollover summary ONLY if ``session_generation`` matches (CAS)."""
+    """Atomically store rollover summary ONLY if ``session_generation`` matches (CAS)."""
     now = int(time.time())
+    due_int = 1 if rollover_due else 0
     with _rdb.write_tx(db_path) as conn:
         cur = conn.execute(
             "UPDATE sessions SET pending_summary = ?, summary_cutoff_row_id = ?, "
-            "summary_cutoff_ts = ?, rollover_due = 1, updated_at = ? "
+            "summary_cutoff_ts = ?, rollover_due = ?, updated_at = ? "
             "WHERE chat_key = ? AND session_generation = ?",
-            (str(summary or ""), int(cutoff_row_id), int(cutoff_ts), now, chat_key, int(expected_generation)),
+            (str(summary or ""), int(cutoff_row_id), int(cutoff_ts), due_int, now, chat_key, int(expected_generation)),
         )
         return cur.rowcount == 1
 
@@ -201,6 +347,11 @@ def set_untrusted_taint(
 
 
 def delete_session(chat_key: str, *, db_path: Optional[str] = None) -> bool:
+    ck = str(chat_key or "").strip()
     with _rdb.write_tx(db_path) as conn:
-        cur = conn.execute("DELETE FROM sessions WHERE chat_key = ?", (str(chat_key or "").strip(),))
+        conn.execute(
+            "DELETE FROM sync_state WHERE key IN (?, ?, ?)",
+            (_wm_key(ck), _reset_key(ck), _prior_capsule_key(ck)),
+        )
+        cur = conn.execute("DELETE FROM sessions WHERE chat_key = ?", (ck,))
         return cur.rowcount > 0

@@ -267,7 +267,9 @@ def default_db_path() -> str:
 
 
 def resolve_db_path(db_path: Optional[str] = None) -> str:
-    raw = str(db_path or "").strip()
+    if db_path is not None and not isinstance(db_path, (str, os.PathLike)):
+        raise TypeError(f"db_path must be str or PathLike, got {type(db_path).__name__}")
+    raw = os.fspath(db_path).strip() if db_path is not None else ""
     if raw:
         return raw if (raw == ":memory:" or raw.startswith("file:")) else os.path.abspath(os.path.expanduser(raw))
     return default_db_path()

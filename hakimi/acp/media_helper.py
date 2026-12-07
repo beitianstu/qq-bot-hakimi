@@ -30,7 +30,7 @@ def _process_image_bytes(raw_bytes: bytes, *, max_dim: int = 1280, quality: int 
     if not raw_bytes:
         return {"ok": False, "error": "empty_image"}
     try:
-        from PIL import Image  # type: ignore
+        from PIL import Image, ImageOps  # type: ignore
     except ImportError:
         # Pure-stdlib pass-through when Pillow is not installed
         mime = "image/png" if raw_bytes.startswith(b"\x89PNG") else (
@@ -39,6 +39,16 @@ def _process_image_bytes(raw_bytes: bytes, *, max_dim: int = 1280, quality: int 
             )
         )
         return {"ok": True, "mime": mime, "b64": base64.b64encode(raw_bytes).decode("ascii"), "pillow": False}
+
+    def _to_rgb_white_bg(img: Any) -> Any:
+        if img.mode == "RGB":
+            return img
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in getattr(img, "info", {})):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            return bg
+        return img.convert("RGB")
 
     try:
         Image.MAX_IMAGE_PIXELS = 25_000_000
@@ -66,7 +76,7 @@ def _process_image_bytes(raw_bytes: bytes, *, max_dim: int = 1280, quality: int 
                     fw, fh = getattr(im, "size", (0, 0))
                     if fw <= 0 or fh <= 0 or (fw * fh) > 25_000_000:
                         return {"ok": False, "error": "image_pixels_exceeded"}
-                    fr = im.convert("RGB")
+                    fr = _to_rgb_white_bg(im)
                     fr.thumbnail((max_dim // max(1, len(picks)), max_dim))
                     frames.append(fr)
                 total_w = sum(f.width for f in frames)
@@ -78,7 +88,9 @@ def _process_image_bytes(raw_bytes: bytes, *, max_dim: int = 1280, quality: int 
                     x += f.width
                 out_im = canvas
             else:
-                out_im = im.convert("RGB")
+                im.seek(0)
+                transposed = ImageOps.exif_transpose(im)
+                out_im = _to_rgb_white_bg(transposed)
                 out_im.thumbnail((max_dim, max_dim))
             buf = io.BytesIO()
             out_im.save(buf, format="JPEG", quality=max(40, min(95, int(quality))), optimize=True)
@@ -161,7 +173,7 @@ class MediaHelperClient:
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.DEVNULL,
-            "limit": 16 * 1024 * 1024,
+            "limit": 24 * 1024 * 1024,
         }
         kwargs.update(_proc.isolated_popen_kwargs())
         self._proc = await asyncio.create_subprocess_exec(
@@ -202,46 +214,55 @@ class MediaHelperClient:
     async def normalize_image(
         self, raw_bytes: bytes, *, max_dim: int = 1280, quality: int = 82
     ) -> Dict[str, Any]:
-        """Decode & resize ``raw_bytes`` in the isolated subprocess (10s hard timeout)."""
+        """Decode & resize ``raw_bytes`` in the isolated subprocess (10s hard timeout, 1x pipe-EOF retry)."""
         sem, io_lock = self._ensure_primitives()
+        payload_b64 = base64.b64encode(raw_bytes).decode("ascii")
         async with sem:
             async with io_lock:
-                pipe_inflight = False
-                try:
-                    await self._ensure_started()
-                    assert self._proc and self._proc.stdin and self._proc.stdout
-                    self._req_id += 1
-                    rid = self._req_id
-                    req = {
-                        "id": rid,
-                        "b64": base64.b64encode(raw_bytes).decode("ascii"),
-                        "max_dim": int(max_dim),
-                        "quality": int(quality),
-                    }
-                    self._last_used = time.monotonic()
-                    pipe_inflight = True
-                    self._proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
-                    await asyncio.wait_for(self._proc.stdin.drain(), timeout=self._op_timeout)
-                    raw_line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=self._op_timeout)
-                    self._last_used = time.monotonic()
-                    if not raw_line:
-                        raise EOFError("media_helper_eof")
+                for attempt in range(2):
                     pipe_inflight = False
-                    resp = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    if resp.get("id") != rid:
-                        raise RuntimeError("media_helper_id_mismatch")
-                    return resp
-                except Exception as exc:
-                    await self._stop_locked()
-                    return {"ok": False, "error": f"media_helper_failed:{type(exc).__name__}"}
-                except BaseException:
-                    if pipe_inflight or self.is_running:
-                        stop_task = asyncio.ensure_future(self._stop_locked())
-                        try:
-                            await asyncio.shield(stop_task)
-                        except BaseException:
-                            pass
-                    raise
+                    was_running = self.is_running
+                    try:
+                        await self._ensure_started()
+                        assert self._proc and self._proc.stdin and self._proc.stdout
+                        self._req_id += 1
+                        rid = self._req_id
+                        req = {
+                            "id": rid,
+                            "b64": payload_b64,
+                            "max_dim": int(max_dim),
+                            "quality": int(quality),
+                        }
+                        self._last_used = time.monotonic()
+                        pipe_inflight = True
+                        self._proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+                        await asyncio.wait_for(self._proc.stdin.drain(), timeout=self._op_timeout)
+                        raw_line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=self._op_timeout)
+                        self._last_used = time.monotonic()
+                        if not raw_line:
+                            raise EOFError("media_helper_eof")
+                        pipe_inflight = False
+                        resp = json.loads(raw_line.decode("utf-8", errors="replace"))
+                        if resp.get("id") != rid:
+                            raise RuntimeError("media_helper_id_mismatch")
+                        return resp
+                    except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
+                        await self._stop_locked()
+                        if attempt == 0 and was_running:
+                            continue
+                        return {"ok": False, "error": f"media_helper_failed:{type(exc).__name__}"}
+                    except Exception as exc:
+                        await self._stop_locked()
+                        return {"ok": False, "error": f"media_helper_failed:{type(exc).__name__}"}
+                    except BaseException:
+                        if pipe_inflight or self.is_running:
+                            stop_task = asyncio.ensure_future(self._stop_locked())
+                            try:
+                                await asyncio.shield(stop_task)
+                            except BaseException:
+                                pass
+                        raise
+                return {"ok": False, "error": "media_helper_failed:EOFError"}
 
     async def _stop_locked(self) -> None:
         proc = self._proc

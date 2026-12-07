@@ -1828,6 +1828,7 @@ def render_lean_chat_agent_md(
     compiled_gemini_text: str,
     *,
     allow_web_search: Optional[bool] = None,
+    allow_mcp_pull: bool = False,
     config: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Render ``chat-sandbox/.agents/agents/hajimi-chat.md`` from compiled GEMINI.md text.
@@ -1840,6 +1841,8 @@ def render_lean_chat_agent_md(
     else:
         web_on = bool(allow_web_search)
     frontmatter = _LEAN_CHAT_AGENT_FRONTMATTER if web_on else _LEAN_CHAT_AGENT_FRONTMATTER_NO_TOOLS
+    if allow_mcp_pull:
+        frontmatter = frontmatter.replace("inheritMcp: false\n", "inheritMcp: true\n", 1)
     body = str(compiled_gemini_text or "").lstrip("\ufeff")
     if body and not body.endswith("\n"):
         body += "\n"

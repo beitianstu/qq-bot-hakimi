@@ -5,28 +5,70 @@ import {
   confirmModal,
   createIcon,
   escapeHtml,
+  formatBytes,
   formatRelativeTime,
   formatTime,
   qqAvatarUrl,
   showToast,
 } from '../api.js';
 
+const MAX_VOICE_BYTES = 16 * 1024 * 1024;
+const ALLOWED_VOICE_EXTS = new Set(['.mp3', '.wav']);
+const ALLOWED_VOICE_MIMES = new Set([
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/vnd.wave',
+]);
+
+function validateVoiceFile(file) {
+  if (!file || typeof file.size !== 'number' || !Number.isFinite(file.size) || file.size <= 0) {
+    return '音频文件为空';
+  }
+  if (file.size > MAX_VOICE_BYTES) {
+    return '音频文件超过 16 MB 上限';
+  }
+  const name = String(file.name || '').trim();
+  const dotIdx = name.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? name.slice(dotIdx).toLowerCase() : '';
+  const mime = String(file.type || '').trim().toLowerCase();
+  if (ext && !ALLOWED_VOICE_EXTS.has(ext)) {
+    return '仅支持上传 .mp3 或 .wav 格式音频';
+  }
+  if (!ext && (!mime || !ALLOWED_VOICE_MIMES.has(mime))) {
+    return '无法识别音频格式，请选择 .mp3 或 .wav 文件';
+  }
+  return '';
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取本地音频文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
 function getAvatarUrl(isGroup, targetId) {
   return qqAvatarUrl(targetId, { isGroup: Boolean(isGroup) });
 }
 
 function normalizeSession(raw) {
-  const key = String(raw.session_key || raw.key || '');
+  const key = String(raw.session_key || raw.chat_key || raw.key || '');
   const isGroup =
     Boolean(raw.is_group) ||
     raw.type === 'group' ||
+    key.startsWith('g:') ||
     key.includes(':g:') ||
     key.includes(':group:') ||
     key.startsWith('group:');
   const targetId = String(
     raw.target_id ||
       (isGroup ? raw.group_id : raw.user_id) ||
-      (key.match(/(\d{5,15})$/)?.[1] || ''),
+      (key.match(/(\d+)$/)?.[1] || ''),
   );
   const name = raw.display_name || raw.name || raw.chat_name || raw.user_name || key || targetId || '未命名会话';
   return {
@@ -97,18 +139,31 @@ export async function mount(container, ctx) {
   let sessionsLoadSeq = 0;
 
   let composerText = '';
+  let voiceDraft = null;
+  let composerDragDepth = 0;
   let sendChannel = 'hakimi-core';
   let sending = false;
   let destroyed = false;
+
+  function revokeVoiceDraftUrl(draft) {
+    if (draft && draft.objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      try {
+        URL.revokeObjectURL(draft.objectUrl);
+      } catch (_) {}
+    }
+  }
 
   // Root static shell so search inputs & composer NEVER lose focus or drafts
   container.innerHTML = `
     <div class="split-layout split-viewport chat-layout">
       <aside class="list-pane">
         <div class="pane-header">
-          <div class="search-box">
-            <span class="search-icon">${createIcon('search', 14)}</span>
-            <input type="text" id="sess-list-search" placeholder="搜索群名、昵称或 QQ 号" autocomplete="off" />
+          <div class="row-sm" style="gap:6px;">
+            <div class="search-box" style="flex:1;min-width:0;">
+              <span class="search-icon">${createIcon('search', 14)}</span>
+              <input type="text" id="sess-list-search" placeholder="搜索群名、昵称或 QQ 号" autocomplete="off" />
+            </div>
+            <button type="button" class="btn btn-secondary btn-icon btn-sm" id="sess-open-target-btn" title="指定任意群聊或 QQ 打开会话 / 发送语音" aria-label="指定群或QQ">${createIcon('plus', 15)}</button>
           </div>
           <div class="row-between">
             <div class="tabs" id="sess-filter-pills">
@@ -252,13 +307,18 @@ export async function mount(container, ctx) {
       <div class="chat-stream" id="sess-chat-stream"></div>
 
       <div class="chat-composer">
-        <div class="composer-box">
-          <textarea id="sess-composer-input" rows="2" placeholder="${s.is_group ? '发送到群聊（发送前会二次确认）' : `发送给 ${escapeHtml(s.target_id || '对方')}`}"></textarea>
+        <div class="composer-box" id="sess-composer-box">
+          <input type="file" id="sess-voice-input" accept=".mp3,.wav,audio/mpeg,audio/mp3,audio/wav,audio/x-wav,audio/wave" hidden />
+          <div id="sess-voice-slot"></div>
+          <textarea id="sess-composer-input" rows="2" placeholder="${s.is_group ? '发送到群聊（发送前会二次确认；也可上传/拖入 MP3、WAV 转语音发出）' : `发送给 ${escapeHtml(s.target_id || '对方')}（支持上传/拖入 MP3、WAV 转语音发出）`}"></textarea>
           <div class="composer-bar">
-            <select class="composer-select" id="sess-send-channel" title="发送通道">
-              <option value="hakimi-core" ${sendChannel === 'hakimi-core' ? 'selected' : ''}>经 AI 处理（hakimi-core 注入）</option>
-              <option value="napcat" ${sendChannel === 'napcat' ? 'selected' : ''}>直接发到 QQ（NapCat）</option>
-            </select>
+            <div class="row-sm" style="min-width:0;flex:1;flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm" id="sess-voice-pick-btn" title="上传本地 MP3 / WAV 音频转成 QQ 语音气泡发出">${createIcon('mic', 14)}上传语音</button>
+              <select class="composer-select" id="sess-send-channel" title="发送通道">
+                <option value="hakimi-core" ${sendChannel === 'hakimi-core' ? 'selected' : ''}>经 hakimi-core 发送（归档入库）</option>
+                <option value="napcat" ${sendChannel === 'napcat' ? 'selected' : ''}>NapCat 发送（离线自动直连回退）</option>
+              </select>
+            </div>
             <div class="row-sm">
               <span class="text-xs text-muted hide-xs">⌘ / Ctrl + Enter</span>
               <button type="button" class="btn btn-primary btn-sm" id="sess-send-btn">${createIcon('send', 14)}发送</button>
@@ -272,7 +332,10 @@ export async function mount(container, ctx) {
     const ta = pane.querySelector('#sess-composer-input');
     if (ta) {
       ta.value = composerText;
-      ta.addEventListener('input', () => { composerText = ta.value; });
+      ta.addEventListener('input', () => {
+        composerText = ta.value;
+        syncPrimarySendButtonLabel();
+      });
       ta.addEventListener('keydown', (e) => {
         if (e.isComposing || e.keyCode === 229) return;
         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -281,6 +344,45 @@ export async function mount(container, ctx) {
         }
       });
     }
+
+    const voiceInput = pane.querySelector('#sess-voice-input');
+    pane.querySelector('#sess-voice-pick-btn')?.addEventListener('click', () => {
+      if (!sending) voiceInput?.click();
+    });
+    voiceInput?.addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (f) attachVoiceFile(f);
+      e.target.value = '';
+    });
+
+    const cbox = pane.querySelector('#sess-composer-box');
+    composerDragDepth = 0;
+    cbox?.addEventListener('dragenter', (e) => {
+      if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+      e.preventDefault();
+      composerDragDepth += 1;
+      cbox.classList.add('is-dragover');
+    });
+    cbox?.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      cbox.classList.add('is-dragover');
+    });
+    cbox?.addEventListener('dragleave', (e) => {
+      if (!cbox.classList.contains('is-dragover')) return;
+      e.preventDefault();
+      composerDragDepth = Math.max(0, composerDragDepth - 1);
+      if (composerDragDepth === 0) cbox.classList.remove('is-dragover');
+    });
+    cbox?.addEventListener('drop', (e) => {
+      composerDragDepth = 0;
+      cbox.classList.remove('is-dragover');
+      const files = e.dataTransfer?.files;
+      if (!files || !files.length) return;
+      e.preventDefault();
+      if (!sending) attachVoiceFile(files[0]);
+    });
 
     pane.querySelector('#sess-send-channel')?.addEventListener('change', (e) => {
       sendChannel = e.target.value;
@@ -303,8 +405,103 @@ export async function mount(container, ctx) {
       });
     });
 
+    renderVoiceSlot();
     renderToolbarFilters();
     renderChatStream();
+  }
+
+  function syncPrimarySendButtonLabel() {
+    const btn = container.querySelector('#sess-send-btn');
+    if (!btn) return;
+    if (voiceDraft && !composerText.trim()) {
+      btn.innerHTML = `${createIcon('mic', 14)}${sending ? '发送中…' : '发语音'}`;
+    } else {
+      btn.innerHTML = `${createIcon('send', 14)}${sending ? '发送中…' : '发送'}`;
+    }
+  }
+
+  function clearVoiceDraft() {
+    if (!voiceDraft) return;
+    revokeVoiceDraftUrl(voiceDraft);
+    voiceDraft = null;
+    const inp = container.querySelector('#sess-voice-input');
+    if (inp) inp.value = '';
+    renderVoiceSlot();
+  }
+
+  function attachVoiceFile(file) {
+    const err = validateVoiceFile(file);
+    if (err) {
+      showToast(err, 'warning');
+      return false;
+    }
+    const name = String(file.name || 'audio').trim();
+    const ext = name.toLowerCase().endsWith('.wav') || String(file.type || '').toLowerCase().includes('wav')
+      ? 'WAV'
+      : 'MP3';
+    const prevTranscript = voiceDraft?.transcript || '';
+    revokeVoiceDraftUrl(voiceDraft);
+    let objectUrl = '';
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      try {
+        objectUrl = URL.createObjectURL(file);
+      } catch (_) {
+        objectUrl = '';
+      }
+    }
+    voiceDraft = {
+      file,
+      name,
+      size: file.size,
+      formatLabel: ext,
+      objectUrl,
+      transcript: prevTranscript,
+    };
+    renderVoiceSlot();
+    return true;
+  }
+
+  function renderVoiceSlot() {
+    const slot = container.querySelector('#sess-voice-slot');
+    syncPrimarySendButtonLabel();
+    if (!slot) return;
+    if (!voiceDraft) {
+      slot.innerHTML = '';
+      return;
+    }
+    slot.innerHTML = `
+      <div class="composer-voice-card">
+        <div class="composer-voice-head">
+          <div class="composer-voice-meta">
+            <span class="badge badge-sm badge-accent">${escapeHtml(voiceDraft.formatLabel)}</span>
+            <span class="truncate" style="font-size:13px;font-weight:550;" title="${escapeHtml(voiceDraft.name)}">${escapeHtml(voiceDraft.name)}</span>
+            <span class="text-xs text-muted tabular" style="flex-shrink:0;">${escapeHtml(formatBytes(voiceDraft.size))}</span>
+          </div>
+          <div class="row-sm" style="flex-shrink:0;">
+            <button type="button" class="btn btn-primary btn-sm" id="sess-send-voice-btn" ${sending ? 'disabled' : ''}>${createIcon('mic', 13)}${sending ? '转码发送中…' : '转语音发出'}</button>
+            <button type="button" class="btn btn-ghost btn-icon btn-sm" id="sess-clear-voice-btn" title="移除已选音频" aria-label="移除音频" ${sending ? 'disabled' : ''}>${createIcon('x', 14)}</button>
+          </div>
+        </div>
+        ${voiceDraft.objectUrl ? `<audio class="composer-voice-audio" controls preload="metadata" src="${escapeHtml(voiceDraft.objectUrl)}"></audio>` : ''}
+        <input type="text" class="composer-voice-note" id="sess-voice-transcript" maxlength="200" placeholder="可选：语音台词备注（仅记入本地历史，方便后续上下文衔接）" />
+      </div>
+    `;
+    const noteInp = slot.querySelector('#sess-voice-transcript');
+    if (noteInp) {
+      noteInp.value = voiceDraft.transcript || '';
+      noteInp.addEventListener('input', () => {
+        if (voiceDraft) voiceDraft.transcript = noteInp.value;
+      });
+      noteInp.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handleSendVoice();
+        }
+      });
+    }
+    slot.querySelector('#sess-send-voice-btn')?.addEventListener('click', handleSendVoice);
+    slot.querySelector('#sess-clear-voice-btn')?.addEventListener('click', clearVoiceDraft);
   }
 
   function renderToolbarFilters() {
@@ -580,9 +777,18 @@ export async function mount(container, ctx) {
       if (detailTab === 'cc') {
         const qs = new URLSearchParams({ limit: String(ccLimit) });
         if (hideSilent) qs.set('hide_silent', '1');
-        const data = await apiGet(`/api/sessions/${encodeURIComponent(s.id)}?${qs.toString()}`);
-        if (seq !== detailLoadSeq || destroyed) return;
-        ccDetail = data;
+        try {
+          const data = await apiGet(`/api/sessions/${encodeURIComponent(s.id)}?${qs.toString()}`);
+          if (seq !== detailLoadSeq || destroyed) return;
+          ccDetail = data;
+        } catch (innerErr) {
+          if (s._synthetic && /找不到会话|not_found|404/i.test(String(innerErr?.message || ''))) {
+            if (seq !== detailLoadSeq || destroyed) return;
+            ccDetail = { messages: [], silent_count: 0 };
+          } else {
+            throw innerErr;
+          }
+        }
       } else if (detailTab === 'napcat') {
         if (force || !napcatDetail || napcatDetail._gid !== s.target_id || napcatDetail._cnt !== napcatCount) {
           const data = await apiGet(`/api/napcat/group-history?group_id=${encodeURIComponent(s.target_id)}&count=${napcatCount}`);
@@ -625,26 +831,84 @@ export async function mount(container, ctx) {
     loadDetail(true);
   }
 
+  function setSendingState(active) {
+    sending = active;
+    for (const sel of ['#sess-send-btn', '#sess-send-voice-btn', '#sess-clear-voice-btn', '#sess-voice-pick-btn']) {
+      const el = container.querySelector(sel);
+      if (el) el.disabled = active;
+    }
+    const vBtn = container.querySelector('#sess-send-voice-btn');
+    if (vBtn) vBtn.innerHTML = `${createIcon('mic', 13)}${active ? '转码发送中…' : '转语音发出'}`;
+    syncPrimarySendButtonLabel();
+  }
+
+  async function handleSendVoice() {
+    const s = getSelected();
+    if (!s || sending || !voiceDraft) return;
+    const draft = voiceDraft;
+    const note = String(draft.transcript || '').trim();
+
+    if (s.is_group) {
+      const ok = await confirmModal({
+        title: `确认发送语音到群「${s.display_name}」？`,
+        message:
+          `音频：${draft.name}（${formatBytes(draft.size)}，自动转为 QQ 语音气泡）\n` +
+          `通道：${sendChannel === 'hakimi-core' ? 'hakimi-core（归档入库）' : 'NapCat（离线自动直连）'}` +
+          (note ? `\n台词备注：${note.slice(0, 80)}` : ''),
+        confirmText: '发送语音',
+      });
+      if (!ok || destroyed) return;
+    }
+
+    setSendingState(true);
+    try {
+      const dataUrl = await readFileAsDataUrl(draft.file);
+      if (destroyed) return;
+      await apiPost('/api/sessions/send-voice', {
+        session_key: s.session_key,
+        chat_key: s.session_key,
+        chat_type: s.is_group ? 'group' : 'private',
+        target_id: s.target_id,
+        group_id: s.is_group ? s.target_id : '',
+        user_id: s.is_group ? '' : s.target_id,
+        channel: sendChannel,
+        audio_b64: dataUrl,
+        transcript: note,
+      });
+      if (destroyed) return;
+      s._synthetic = false;
+      clearVoiceDraft();
+      showToast('语音已发出', 'success');
+      await loadDetail(true);
+    } catch (err) {
+      if (!destroyed) showToast(`语音发送失败：${err.message}`, 'error');
+    } finally {
+      if (!destroyed) setSendingState(false);
+    }
+  }
+
   async function handleSend() {
     const s = getSelected();
     if (!s || sending) return;
     const text = composerText.trim();
+    if (!text && voiceDraft) {
+      await handleSendVoice();
+      return;
+    }
     if (!text) {
-      showToast('请输入消息内容', 'warning');
+      showToast('请输入消息内容，或点击「上传语音」选择 MP3 / WAV 文件', 'warning');
       return;
     }
     if (s.is_group) {
       const ok = await confirmModal({
         title: `确认发送到群「${s.display_name}」？`,
-        message: `通道：${sendChannel === 'hakimi-core' ? 'hakimi-core 会话注入' : 'NapCat 直发 QQ'}\n内容：${text.slice(0, 120)}`,
+        message: `通道：${sendChannel === 'hakimi-core' ? 'hakimi-core（归档入库）' : 'NapCat（离线自动直连）'}\n内容：${text.slice(0, 120)}`,
         confirmText: '发送',
       });
       if (!ok || destroyed) return;
     }
 
-    sending = true;
-    const btn = container.querySelector('#sess-send-btn');
-    if (btn) btn.disabled = true;
+    setSendingState(true);
     try {
       await apiPost('/api/sessions/send', {
         session_id: s.id,
@@ -659,6 +923,7 @@ export async function mount(container, ctx) {
         text,
       });
       if (destroyed) return;
+      s._synthetic = false;
       composerText = '';
       const ta = container.querySelector('#sess-composer-input');
       if (ta) ta.value = '';
@@ -667,9 +932,137 @@ export async function mount(container, ctx) {
     } catch (err) {
       if (!destroyed) showToast(`发送失败：${err.message}`, 'error');
     } finally {
-      sending = false;
-      if (btn) btn.disabled = false;
+      if (!destroyed) setSendingState(false);
     }
+  }
+
+  async function openTargetPickerModal() {
+    const root = document.getElementById('modal-root') || document.body;
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.innerHTML = `
+      <div class="modal-dialog" style="max-width:440px;">
+        <div class="modal-header">
+          <h3 class="modal-title">打开指定群聊 / 私聊</h3>
+          <button type="button" class="btn btn-ghost btn-icon btn-sm" data-tp-close aria-label="关闭">${createIcon('x', 16)}</button>
+        </div>
+        <div class="modal-body stack-sm">
+          <div class="text-xs text-muted">选择机器人已加入的群，或直接输入群号 / QQ 号打开聊天面板并上传发送语音。</div>
+          <div id="tp-joined-wrap" style="display:none;">
+            <label class="text-xs text-secondary" style="display:block;margin-bottom:4px;">快捷选择已加群聊</label>
+            <select class="select" id="tp-joined-group" style="width:100%;">
+              <option value="">-- 从 NapCat 已加群聊选择 --</option>
+            </select>
+          </div>
+          <div class="row-sm" style="gap:8px;">
+            <select class="select" id="tp-kind" style="width:110px;flex-shrink:0;">
+              <option value="group">群聊</option>
+              <option value="private">私聊</option>
+            </select>
+            <input type="text" class="input" id="tp-target-id" inputmode="numeric" placeholder="输入群号或对方 QQ 号" style="flex:1;" autocomplete="off" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-tp-close>取消</button>
+          <button type="button" class="btn btn-primary" id="tp-confirm-btn">打开会话</button>
+        </div>
+      </div>
+    `;
+
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener('keydown', onEsc);
+      backdrop.remove();
+    };
+    const onEsc = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+      }
+    };
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) close();
+    });
+    backdrop.querySelectorAll('[data-tp-close]').forEach((b) => b.addEventListener('click', close));
+    document.addEventListener('keydown', onEsc);
+    root.appendChild(backdrop);
+
+    const idInp = backdrop.querySelector('#tp-target-id');
+    const kindSel = backdrop.querySelector('#tp-kind');
+    const grpSel = backdrop.querySelector('#tp-joined-group');
+    const grpWrap = backdrop.querySelector('#tp-joined-wrap');
+    idInp?.focus();
+
+    let groupNameMap = {};
+    apiGet('/api/permissions')
+      .then((permData) => {
+        if (closed || destroyed) return;
+        const groups = Array.isArray(permData?.groups) ? permData.groups : [];
+        if (!groups.length || !grpSel || !grpWrap) return;
+        grpWrap.style.display = '';
+        grpSel.innerHTML =
+          '<option value="">-- 从已加群聊快捷选择 --</option>' +
+          groups
+            .map((g) => {
+              const gid = String(g.group_id || '').trim();
+              const gname = String(g.group_name || `群 ${gid}`).trim();
+              if (gid) groupNameMap[gid] = gname;
+              return gid ? `<option value="${escapeHtml(gid)}">${escapeHtml(gname)} (${escapeHtml(gid)})</option>` : '';
+            })
+            .join('');
+      })
+      .catch(() => {});
+
+    grpSel?.addEventListener('change', () => {
+      if (grpSel.value && idInp && kindSel) {
+        kindSel.value = 'group';
+        idInp.value = grpSel.value;
+      }
+    });
+
+    const submit = () => {
+      const tid = String(idInp?.value || '').trim();
+      if (!/^[1-9]\d*$/.test(tid)) {
+        showToast('请输入有效的纯数字群号或 QQ 号', 'warning');
+        return;
+      }
+      const isGrp = kindSel?.value !== 'private';
+      const ck = isGrp ? `g:${tid}` : `dm:${tid}`;
+      let existing = sessions.find((item) => item.id === ck || item.session_key === ck);
+      if (!existing) {
+        const disp = isGrp ? (groupNameMap[tid] || `QQ 群 ${tid}`) : `QQ ${tid}`;
+        existing = normalizeSession({
+          id: ck,
+          session_key: ck,
+          chat_key: ck,
+          is_group: isGrp,
+          target_id: tid,
+          display_name: disp,
+          name: disp,
+          history_count: 0,
+          live: false,
+        });
+        existing._synthetic = true;
+        sessions.unshift(existing);
+      }
+      close();
+      listFilter = 'all';
+      container.querySelectorAll('#sess-filter-pills .tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.flt === 'all'));
+      selectSession(existing.id);
+    };
+
+    backdrop.querySelector('#tp-confirm-btn')?.addEventListener('click', submit);
+    idInp?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submit();
+      }
+    });
   }
 
   async function handleDeleteSession() {
@@ -730,6 +1123,7 @@ export async function mount(container, ctx) {
     listQuery = e.target.value;
     renderSessionList();
   });
+  container.querySelector('#sess-open-target-btn')?.addEventListener('click', openTargetPickerModal);
   container.querySelectorAll('#sess-filter-pills .tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       listFilter = btn.dataset.flt;
@@ -743,6 +1137,8 @@ export async function mount(container, ctx) {
   return {
     cleanup() {
       destroyed = true;
+      revokeVoiceDraftUrl(voiceDraft);
+      voiceDraft = null;
       if (archiveSearchTimer) {
         clearTimeout(archiveSearchTimer);
         archiveSearchTimer = null;

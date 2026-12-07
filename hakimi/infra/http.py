@@ -8,6 +8,7 @@ import collections
 import http.client
 import ipaddress
 import json
+import select
 import socket
 import ssl
 import threading
@@ -584,22 +585,46 @@ def download_public_bytes(
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
-        pinned_ip = ips[0]
+        cand_ips = ips[:3]
 
         conn: Optional[http.client.HTTPConnection] = None
         try:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                return None, "", "timeout"
-            if scheme == "https":
-                conn = _PinnedHTTPSConnection(pinned_ip, host, port, timeout=remaining, context=ssl_ctx)
-            else:
-                conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=remaining)
-            hdrs = dict(req_hdrs)
-            _drop_headers_ci(hdrs, {"host"})
-            hdrs["Host"] = _format_host_header(scheme, host, port)
-            conn.request("GET", path, headers=hdrs)
-            resp = conn.getresponse()
+            resp = None
+            last_conn_err = ""
+            for ip_idx, pinned_ip in enumerate(cand_ips):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return None, "", "timeout"
+                has_more_ips = ip_idx < (len(cand_ips) - 1)
+                attempt_timeout = (
+                    min(remaining, max(1.0, remaining / float(len(cand_ips) - ip_idx)))
+                    if has_more_ips
+                    else remaining
+                )
+                try:
+                    if scheme == "https":
+                        conn = _PinnedHTTPSConnection(pinned_ip, host, port, timeout=attempt_timeout, context=ssl_ctx)
+                    else:
+                        conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=attempt_timeout)
+                    hdrs = dict(req_hdrs)
+                    _drop_headers_ci(hdrs, {"host"})
+                    hdrs["Host"] = _format_host_header(scheme, host, port)
+                    conn.request("GET", path, headers=hdrs)
+                    resp = conn.getresponse()
+                    break
+                except (socket.timeout, TimeoutError, OSError) as exc:
+                    last_conn_err = "timeout" if isinstance(exc, (socket.timeout, TimeoutError)) else f"download_error:{type(exc).__name__}"
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                    if has_more_ips and (deadline - time.monotonic()) > 0.2:
+                        continue
+                    return None, "", last_conn_err
+            if resp is None:
+                return None, "", last_conn_err or "timeout"
             if resp.status in _REDIRECT_STATUSES:
                 if hop >= max_hops:
                     return None, "", "too_many_redirects"
@@ -662,9 +687,21 @@ class KeepAliveHTTPPool:
             dq = self._pools.get(key)
             while dq:
                 conn, ts = dq.pop()
-                if (now - ts) <= self._idle_ttl and conn.sock is not None:
-                    conn.timeout = timeout
-                    return conn
+                sock = getattr(conn, "sock", None)
+                if (now - ts) <= self._idle_ttl and sock is not None:
+                    stale = False
+                    try:
+                        if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+                            stale = True
+                        elif select.select([sock], [], [], 0.0)[0]:
+                            stale = True
+                        else:
+                            sock.settimeout(timeout)
+                    except (OSError, ValueError):
+                        stale = True
+                    if not stale:
+                        conn.timeout = timeout
+                        return conn
                 try:
                     conn.close()
                 except Exception:

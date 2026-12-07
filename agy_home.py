@@ -132,6 +132,121 @@ def _stamp():
 # Preparing the bot root
 # ---------------------------------------------------------------------------
 
+def _scrub_mcp_key_if_present(json_path):
+    """Remove top-level ``mcpServers`` from ``json_path`` ONLY if it is a JSON object containing that key."""
+    if not json_path or os.path.islink(json_path) or not os.path.isfile(json_path):
+        return False
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            raw = f.read()
+        data = json.loads(raw)
+    except Exception:
+        return False
+    if not isinstance(data, dict) or "mcpServers" not in data:
+        return False
+    data.pop("mcpServers", None)
+    mode = 0o600
+    try:
+        mode = stat.S_IMODE(os.stat(json_path).st_mode) or 0o600
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix=_STAGING_PREFIX, dir=os.path.dirname(json_path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            json.dump(data, wf, ensure_ascii=False, indent=2)
+            wf.write("\n")
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, json_path)
+        return True
+    finally:
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def scrub_global_mcp_configs(home, default_root=DEFAULT_ROOT):
+    """Ensure isolated bot ``home`` inherits zero host global or plugin MCP configs."""
+    try:
+        if not home:
+            return False
+        home = _abs_root(home)
+        default_root = _abs_root(default_root)
+        if _same_root(home, default_root) or not os.path.isdir(home) or os.path.islink(home):
+            return False
+        _scrub_mcp_key_if_present(os.path.join(home, CLI_DIR, "settings.json"))
+        _scrub_mcp_key_if_present(os.path.join(home, "settings.json"))
+
+        cfg_dir = os.path.join(home, "config")
+        os.makedirs(cfg_dir, exist_ok=True)
+        mcp_cfg_path = os.path.join(cfg_dir, "mcp_config.json")
+        want_empty = '{"mcpServers": {}}\n'
+        need_write = True
+        if os.path.islink(mcp_cfg_path):
+            try:
+                os.unlink(mcp_cfg_path)
+            except OSError:
+                pass
+        elif os.path.isfile(mcp_cfg_path):
+            try:
+                with open(mcp_cfg_path, "r", encoding="utf-8") as f:
+                    parsed = json.loads(f.read())
+                if isinstance(parsed, dict) and parsed.get("mcpServers") == {}:
+                    need_write = False
+            except Exception:
+                need_write = True
+        if need_write and not os.path.islink(mcp_cfg_path):
+            fd, tmp = tempfile.mkstemp(prefix=_STAGING_PREFIX, dir=cfg_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as wf:
+                    wf.write(want_empty)
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, mcp_cfg_path)
+            finally:
+                try:
+                    if os.path.lexists(tmp):
+                        os.unlink(tmp)
+                except OSError:
+                    pass
+
+        migrated_marker = os.path.join(cfg_dir, ".migrated")
+        if not os.path.lexists(migrated_marker):
+            try:
+                with open(migrated_marker, "w", encoding="utf-8") as mf:
+                    mf.write("1\n")
+            except OSError:
+                pass
+
+        plugins_dir = os.path.join(cfg_dir, "plugins")
+        if os.path.isdir(plugins_dir):
+            try:
+                p_entries = list(os.listdir(plugins_dir))
+            except OSError:
+                p_entries = []
+            for p_entry in p_entries:
+                p_dir = os.path.join(plugins_dir, p_entry)
+                if not os.path.isdir(p_dir):
+                    continue
+                try:
+                    for fn in list(os.listdir(p_dir)):
+                        if fn.lower() == "mcp_config.json":
+                            p_mcp = os.path.join(p_dir, fn)
+                            if os.path.lexists(p_mcp):
+                                os.unlink(p_mcp)
+                except OSError:
+                    pass
+        return True
+    except Exception:
+        return False
+
+
 def ensure_home(home, default_root=DEFAULT_ROOT):
     """Create the bot root and seed ``settings.json``. Never overwrites, never raises."""
     result = {"ok": False, "settings": "", "error": ""}
@@ -157,6 +272,7 @@ def ensure_home(home, default_root=DEFAULT_ROOT):
             result["settings"] = "source_missing"
         else:
             result["settings"] = "copied" if _copy_if_absent(src, dst) else "kept"
+        _scrub_mcp_key_if_present(dst)
         result["ok"] = True
     except Exception as exc:
         result["error"] = _safe_error(exc)

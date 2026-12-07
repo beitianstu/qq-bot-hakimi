@@ -948,15 +948,21 @@ def build_sandbox_subprocess_env(extra=None, isolated_home=None):
 
 
 def subprocess_creationflags(detached=False):
-    """Return Windows subprocess creationflags (0 on POSIX)."""
+    """Return Windows subprocess creationflags (0 on POSIX).
+
+    Note: Never combine ``DETACHED_PROCESS`` with ``CREATE_NO_WINDOW`` — Win32
+    ignores ``CREATE_NO_WINDOW`` when ``DETACHED_PROCESS`` is set, leaving the
+    child without a console handle so grandchild console processes (e.g.
+    ``.venv\\Scripts\\python.exe`` or ``node.exe``) spawn visible blank
+    ``OpenConsole.exe`` windows on Windows 11 / Windows Terminal.
+    """
     if os.name != "nt":
         return 0
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     if not detached:
         return no_win
     new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-    detached_flag = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-    return new_group | detached_flag | no_win
+    return new_group | no_win
 
 
 def hidden_popen_kwargs(detached=False):

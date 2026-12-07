@@ -103,6 +103,27 @@ def _resolve_core_engine(project_dir: str, *, prefer_disk_env: bool = True) -> s
     return _henv.resolve_core_engine(env=merged_env)
 
 
+def _resolve_mcp_pull_enabled(project_dir: str, *, prefer_disk_env: bool = True) -> bool:
+    """Resolve ``BOT_MCP_PULL_ENABLED`` (default True) across disk bot.env and os.environ."""
+    proj_root = os.path.abspath(project_dir) if project_dir else ""
+    disk_raw: Optional[str] = None
+    if proj_root:
+        bot_env_path = _resolve_bot_env_path(proj_root)
+        if bot_env_path and os.path.isfile(bot_env_path):
+            try:
+                val = bot_env.parse_file(bot_env_path).get("BOT_MCP_PULL_ENABLED")
+                if val is not None and str(val).strip() != "":
+                    disk_raw = str(val).strip()
+            except Exception:
+                disk_raw = None
+    env_val = os.environ.get("BOT_MCP_PULL_ENABLED")
+    env_raw = str(env_val).strip() if (env_val is not None and str(env_val).strip() != "") else None
+    picked = (disk_raw if disk_raw is not None else env_raw) if prefer_disk_env else (env_raw if env_raw is not None else disk_raw)
+    if picked is None:
+        return True
+    return bot_env.coerce_bool(picked, True)
+
+
 def _load_raw_plugin_config_for_project(
     project_dir: str,
     plugin_config: Optional[Dict[str, Any]] = None,
@@ -269,13 +290,25 @@ def compile_sandbox_artifacts(
                 compiled_text = src_text
             web_search_enabled = bool(bot_plugins.is_enabled("web_search", config=cfg))
 
+    mcp_pull_on = bool(
+        eff_engine == "native"
+        and eff_mode == "v4"
+        and _resolve_mcp_pull_enabled(proj_root, prefer_disk_env=prefer_disk_env)
+    )
     try:
         lean_agent_text = bot_plugins.render_lean_chat_agent_md(
             compiled_text,
             allow_web_search=web_search_enabled,
+            allow_mcp_pull=mcp_pull_on,
         )
     except TypeError:
-        lean_agent_text = bot_plugins.render_lean_chat_agent_md(compiled_text)
+        try:
+            lean_agent_text = bot_plugins.render_lean_chat_agent_md(
+                compiled_text,
+                allow_web_search=web_search_enabled,
+            )
+        except TypeError:
+            lean_agent_text = bot_plugins.render_lean_chat_agent_md(compiled_text)
 
     return {
         "prompt_mode": eff_mode,

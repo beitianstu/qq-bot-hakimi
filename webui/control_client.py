@@ -110,8 +110,9 @@ def request(
         except Exception:
             payload = {}
         if isinstance(payload, dict) and payload:
+            payload.setdefault("status", int(exc.code))
             return False, payload
-        return False, {"error": f"http_{exc.code}"}
+        return False, {"error": f"http_{exc.code}", "status": int(exc.code)}
     except Exception as exc:
         return False, {"error": type(exc).__name__}
 
@@ -131,6 +132,10 @@ def delete_session(chat_key: str, env: Optional[Dict[str, Any]] = None) -> Tuple
 
 def send_message(payload: Dict[str, Any], env: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
     return request("POST", "/api/core/send", body=payload, env=env, timeout=10.0)
+
+
+def send_voice(payload: Dict[str, Any], env: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
+    return request("POST", "/api/core/send-voice", body=payload, env=env, timeout=26.0)
 
 
 def reload_core(env: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:

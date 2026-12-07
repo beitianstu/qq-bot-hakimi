@@ -27,7 +27,9 @@ DEFAULT_JOURNAL_SIZE_LIMIT = 33554432  # 32 MiB
 
 def sqlite_ro_uri(db_path: str) -> str:
     """Build a cross-platform ``file:...?mode=ro`` SQLite URI."""
-    raw = str(db_path or "").strip()
+    if db_path is not None and not isinstance(db_path, (str, os.PathLike)):
+        raise TypeError(f"db_path must be str or PathLike, got {type(db_path).__name__}")
+    raw = os.fspath(db_path).strip() if db_path is not None else ""
     if raw.startswith("file:"):
         if "mode=" in raw:
             return raw

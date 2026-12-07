@@ -160,6 +160,7 @@ def extract_message_texts(
     other_cue_parts: List[str] = []
     render_parts: List[str] = []
     image_urls: List[str] = []
+    image_items: List[Dict[str, Any]] = []
     forward_ids: List[str] = []
     reply_to_id = ""
     mentioned_bot = False
@@ -199,10 +200,25 @@ def extract_message_texts(
         elif st == "image":
             has_image = True
             has_media = True
-            url = str(dt.get("url") or dt.get("file") or "").strip()
-            if url.startswith(("http://", "https://")) and len(image_urls) < 6:
+            raw_url = _unescape_cq(str(dt.get("url") or "").strip())
+            raw_file = _unescape_cq(
+                str(dt.get("file") or dt.get("file_id") or dt.get("file_unique") or "").strip()
+            )
+            url = (
+                raw_url
+                if raw_url.startswith(("http://", "https://"))
+                else (raw_file if raw_file.startswith(("http://", "https://")) else "")
+            )
+            file_ref = (
+                ""
+                if raw_file.startswith(("http://", "https://", "base64://", "file://"))
+                else raw_file
+            )
+            if url and len(image_urls) < 6:
                 image_urls.append(url)
             summary = str(dt.get("summary") or "").strip()
+            if (url or file_ref) and len(image_items) < 6:
+                image_items.append({"url": url, "file": file_ref, "is_mface": False, "summary": summary})
             render_parts.append(summary if summary else "[图片]")
         elif st == "face":
             has_face = True
@@ -216,12 +232,14 @@ def extract_message_texts(
         elif st == "mface":
             has_face = True
             summary = str(dt.get("summary") or "").strip()
-            url = str(dt.get("url") or "").strip()
+            url = _unescape_cq(str(dt.get("url") or "").strip())
             if sticker_vision_on and url.startswith(("http://", "https://")):
                 has_image = True
                 has_media = True
                 if len(image_urls) < 6:
                     image_urls.append(url)
+                if len(image_items) < 6:
+                    image_items.append({"url": url, "file": "", "is_mface": True, "summary": summary})
             elif summary:
                 plain_parts.append(summary)
             if summary:
@@ -263,7 +281,9 @@ def extract_message_texts(
     else:
         memory_text = ""
     rendered = re.sub(r"[ \t]+", " ", "".join(render_parts)).strip()[:4000]
-    is_bare_at = bool(mentioned_bot and not plain and not has_image and not has_forward and not has_media)
+    is_bare_at = bool(
+        mentioned_bot and not plain and not has_image and not has_forward and not has_media and not reply_to_id
+    )
     is_meaningful = bool(plain or has_image or has_forward or has_media or mentioned_bot or reply_to_id)
 
     return {
@@ -277,6 +297,7 @@ def extract_message_texts(
         "has_reply": bool(reply_to_id),
         "has_image": has_image,
         "image_urls": image_urls,
+        "image_items": image_items,
         "has_forward": has_forward,
         "forward_ids": forward_ids,
         "has_media": has_media,

@@ -278,6 +278,30 @@ def search_fts(
     return rows
 
 
+def get_by_message_id(
+    chat_key: str,
+    message_id: str,
+    *,
+    db_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fast indexed lookup of a single archived message strictly scoped to ``chat_key``."""
+    ck = str(chat_key or "").strip()
+    mid = str(message_id or "").strip()
+    if not ck or not mid:
+        return None
+    priv = _is_admin_dm_chat_key(ck)
+    with _rdb.read_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM messages WHERE chat_key = ? AND message_id = ? LIMIT 1",
+            (ck, mid),
+        ).fetchone()
+    if row is None:
+        return None
+    if row["is_bot"] and _san.is_history_control_text(row["text"], privileged=priv):
+        return None
+    return dict(row)
+
+
 def get_latest_row_id(chat_key: str, *, db_path: Optional[str] = None) -> int:
     with _rdb.read_conn(db_path) as conn:
         row = conn.execute("SELECT MAX(id) FROM messages WHERE chat_key = ?", (chat_key,)).fetchone()

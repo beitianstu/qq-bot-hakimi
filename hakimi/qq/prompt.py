@@ -10,6 +10,7 @@ import asyncio
 import base64
 import dataclasses
 import datetime
+import hashlib
 import inspect
 import json
 import os
@@ -24,6 +25,7 @@ from hakimi.infra import plugins as _plugins
 from hakimi.infra import sanitize as _san
 from hakimi.store import messages as _store_msgs
 from hakimi.store import sessions as _store_sess
+import onebot_common as _onebot_common
 import prompt_diet as _prompt_diet
 import prompt_spec as _prompt_spec
 import qq_actions as _qq_actions
@@ -33,8 +35,36 @@ import user_memory as _user_memory
 from . import onebot as _onebot
 
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
+MAX_RAW_IMAGE_BYTES = 12 * 1024 * 1024
+_REPLY_PREFIX_STRIP_RE = re.compile(r"^(?:\[回复(?:消息)?#[^\[\]]+\]\s*)+")
+_CONTEXT_IMAGE_CUE_RE = re.compile(
+    r"图|表情|截图|照片|壁纸|头像|立绘|翻译|识别|OCR|看看|看下|这个|这张|那张|上面|刚发|啥意思|什么意思|哪个\s*ai",
+    re.IGNORECASE,
+)
+_ADMIN_DM_MEMORY_CUE_RE = re.compile(
+    r"群|谁|记得|印象|档案|上次|之前|昨天|前天|动态|汇总|总结|发生了什么|聊了什么|老梗|偏好|知识页|记忆",
+    re.IGNORECASE,
+)
 
 NormalizeImageFn = Callable[[bytes], Awaitable[Dict[str, Any]]]
+
+
+def _should_run_admin_dm_memory(query_text: str) -> bool:
+    """Return True iff an Admin DM message asks about group recaps, people, or past memories."""
+    q = str(query_text or "").strip()
+    if not q:
+        return False
+    if _ADMIN_DM_MEMORY_CUE_RE.search(q):
+        return True
+    try:
+        from memory_engine import tokenizer as _mem_tok
+        now_dt = datetime.datetime.now(TZ_CN)
+        intent = _mem_tok.detect_admin_recap_intent(q, known_groups=None, now_dt=now_dt)
+        if isinstance(intent, dict) and (intent.get("is_recap") or intent.get("is_cross_group")):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 @dataclasses.dataclass
@@ -60,6 +90,8 @@ class PreparedTurn:
     history_watermark_ts: float = 0.0
     history_watermark_msg_id: str = ""
     status_header_params: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    attached_image_mids: List[str] = dataclasses.field(default_factory=list)
+    emitted_member_entries: List[str] = dataclasses.field(default_factory=list)
 
     @property
     def untrusted_taint(self) -> List[str]:
@@ -128,6 +160,7 @@ def _filter_history_rows(
     session_is_fresh: bool = True,
     since_ts: float = 0.0,
     since_msg_id: str = "",
+    min_after_ts: float = 0.0,
     cutoff_ts: float = 0.0,
     exclude_msg_ids: Optional[Set[str]] = None,
     max_items: int = 20,
@@ -157,6 +190,8 @@ def _filter_history_rows(
         if rmid and rmid in excl:
             continue
         rts = float(r.get("ts") or 0)
+        if min_after_ts > 0.0 and rts <= min_after_ts:
+            continue
         if cutoff_ts > 0.0 and rts > cutoff_ts:
             continue
         if is_delta and not _is_row_after_watermark(rts, rmid, since_ts, since_msg_id):
@@ -173,8 +208,10 @@ def _format_member_map(
     user_id: str,
     bot_qq_id: str = "",
     max_members: int = 20,
+    seen_member_entries: Optional[Set[str]] = None,
+    emitted_out: Optional[List[str]] = None,
 ) -> str:
-    """Render concise ``[成员] 昵称(QQ号)、...`` map for group turns aligned with ``prompt_spec.py:589``."""
+    """Render concise ``[成员] 昵称(QQ号)、...`` map for group turns aligned with ``prompt_spec.py``."""
     order: List[str] = []
     names: Dict[str, str] = {}
     bot_uid = str(bot_qq_id or "").strip()
@@ -198,25 +235,33 @@ def _format_member_map(
 
     if not order:
         return ""
-    entries = [f"{names[uid]}({uid})" for uid in order[:max_members]]
+    entries: List[str] = []
+    for uid in order[:max_members]:
+        tok = f"{uid}:{names[uid]}"
+        if seen_member_entries is not None and tok in seen_member_entries:
+            continue
+        if emitted_out is not None and tok not in emitted_out:
+            emitted_out.append(tok)
+        entries.append(f"{names[uid]}({uid})")
+    if not entries:
+        return ""
     body = _san.neutralize_untrusted_delimiters("、".join(entries))
     return f"[成员] {body}" if body else ""
 
 
 def render_v4_status_header_safe(*, allow_lookup: bool = True, **kwargs: Any) -> str:
-    """Call ``prompt_spec.render_v4_status_header`` passing ``allow_lookup`` whenever supported."""
+    """Call ``prompt_spec.render_v4_status_header`` passing supported optional kwargs safely."""
     fn = _prompt_spec.render_v4_status_header
+    call_kw = dict(kwargs)
+    call_kw["allow_lookup"] = bool(allow_lookup)
     try:
         params = inspect.signature(fn).parameters
-        accepts_allow_lookup = (
-            "allow_lookup" in params
-            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        )
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if not has_var_kw:
+            call_kw = {k: v for k, v in call_kw.items() if k in params}
     except (TypeError, ValueError):
-        accepts_allow_lookup = True
-    if accepts_allow_lookup:
-        return fn(**kwargs, allow_lookup=bool(allow_lookup))
-    return fn(**kwargs)
+        pass
+    return fn(**call_kw)
 
 
 def _safe_attr_sender(val: Any, fallback: str = "群友") -> str:
@@ -374,14 +419,170 @@ def _fetch_and_sync_history_sync(
                 _store_msgs.upsert_messages(recs, db_path=runtime_db_path)
             except Exception:
                 pass
-            if len(recs) < count:
-                db_rows = _store_msgs.get_recent(chat_key, limit=count, db_path=runtime_db_path)
-                if len(db_rows) > len(recs):
-                    return db_rows[-count:]
+            db_rows = _store_msgs.get_recent(chat_key, limit=count, db_path=runtime_db_path)
+            if len(db_rows) >= len(recs):
+                return db_rows[-count:]
             recs.sort(key=lambda r: (int(r.get("ts") or 0), _num_mid(r.get("message_id"))))
             return recs[-count:]
 
     return _store_msgs.get_recent(chat_key, limit=count, db_path=runtime_db_path)
+
+
+def _parse_row_image_urls(raw_val: Any) -> List[str]:
+    if not raw_val:
+        return []
+    items: List[Any] = []
+    if isinstance(raw_val, (list, tuple)):
+        items = list(raw_val)
+    elif isinstance(raw_val, str):
+        s = raw_val.strip()
+        if not s:
+            return []
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    items = parsed
+            except Exception:
+                items = []
+        else:
+            items = [u.strip() for u in s.split(",") if u.strip()]
+    out: List[str] = []
+    for u in items:
+        cu = _onebot._unescape_cq(str(u or "").strip())
+        if cu.startswith(("http://", "https://")) and cu not in out:
+            out.append(cu)
+    return out
+
+
+def _is_safe_napcat_file_ref(ref: str) -> bool:
+    s = str(ref or "").strip()
+    if not s or len(s) > 512:
+        return False
+    if s.startswith(("http://", "https://", "base64://", "file://")):
+        return False
+    return not ("/" in s or "\\" in s or ".." in s or "\x00" in s)
+
+
+def _decode_safe_b64_image(b64_val: Any, *, max_bytes: int = MAX_RAW_IMAGE_BYTES) -> Optional[bytes]:
+    s = str(b64_val or "").strip()
+    if not s:
+        return None
+    if s.startswith("base64://"):
+        s = s[9:]
+    if len(s) > int(max_bytes * 1.4) + 64:
+        return None
+    try:
+        raw = base64.b64decode(s, validate=False)
+    except Exception:
+        return None
+    return raw if (0 < len(raw) <= max_bytes) else None
+
+
+def _verify_napcat_msg_scope(
+    msg_obj: Any,
+    *,
+    is_group: bool,
+    group_id: str,
+    user_id: str,
+    bot_qq_id: str,
+) -> bool:
+    """Strictly verify a NapCat ``get_msg`` response belongs to the active chat scope."""
+    if not isinstance(msg_obj, dict):
+        return False
+    if is_group:
+        gid = str(group_id or "").strip()
+        return bool(gid) and str(msg_obj.get("group_id") or "").strip() == gid
+    return bool(_onebot_common.verify_dm_msg_ownership(msg_obj, str(user_id or ""), str(bot_qq_id or "")))
+
+
+def _expand_forwards_with_images_sync(
+    napcat: _onebot.NapCatHTTPClient,
+    forward_ids: List[str],
+    *,
+    bot_qq_id: str = "",
+    max_nodes: int = 20,
+    max_chars: int = 2500,
+    max_depth: int = 2,
+    collect_images: bool = False,
+    sticker_vision_on: bool = True,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    if not forward_ids or not hasattr(napcat, "get_forward_msg"):
+        return "", []
+    cap_nodes = max(3, min(50, int(max_nodes or 20)))
+    cap_chars = max(400, min(6000, int(max_chars or 2500)))
+    cap_depth = max(1, min(3, int(max_depth or 2)))
+    lines: List[str] = []
+    img_specs: List[Dict[str, Any]] = []
+    seen_fids: Set[str] = set()
+    api_calls = [0]
+    used_chars = [0]
+
+    def _walk(fid_list: List[str], depth: int) -> None:
+        if depth > cap_depth:
+            return
+        indent = "  " * max(0, depth - 1)
+        for fid in fid_list:
+            cfid = str(fid or "").strip()
+            if not cfid or cfid in seen_fids or api_calls[0] >= 4:
+                continue
+            seen_fids.add(cfid)
+            api_calls[0] += 1
+            try:
+                nodes = napcat.get_forward_msg(cfid)
+            except Exception:
+                nodes = []
+            if not isinstance(nodes, list):
+                continue
+            for node in nodes[:cap_nodes]:
+                if len(lines) >= cap_nodes or used_chars[0] >= cap_chars:
+                    break
+                if not isinstance(node, dict):
+                    continue
+                nd = node.get("data") if isinstance(node.get("data"), dict) else node
+                nd_sender = nd.get("sender") if isinstance(nd.get("sender"), dict) else {}
+                raw_sender = nd.get("nickname") or nd.get("name") or nd_sender.get("nickname") or "群友"
+                sender = _prompt_diet.sanitize_nickname(
+                    _san.neutralize_untrusted_delimiters(str(raw_sender)),
+                    fallback="群友",
+                    max_len=24,
+                )
+                sender = _san.neutralize_untrusted_delimiters(sender)
+                content = nd.get("content") if nd.get("content") is not None else nd.get("message")
+                tx = _onebot.extract_message_texts(
+                    {"message": content},
+                    bot_qq_id=bot_qq_id,
+                    sticker_vision_on=sticker_vision_on,
+                )
+                body = _san.sanitize_untrusted_text(tx["rendered_text"], single_line=True, max_len=240)
+                if body:
+                    ln = f"{indent}{sender}: {body}"
+                    if used_chars[0] + len(ln) + 1 > cap_chars and lines:
+                        break
+                    lines.append(ln)
+                    used_chars[0] += len(ln) + 1
+                if collect_images and len(img_specs) < 6:
+                    for it in tx.get("image_items") or ():
+                        if len(img_specs) >= 6:
+                            break
+                        if not isinstance(it, dict):
+                            continue
+                        if it.get("is_mface") and not sticker_vision_on:
+                            continue
+                        img_specs.append({
+                            "url": str(it.get("url") or ""),
+                            "file": str(it.get("file") or ""),
+                            "is_mface": bool(it.get("is_mface")),
+                            "source_mid": "",
+                            "label": "转发记录图片",
+                            "allow_get_msg_refresh": False,
+                        })
+                sub_fids = list(tx.get("forward_ids") or [])
+                if sub_fids and depth < cap_depth:
+                    _walk(sub_fids[:1], depth + 1)
+
+    _walk(list(forward_ids[:2]), 1)
+    return "\n".join(lines[:cap_nodes]), img_specs
 
 
 def _expand_forwards_sync(
@@ -391,32 +592,207 @@ def _expand_forwards_sync(
     bot_qq_id: str = "",
     max_nodes: int = 20,
 ) -> str:
-    if not forward_ids:
-        return ""
-    lines: List[str] = []
-    for fid in forward_ids[:2]:
-        try:
-            nodes = napcat.get_forward_msg(fid)
-        except Exception:
-            nodes = []
-        for node in nodes[:max_nodes]:
-            if not isinstance(node, dict):
+    txt, _ = _expand_forwards_with_images_sync(
+        napcat,
+        forward_ids,
+        bot_qq_id=bot_qq_id,
+        max_nodes=max_nodes,
+        collect_images=False,
+    )
+    return txt
+
+
+async def _fetch_and_normalize_image_specs(
+    image_specs: List[Any],
+    *,
+    normalize_image_fn: Optional[NormalizeImageFn] = None,
+    napcat: Optional[_onebot.NapCatHTTPClient] = None,
+    is_group: bool = False,
+    group_id: str = "",
+    user_id: str = "",
+    bot_qq_id: str = "",
+    sticker_vision_on: bool = True,
+    max_images: int = 4,
+    max_bytes: int = MAX_RAW_IMAGE_BYTES,
+) -> Tuple[List[Dict[str, Any]], List[bytes], List[Dict[str, Any]], int]:
+    """Download & normalize image specs with 3-tier fallback (CDN -> get_msg refresh -> get_image).
+
+    Returns ``(acp_image_blocks, raw_downloaded_bytes, loaded_specs, failed_non_mface_count)``.
+    Strictly preserves ``SYS-H3``: when ``normalize_image_fn`` is provided and fails, drops the image
+    instead of falling back to unverified raw base64.
+    """
+    blocks: List[Dict[str, Any]] = []
+    raw_list: List[bytes] = []
+    loaded_specs: List[Dict[str, Any]] = []
+    failed_non_mface = 0
+    seen_hashes: Set[str] = set()
+    seen_keys: Set[str] = set()
+    refreshed_msg_cache: Dict[str, Optional[List[Dict[str, Any]]]] = {}
+    cap = max(1, int(max_images or 4))
+
+    for raw_spec in image_specs or ():
+        if len(blocks) >= cap:
+            break
+        if isinstance(raw_spec, str):
+            spec: Dict[str, Any] = {
+                "url": _onebot._unescape_cq(raw_spec.strip()),
+                "file": "",
+                "is_mface": False,
+                "source_mid": "",
+                "msg_img_idx": 0,
+                "label": "图片",
+                "allow_get_msg_refresh": False,
+            }
+        elif isinstance(raw_spec, dict):
+            spec = dict(raw_spec)
+            spec["url"] = _onebot._unescape_cq(str(spec.get("url") or "").strip())
+            spec["file"] = _onebot._unescape_cq(str(spec.get("file") or "").strip())
+        else:
+            continue
+
+        url = str(spec.get("url") or "")
+        file_ref = str(spec.get("file") or "")
+        is_mface = bool(spec.get("is_mface"))
+        dedup_k = url or (f"file:{file_ref}" if file_ref else "")
+        if dedup_k:
+            if dedup_k in seen_keys:
                 continue
-            nd = node.get("data") if isinstance(node.get("data"), dict) else node
-            nd_sender = nd.get("sender") if isinstance(nd.get("sender"), dict) else {}
-            raw_sender = nd.get("nickname") or nd.get("name") or nd_sender.get("nickname") or "群友"
-            sender = _prompt_diet.sanitize_nickname(
-                _san.neutralize_untrusted_delimiters(str(raw_sender)),
-                fallback="群友",
-                max_len=24,
-            )
-            sender = _san.neutralize_untrusted_delimiters(sender)
-            content = nd.get("content") if nd.get("content") is not None else nd.get("message")
-            tx = _onebot.extract_message_texts({"message": content}, bot_qq_id=bot_qq_id)
-            body = _san.sanitize_untrusted_text(tx["rendered_text"], single_line=True, max_len=240)
-            if body:
-                lines.append(f"{sender}: {body}")
-    return "\n".join(lines[:max_nodes])
+            seen_keys.add(dedup_k)
+
+        raw: Optional[bytes] = None
+        mime = ""
+
+        # Tier 1: Direct IP-pinned QQ CDN download (up to 12 MB, multi-IP fallback)
+        if url.startswith(("http://", "https://")):
+            try:
+                raw, mime, _err = await asyncio.to_thread(
+                    _http.download_public_bytes,
+                    url,
+                    timeout=8.0,
+                    max_bytes=max_bytes,
+                    allow_fake_ip_qq_media=True,
+                )
+            except Exception:
+                raw, mime = None, ""
+
+        # Tier 2: Local archive hit had expired rkey URL -> refresh message segments via NapCat get_msg
+        src_mid = str(spec.get("source_mid") or "").strip()
+        if (
+            not raw
+            and napcat is not None
+            and hasattr(napcat, "get_msg")
+            and bool(spec.get("allow_get_msg_refresh"))
+            and src_mid
+        ):
+            if src_mid not in refreshed_msg_cache:
+                try:
+                    fresh_obj = await asyncio.to_thread(napcat.get_msg, src_mid)
+                except Exception:
+                    fresh_obj = None
+                if _verify_napcat_msg_scope(
+                    fresh_obj,
+                    is_group=is_group,
+                    group_id=group_id,
+                    user_id=user_id,
+                    bot_qq_id=bot_qq_id,
+                ):
+                    ftx = _onebot.extract_message_texts(
+                        fresh_obj,  # type: ignore[arg-type]
+                        bot_qq_id="",
+                        sticker_vision_on=sticker_vision_on,
+                    )
+                    refreshed_msg_cache[src_mid] = list(ftx.get("image_items") or [])
+                else:
+                    refreshed_msg_cache[src_mid] = None
+            fresh_items = refreshed_msg_cache.get(src_mid)
+            if fresh_items:
+                idx = max(0, int(spec.get("msg_img_idx") or 0))
+                picked = fresh_items[idx] if idx < len(fresh_items) else fresh_items[0]
+                fresh_url = str(picked.get("url") or "").strip()
+                if not file_ref and picked.get("file"):
+                    file_ref = str(picked.get("file") or "").strip()
+                if fresh_url.startswith(("http://", "https://")) and fresh_url != url:
+                    try:
+                        raw, mime, _err = await asyncio.to_thread(
+                            _http.download_public_bytes,
+                            fresh_url,
+                            timeout=8.0,
+                            max_bytes=max_bytes,
+                            allow_fake_ip_qq_media=True,
+                        )
+                    except Exception:
+                        raw, mime = None, ""
+
+        # Tier 3: NapCat get_image fallback using safe file token (returns base64 or fresh CDN URL)
+        if (
+            not raw
+            and napcat is not None
+            and hasattr(napcat, "call_api")
+            and _is_safe_napcat_file_ref(file_ref)
+        ):
+            try:
+                gi_res = await asyncio.to_thread(
+                    napcat.call_api, "get_image", {"file": file_ref}, timeout=6.0
+                )
+            except Exception:
+                gi_res = None
+            gi_data = gi_res.get("data") if isinstance(gi_res, dict) and isinstance(gi_res.get("data"), dict) else None
+            if gi_data:
+                b64_bytes = _decode_safe_b64_image(gi_data.get("base64"), max_bytes=max_bytes)
+                if b64_bytes:
+                    raw = b64_bytes
+                else:
+                    gi_url = _onebot._unescape_cq(str(gi_data.get("url") or "").strip())
+                    if gi_url.startswith(("http://", "https://")) and gi_url != url:
+                        try:
+                            raw, mime, _err = await asyncio.to_thread(
+                                _http.download_public_bytes,
+                                gi_url,
+                                timeout=8.0,
+                                max_bytes=max_bytes,
+                                allow_fake_ip_qq_media=True,
+                            )
+                        except Exception:
+                            raw, mime = None, ""
+
+        if not raw:
+            if not is_mface:
+                failed_non_mface += 1
+            continue
+
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest in seen_hashes:
+            continue
+
+        if normalize_image_fn is not None:
+            try:
+                norm = await normalize_image_fn(raw)
+                if isinstance(norm, dict) and norm.get("ok") and norm.get("b64"):
+                    seen_hashes.add(digest)
+                    raw_list.append(raw)
+                    loaded_specs.append(spec)
+                    blocks.append({
+                        "type": "image",
+                        "mimeType": str(norm.get("mime") or mime or "image/jpeg"),
+                        "data": str(norm["b64"]),
+                    })
+                elif not is_mface:
+                    failed_non_mface += 1
+            except Exception:
+                if not is_mface:
+                    failed_non_mface += 1
+            continue
+
+        seen_hashes.add(digest)
+        raw_list.append(raw)
+        loaded_specs.append(spec)
+        blocks.append({
+            "type": "image",
+            "mimeType": mime or "image/jpeg",
+            "data": base64.b64encode(raw).decode("ascii"),
+        })
+
+    return blocks, raw_list, loaded_specs, failed_non_mface
 
 
 async def _fetch_and_normalize_images(
@@ -431,40 +807,11 @@ async def _fetch_and_normalize_images(
     When ``normalize_image_fn`` is provided and fails / returns ``not ok``, drops the image
     instead of falling back to unverified raw base64 (SYS-H3).
     """
-    blocks: List[Dict[str, Any]] = []
-    raw_list: List[bytes] = []
-    for url in (image_urls or [])[:max_images]:
-        try:
-            raw, mime, _err = await asyncio.to_thread(
-                _http.download_public_bytes,
-                url,
-                timeout=6.0,
-                max_bytes=4 * 1024 * 1024,
-                allow_fake_ip_qq_media=True,
-            )
-        except Exception:
-            continue
-        if not raw:
-            continue
-        if normalize_image_fn is not None:
-            try:
-                norm = await normalize_image_fn(raw)
-                if isinstance(norm, dict) and norm.get("ok") and norm.get("b64"):
-                    raw_list.append(raw)
-                    blocks.append({
-                        "type": "image",
-                        "mimeType": str(norm.get("mime") or mime or "image/jpeg"),
-                        "data": str(norm["b64"]),
-                    })
-            except Exception:
-                pass
-            continue
-        raw_list.append(raw)
-        blocks.append({
-            "type": "image",
-            "mimeType": mime or "image/jpeg",
-            "data": base64.b64encode(raw).decode("ascii"),
-        })
+    blocks, raw_list, _loaded, _failed = await _fetch_and_normalize_image_specs(
+        list(image_urls or []),
+        normalize_image_fn=normalize_image_fn,
+        max_images=max_images,
+    )
     return blocks, raw_list
 
 
@@ -491,6 +838,9 @@ async def build_turn_prompt(
     since_msg_id: str = "",
     cutoff_ts: float = 0.0,
     exclude_msg_ids: Optional[Set[str]] = None,
+    seen_image_mids: Optional[Set[str]] = None,
+    seen_member_entries: Optional[Set[str]] = None,
+    mcp_pull_enabled: bool = False,
     allow_lookup: Optional[bool] = None,
     prompt_mode: str = "",
     session_id: str = "",
@@ -525,6 +875,34 @@ async def build_turn_prompt(
         or bool(enabled_flags.get("memory_continuity", True))
     ) and _env.coerce_bool(eff_env.get("USER_MEMORY_ENABLED", "1"), True)
     vision_on = bool(enabled_flags.get("multimodal_vision", True))
+    v_cfg = dict(plugin_settings.get("multimodal_vision") or {})
+    direct_vision_on = vision_on and bool(v_cfg.get("direct_images", True))
+    quoted_vision_on = (
+        vision_on
+        and bool(v_cfg.get("quoted_images", True))
+        and _env.coerce_bool(eff_env.get("VISION_QUOTED_IMAGES", "1"), True)
+    )
+    context_vision_on = vision_on and bool(v_cfg.get("context_images", True))
+    sticker_vision_on = vision_on and bool(v_cfg.get("sticker_vision", True))
+    max_turn_images = max(1, min(4, int(v_cfg.get("max_images_per_turn") or 4)))
+
+    f_cfg = dict(plugin_settings.get("forward_msg_read") or {})
+    fwd_scope_ok = bool(f_cfg.get("allow_group", True)) if is_group else bool(f_cfg.get("allow_dm", True))
+    fwd_read_on = (
+        bool(_plugins.is_enabled("forward_msg_read"))
+        and bool(enabled_flags.get("forward_msg_read", True))
+        and _env.coerce_bool(eff_env.get("FORWARD_MSG_READ_ENABLED", "1"), True)
+        and fwd_scope_ok
+    )
+    fwd_images_on = (
+        fwd_read_on
+        and vision_on
+        and bool(f_cfg.get("read_images", True))
+        and _env.coerce_bool(eff_env.get("FORWARD_MSG_READ_IMAGES", "1"), True)
+    )
+    fwd_max_nodes = max(3, min(50, int(f_cfg.get("max_nodes") or 20)))
+    fwd_max_chars = max(400, min(6000, int(f_cfg.get("max_chars") or 2500)))
+    fwd_max_depth = max(1, min(3, int(f_cfg.get("max_depth") or 2)))
 
     eff_since_ts = float(since_ts or 0.0)
     eff_since_mid = str(since_msg_id or "").strip()
@@ -533,32 +911,127 @@ async def build_turn_prompt(
     excl_ids: Set[str] = {str(x).strip() for x in (exclude_msg_ids or ()) if str(x or "").strip()}
     if cur_ev_mid:
         excl_ids.add(cur_ev_mid)
+    seen_mids: Set[str] = {str(x).strip() for x in (seen_image_mids or ()) if str(x or "").strip()}
     eff_session_fresh = bool(session_is_fresh)
     is_delta_mode = (not eff_session_fresh) and (eff_since_ts > 0.0)
 
-    # Fast local seed for recent_context, peer_users & incremental delta history (<0.5ms, offloaded to thread)
-    local_fetch_lim = max(history_count * 2, 40) if is_delta_mode else max(12 + len(excl_ids), 24)
+    # Read session capsule & reset watermark upfront (<0.3ms local SQLite)
+    def _load_sess_and_wm() -> Tuple[Optional[Dict[str, Any]], Tuple[str, float, str], float, Dict[str, int]]:
+        s_row: Optional[Dict[str, Any]] = None
+        wm_tup: Tuple[str, float, str] = ("", 0.0, "")
+        persisted_reset = 0.0
+        del_map: Dict[str, int] = {}
+        try:
+            s_row = _store_sess.get_session(chat_key, db_path=runtime_db_path)
+        except Exception:
+            s_row = None
+        try:
+            wm_tup = _store_sess.get_watermark(chat_key, db_path=runtime_db_path)
+        except Exception:
+            wm_tup = ("", 0.0, "")
+        try:
+            persisted_reset = _store_sess.get_reset_cutoff(chat_key, db_path=runtime_db_path)
+        except Exception:
+            persisted_reset = 0.0
+        if (
+            eff_session_fresh
+            and s_row
+            and str(s_row.get("pending_summary") or "").strip()
+        ):
+            try:
+                from memory_engine import db as _mem_db
+                conn_m = _mem_db.get_connection(mem_db_path)
+                del_map = dict(_mem_db.get_user_deleted_watermarks(conn_m) or {})
+            except Exception:
+                del_map = {}
+        return s_row, wm_tup, persisted_reset, del_map
+
+    sess_row, (wm_sid, wm_saved_ts, _wm_saved_mid), persisted_reset_ts, del_wm_map = await asyncio.to_thread(
+        _load_sess_and_wm
+    )
+    wm_reset_ts = float(wm_saved_ts) if (wm_sid == "__reset__" and float(wm_saved_ts or 0.0) > 0.0) else 0.0
+    reset_cutoff_ts = max(float(persisted_reset_ts or 0.0), wm_reset_ts)
+
+    # Fast local seed for recent_context, peer_users, context_images & incremental delta history (<0.5ms)
+    local_fetch_lim = max(history_count * 2, 48 + len(excl_ids))
     cached_recent_raw = await asyncio.to_thread(
         _store_msgs.get_recent, chat_key, limit=local_fetch_lim, db_path=runtime_db_path
     )
-    cached_recent = _filter_history_rows(
+    if user_id and (not sender_name or sender_name == str(user_id)):
+        for r in reversed(cached_recent_raw or ()):
+            if not isinstance(r, dict) or r.get("is_bot"):
+                continue
+            if str(r.get("user_id") or "").strip() == str(user_id):
+                cand_sn = _prompt_diet.sanitize_nickname(r.get("sender_name") or "", fallback="", max_len=40)
+                if cand_sn and cand_sn != str(user_id):
+                    sender_name = cand_sn
+                    break
+
+    # Strictly inject handoff capsule ONLY on fresh Turn 1 (never re-inject pre-warmed capsules on Turns 2..N!)
+    handoff_text = ""
+    summary_cutoff_row_id = 0
+    summary_cutoff_ts = 0
+    if eff_session_fresh and sess_row and str(sess_row.get("pending_summary") or "").strip():
+        cand_cutoff_ts = int(sess_row.get("summary_cutoff_ts") or 0)
+        cand_cutoff_row_id = int(sess_row.get("summary_cutoff_row_id") or 0)
+        blocked_by_reset = bool(
+            reset_cutoff_ts > 0.0 and (cand_cutoff_ts <= 0 or float(cand_cutoff_ts) <= reset_cutoff_ts)
+        )
+        blocked_by_delete = False
+        if not blocked_by_reset and del_wm_map:
+            if not is_group:
+                dm_del_wm = int(del_wm_map.get(str(user_id).strip(), 0) or 0)
+                if dm_del_wm > 0 and (cand_cutoff_ts <= 0 or cand_cutoff_ts <= dm_del_wm):
+                    blocked_by_delete = True
+            else:
+                participant_uids: Set[str] = set()
+                if user_id:
+                    participant_uids.add(str(user_id).strip())
+                for r in cached_recent_raw or ():
+                    if not isinstance(r, dict) or r.get("is_bot"):
+                        continue
+                    r_id = int(r.get("id") or 0)
+                    r_ts = int(r.get("ts") or 0)
+                    in_summarized = (
+                        (r_id <= cand_cutoff_row_id)
+                        if (cand_cutoff_row_id > 0 and r_id > 0)
+                        else (cand_cutoff_ts <= 0 or r_ts <= cand_cutoff_ts)
+                    )
+                    if in_summarized:
+                        ruid = str(r.get("user_id") or "").strip()
+                        if ruid:
+                            participant_uids.add(ruid)
+                for puid in participant_uids:
+                    p_del = int(del_wm_map.get(puid, 0) or 0)
+                    if p_del > 0 and (cand_cutoff_ts <= 0 or cand_cutoff_ts <= p_del):
+                        blocked_by_delete = True
+                        break
+        if (not blocked_by_reset) and (not blocked_by_delete):
+            handoff_text = str(sess_row["pending_summary"]).strip()
+            summary_cutoff_row_id = cand_cutoff_row_id
+            summary_cutoff_ts = cand_cutoff_ts
+
+    quoted_pre_reset_box: List[bool] = [False]
+    recent_pool = _filter_history_rows(
         cached_recent_raw,
         session_is_fresh=True,
         since_ts=0.0,
         since_msg_id="",
+        min_after_ts=reset_cutoff_ts,
         cutoff_ts=eff_cutoff_ts,
         exclude_msg_ids=excl_ids,
-        max_items=12,
+        max_items=40,
     )
+    cached_recent = recent_pool[-max(12, history_count):]
     recent_ctx_str = _format_history_lines(
-        cached_recent, include_msg_ids=False, max_items=10, privileged=is_admin_dm
+        cached_recent, include_msg_ids=False, max_items=history_count, privileged=is_admin_dm
     )
     recent_ctx_lines = [ln for ln in recent_ctx_str.splitlines() if ln.strip()]
 
     peer_users: List[Dict[str, str]] = []
     peer_uids: List[str] = []
     seen_peers: Set[str] = set()
-    for r in reversed(cached_recent):
+    for r in reversed(cached_recent[-12:]):
         puid = str(r.get("user_id") or "").strip()
         if not puid or puid in seen_peers or puid == str(user_id) or (bot_qq_id and puid == str(bot_qq_id)):
             continue
@@ -574,7 +1047,8 @@ async def build_turn_prompt(
         if is_delta_mode and cached_recent_raw:
             # Non-fresh stateful session with local DB history: skip synchronous NapCat HTTP + 40-row upsert!
             return list(cached_recent_raw)
-        fetch_count = min(60, history_count + min(20, len(excl_ids)))
+        base_want = max(32, history_count) if (eff_session_fresh and handoff_text) else history_count
+        fetch_count = min(60, base_want + min(20, len(excl_ids)))
         return await asyncio.to_thread(
             _fetch_and_sync_history_sync,
             napcat,
@@ -588,33 +1062,300 @@ async def build_turn_prompt(
             privileged=is_admin_dm,
         )
 
-    async def _do_images() -> Tuple[List[Dict[str, Any]], List[bytes]]:
-        if not vision_on or not texts.get("image_urls"):
-            return [], []
+    async def _do_media_and_forwards() -> Tuple[
+        List[Dict[str, Any]], List[bytes], List[Dict[str, Any]], int, int, str, str, bool
+    ]:
+        reply_id = str(texts.get("reply_to_id") or "").strip()
+        quote_line = ""
+        replied_older = False
+        quoted_specs: List[Dict[str, Any]] = []
+        quoted_fids: List[str] = []
+
+        if reply_id:
+            local_row: Optional[Dict[str, Any]] = None
+            for r in reversed(cached_recent_raw or ()):
+                if isinstance(r, dict) and str(r.get("message_id") or "").strip() == reply_id:
+                    local_row = r
+                    break
+            if local_row is None:
+                local_row = await asyncio.to_thread(
+                    _store_msgs.get_by_message_id, chat_key, reply_id, db_path=runtime_db_path
+                )
+                if local_row is not None:
+                    replied_older = True
+
+            q_sender = ""
+            q_text = ""
+            need_get_msg = local_row is None
+            if local_row is not None:
+                q_sender = (
+                    "你"
+                    if local_row.get("is_bot")
+                    else _safe_attr_sender(
+                        local_row.get("sender_name") or local_row.get("user_id") or ("群友" if is_group else "对方")
+                    )[:24]
+                )
+                q_text = _REPLY_PREFIX_STRIP_RE.sub("", str(local_row.get("text") or "").strip()).strip()
+                q_urls = _parse_row_image_urls(local_row.get("image_urls"))
+                q_is_mface = q_text == "[动画表情]"
+                for idx, u in enumerate(q_urls[:6]):
+                    quoted_specs.append({
+                        "url": u,
+                        "file": "",
+                        "is_mface": q_is_mface,
+                        "source_mid": reply_id,
+                        "msg_img_idx": idx,
+                        "label": f"引用{q_sender}(#{reply_id})",
+                        "allow_get_msg_refresh": True,
+                    })
+                if (fwd_read_on and "[合并转发]" in q_text) or (
+                    quoted_vision_on and bool(local_row.get("has_image")) and not q_urls
+                ):
+                    need_get_msg = True
+
+            if need_get_msg and hasattr(napcat, "get_msg"):
+                try:
+                    raw_q = await asyncio.to_thread(napcat.get_msg, reply_id)
+                except Exception:
+                    raw_q = None
+                if _verify_napcat_msg_scope(
+                    raw_q,
+                    is_group=is_group,
+                    group_id=group_id,
+                    user_id=user_id,
+                    bot_qq_id=bot_qq_id,
+                ):
+                    assert isinstance(raw_q, dict)
+                    if local_row is None:
+                        replied_older = True
+                    q_uid = str(raw_q.get("user_id") or "").strip()
+                    q_is_bot = bool(bot_qq_id and q_uid == str(bot_qq_id))
+                    if not q_sender:
+                        q_sender = (
+                            "你"
+                            if q_is_bot
+                            else _safe_attr_sender(
+                                _onebot.extract_sender_name(raw_q) or ("群友" if is_group else "对方")
+                            )[:24]
+                        )
+                    q_tx = _onebot.extract_message_texts(
+                        raw_q,
+                        bot_qq_id="",
+                        sticker_vision_on=sticker_vision_on,
+                    )
+                    if not q_text:
+                        q_text = _REPLY_PREFIX_STRIP_RE.sub("", str(q_tx.get("rendered_text") or "").strip()).strip()
+                    quoted_fids = list(q_tx.get("forward_ids") or [])
+                    fresh_q_specs: List[Dict[str, Any]] = []
+                    for idx, it in enumerate(q_tx.get("image_items") or ()):
+                        if not isinstance(it, dict):
+                            continue
+                        fresh_q_specs.append({
+                            "url": str(it.get("url") or ""),
+                            "file": str(it.get("file") or ""),
+                            "is_mface": bool(it.get("is_mface")),
+                            "source_mid": reply_id,
+                            "msg_img_idx": idx,
+                            "label": f"引用{q_sender}(#{reply_id})",
+                            "allow_get_msg_refresh": False,
+                        })
+                    if fresh_q_specs:
+                        quoted_specs = fresh_q_specs
+
+            q_ts = float(local_row.get("ts") or 0.0) if local_row is not None else 0.0
+            if q_ts <= 0.0 and need_get_msg and locals().get("raw_q") and isinstance(locals().get("raw_q"), dict):
+                raw_q_obj = locals()["raw_q"]
+                if raw_q_obj.get("time") is not None:
+                    q_ts = float(_onebot.sanitize_event_timestamp(raw_q_obj.get("time"), 0))
+            safe_q_id = _safe_attr_id(reply_id)
+            if q_sender or q_text:
+                safe_q_body = _san.sanitize_untrusted_text(q_text or "[消息]", single_line=True, max_len=220)
+                who_lbl = f"{q_sender}(#{safe_q_id})" if (q_sender and safe_q_id) else (q_sender or f"#{safe_q_id}")
+                quote_line = f"[引用 {who_lbl}: {safe_q_body}]"
+            elif safe_q_id:
+                quote_line = f"[引用消息 #{safe_q_id}]"
+            if quote_line and reset_cutoff_ts > 0.0 and (q_ts <= 0.0 or q_ts <= reset_cutoff_ts):
+                quoted_pre_reset_box[0] = True
+
+        # Expand merged forwards (own + quoted) with SYS-M1 bot_qq_id="" guard
+        fwd_text = ""
+        fwd_img_specs: List[Dict[str, Any]] = []
+        if fwd_read_on:
+            all_fids: List[str] = []
+            for fid in list(texts.get("forward_ids") or []) + quoted_fids:
+                cfid = str(fid or "").strip()
+                if cfid and cfid not in all_fids:
+                    all_fids.append(cfid)
+            if all_fids:
+                fwd_text, fwd_img_specs = await asyncio.to_thread(
+                    _expand_forwards_with_images_sync,
+                    napcat,
+                    all_fids,
+                    bot_qq_id="",
+                    max_nodes=fwd_max_nodes,
+                    max_chars=fwd_max_chars,
+                    max_depth=fwd_max_depth,
+                    collect_images=fwd_images_on,
+                    sticker_vision_on=sticker_vision_on,
+                )
+
+        if not vision_on:
+            return [], [], [], 0, 0, fwd_text, quote_line, replied_older
+
+        cand_specs: List[Dict[str, Any]] = []
+
+        # 1) Current message direct images
+        if direct_vision_on:
+            raw_direct_items = texts.get("image_items")
+            if isinstance(raw_direct_items, list) and raw_direct_items:
+                for idx, it in enumerate(raw_direct_items[:6]):
+                    if not isinstance(it, dict):
+                        continue
+                    if it.get("is_mface") and not sticker_vision_on:
+                        continue
+                    cand_specs.append({
+                        "url": str(it.get("url") or ""),
+                        "file": str(it.get("file") or ""),
+                        "is_mface": bool(it.get("is_mface")),
+                        "source_mid": cur_ev_mid,
+                        "msg_img_idx": idx,
+                        "label": "当前消息表情" if it.get("is_mface") else "当前消息图片",
+                        "allow_get_msg_refresh": False,
+                    })
+            else:
+                for idx, u in enumerate(list(texts.get("image_urls") or [])[:6]):
+                    cand_specs.append({
+                        "url": str(u or ""),
+                        "file": "",
+                        "is_mface": False,
+                        "source_mid": cur_ev_mid,
+                        "msg_img_idx": idx,
+                        "label": "当前消息图片",
+                        "allow_get_msg_refresh": False,
+                    })
+
+        # 2) Quoted message images
+        if quoted_vision_on and quoted_specs:
+            for qs in quoted_specs:
+                if qs.get("is_mface") and not sticker_vision_on:
+                    continue
+                cand_specs.append(qs)
+
+        # 3) Merged-forward embedded images
+        if fwd_images_on and fwd_img_specs:
+            cand_specs.extend(fwd_img_specs)
+
+        # 4) Recent unquoted split context images (anchored to trigger timestamp, never starved by mface!)
+        has_primary_yet = any(not s.get("is_mface") for s in cand_specs)
+        if context_vision_on and (not is_ambient) and (not is_join) and (not has_primary_yet):
+            ev_ts_anchor = (
+                eff_cutoff_ts
+                if eff_cutoff_ts > 0.0
+                else float(_onebot.sanitize_event_timestamp(event.get("time"), int(time.time())))
+            )
+            own_max_age = 60.0 if is_group else 120.0
+            grp_max_age = 90.0
+            wants_grp_ctx = bool(is_poke or _CONTEXT_IMAGE_CUE_RE.search(plain_text))
+            own_ctx_specs: List[Dict[str, Any]] = []
+            grp_ctx_specs: List[Dict[str, Any]] = []
+            grp_burst_uid = ""
+
+            for r in reversed(recent_pool):
+                if r.get("is_bot"):
+                    continue
+                rmid = str(r.get("message_id") or "").strip()
+                if rmid and (rmid == reply_id or rmid in seen_mids):
+                    continue
+                rts = float(r.get("ts") or 0.0)
+                if rts <= 0.0:
+                    continue
+                age = ev_ts_anchor - rts
+                if age < -5.0:
+                    continue
+                if age > max(own_max_age, grp_max_age):
+                    break
+                r_urls = _parse_row_image_urls(r.get("image_urls"))
+                if not r_urls:
+                    continue
+                r_txt = str(r.get("text") or "").strip()
+                r_is_mface = r_txt == "[动画表情]"
+                if r_is_mface and not sticker_vision_on:
+                    continue
+                ruid = str(r.get("user_id") or "").strip()
+                rsender = _safe_attr_sender(r.get("sender_name") or ruid or "群友")[:20]
+
+                if ruid and ruid == str(user_id) and age <= own_max_age and len(own_ctx_specs) < max_turn_images:
+                    row_specs = [
+                        {
+                            "url": u,
+                            "file": "",
+                            "is_mface": r_is_mface,
+                            "source_mid": rmid,
+                            "msg_img_idx": idx,
+                            "label": f"{sender_name}刚发的图片(#{rmid})" if rmid else f"{sender_name}刚发的图片",
+                            "allow_get_msg_refresh": True,
+                        }
+                        for idx, u in enumerate(r_urls[:max_turn_images])
+                    ]
+                    own_ctx_specs = row_specs + own_ctx_specs
+                elif is_group and wants_grp_ctx and age <= grp_max_age and len(grp_ctx_specs) < 2:
+                    if not grp_burst_uid:
+                        grp_burst_uid = ruid
+                    if ruid == grp_burst_uid:
+                        row_specs = [
+                            {
+                                "url": u,
+                                "file": "",
+                                "is_mface": r_is_mface,
+                                "source_mid": rmid,
+                                "msg_img_idx": idx,
+                                "label": f"群友{rsender}刚发的图片(#{rmid})" if rmid else f"群友{rsender}刚发的图片",
+                                "allow_get_msg_refresh": True,
+                            }
+                            for idx, u in enumerate(r_urls[:2])
+                        ]
+                        grp_ctx_specs = row_specs + grp_ctx_specs
+
+            if own_ctx_specs:
+                own_primary = [s for s in own_ctx_specs if not s.get("is_mface")]
+                cand_specs.extend((own_primary if own_primary else own_ctx_specs)[-max_turn_images:])
+            elif grp_ctx_specs:
+                grp_primary = [s for s in grp_ctx_specs if not s.get("is_mface")]
+                cand_specs.extend((grp_primary if grp_primary else grp_ctx_specs)[-2:])
+
+        # Prioritize non-mface images so QQ store reaction stickers never starve real screenshots/photos
+        primary_specs = [s for s in cand_specs if not s.get("is_mface")]
+        mface_specs = [s for s in cand_specs if s.get("is_mface")]
+        selected_specs = (primary_specs + mface_specs)[:max_turn_images]
+        expected_primary = sum(1 for s in selected_specs if not s.get("is_mface"))
+
+        if not selected_specs:
+            return [], [], [], 0, 0, fwd_text, quote_line, replied_older
+
         t0 = time.monotonic()
-        imgs, raw_imgs = await _fetch_and_normalize_images(
-            list(texts.get("image_urls") or []),
+        imgs, raw_imgs, loaded_specs, failed_primary = await _fetch_and_normalize_image_specs(
+            selected_specs,
             normalize_image_fn=normalize_image_fn,
+            napcat=napcat,
+            is_group=is_group,
+            group_id=group_id,
+            user_id=user_id,
+            bot_qq_id=bot_qq_id,
+            sticker_vision_on=sticker_vision_on,
+            max_images=max_turn_images,
         )
         timer.record("vision_ms", time.monotonic() - t0)
-        return imgs, raw_imgs
-
-    async def _do_forwards() -> str:
-        # SYS-M1: honor forward_msg_read plugin toggle and pass bot_qq_id="" to prevent @bot spoofing
-        if not _plugins.is_enabled("forward_msg_read") or not enabled_flags.get("forward_msg_read", True):
-            return ""
-        if not texts.get("forward_ids"):
-            return ""
-        return await asyncio.to_thread(
-            _expand_forwards_sync,
-            napcat,
-            list(texts.get("forward_ids") or []),
-            bot_qq_id="",
-        )
+        return imgs, raw_imgs, loaded_specs, failed_primary, expected_primary, fwd_text, quote_line, replied_older
 
     async def _do_memory() -> Tuple[str, str, str, bool, List[str]]:
         if not mem_recall_on:
             return "", "", "", False, []
+        if is_admin_dm and not _should_run_admin_dm_memory(memory_text or plain_text):
+            return "", "", "", False, []
+        suppress_continuity = bool(handoff_text) or (reset_cutoff_ts > 0.0)
+        mem_enabled_flags = (
+            {**enabled_flags, "memory_continuity": False} if suppress_continuity else enabled_flags
+        )
         t0 = time.monotonic()
         try:
             res = await asyncio.to_thread(
@@ -636,13 +1377,19 @@ async def build_turn_prompt(
                 is_lurking=bool(is_ambient),
                 prompt_mode=eff_prompt_mode,
                 recent_context=recent_ctx_str,
-                enabled_plugins=enabled_flags,
+                enabled_plugins=mem_enabled_flags,
                 plugin_settings=plugin_settings,
             )
             wiki_index = ""
             wiki_has_untrusted = False
             wiki_taints: List[str] = []
-            if eff_prompt_mode == "v4" and (is_first_turn and eff_session_fresh) and enabled_flags.get("memory_recall", True):
+            if (
+                eff_prompt_mode == "v4"
+                and (is_first_turn and eff_session_fresh)
+                and (not is_admin_dm)
+                and (not mcp_pull_enabled)
+                and enabled_flags.get("memory_recall", True)
+            ):
                 def _call_wiki_index() -> Any:
                     base_kw = dict(
                         is_group=is_group,
@@ -707,27 +1454,49 @@ async def build_turn_prompt(
 
     (
         raw_history_rows,
-        (image_blocks, downloaded_images),
-        forward_text,
+        (
+            image_blocks,
+            downloaded_images,
+            loaded_image_specs,
+            failed_primary_images,
+            expected_primary_images,
+            forward_text,
+            quote_context_line,
+            has_replied_older,
+        ),
         (continuity_block, memory_block, wiki_index_block, mem_has_untrusted, mem_taint_reasons),
     ) = await asyncio.gather(
         _do_history(),
-        _do_images(),
-        _do_forwards(),
+        _do_media_and_forwards(),
         _do_memory(),
     )
     timer.record("pre_ms", timer.elapsed_ms() / 1000.0)
 
-    # Apply future-message cutoff, excluded message IDs, and incremental delta watermark filter
-    history_rows = _filter_history_rows(
+    # Apply future-message cutoff, reset cutoff, excluded message IDs, delta watermark, and 4-line suffix seam
+    has_seam_cutoff = bool(eff_session_fresh and handoff_text and (summary_cutoff_row_id > 0 or summary_cutoff_ts > 0))
+    recent_clean = _filter_history_rows(
         raw_history_rows,
         session_is_fresh=eff_session_fresh,
         since_ts=eff_since_ts,
         since_msg_id=eff_since_mid,
+        min_after_ts=reset_cutoff_ts,
         cutoff_ts=eff_cutoff_ts,
         exclude_msg_ids=excl_ids,
-        max_items=history_count,
+        max_items=max(32, history_count) if has_seam_cutoff else history_count,
     )
+    if has_seam_cutoff:
+        after_cnt = sum(
+            1
+            for r in recent_clean
+            if (
+                int(r.get("id") or 0) > summary_cutoff_row_id
+                if (summary_cutoff_row_id > 0 and int(r.get("id") or 0) > 0)
+                else (summary_cutoff_ts > 0 and float(r.get("ts") or 0.0) > float(summary_cutoff_ts))
+            )
+        )
+        history_rows = recent_clean[-max(12, min(32, after_cnt)):]
+    else:
+        history_rows = recent_clean
 
     # Enrich peer_uids from refreshed cutoff-safe history_rows as well (for downstream [[QQ:wiki]] lookups)
     for r in reversed(history_rows):
@@ -740,7 +1509,7 @@ async def build_turn_prompt(
             break
 
     recent_context = _build_recent_context(
-        history_rows if history_rows else cached_recent, limit=12, privileged=is_admin_dm
+        history_rows if history_rows else cached_recent[-12:], limit=12, privileged=is_admin_dm
     )
     include_mids = _qq_actions.should_include_message_ids(
         actor_role, group_id=group_id if is_group else None, is_dm=not is_group, policy=policy
@@ -756,15 +1525,6 @@ async def build_turn_prompt(
             is_global_admin=eff_is_global_admin,
         )
     )
-
-    # Check pending rollover handoff summary from runtime.db:sessions (off event loop)
-    handoff_text = ""
-    try:
-        sess_row = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=runtime_db_path)
-        if sess_row and str(sess_row.get("pending_summary") or "").strip():
-            handoff_text = str(sess_row["pending_summary"]).strip()
-    except Exception:
-        pass
 
     # Taint tracking (MEM-C3 / Plan M0/M4 security invariant)
     taint_reasons: List[str] = []
@@ -783,6 +1543,10 @@ async def build_turn_prompt(
         _add_taint("inline_image" if is_admin_dm else "untrusted_image")
     if handoff_text and is_admin_dm:
         _add_taint("handoff_summary")
+    elif eff_session_fresh and continuity_block and is_admin_dm:
+        _add_taint("continuity_replay")
+    if quoted_pre_reset_box[0] and is_admin_dm:
+        _add_taint("quoted_pre_reset_msg")
     for r in mem_taint_reasons:
         _add_taint(r)
     if mem_has_untrusted and not mem_taint_reasons:
@@ -801,48 +1565,7 @@ async def build_turn_prompt(
         )
     )
 
-    # Assemble V4 sections (mode_label matches GEMINI.md decision table; render_v4_status_header adds 群·/私·)
-    if is_group:
-        if is_join:
-            mode_label = "进群"
-        elif is_poke:
-            mode_label = "管理员戳一戳" if (eff_is_global_admin and actor_role == "admin") else "戳一戳"
-        elif is_ambient:
-            mode_label = "潜水"
-        elif is_soft_call:
-            mode_label = "软呼"
-        else:
-            mode_label = "管理员点名" if (eff_is_global_admin and actor_role == "admin") else "点名"
-    else:
-        mode_label = "戳一戳" if is_poke else "对话"
-    eff_allow_lookup = (not bool(is_ambient)) if allow_lookup is None else bool(allow_lookup)
-    status_header_params: Dict[str, Any] = {
-        "is_group": is_group,
-        "mode_label": mode_label,
-        "sender_name": sender_name,
-        "sender_id": user_id,
-        "is_admin": eff_is_global_admin,
-        "is_join": is_join,
-        "allow_local_tools": allow_local_tools_eff,
-        "web_search_denied": not allow_web,
-    }
-    status_header = render_v4_status_header_safe(
-        **status_header_params,
-        allow_lookup=eff_allow_lookup,
-    )
-
-    # Remove redundant legacy action prompt block on V4 turns (keep V4 skill_cards + [[QQ:skill]])
-    action_block = ""
-    if eff_prompt_mode != "v4":
-        action_block = _qq_actions.build_action_prompt_block(
-            actor_role=actor_role,
-            group_id=group_id if is_group else None,
-            is_dm=not is_group,
-            policy=policy,
-            is_global_admin=eff_is_global_admin,
-        )
-
-    # V4 skill card preloading (SYS-M10: pass is_join & soft_calling)
+    # Compute allowed capabilities upfront for both status header denial tags and skill card preloading
     allowed_caps: Set[str] = set()
     loaded_skills: Set[str] = set()
     skill_block = ""
@@ -864,11 +1587,14 @@ async def build_turn_prompt(
             is_lurking=is_ambient,
             is_admin=eff_is_global_admin,
             user_text=plain_text,
+            has_replied_older=bool(has_replied_older),
             recently_rolled_over=bool(handoff_text),
             has_images=bool(image_blocks),
             allowed_caps=allowed_caps,
             enabled_plugins=enabled_flags,
         )
+        if mcp_pull_enabled:
+            card_ids = [c for c in card_ids if c == "admin_mod"]
         rendered_cards = []
         for cid in card_ids:
             body = _skill_cards.render_card_body(cid, allowed_caps, enabled_plugins=enabled_flags)
@@ -878,6 +1604,59 @@ async def build_turn_prompt(
         skill_block = "\n\n".join(rendered_cards).strip()
     except Exception:
         skill_block = ""
+
+    # Assemble V4 sections (mode_label matches GEMINI.md decision table; render_v4_status_header adds 群·/私·)
+    if is_group:
+        if is_join:
+            mode_label = "进群"
+        elif is_poke:
+            mode_label = "管理员戳一戳" if (eff_is_global_admin and actor_role == "admin") else "戳一戳"
+        elif is_ambient:
+            mode_label = "潜水"
+        elif is_soft_call:
+            mode_label = "软呼"
+        else:
+            mode_label = "管理员点名" if (eff_is_global_admin and actor_role == "admin") else "点名"
+    else:
+        mode_label = "戳一戳" if is_poke else "对话"
+    eff_allow_lookup = (not bool(is_ambient)) if allow_lookup is None else bool(allow_lookup)
+    meme_denied = bool(
+        enabled_flags.get("sticker_library", True)
+        and allowed_caps
+        and ("send_sticker_library" not in allowed_caps)
+    )
+    poke_denied = bool(
+        enabled_flags.get("qq_actions", True)
+        and allowed_caps
+        and ("poke" not in allowed_caps)
+    )
+    status_header_params: Dict[str, Any] = {
+        "is_group": is_group,
+        "mode_label": mode_label,
+        "sender_name": sender_name,
+        "sender_id": user_id,
+        "is_admin": eff_is_global_admin,
+        "is_join": is_join,
+        "allow_local_tools": allow_local_tools_eff,
+        "web_search_denied": not allow_web,
+        "meme_denied": meme_denied,
+        "poke_denied": poke_denied,
+    }
+    status_header = render_v4_status_header_safe(
+        **status_header_params,
+        allow_lookup=eff_allow_lookup,
+    )
+
+    # Remove redundant legacy action prompt block on V4 turns (keep V4 skill_cards + [[QQ:skill]])
+    action_block = ""
+    if eff_prompt_mode != "v4":
+        action_block = _qq_actions.build_action_prompt_block(
+            actor_role=actor_role,
+            group_id=group_id if is_group else None,
+            is_dm=not is_group,
+            policy=policy,
+            is_global_admin=eff_is_global_admin,
+        )
 
     parts: List[str] = [status_header]
     if action_block:
@@ -890,7 +1669,7 @@ async def build_turn_prompt(
             + _san.neutralize_untrusted_delimiters(handoff_text)
             + "\n</data>"
         )
-    if eff_session_fresh and continuity_block:
+    elif eff_session_fresh and continuity_block:
         parts.append(
             "<data src=continuity>\n"
             + _san.neutralize_untrusted_delimiters(continuity_block)
@@ -904,18 +1683,24 @@ async def build_turn_prompt(
             + "\n</data>"
         )
 
+    emitted_members: List[str] = []
     if is_group:
         members_line = _format_member_map(
             history_rows,
             sender_name=sender_name,
             user_id=user_id,
             bot_qq_id=bot_qq_id,
+            seen_member_entries=None if eff_session_fresh else seen_member_entries,
+            emitted_out=emitted_members,
         )
         if members_line:
             parts.append("<data src=members>\n" + members_line + "\n</data>")
 
     hist_str = _format_history_lines(
-        history_rows, include_msg_ids=include_mids, max_items=history_count, privileged=is_admin_dm
+        history_rows,
+        include_msg_ids=include_mids,
+        max_items=max(len(history_rows), history_count),
+        privileged=is_admin_dm,
     )
     if hist_str:
         hist_tag = '<data src=history mode="delta">' if is_delta_mode else "<data src=history>"
@@ -934,17 +1719,44 @@ async def build_turn_prompt(
         cur_msg_body = f"{sender_name} 戳了戳你"
     elif texts.get("is_bare_at"):
         cur_msg_body = "[只@了你]"
+    elif not cur_msg_body and texts.get("reply_to_id"):
+        cur_msg_body = "[引用了上述消息并@了你]" if texts.get("mentioned_bot") else "[引用了上述消息]"
     elif not cur_msg_body and image_blocks:
         cur_msg_body = "[发送了图片]"
     elif not cur_msg_body:
         cur_msg_body = texts.get("rendered_text") or "[消息]"
 
-    safe_cur = _san.sanitize_untrusted_text(cur_msg_body, single_line=False, max_len=2000)
+    chat_lines: List[str] = []
+    if quote_context_line:
+        chat_lines.append(quote_context_line)
+    chat_lines.append(cur_msg_body)
+
+    attach_sys_note = ""
+    if loaded_image_specs:
+        img_tags = [
+            f"⟦图{idx + 1}⟧={_san.sanitize_untrusted_text(str(sp.get('label') or '图片'), single_line=True, max_len=48)}"
+            for idx, sp in enumerate(loaded_image_specs)
+        ]
+        attach_sys_note = f"[附图: {', '.join(img_tags)}]"
+    elif expected_primary_images > 0 and failed_primary_images > 0:
+        attach_sys_note = f"[注: 有 {failed_primary_images} 张图片因体积超限或链接失效未能加载]"
+
+    attached_mids: List[str] = []
+    for sp in loaded_image_specs:
+        smid = str(sp.get("source_mid") or "").strip()
+        if smid and smid not in attached_mids:
+            attached_mids.append(smid)
+    if cur_ev_mid and image_blocks and texts.get("has_image") and cur_ev_mid not in attached_mids:
+        attached_mids.append(cur_ev_mid)
+
+    safe_cur = _san.sanitize_untrusted_text("\n".join(chat_lines), single_line=False, max_len=2400)
     safe_sender_attr = _safe_attr_sender(sender_name)
     safe_uid_attr = _safe_attr_id(user_id)
     safe_mid_attr = _safe_attr_id(event.get("message_id")) if include_mids else ""
     mid_attr = f" msg_id={safe_mid_attr}" if safe_mid_attr else ""
     parts.append(f"<data src=chat sender={safe_sender_attr}({safe_uid_attr}){mid_attr}>\n{safe_cur}\n</data>")
+    if attach_sys_note:
+        parts.append(attach_sys_note)
 
     # Compute next incremental history watermark across injected history + current trigger event
     wm_ts, wm_mid = (0.0, "") if eff_session_fresh else (eff_since_ts, eff_since_mid)
@@ -993,4 +1805,6 @@ async def build_turn_prompt(
         history_watermark_ts=wm_ts,
         history_watermark_msg_id=wm_mid,
         status_header_params=status_header_params,
+        attached_image_mids=attached_mids,
+        emitted_member_entries=emitted_members,
     )

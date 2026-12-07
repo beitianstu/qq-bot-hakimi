@@ -157,11 +157,33 @@ class TestBotCoreModules(IsolatedProjectMixin, unittest.TestCase):
         self.assertNotIn("</data>", out.lower())
 
     def test_proc_util_popen_kwargs_and_non_deadlocking_safe_close_pipe(self) -> None:
+        import subprocess
+        from hakimi.infra import proc as hakimi_proc
+
         kw = proc_util.isolated_popen_kwargs(detached=False)
         if os.name == "nt":
             self.assertIn("creationflags", kw)
         else:
             self.assertEqual(kw.get("start_new_session"), True)
+
+        # Win11 OpenConsole regression: detached=True must NEVER include DETACHED_PROCESS
+        # alongside CREATE_NO_WINDOW in either bot_env or hakimi.infra.proc.
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        new_grp = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        detached_proc = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        with mock.patch.object(os, "name", "nt"):
+            self.assertEqual(bot_env.subprocess_creationflags(detached=False), no_win)
+            self.assertEqual(bot_env.subprocess_creationflags(detached=True), new_grp | no_win)
+            self.assertEqual(bot_env.subprocess_creationflags(detached=True) & detached_proc, 0)
+            self.assertEqual(
+                bot_env.hidden_popen_kwargs(detached=True),
+                {"creationflags": new_grp | no_win},
+            )
+            for det in (False, True):
+                win_kw = hakimi_proc.isolated_popen_kwargs(detached=det)
+                self.assertEqual(win_kw, {"creationflags": new_grp | no_win})
+                self.assertEqual(win_kw["creationflags"] & detached_proc, 0)
+                self.assertEqual(proc_util.isolated_popen_kwargs(detached=det), win_kw)
 
         self.assertEqual(proc_util.posix_ps_env().get("TZ"), "UTC")
 

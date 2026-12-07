@@ -19,6 +19,8 @@ import os
 import posixpath
 import re
 import secrets
+import stat
+import struct
 import sys
 import threading
 import time
@@ -81,6 +83,10 @@ def _plugin_setting(plugin_id, key, default=None):
 
 MAX_IMAGE_BYTES = _safe_primitives.env_int("MAX_RAW_IMAGE_BYTES", 12 * 1024 * 1024, min_val=1024)
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+MAX_AUDIO_BYTES = _safe_primitives.env_int(
+    "MAX_RAW_AUDIO_BYTES", 16 * 1024 * 1024, min_val=1024, max_val=64 * 1024 * 1024
+)
+ALLOWED_AUDIO_EXTS = {".mp3", ".wav"}
 
 # Matches [[QQ:action key=value key2="quoted value"]] (single source of truth shared with sanitize.py -> O(N), zero ReDoS)
 DIRECTIVE_RE = _text_sanitize.QQ_DIRECTIVE_RE
@@ -404,12 +410,184 @@ def download_public_image(url, timeout=6.0, allow_fake_ip_qq_media=True):
     return raw, ""
 
 
-def resolve_allowed_local_image(raw_path, project_dir, allowed_dirs):
-    """Confine local image path strictly inside configured project subdirectories."""
-    s = str(raw_path or "").strip()
-    if not s or "\x00" in s:
-        return None, "本地图片路径为空或非法"
+_AUDIO_DATA_URL_RE = re.compile(r"^data:[^,]{0,128};base64,", re.IGNORECASE)
+_MP3_BITRATES_V1 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+_MP3_BITRATES_V2 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)
+_MP3_SRATES = {
+    3: (44100, 48000, 32000),  # MPEG-1
+    2: (22050, 24000, 16000),  # MPEG-2
+    0: (11025, 12000, 8000),   # MPEG-2.5
+}
 
+
+def _is_valid_wav_bytes(raw):
+    """Validate RIFF/WAVE structure, 2-byte chunk alignment, fmt parameters, and non-empty data chunk."""
+    n = len(raw)
+    if n < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        return False
+    off = 12
+    chunks_seen = 0
+    saw_fmt = False
+    while off + 8 <= n and chunks_seen < 256:
+        chunks_seen += 1
+        cid = raw[off : off + 4]
+        csize = struct.unpack_from("<I", raw, off + 4)[0]
+        body_off = off + 8
+        if cid == b"fmt ":
+            if csize < 16 or body_off + csize > n:
+                return False
+            fmt_tag, channels, sample_rate = struct.unpack_from("<HHI", raw, body_off)
+            if fmt_tag == 0 or not (1 <= channels <= 8) or not (4000 <= sample_rate <= 384000):
+                return False
+            saw_fmt = True
+        elif cid == b"data":
+            # Support both standard WAV and streaming TTS WAV (chunk_size=0xFFFFFFFF with actual PCM bytes present)
+            return bool(saw_fmt and csize > 0 and body_off < n)
+        if body_off + csize > n:
+            return False
+        next_off = body_off + csize + (csize & 1)
+        if next_off <= off:
+            return False
+        off = next_off
+    return False
+
+
+def _parse_mp3_frame_header(buf, pos):
+    """Parse a 4-byte MPEG-1/2/2.5 Layer III frame header; return (version_bits, frame_len) or (None, 0)."""
+    if pos + 4 > len(buf):
+        return None, 0
+    b0, b1, b2 = buf[pos], buf[pos + 1], buf[pos + 2]
+    if b0 != 0xFF or (b1 & 0xE0) != 0xE0:
+        return None, 0
+    ver = (b1 >> 3) & 0x03
+    layer = (b1 >> 1) & 0x03
+    if ver == 1 or layer != 1:  # layer == 0b01 strictly enforces Layer III (excludes ADTS AAC 0b00)
+        return None, 0
+    br_idx = (b2 >> 4) & 0x0F
+    sr_idx = (b2 >> 2) & 0x03
+    if br_idx == 0 or br_idx == 0x0F or sr_idx == 3:
+        return None, 0
+    pad = (b2 >> 1) & 0x01
+    sr = _MP3_SRATES[ver][sr_idx]
+    if ver == 3:
+        br = _MP3_BITRATES_V1[br_idx] * 1000
+        flen = (144 * br) // sr + pad
+    else:
+        br = _MP3_BITRATES_V2[br_idx] * 1000
+        flen = (72 * br) // sr + pad
+    if flen < 24:
+        return None, 0
+    return ver, flen
+
+
+def _is_valid_mp3_bytes(raw):
+    """Validate MP3 binary structure (optional ID3v2 tags + MPEG-1/2/2.5 Layer III frame sync verification)."""
+    n = len(raw)
+    if n < 24:
+        return False
+    pos = 0
+    id3_count = 0
+    while pos + 10 <= n and raw[pos : pos + 3] == b"ID3":
+        id3_count += 1
+        if id3_count > 8:
+            return False
+        if raw[pos + 3] >= 0xFF or raw[pos + 4] >= 0xFF:
+            return False
+        sz_bytes = raw[pos + 6 : pos + 10]
+        if any((b & 0x80) != 0 for b in sz_bytes):
+            return False
+        tag_sz = (
+            ((sz_bytes[0] & 0x7F) << 21)
+            | ((sz_bytes[1] & 0x7F) << 14)
+            | ((sz_bytes[2] & 0x7F) << 7)
+            | (sz_bytes[3] & 0x7F)
+        )
+        footer_sz = 10 if (raw[pos + 5] & 0x10) else 0
+        pos += 10 + tag_sz + footer_sz
+    if pos + 4 > n:
+        return False
+    zero_limit = min(n - 4, pos + 32768)
+    while pos < zero_limit and raw[pos] == 0:
+        pos += 1
+    scan_limit = min(n - 4, pos + 32768)
+    cur = pos
+    while cur <= scan_limit:
+        cand = raw.find(b"\xff", cur, scan_limit + 1)
+        if cand == -1:
+            break
+        ver, flen = _parse_mp3_frame_header(raw, cand)
+        if ver is not None:
+            next_pos = cand + flen
+            if next_pos <= n:
+                if next_pos == n:
+                    return True
+                ver2, _ = _parse_mp3_frame_header(raw, next_pos)
+                if ver2 == ver:
+                    return True
+                tail = raw[next_pos:]
+                if tail.startswith((b"TAG", b"ID3", b"APETAGEX", b"LYRICSBEGIN")):
+                    return True
+                if len(tail) <= 256 and not tail.strip(b"\x00"):
+                    return True
+        cur = cand + 1
+    return False
+
+
+def detect_audio_format(raw):
+    """Return ``'wav'``, ``'mp3'``, or ``''`` after verifying binary headers and ``MAX_AUDIO_BYTES``."""
+    if not isinstance(raw, (bytes, bytearray)):
+        return ""
+    buf = bytes(raw) if isinstance(raw, bytearray) else raw
+    if not buf or len(buf) > MAX_AUDIO_BYTES:
+        return ""
+    if _is_valid_wav_bytes(buf):
+        return "wav"
+    if _is_valid_mp3_bytes(buf):
+        return "mp3"
+    return ""
+
+
+def is_valid_audio_bytes(raw):
+    """Return True iff ``raw`` is a valid WAV or MP3 payload within ``MAX_AUDIO_BYTES``."""
+    return bool(detect_audio_format(raw))
+
+
+def decode_audio_b64(raw_b64):
+    """Decode base64 (or ``base64://`` / ``data:...;base64,``) into validated MP3/WAV bytes."""
+    if not isinstance(raw_b64, str):
+        return None, "音频 base64 数据必须是字符串"
+    s = raw_b64.strip()
+    if not s:
+        return None, "音频 base64 数据为空"
+    if s.lower().startswith("base64://"):
+        s = s[9:].strip()
+    else:
+        m = _AUDIO_DATA_URL_RE.match(s)
+        if m:
+            s = s[m.end() :].strip()
+    if not s:
+        return None, "音频 base64 数据为空"
+    max_b64_chars = ((MAX_AUDIO_BYTES + 2) // 3) * 4 + (MAX_AUDIO_BYTES // 16) + 256
+    if len(s) > max_b64_chars:
+        return None, "音频数据超过体积上限"
+    compact = re.sub(r"[ \t\r\n]+", "", s)
+    if not compact or (len(compact) % 4) == 1:
+        return None, "音频数据不是有效的 base64"
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except Exception:
+        return None, "音频数据不是有效的 base64"
+    if not raw:
+        return None, "音频数据为空"
+    if len(raw) > MAX_AUDIO_BYTES:
+        return None, "音频数据超过体积上限"
+    if not detect_audio_format(raw):
+        return None, "音频内容不是有效的 MP3 或 WAV 格式"
+    return raw, ""
+
+
+def _resolve_confined_local_roots(project_dir, allowed_dirs):
+    """Resolve realpath-confined subdirectories inside ``project_dir`` (excluding forbidden dirs)."""
     dirs = allowed_dirs if isinstance(allowed_dirs, list) and allowed_dirs else ["workspace"]
     proj_real = os.path.realpath(project_dir)
     proj_real_nc = os.path.normcase(proj_real)
@@ -450,34 +628,42 @@ def resolve_allowed_local_image(raw_path, project_dir, allowed_dirs):
             continue
         valid_dirs.append(norm_d)
         allowed_roots.append(root)
+    return proj_real, valid_dirs, allowed_roots
 
-    if not allowed_roots:
-        return None, "未配置合法的本地图片允许目录"
 
+def _iter_confined_candidates(raw_str, proj_real, valid_dirs, allowed_roots):
     candidates = []
-    if os.path.isabs(s):
-        candidates.append(s)
+    if os.path.isabs(raw_str):
+        candidates.append(raw_str)
     else:
-        norm_rel = s.replace("\\", "/").lstrip("/")
-        # Allow both "workspace/foo.png" and "foo.png" (resolved inside each allowed dir)
+        norm_rel = raw_str.replace("\\", "/").lstrip("/")
         candidates.append(os.path.join(proj_real, norm_rel))
         for d in valid_dirs:
             candidates.append(os.path.join(proj_real, d, norm_rel))
-
     for cand in candidates:
         real_cand = os.path.realpath(cand)
         real_cand_nc = os.path.normcase(real_cand)
-        confined = False
         for root in allowed_roots:
             root_nc = os.path.normcase(root)
             try:
                 if os.path.commonpath([root_nc, real_cand_nc]) == root_nc and real_cand_nc != root_nc:
-                    confined = True
+                    yield real_cand
                     break
             except ValueError:
                 continue
-        if not confined:
-            continue
+
+
+def resolve_allowed_local_image(raw_path, project_dir, allowed_dirs):
+    """Confine local image path strictly inside configured project subdirectories."""
+    s = str(raw_path or "").strip()
+    if not s or "\x00" in s:
+        return None, "本地图片路径为空或非法"
+
+    proj_real, valid_dirs, allowed_roots = _resolve_confined_local_roots(project_dir, allowed_dirs)
+    if not allowed_roots:
+        return None, "未配置合法的本地图片允许目录"
+
+    for real_cand in _iter_confined_candidates(s, proj_real, valid_dirs, allowed_roots):
         if not os.path.isfile(real_cand):
             continue
         ext = os.path.splitext(real_cand)[1].lower()
@@ -496,6 +682,58 @@ def resolve_allowed_local_image(raw_path, project_dir, allowed_dirs):
             return None, f"读取本地图片失败: {exc}"
 
     return None, "本地图片不存在或超出允许目录范围"
+
+
+def resolve_allowed_local_audio(raw_path, project_dir=_SCRIPT_DIR, allowed_dirs=None):
+    """Confine local MP3/WAV audio path strictly inside allowed project subdirectories (FIFO & symlink safe)."""
+    if not isinstance(raw_path, str):
+        return None, "本地音频路径为空或非法"
+    s = raw_path.strip()
+    if not s or "\x00" in s:
+        return None, "本地音频路径为空或非法"
+
+    proj_real, valid_dirs, allowed_roots = _resolve_confined_local_roots(project_dir, allowed_dirs)
+    if not allowed_roots:
+        return None, "未配置合法的本地音频允许目录"
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    for real_cand in _iter_confined_candidates(s, proj_real, valid_dirs, allowed_roots):
+        if not os.path.lexists(real_cand):
+            continue
+        ext = os.path.splitext(real_cand)[1].lower()
+        if ext not in ALLOWED_AUDIO_EXTS:
+            return None, f"不支持的本地音频格式: {ext or '未知'}（仅支持 .mp3 / .wav）"
+        try:
+            fd = os.open(real_cand, open_flags)
+        except OSError as exc:
+            return None, f"读取本地音频失败: {exc}"
+        fd_owned = True
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None, "本地音频路径不是常规文件"
+            if st.st_size <= 0:
+                return None, "本地音频文件为空"
+            if st.st_size > MAX_AUDIO_BYTES:
+                return None, "本地音频超过体积上限"
+            fd_owned = False
+            with os.fdopen(fd, "rb") as f:
+                data = f.read(MAX_AUDIO_BYTES + 1)
+        except OSError as exc:
+            return None, f"读取本地音频失败: {exc}"
+        finally:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if len(data) > MAX_AUDIO_BYTES:
+            return None, "本地音频超过体积上限"
+        if not detect_audio_format(data):
+            return None, "文件内容不是有效的 MP3 或 WAV 音频"
+        return data, ""
+
+    return None, "本地音频不存在或超出允许目录范围"
 
 
 def _default_napcat_post(endpoint, payload, timeout=4.0):
@@ -604,6 +842,38 @@ def _send_image_bytes(img_bytes, is_group, group_id, dm_user_id, call_api):
     if dm_user_id:
         return call_api("send_private_msg", {"user_id": int(dm_user_id), "message": segs}, timeout=12.0)
     return False, None, "缺少发送目标"
+
+
+def send_voice_bytes(audio_bytes, is_group, group_id="", dm_user_id="", call_api=None, timeout=20.0):
+    """Validate MP3/WAV bytes and send as a OneBot v11 ``record`` (QQ voice PTT) via NapCat ``base64://``."""
+    if not isinstance(audio_bytes, (bytes, bytearray)) or not audio_bytes:
+        return False, None, "音频数据为空"
+    raw = bytes(audio_bytes) if isinstance(audio_bytes, bytearray) else audio_bytes
+    if len(raw) > MAX_AUDIO_BYTES:
+        return False, None, "音频数据超过体积上限"
+    if not detect_audio_format(raw):
+        return False, None, "音频内容不是有效的 MP3 或 WAV 格式"
+    eff_call = call_api or _default_napcat_post
+    eff_timeout = max(1.0, float(timeout or 20.0))
+    b64 = base64.b64encode(raw).decode("ascii")
+    segs = [{"type": "record", "data": {"file": "base64://" + b64}}]
+    if is_group:
+        if isinstance(group_id, bool):
+            return False, None, "无效的目标群号"
+        gid_s = str(group_id or "").strip()
+        if not gid_s:
+            return False, None, "缺少发送目标"
+        if not bot_env.is_ascii_digits(gid_s) or int(gid_s) <= 0:
+            return False, None, "无效的目标群号"
+        return eff_call("send_group_msg", {"group_id": int(gid_s), "message": segs}, timeout=eff_timeout)
+    if isinstance(dm_user_id, bool):
+        return False, None, "无效的目标 QQ 号"
+    uid_s = str(dm_user_id or "").strip()
+    if not uid_s:
+        return False, None, "缺少发送目标"
+    if not bot_env.is_ascii_digits(uid_s) or int(uid_s) <= 0:
+        return False, None, "无效的目标 QQ 号"
+    return eff_call("send_private_msg", {"user_id": int(uid_s), "message": segs}, timeout=eff_timeout)
 
 
 def _strip_raw_cq_codes(text):

@@ -45,7 +45,7 @@ _TOP_TAG_RE = re.compile(r"^<([a-z_]+)>", re.M)
 _CUSTOM_TAG_RE = re.compile(r"<([^<>/\n]{1,80})>\n")
 _CUSTOM_BLOCK_RE = re.compile(r"(?s)<([^<>/\n]{1,80})>\n.*?\n</\1>")
 _SECTION_TAG_RE = re.compile(r"^\[([^\]:：—\s|]{1,16})")
-_DATA_OPEN_RE = re.compile(r'^<data\s+src=["\']?([A-Za-z0-9_\-]+)["\']?\s*>$')
+_DATA_OPEN_RE = re.compile(r'^<data\s+src=["\']?([A-Za-z0-9_\-]+)["\']?(?:\s+[^>\n]*)?>$')
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]{1,63}$")
 _RULE_PATH_RE = re.compile(r"<RULE\[([^\]]+)\]>")
 _CC_HEADER_RE = re.compile(r'\[cc-connect sender_id=(\S*) sender_name="[^"]*" platform=(\S+) chat_id=(\S+)\]')
@@ -81,13 +81,31 @@ def conversations_dir():
     return DEFAULT_DIR
 
 
+def _query_on_temp_copy(path, sql, params=()):
+    with tempfile.TemporaryDirectory(prefix="prompt_audit_") as tmp:
+        copy_db = os.path.join(tmp, "conv.db")
+        shutil.copyfile(path, copy_db)
+        for sfx in ("-wal", "-shm"):
+            if os.path.exists(path + sfx):
+                try:
+                    shutil.copyfile(path + sfx, copy_db + sfx)
+                except OSError:
+                    pass
+        con = sqlite3.connect(copy_db, timeout=5)
+        try:
+            return con.execute(sql, params).fetchall()
+        finally:
+            con.close()
+
+
 def _query(path, sql, params=()):
     """Read-only query against a live agy database.
 
-    agy keeps these files in WAL mode without -wal/-shm on disk, so a plain
-    mode=ro open fails; immutable=1 reads the file as-is without locking. If a
-    concurrent write leaves a torn page, retry on a private copy.
+    When live -wal/-shm sidecars exist on disk, copy .db + sidecars to a private
+    temp dir first so immutable=1 never misses uncheckpointed WAL frames.
     """
+    if os.path.exists(path + "-wal") or os.path.exists(path + "-shm"):
+        return _query_on_temp_copy(path, sql, params)
     proj_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if proj_dir not in sys.path:
         sys.path.insert(0, proj_dir)
@@ -106,14 +124,7 @@ def _query(path, sql, params=()):
         finally:
             con.close()
     except sqlite3.DatabaseError:
-        with tempfile.TemporaryDirectory(prefix="prompt_audit_") as tmp:
-            copy = os.path.join(tmp, "conv.db")
-            shutil.copyfile(path, copy)
-            con = sqlite3.connect(copy, timeout=5)
-            try:
-                return con.execute(sql, params).fetchall()
-            finally:
-                con.close()
+        return _query_on_temp_copy(path, sql, params)
 
 
 def printable_runs(blob, min_len=3):

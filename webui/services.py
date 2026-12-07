@@ -34,6 +34,7 @@ from bot_core import sqlite_util as _sqlite_util  # noqa: E402
 from bot_core import text_sanitize as _text_sanitize  # noqa: E402
 import file_lock  # noqa: E402
 import onebot_common  # noqa: E402
+import qq_actions  # noqa: E402
 import token_usage  # noqa: E402
 
 try:
@@ -1848,6 +1849,167 @@ def send_session_message(payload):
         "fallback_used": False,
         "target_id": target_id,
         "chat_key": ck,
+        "result": data,
+    }
+
+
+def send_session_voice(payload):
+    """Validate MP3/WAV audio (base64 or confined workspace file) and send as a QQ voice message."""
+    if not isinstance(payload, dict):
+        raise ServiceError("请求体必须是 JSON 对象", status_code=400)
+
+    for key in ("audio_b64", "data", "file_path", "file", "transcript"):
+        val = payload.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ServiceError(f"{key} 必须是字符串", status_code=400)
+
+    b64_keys = [k for k in ("audio_b64", "data") if str(payload.get(k) or "").strip()]
+    file_keys = [k for k in ("file_path", "file") if str(payload.get(k) or "").strip()]
+    if len(b64_keys) > 1 or len(file_keys) > 1 or (b64_keys and file_keys):
+        raise ServiceError("音频输入源冲突（audio_b64/data 与 file/file_path 仅能择一提供）", status_code=400)
+    if not b64_keys and not file_keys:
+        raise ServiceError("缺少音频输入（请提供 audio_b64 或 file_path）", status_code=400)
+
+    for tkey in ("session_key", "chat_key", "group_id", "user_id", "target_id"):
+        tval = payload.get(tkey)
+        if isinstance(tval, (bool, dict, list)):
+            raise ServiceError(f"无效的目标参数 {tkey}", status_code=400)
+
+    raw_sk = str(payload.get("chat_key") or payload.get("session_key") or "").strip()
+    chat_type = str(payload.get("chat_type") or payload.get("target_type") or "").strip().lower()
+    if chat_type and chat_type not in ("group", "private", "dm", "user"):
+        raise ServiceError(f"不支持的会话类型：{chat_type}", status_code=400)
+
+    gid_arg = str(payload.get("group_id") or "").strip()
+    uid_arg = str(payload.get("user_id") or "").strip()
+    tid_arg = str(payload.get("target_id") or "").strip()
+    if gid_arg and uid_arg:
+        raise ServiceError("group_id 与 user_id 不能同时指定", status_code=400)
+
+    norm_ck = _normalize_native_chat_key(raw_sk)
+    if raw_sk and not norm_ck:
+        raise ServiceError("无效的 chat_key 或 session_key", status_code=400)
+
+    if norm_ck:
+        is_group = norm_ck.startswith("g:")
+        target_id = norm_ck[2:] if is_group else norm_ck[3:]
+        if (chat_type == "group" and not is_group) or (chat_type in ("private", "dm", "user") and is_group):
+            raise ServiceError("会话类型与 chat_key 冲突", status_code=400)
+        if (gid_arg and (not is_group or gid_arg != target_id)) or (uid_arg and (is_group or uid_arg != target_id)):
+            raise ServiceError("目标群号/QQ号与 chat_key 冲突", status_code=400)
+        if tid_arg and tid_arg != target_id:
+            raise ServiceError("target_id 与 chat_key 冲突", status_code=400)
+        ck = norm_ck
+    elif gid_arg:
+        if chat_type in ("private", "dm", "user"):
+            raise ServiceError("group_id 与私聊类型冲突", status_code=400)
+        is_group, target_id, ck = True, gid_arg, f"g:{gid_arg}"
+    elif uid_arg:
+        if chat_type == "group":
+            raise ServiceError("user_id 与群聊类型冲突", status_code=400)
+        is_group, target_id, ck = False, uid_arg, f"dm:{uid_arg}"
+    elif tid_arg:
+        is_group = (chat_type == "group")
+        target_id = tid_arg
+        ck = f"g:{tid_arg}" if is_group else f"dm:{tid_arg}"
+    else:
+        raise ServiceError("缺少目标群号或 QQ 号", status_code=400)
+
+    if not _is_ascii_digits(target_id) or int(target_id) <= 0:
+        raise ServiceError("无效的目标群号" if is_group else "无效的目标 QQ 号", status_code=400)
+
+    eff_proj = os.path.dirname(os.path.abspath(stores.BOT_ENV_PATH))
+    b64_val = payload.get(b64_keys[0]) if b64_keys else None
+    file_val = payload.get(file_keys[0]) if file_keys else None
+    if b64_val is not None:
+        raw_audio, audio_err = qq_actions.decode_audio_b64(b64_val)
+    else:
+        pol = stores.bot_permissions.load_policy()
+        lim = stores.bot_permissions.get_limits(pol, group_id=target_id if is_group else None)
+        allowed_dirs = lim.get("allowed_local_image_dirs") or ["workspace"]
+        raw_audio, audio_err = qq_actions.resolve_allowed_local_audio(
+            file_val, project_dir=eff_proj, allowed_dirs=allowed_dirs
+        )
+    if not raw_audio:
+        sc = 413 if "超过体积上限" in str(audio_err) else 400
+        raise ServiceError(audio_err or "无效的音频数据", status_code=sc)
+    audio_fmt = qq_actions.detect_audio_format(raw_audio)
+
+    channel = str(payload.get("channel") or payload.get("via") or payload.get("mode") or "hakimi-core").strip().lower()
+    force_direct = bool(
+        payload.get("direct_napcat")
+        or payload.get("force_direct")
+        or channel == "napcat-direct"
+    )
+    transcript = str(payload.get("transcript") or "").strip()
+    env = stores.parse_bot_env()
+
+    def _napcat_tuple_adapter(ep, body_obj, timeout=20.0):
+        ok_nc, res_nc = _napcat_call("/" + str(ep).lstrip("/"), payload=body_obj, timeout=timeout)
+        return (True, res_nc, "") if ok_nc else (False, None, str(res_nc))
+
+    def _direct_voice_send(path_label, fallback_used=False, fallback_reason=""):
+        ok_d, data_d, err_d = qq_actions.send_voice_bytes(
+            raw_audio,
+            is_group,
+            group_id=target_id if is_group else "",
+            dm_user_id="" if is_group else target_id,
+            call_api=_napcat_tuple_adapter,
+            timeout=20.0,
+        )
+        if not ok_d:
+            raise ServiceError(f"NapCat 语音发送失败：{err_d}", status_code=502)
+        out = {
+            "sent": True,
+            "channel": "napcat",
+            "requested_channel": channel,
+            "path": path_label,
+            "fallback_used": fallback_used,
+            "target_id": target_id,
+            "chat_key": ck,
+            "format": audio_fmt,
+            "bytes": len(raw_audio),
+            "message_id": qq_actions._extract_sent_msg_id(data_d),
+            "result": data_d,
+        }
+        if fallback_reason:
+            out["fallback_reason"] = fallback_reason
+        return out
+
+    if force_direct:
+        return _direct_voice_send("napcat_direct_explicit")
+
+    if channel == "napcat":
+        core_ok, _ = control_client.get_status(env)
+        if not core_ok:
+            return _direct_voice_send("napcat_direct_fallback", fallback_used=True, fallback_reason="core_offline")
+
+    core_req = {"chat_key": ck}
+    if file_val is not None:
+        core_req["file_path"] = file_val
+    else:
+        core_req["audio_b64"] = b64_val
+    if transcript:
+        core_req["transcript"] = transcript
+
+    ok, data = control_client.send_voice(core_req, env=env)
+    if not ok or not (isinstance(data, dict) and data.get("sent")):
+        raw_status = int((data or {}).get("status") or 0) if isinstance(data, dict) else 0
+        err_status = raw_status if raw_status in (400, 413, 429, 502, 503, 504) else 502
+        err_detail = (data.get("error") if isinstance(data, dict) else "") or str(data)
+        raise ServiceError(f"通过 hakimi-core 发送语音失败：{err_detail}", status_code=err_status)
+
+    return {
+        "sent": True,
+        "channel": "hakimi-core",
+        "requested_channel": channel,
+        "path": "hakimi-core",
+        "fallback_used": False,
+        "target_id": target_id,
+        "chat_key": ck,
+        "format": str(data.get("format") or audio_fmt),
+        "bytes": int(data.get("bytes") or len(raw_audio)),
+        "message_id": str(data.get("message_id") or ""),
         "result": data,
     }
 

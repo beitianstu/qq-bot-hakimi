@@ -393,7 +393,9 @@ _INIT_PATHS: set[tuple[str, tuple[int, int] | None]] = set()
 
 
 def _resolve_db_path(db_path: str | None = None) -> str:
-    raw = str(db_path).strip() if db_path is not None else ""
+    if db_path is not None and not isinstance(db_path, (str, os.PathLike)):
+        raise TypeError(f"db_path must be str or PathLike, got {type(db_path).__name__}")
+    raw = os.fspath(db_path).strip() if db_path is not None else ""
     if not raw:
         raw = default_db_path()
     if raw == ":memory:" or raw.startswith("file:"):

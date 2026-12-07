@@ -2084,6 +2084,10 @@ def _scan_sandbox_extra_files(sandbox_dir=None):
                     continue
                 sub_full = os.path.join(full, sub)
                 sub_rel = f".agents/{sub}"
+                if sub.lower() == "mcp_config.json":
+                    if sub != "mcp_config.json" or os.path.islink(sub_full) or not os.path.isfile(sub_full):
+                        extra.append(sub_rel)
+                    continue
                 if sub != "agents" or os.path.islink(sub_full) or not os.path.isdir(sub_full):
                     extra.append(sub_rel)
                     continue
@@ -2657,6 +2661,12 @@ def _list_flat_files(root_dir, rel_base=None, max_depth=3, depth=0):
             continue
         full = os.path.join(root_dir, name)
         rel = _posix_relpath(full, rel_base)
+        rel_low = rel.lower()
+        if (
+            name.lower() == "mcp_config.json"
+            and (rel_low == ".agents/mcp_config.json" or rel_low.endswith("/.agents/mcp_config.json"))
+        ) or (os.path.islink(full) and os.path.basename(os.path.realpath(full)).lower() == "mcp_config.json"):
+            continue
         try:
             st = os.lstat(full)
         except OSError:
@@ -2934,12 +2944,24 @@ def read_workspace_file(rel_path, root=""):
             raise StoreError("仅允许预览 workspace/、chat-sandbox/、docs/ 与 backup/ 目录下的文件", status_code=403)
         display_path = "/".join(parts)
 
-    if not os.path.isfile(target):
+    real_target = os.path.realpath(target)
+    sandbox_dot_agents = os.path.join(_ROOT_DIR_MAP.get("chat-sandbox", ""), ".agents")
+    if (
+        os.path.basename(target).lower() == "mcp_config.json"
+        or os.path.basename(real_target).lower() == "mcp_config.json"
+        or (
+            sandbox_dot_agents
+            and _is_confined(real_target, sandbox_dot_agents)
+            and os.path.basename(real_target) != "hajimi-chat.md"
+        )
+    ):
+        raise StoreError("禁止预览内部运行时 MCP 配置文件", status_code=403)
+    if not os.path.isfile(real_target):
         raise NotFoundError(f"找不到文件：{display_path}")
 
-    size = os.path.getsize(target)
+    size = os.path.getsize(real_target)
     truncated = size > MAX_PREVIEW_BYTES
-    with open(target, "rb") as f:
+    with open(real_target, "rb") as f:
         raw = f.read(MAX_PREVIEW_BYTES)
 
     # Detect binary content
@@ -2948,7 +2970,7 @@ def read_workspace_file(rel_path, root=""):
             "path": display_path,
             "name": os.path.basename(target),
             "size": size,
-            "mtime": _mtime_iso(target),
+            "mtime": _mtime_iso(real_target),
             "binary": True,
             "truncated": truncated,
             "redacted": False,
@@ -2956,7 +2978,9 @@ def read_workspace_file(rel_path, root=""):
         }
 
     text = raw.decode("utf-8", errors="replace")
-    text, redacted = _redact_preview_secrets(os.path.basename(target), text)
+    text, redacted = _redact_preview_secrets(os.path.basename(real_target), text)
+    if not redacted and real_target != os.path.abspath(target):
+        text, redacted = _redact_preview_secrets("symlink.bak", text)
 
     return {
         "path": display_path,

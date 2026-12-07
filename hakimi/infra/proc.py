@@ -21,11 +21,16 @@ def _windows_no_window_flags() -> int:
 
 
 def isolated_popen_kwargs(*, detached: bool = False, extra_win_flags: int = 0) -> Dict[str, Any]:
-    """Return platform-appropriate Popen kwargs so a child owns its own process group."""
+    """Return platform-appropriate Popen kwargs so a child owns its own process group.
+
+    Note: ``detached`` is accepted for API compatibility, but ``DETACHED_PROCESS``
+    is intentionally omitted on Windows because Win32 ignores ``CREATE_NO_WINDOW``
+    when combined with ``DETACHED_PROCESS``, causing grandchild console processes
+    to pop up visible ``OpenConsole.exe`` windows on Windows 11.
+    """
     if os.name == "nt":
         new_grp = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
-        det_flag = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008)) if detached else 0
-        return {"creationflags": _windows_no_window_flags() | new_grp | det_flag | int(extra_win_flags)}
+        return {"creationflags": _windows_no_window_flags() | new_grp | int(extra_win_flags)}
     return {"start_new_session": True}
 
 

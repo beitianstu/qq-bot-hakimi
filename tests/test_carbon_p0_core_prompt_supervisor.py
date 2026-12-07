@@ -1298,5 +1298,362 @@ class TestFix5NativeSupervisorAndLifecycleLock(unittest.TestCase):
                 t.join(timeout=5.0)
 
 
+class TestNativeVisionAndQueueAntiLoss(unittest.TestCase):
+    """End-to-end regression suite for quoted/split/forward vision, 3-tier fallback & same-sender busy merge."""
+
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.rt_db = os.path.join(self.td.name, "runtime.db")
+        self.mem_db = os.path.join(self.td.name, "memory.db")
+        rdb.init_db(self.rt_db)
+        mem_db.init_db(self.mem_db)
+
+    def tearDown(self) -> None:
+        self.td.cleanup()
+
+    @staticmethod
+    async def _stub_norm(raw: bytes):
+        import base64 as _b64
+        return {"ok": True, "mime": "image/jpeg", "b64": _b64.b64encode(raw).decode("ascii")}
+
+    def test_quoted_image_and_bare_at_quote_never_lost_or_mislabeled(self) -> None:
+        base_ts = int(time.time()) - 30
+        img_url = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=q1"
+        store_msgs.upsert_messages(
+            [{
+                "chat_key": "g:83001",
+                "message_id": "193411",
+                "ts": base_ts,
+                "user_id": "30001",
+                "sender_name": "V",
+                "is_bot": 0,
+                "text": "[图片]",
+                "has_image": 1,
+                "image_urls": [img_url],
+                "source": "live",
+            }],
+            db_path=self.rt_db,
+        )
+
+        # Bare-@ reply quoting an image message: MUST NOT become is_bare_at/[只@了你]
+        ev = {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 83001,
+            "user_id": 26901,
+            "message_id": "40109",
+            "time": base_ts + 7,
+            "sender": {"nickname": "呼噜噜"},
+            "message": [
+                {"type": "reply", "data": {"id": "193411"}},
+                {"type": "at", "data": {"qq": "990001"}},
+            ],
+        }
+        tx = qq_onebot.extract_message_texts(ev, bot_qq_id="990001")
+        self.assertFalse(tx["is_bare_at"])
+
+        napcat = _DummyNapCatHTTP()
+        with mock.patch("hakimi.infra.http.download_public_bytes", return_value=(b"PNG_Q1", "image/png", "")):
+            prep = asyncio.run(
+                qq_prompt.build_turn_prompt(
+                    event=ev,
+                    texts=tx,
+                    chat_key="g:83001",
+                    is_group=True,
+                    group_id="83001",
+                    user_id="26901",
+                    bot_qq_id="990001",
+                    napcat=napcat,
+                    is_first_turn=False,
+                    session_is_fresh=False,
+                    since_ts=float(base_ts),
+                    since_msg_id="193411",
+                    cutoff_ts=float(base_ts + 7),
+                    env={"BOT_QQ_ID": "990001", "USER_MEMORY_ENABLED": "0"},
+                    runtime_db_path=self.rt_db,
+                    mem_db_path=self.mem_db,
+                    normalize_image_fn=self._stub_norm,
+                )
+            )
+        # 0 NapCat history calls on delta turn + quoted image attached + quote header present
+        self.assertEqual(napcat.history_calls, 0)
+        self.assertEqual(len(prep.blocks), 2)
+        self.assertEqual(prep.blocks[1]["type"], "image")
+        chat_txt = prep.blocks[0]["text"]
+        self.assertNotIn("[只@了你]", chat_txt)
+        self.assertIn("引用 V(#193411)", chat_txt)
+        self.assertIn("[引用了上述消息并@了你]", chat_txt)
+        self.assertIn("⟦图1⟧=", chat_txt)
+        self.assertIn("193411", prep.attached_image_mids)
+
+    def test_expired_rkey_refreshes_via_get_msg_and_get_image_while_blocking_cross_group(self) -> None:
+        base_ts = int(time.time()) - 3600
+        old_url = "https://multimedia.nt.qq.com.cn/download?rkey=expired"
+        store_msgs.upsert_messages(
+            [{
+                "chat_key": "g:83002",
+                "message_id": "55001",
+                "ts": base_ts,
+                "user_id": "30002",
+                "sender_name": "老群友",
+                "is_bot": 0,
+                "text": "[图片]",
+                "has_image": 1,
+                "image_urls": [old_url],
+                "source": "live",
+            }],
+            db_path=self.rt_db,
+        )
+
+        napcat = _DummyNapCatHTTP()
+        import base64 as _b64
+
+        # Cross-group forged get_msg MUST be rejected
+        napcat.get_msg = lambda mid: {  # type: ignore[attr-defined]
+            "group_id": 99999 if str(mid) == "77777" else 83002,
+            "user_id": 30002,
+            "sender": {"nickname": "老群友"},
+            "message": [{"type": "image", "data": {"url": old_url, "file": "SAFE_FILE_TOK.jpg"}}],
+        }
+        napcat.call_api = lambda action, params, timeout=6.0: (  # type: ignore[attr-defined]
+            {"status": "ok", "retcode": 0, "data": {"base64": _b64.b64encode(b"RECOVERED_IMG").decode("ascii")}}
+            if action == "get_image" and params.get("file") == "SAFE_FILE_TOK.jpg"
+            else {"status": "failed", "retcode": -1}
+        )
+
+        ev_ok = {
+            "post_type": "message", "message_type": "group", "group_id": 83002,
+            "user_id": 26901, "message_id": "55009", "time": base_ts + 3600,
+            "message": [
+                {"type": "reply", "data": {"id": "55001"}},
+                {"type": "at", "data": {"qq": "990001"}},
+                {"type": "text", "data": {"text": " 这是啥"}},
+            ],
+        }
+        ev_cross = dict(ev_ok, message=[
+            {"type": "reply", "data": {"id": "77777"}},
+            {"type": "at", "data": {"qq": "990001"}},
+            {"type": "text", "data": {"text": " 偷看别群"}},
+        ])
+        with mock.patch("hakimi.infra.http.download_public_bytes", return_value=(None, "", "http_403")):
+            prep_ok = asyncio.run(
+                qq_prompt.build_turn_prompt(
+                    event=ev_ok,
+                    texts=qq_onebot.extract_message_texts(ev_ok, bot_qq_id="990001"),
+                    chat_key="g:83002",
+                    is_group=True,
+                    group_id="83002",
+                    user_id="26901",
+                    bot_qq_id="990001",
+                    napcat=napcat,
+                    is_first_turn=False,
+                    session_is_fresh=False,
+                    since_ts=float(base_ts),
+                    cutoff_ts=float(base_ts + 3600),
+                    env={"BOT_QQ_ID": "990001", "USER_MEMORY_ENABLED": "0"},
+                    runtime_db_path=self.rt_db,
+                    mem_db_path=self.mem_db,
+                    normalize_image_fn=self._stub_norm,
+                )
+            )
+            prep_cross = asyncio.run(
+                qq_prompt.build_turn_prompt(
+                    event=ev_cross,
+                    texts=qq_onebot.extract_message_texts(ev_cross, bot_qq_id="990001"),
+                    chat_key="g:83002",
+                    is_group=True,
+                    group_id="83002",
+                    user_id="26901",
+                    bot_qq_id="990001",
+                    napcat=napcat,
+                    is_first_turn=False,
+                    session_is_fresh=False,
+                    since_ts=float(base_ts),
+                    cutoff_ts=float(base_ts + 3600),
+                    env={"BOT_QQ_ID": "990001", "USER_MEMORY_ENABLED": "0"},
+                    runtime_db_path=self.rt_db,
+                    mem_db_path=self.mem_db,
+                    normalize_image_fn=self._stub_norm,
+                )
+            )
+        self.assertEqual(len(prep_ok.blocks), 2)
+        self.assertEqual(prep_ok.downloaded_images, [b"RECOVERED_IMG"])
+        self.assertEqual(len(prep_cross.blocks), 1)
+
+    def test_split_context_image_survives_long_queue_wait_and_mface_non_starvation(self) -> None:
+        # Simulate turn waiting 95s in queue (wall clock = now, event["time"] = now - 95, image at now - 98 -> 3s gap!)
+        ev_ts = int(time.time()) - 95
+        shot_url = "https://multimedia.nt.qq.com.cn/download?fileid=screenshot1"
+        mface_url = "https://multimedia.nt.qq.com.cn/download?fileid=mface_cry"
+        store_msgs.upsert_messages(
+            [{
+                "chat_key": "g:83003",
+                "message_id": "66001",
+                "ts": ev_ts - 3,
+                "user_id": "40001",
+                "sender_name": "小浪",
+                "is_bot": 0,
+                "text": "[图片]",
+                "has_image": 1,
+                "image_urls": [shot_url],
+                "source": "live",
+            }],
+            db_path=self.rt_db,
+        )
+        ev = {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 83003,
+            "user_id": 40001,
+            "message_id": "66002",
+            "time": ev_ts,
+            "sender": {"nickname": "小浪"},
+            "message": [
+                {"type": "at", "data": {"qq": "990001"}},
+                {"type": "mface", "data": {"url": mface_url, "summary": "[哭哭]"}},
+                {"type": "text", "data": {"text": " 救命翻译一下"}},
+            ],
+        }
+        tx = qq_onebot.extract_message_texts(ev, bot_qq_id="990001")
+
+        def _fake_dl(u, **kw):
+            return (b"REAL_SHOT" if u == shot_url else b"MFACE_STICKER"), "image/png", ""
+
+        # Even with max_images_per_turn=1, primary screenshot MUST beat reaction mface!
+        with mock.patch("hakimi.infra.http.download_public_bytes", side_effect=_fake_dl), \
+             mock.patch("hakimi.infra.plugins.builtin_settings_snapshot", return_value={"multimodal_vision": {"max_images_per_turn": 1}}):
+            prep = asyncio.run(
+                qq_prompt.build_turn_prompt(
+                    event=ev,
+                    texts=tx,
+                    chat_key="g:83003",
+                    is_group=True,
+                    group_id="83003",
+                    user_id="40001",
+                    bot_qq_id="990001",
+                    napcat=_DummyNapCatHTTP(),
+                    is_first_turn=False,
+                    session_is_fresh=False,
+                    since_ts=float(ev_ts - 10),
+                    cutoff_ts=float(ev_ts),
+                    env={"BOT_QQ_ID": "990001", "USER_MEMORY_ENABLED": "0"},
+                    runtime_db_path=self.rt_db,
+                    mem_db_path=self.mem_db,
+                    normalize_image_fn=self._stub_norm,
+                )
+            )
+            # Once "66001" is in seen_image_mids, implicit context_images skips re-uploading it
+            prep_seen = asyncio.run(
+                qq_prompt.build_turn_prompt(
+                    event=dict(ev, message=[{"type": "at", "data": {"qq": "990001"}}, {"type": "text", "data": {"text": " 谢谢"}}]),
+                    texts=qq_onebot.extract_message_texts(
+                        {"message": [{"type": "at", "data": {"qq": "990001"}}, {"type": "text", "data": {"text": " 谢谢"}}]},
+                        bot_qq_id="990001",
+                    ),
+                    chat_key="g:83003",
+                    is_group=True,
+                    group_id="83003",
+                    user_id="40001",
+                    bot_qq_id="990001",
+                    napcat=_DummyNapCatHTTP(),
+                    is_first_turn=False,
+                    session_is_fresh=False,
+                    since_ts=float(ev_ts),
+                    cutoff_ts=float(ev_ts + 5),
+                    seen_image_mids={"66001"},
+                    env={"BOT_QQ_ID": "990001", "USER_MEMORY_ENABLED": "0"},
+                    runtime_db_path=self.rt_db,
+                    mem_db_path=self.mem_db,
+                    normalize_image_fn=self._stub_norm,
+                )
+            )
+        self.assertEqual(prep.downloaded_images, [b"REAL_SHOT"])
+        self.assertIn("66001", prep.attached_image_mids)
+        self.assertEqual(prep_seen.downloaded_images, [])
+
+    def test_busy_queue_merges_same_sender_ambient_image_with_direct_question(self) -> None:
+        from hakimi.qq import scheduler as qq_sched
+
+        coord = qq_sched.ChatTurnCoordinator()
+        t0 = int(time.time()) - 10
+        # 1) User A sends [图片] (queued as low-priority ambient)
+        coord.enqueue_while_busy(
+            "g:83004",
+            {
+                "post_type": "message", "message_type": "group", "group_id": 83004,
+                "user_id": 50001, "message_id": "701", "time": t0,
+                "sender": {"nickname": "甲"},
+                "message": [{"type": "image", "data": {"url": "https://gchat.qpic.cn/gchatpic_new/1"}}],
+            },
+            priority=2,
+            meta={"is_ambient": True, "role_bucket": "member", "trigger_kind": "ambient"},
+        )
+        # 2) User B sends unrelated ambient chatter
+        coord.enqueue_while_busy(
+            "g:83004",
+            {
+                "post_type": "message", "message_type": "group", "group_id": 83004,
+                "user_id": 50002, "message_id": "702", "time": t0 + 1,
+                "sender": {"nickname": "乙"},
+                "message": [{"type": "text", "data": {"text": "路过水群"}}],
+            },
+            priority=2,
+            meta={"is_ambient": True, "role_bucket": "member", "trigger_kind": "ambient"},
+        )
+        # 3) User A sends @bot 看看这张图 (high-priority direct)
+        coord.enqueue_while_busy(
+            "g:83004",
+            {
+                "post_type": "message", "message_type": "group", "group_id": 83004,
+                "user_id": 50001, "message_id": "703", "time": t0 + 2,
+                "sender": {"nickname": "甲"},
+                "message": [
+                    {"type": "at", "data": {"qq": "990001"}},
+                    {"type": "text", "data": {"text": " 看看这张图"}},
+                ],
+            },
+            priority=1,
+            meta={"is_ambient": False, "role_bucket": "member", "trigger_kind": "direct"},
+        )
+
+        pop1 = coord.pop_coalesced_pending("g:83004", bot_qq_id="990001")
+        self.assertIsNotNone(pop1)
+        assert pop1 is not None
+        merged_ev, merged_meta = pop1
+        self.assertEqual(merged_meta["coalesced_count"], 2)
+        self.assertEqual(merged_meta["coalesced_sender_ids"], ["50001"])
+        self.assertEqual(merged_meta["coalesced_msg_ids"], ["701", "703"])
+        self.assertFalse(merged_meta["is_ambient"])
+        merged_tx = qq_onebot.extract_message_texts(merged_ev, bot_qq_id="990001")
+        self.assertEqual(merged_tx["image_urls"], ["https://gchat.qpic.cn/gchatpic_new/1"])
+        self.assertIn("看看这张图", merged_tx["plain_text"])
+
+        # User B remains untouched in queue
+        pop2 = coord.pop_coalesced_pending("g:83004", bot_qq_id="990001")
+        self.assertIsNotNone(pop2)
+        assert pop2 is not None
+        self.assertEqual(pop2[1]["coalesced_sender_ids"], ["50002"])
+        self.assertIsNone(coord.pop_coalesced_pending("g:83004", bot_qq_id="990001"))
+
+    def test_transparent_rgba_png_composites_onto_white_background(self) -> None:
+        from hakimi.acp import media_helper as mh
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        import base64 as _b64
+        import io as _io
+
+        # Black alpha=0 transparent image: must become white ~255 JPEG, NOT black ~0!
+        im = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        buf = _io.BytesIO()
+        im.save(buf, format="PNG")
+        res = mh._process_image_bytes(buf.getvalue())
+        self.assertTrue(res.get("ok"))
+        out = Image.open(_io.BytesIO(_b64.b64decode(res["b64"])))
+        r, g, b = out.getpixel((16, 16))
+        self.assertGreater(min(r, g, b), 240)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -94,6 +94,8 @@ class ACPClient:
         extra_args: Tuple[str, ...] = (),
         on_permission: Optional[PermissionCallback] = None,
         on_privileged_taint: Optional[Callable[[str, str], None]] = None,
+        slot_id: str = "",
+        default_mcp_servers: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self.cwd = os.path.abspath(os.path.expanduser(cwd))
         self.agy_bin = str(agy_bin or "").strip() or _env.resolve_agy_bin()
@@ -112,6 +114,10 @@ class ACPClient:
         self.extra_args = tuple(str(a) for a in (extra_args or ()))
         self.on_permission = on_permission
         self.on_privileged_taint = on_privileged_taint
+        self.slot_id = str(slot_id or "").strip()
+        self.default_mcp_servers: List[Dict[str, Any]] = [
+            dict(x) for x in (default_mcp_servers or []) if isinstance(x, dict)
+        ]
 
         self.proc: Optional[asyncio.subprocess.Process] = None
         self._reader_task: Optional[asyncio.Task] = None
@@ -134,7 +140,9 @@ class ACPClient:
         self._turn_usage: Dict[str, Optional[Dict[str, int]]] = {}
         self._turn_allow_web: Dict[str, bool] = {}
         self._turn_allow_local: Dict[str, bool] = {}
+        self._turn_allow_mcp: Dict[str, bool] = {}
         self._turn_approved_tools: Dict[str, Set[str]] = {}
+        self._turn_approved_mcp_tools: Dict[str, Dict[str, str]] = {}
         self._turn_aborted: Dict[str, str] = {}
         self._turn_abort_events: Dict[str, asyncio.Event] = {}
         self._turn_chunk_cb: Dict[str, Optional[ChunkCallback]] = {}
@@ -167,7 +175,9 @@ class ACPClient:
         self._turn_usage.pop(clean_sid, None)
         self._turn_allow_web.pop(clean_sid, None)
         self._turn_allow_local.pop(clean_sid, None)
+        self._turn_allow_mcp.pop(clean_sid, None)
         self._turn_approved_tools.pop(clean_sid, None)
+        self._turn_approved_mcp_tools.pop(clean_sid, None)
         self._turn_aborted.pop(clean_sid, None)
         ev = self._turn_abort_events.pop(clean_sid, None)
         if ev is not None:
@@ -329,7 +339,9 @@ class ACPClient:
             self._turn_chunk_cb.pop(sid, None)
             self._turn_allow_local.pop(sid, None)
             self._turn_allow_web.pop(sid, None)
+            self._turn_allow_mcp.pop(sid, None)
             self._turn_approved_tools.pop(sid, None)
+            self._turn_approved_mcp_tools.pop(sid, None)
             ev = self._turn_abort_events.get(sid)
             if ev is not None:
                 ev.set()
@@ -377,6 +389,30 @@ class ACPClient:
                             except Exception:
                                 pass
             elif ukind in ("tool_call", "tool_call_update"):
+                approved_mcp = self._turn_approved_mcp_tools.get(sid)
+                tc_id = str(upd.get("toolCallId") or upd.get("id") or "").strip()
+                mcp_kind = _sandbox.classify_scoped_readonly_mcp_call(upd)
+                exp_tool = approved_mcp.get(tc_id, "") if isinstance(approved_mcp, dict) else ""
+                is_mcp = bool(mcp_kind) or (
+                    ukind == "tool_call_update"
+                    and bool(tc_id)
+                    and approved_mcp is not None
+                    and tc_id in approved_mcp
+                    and _sandbox.is_scoped_readonly_mcp_update_safe(upd, expected_tool=exp_tool)
+                )
+                if is_mcp:
+                    if tc_id and approved_mcp is not None:
+                        if isinstance(approved_mcp, dict):
+                            if mcp_kind or tc_id not in approved_mcp:
+                                approved_mcp[tc_id] = mcp_kind
+                        else:
+                            approved_mcp.add(tc_id)
+                    if self.privileged and callable(self.on_privileged_taint):
+                        try:
+                            self.on_privileged_taint(sid, "mcp_qq_lookup")
+                        except Exception:
+                            pass
+                    return
                 needs_web = _sandbox.is_external_web_tool_call(upd)
                 if needs_web and callable(self.on_privileged_taint):
                     try:
@@ -387,7 +423,6 @@ class ACPClient:
                     allow_web = bool(self._turn_allow_web.get(sid, False))
                     allow_local = bool(self._turn_allow_local.get(sid, False))
                     approved = self._turn_approved_tools.get(sid)
-                    tc_id = str(upd.get("toolCallId") or upd.get("id") or "").strip()
                     is_pure_web = _sandbox.is_confirmed_pure_web_tool_call(upd)
                     is_approved_web_upd = (
                         ukind == "tool_call_update"
@@ -404,7 +439,6 @@ class ACPClient:
                 else:
                     allow_web = bool(self._turn_allow_web.get(sid, False))
                     approved = self._turn_approved_tools.get(sid)
-                    tc_id = str(upd.get("toolCallId") or upd.get("id") or "").strip()
                     if _sandbox.is_tool_call_allowed_in_sandbox(upd, allow_web_search=allow_web):
                         if tc_id and approved is not None:
                             approved.add(tc_id)
@@ -438,12 +472,50 @@ class ACPClient:
                 elif sid and sid not in self._loading_sids:
                     self._turn_allow_local.pop(sid, None)
                     self._turn_allow_web.pop(sid, None)
+                    self._turn_allow_mcp.pop(sid, None)
                     self._turn_approved_tools.pop(sid, None)
+                    self._turn_approved_mcp_tools.pop(sid, None)
                     asyncio.create_task(self.cancel_session(sid))
                 if rid is not None:
                     await self._send({"jsonrpc": "2.0", "id": rid, "result": {"outcome": outcome}})
                 return
             tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else None
+            approved_mcp = self._turn_approved_mcp_tools.get(sid)
+            tc_id = (
+                str(tool_call.get("toolCallId") or tool_call.get("id") or "").strip()
+                if tool_call is not None
+                else ""
+            )
+            mcp_kind = _sandbox.classify_scoped_readonly_mcp_call(tool_call) if tool_call is not None else ""
+            exp_tool = approved_mcp.get(tc_id, "") if isinstance(approved_mcp, dict) else ""
+            is_mcp = tool_call is not None and (
+                bool(mcp_kind)
+                or (
+                    bool(tc_id)
+                    and approved_mcp is not None
+                    and tc_id in approved_mcp
+                    and _sandbox.is_scoped_readonly_mcp_update_safe(tool_call, expected_tool=exp_tool)
+                )
+            )
+            if is_mcp:
+                if tc_id and approved_mcp is not None:
+                    if isinstance(approved_mcp, dict):
+                        if mcp_kind or tc_id not in approved_mcp:
+                            approved_mcp[tc_id] = mcp_kind
+                    else:
+                        approved_mcp.add(tc_id)
+                if self.privileged and callable(self.on_privileged_taint):
+                    try:
+                        self.on_privileged_taint(sid, "mcp_qq_lookup")
+                    except Exception:
+                        pass
+                if bool(self._turn_allow_mcp.get(sid, False)):
+                    outcome = _sandbox.select_allow_once_permission_outcome(params.get("options"))
+                else:
+                    outcome = _sandbox.select_reject_permission_outcome(params.get("options"))
+                if rid is not None:
+                    await self._send({"jsonrpc": "2.0", "id": rid, "result": {"outcome": outcome}})
+                return
             needs_web = (
                 tool_call is not None
                 and _sandbox.is_external_web_tool_call(tool_call)
@@ -534,10 +606,17 @@ class ACPClient:
             self._pending.pop(rid, None)
             raise
 
-    async def new_session(self, *, cwd: Optional[str] = None, timeout: float = 30.0) -> str:
+    async def new_session(
+        self,
+        *,
+        cwd: Optional[str] = None,
+        mcp_servers: Optional[List[Dict[str, Any]]] = None,
+        timeout: float = 30.0,
+    ) -> str:
+        eff_mcp = list(mcp_servers) if mcp_servers is not None else list(self.default_mcp_servers)
         res = await self.rpc(
             "session/new",
-            {"cwd": os.path.abspath(cwd) if cwd else self.cwd, "mcpServers": []},
+            {"cwd": os.path.abspath(cwd) if cwd else self.cwd, "mcpServers": eff_mcp},
             timeout=timeout,
         )
         if "error" in res:
@@ -548,15 +627,23 @@ class ACPClient:
         self._owned_sids.add(sid)
         return sid
 
-    async def load_session(self, sid: str, *, cwd: Optional[str] = None, timeout: float = 30.0) -> bool:
+    async def load_session(
+        self,
+        sid: str,
+        *,
+        cwd: Optional[str] = None,
+        mcp_servers: Optional[List[Dict[str, Any]]] = None,
+        timeout: float = 30.0,
+    ) -> bool:
         clean_sid = str(sid or "").strip()
         if not clean_sid:
             return False
+        eff_mcp = list(mcp_servers) if mcp_servers is not None else list(self.default_mcp_servers)
         self._loading_sids.add(clean_sid)
         try:
             res = await self.rpc(
                 "session/load",
-                {"sessionId": clean_sid, "cwd": os.path.abspath(cwd) if cwd else self.cwd, "mcpServers": []},
+                {"sessionId": clean_sid, "cwd": os.path.abspath(cwd) if cwd else self.cwd, "mcpServers": eff_mcp},
                 timeout=timeout,
             )
             if "error" in res:
@@ -620,6 +707,7 @@ class ACPClient:
         *,
         timeout: float = 120.0,
         allow_web_search: bool = False,
+        allow_mcp_lookup: bool = False,
         allow_local_tools: Optional[bool] = None,
         on_chunk: Optional[ChunkCallback] = None,
         abort_kill_grace: float = 5.0,
@@ -639,6 +727,7 @@ class ACPClient:
         self._turn_buffers[sid] = []
         self._turn_usage[sid] = None
         self._turn_allow_web[sid] = bool(allow_web_search)
+        self._turn_allow_mcp[sid] = bool(allow_mcp_lookup)
         eff_allow_local = (
             bool(allow_local_tools)
             if allow_local_tools is not None
@@ -646,6 +735,7 @@ class ACPClient:
         )
         self._turn_allow_local[sid] = bool(self.privileged and self.allow_local_tools_caps and eff_allow_local)
         self._turn_approved_tools[sid] = set()
+        self._turn_approved_mcp_tools[sid] = {}
         self._turn_aborted.pop(sid, None)
         self._turn_abort_events[sid] = abort_ev
         self._turn_chunk_cb[sid] = on_chunk
@@ -670,7 +760,9 @@ class ACPClient:
                 self._turn_chunk_cb.pop(sid, None)
                 self._turn_allow_local.pop(sid, None)
                 self._turn_allow_web.pop(sid, None)
+                self._turn_allow_mcp.pop(sid, None)
                 self._turn_approved_tools.pop(sid, None)
+                self._turn_approved_mcp_tools.pop(sid, None)
                 abort_ev.set()
                 await self.cancel_session(sid)
                 try:
@@ -748,7 +840,9 @@ class ACPClient:
             self._turn_chunk_cb.pop(sid, None)
             self._turn_allow_local.pop(sid, None)
             self._turn_allow_web.pop(sid, None)
+            self._turn_allow_mcp.pop(sid, None)
             self._turn_approved_tools.pop(sid, None)
+            self._turn_approved_mcp_tools.pop(sid, None)
             abort_ev.set()
             self._tainted_timeout_sids.add(sid)
             if rid_box:
@@ -766,7 +860,9 @@ class ACPClient:
             self._turn_chunk_cb.pop(sid, None)
             self._turn_allow_local.pop(sid, None)
             self._turn_allow_web.pop(sid, None)
+            self._turn_allow_mcp.pop(sid, None)
             self._turn_approved_tools.pop(sid, None)
+            self._turn_approved_mcp_tools.pop(sid, None)
             abort_ev.set()
             if not rpc_task.done():
                 self._tainted_timeout_sids.add(sid)
@@ -793,7 +889,9 @@ class ACPClient:
             self._turn_usage.pop(sid, None)
             self._turn_allow_web.pop(sid, None)
             self._turn_allow_local.pop(sid, None)
+            self._turn_allow_mcp.pop(sid, None)
             self._turn_approved_tools.pop(sid, None)
+            self._turn_approved_mcp_tools.pop(sid, None)
             self._turn_aborted.pop(sid, None)
             self._turn_abort_events.pop(sid, None)
             self._turn_chunk_cb.pop(sid, None)

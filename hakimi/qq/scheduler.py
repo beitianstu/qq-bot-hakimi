@@ -37,10 +37,12 @@ class _PendingItem:
     meta: Dict[str, Any]
 
 
-def _derive_coalesce_key(event: Dict[str, Any], meta: Dict[str, Any]) -> Tuple[str, str, str]:
-    """Derive strict ``(user_id, role_bucket, trigger_kind)`` coalescing key.
+def _derive_coalesce_key(event: Dict[str, Any], meta: Dict[str, Any]) -> Tuple[str, str]:
+    """Derive strict ``(user_id, role_bucket)`` coalescing key across normal chat triggers.
 
-    Returns ``()`` for non-coalescable events (``poke``, ``join``, or missing sender).
+    Allows a sender's earlier queued ``ambient`` image/text and follow-up ``direct``/``soft_call``
+    question to merge chronologically while NEVER merging across distinct senders (SYS-C1)
+    and NEVER merging ``poke`` / ``join`` notices.
     """
     m = meta if isinstance(meta, dict) else {}
     ev = event if isinstance(event, dict) else {}
@@ -54,10 +56,12 @@ def _derive_coalesce_key(event: Dict[str, Any], meta: Dict[str, Any]) -> Tuple[s
         return ()
 
     existing = m.get("coalesce_key")
-    if isinstance(existing, tuple) and len(existing) == 3:
-        eu, er, et = (str(existing[0]).strip(), str(existing[1]).strip().lower(), str(existing[2]).strip().lower())
+    if isinstance(existing, tuple) and len(existing) in (2, 3):
+        eu = str(existing[0]).strip()
+        er = str(existing[1]).strip().lower()
+        et = str(existing[2]).strip().lower() if len(existing) == 3 else ""
         if eu and et not in ("poke", "join"):
-            return (eu, er, et)
+            return (eu, er)
         return ()
 
     uid = str(m.get("user_id") or ev.get("user_id") or "").strip()
@@ -69,18 +73,7 @@ def _derive_coalesce_key(event: Dict[str, Any], meta: Dict[str, Any]) -> Tuple[s
         m.get("role_bucket") or m.get("actor_role") or sender.get("role") or "member"
     ).strip().lower()
 
-    if raw_trigger:
-        trigger_kind = raw_trigger
-    elif bool(m.get("is_ambient", False)):
-        trigger_kind = "ambient"
-    elif bool(m.get("is_soft_call", False)):
-        trigger_kind = "soft_call"
-    else:
-        trigger_kind = "direct"
-
-    if trigger_kind in ("poke", "join"):
-        return ()
-    return (uid, role_bucket, trigger_kind)
+    return (uid, role_bucket)
 
 
 def coalesce_pending_events(
@@ -90,11 +83,17 @@ def coalesce_pending_events(
     max_images: int = 4,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Coalesce queued OneBot v11 events into a single synthetic OneBot v11 event dict."""
+    mids = [
+        str(it.event.get("message_id") or "").strip()
+        for it in items
+        if isinstance(it.event, dict) and str(it.event.get("message_id") or "").strip()
+    ]
     if len(items) == 1:
         ev0 = dict(items[0].event)
         m0 = dict(items[0].meta)
         uid0 = str(ev0.get("user_id") or "").strip()
         m0.setdefault("coalesced_sender_ids", [uid0] if uid0 else [])
+        m0["coalesced_msg_ids"] = mids
         m0["coalesced_count"] = 1
         m0["is_poke"] = bool(m0.get("is_poke"))
         m0["is_join"] = bool(m0.get("is_join"))
@@ -156,12 +155,19 @@ def coalesce_pending_events(
             merged_segs.append({"type": "text", "data": {"text": "[只@了你]"}})
 
     latest["message"] = merged_segs
-    latest["time"] = int(time.time())
+    valid_ts = [
+        _onebot.sanitize_event_timestamp(it.event.get("time"), 0)
+        for it in items
+        if isinstance(it.event, dict) and it.event.get("time") is not None
+    ]
+    valid_ts = [t for t in valid_ts if t > 0]
+    latest["time"] = max(valid_ts) if valid_ts else int(time.time())
     merged_meta = dict(items[-1].meta)
     sender_ids = sorted(
         {str(it.event.get("user_id") or "").strip() for it in items if str(it.event.get("user_id") or "").strip()}
     )
     merged_meta["coalesced_sender_ids"] = sender_ids
+    merged_meta["coalesced_msg_ids"] = mids
     # Derive is_ambient & is_soft_call explicitly across ALL coalesced items:
     # - True direct beats soft_call and ambient.
     # - soft_call + ambient stays soft_call (NEVER silently promoted to direct!).
@@ -336,7 +342,7 @@ class ChatTurnCoordinator:
     def pop_coalesced_pending(
         self, chat_key: str, *, bot_qq_id: str = ""
     ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
-        """Pop highest-priority item + ONLY consecutive same-(sender,role,trigger) items (SYS-C1)."""
+        """Pop highest-priority item + all queued same-(sender,role) items in chronological order (SYS-C1)."""
         q = self._queues.get(chat_key)
         if not q:
             return None
@@ -355,15 +361,13 @@ class ChatTurnCoordinator:
             batch = [first]
             del q[best_idx]
         else:
-            end_idx = best_idx + 1
-            while end_idx < len(q):
-                nxt = q[end_idx]
-                if _derive_coalesce_key(nxt.event, nxt.meta) == ck:
-                    end_idx += 1
-                else:
-                    break
-            batch = [q[i] for i in range(best_idx, end_idx)]
-            remaining = [q[i] for i in range(len(q)) if i < best_idx or i >= end_idx]
+            matched_indices = [
+                i for i in range(len(q))
+                if _derive_coalesce_key(q[i].event, q[i].meta) == ck
+            ]
+            matched_set = set(matched_indices)
+            batch = [q[i] for i in matched_indices]
+            remaining = [q[i] for i in range(len(q)) if i not in matched_set]
             q.clear()
             q.extend(remaining)
 

@@ -167,8 +167,10 @@ def _fn_accepts_kw(fn, kw: str) -> bool:
 
 def get_db_path(db_path: str | None = None) -> str:
     """Resolve the active SQLite database path."""
+    if db_path is not None and not isinstance(db_path, (str, os.PathLike)):
+        raise TypeError(f"db_path must be str or PathLike, got {type(db_path).__name__}")
     if db_path:
-        return str(db_path)
+        return os.fspath(db_path)
     env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
     if env_path:
         return env_path

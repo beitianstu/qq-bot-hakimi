@@ -18,6 +18,7 @@ import concurrent.futures
 import datetime
 import hmac
 import http.server
+import inspect
 import json
 import math
 import os
@@ -71,8 +72,35 @@ MAX_SSE_SUBSCRIBERS = 8
 SSE_QUEUE_MAXSIZE = 256
 SSE_PING_SECS = 15.0
 DEFAULT_CORE_API_PORT = 9820
+PREWARM_TURN_THRESHOLD = 8
 ROLLOVER_TURN_THRESHOLD = 20
 MAX_CONTROL_API_CONCURRENT = 16
+MAX_MCP_CONCURRENT = 32
+MAX_MCP_BODY_BYTES = 32 * 1024
+MAX_MCP_CALLS_PER_TURN = 3
+MAX_VOICE_API_BODY_BYTES = 24 * 1024 * 1024
+
+_MCP_QQ_LOOKUP_TOOL_SPEC: Dict[str, Any] = {
+    "name": _acp_sandbox.MCP_RO_TOOL_NAME,
+    "description": "只读按需深查当前会话的长期记忆档案(memory)、较早原始聊天记录(history)、表情包(sticker)或技能详细语法(skill)。日常闲聊严禁调用。",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["memory", "history", "sticker", "skill"],
+                "description": "查询类别：memory(长期记忆/跨群动态)、history(本会话较早原始聊天记录)、sticker(表情包)、skill(技能详细语法)",
+            },
+            "query": {"type": "string", "description": "搜索关键词或问题"},
+            "who": {"type": "string", "description": "可选：按发言人昵称或QQ号过滤"},
+            "around": {"type": "string", "description": "可选：查看指定消息ID前后的上下文"},
+            "since": {"type": "string", "description": "可选：时间范围（如 昨天、2小时前）"},
+            "limit": {"type": "integer", "description": "返回条数上限（1..25）"},
+            "card_id": {"type": "string", "description": "kind=skill 时的技能卡名"},
+        },
+        "required": ["kind"],
+    },
+}
 
 
 def _log(msg: str) -> None:
@@ -188,10 +216,21 @@ class _ControlHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+class _ControlHTTPError(Exception):
+    def __init__(self, status_code: int, error: str) -> None:
+        super().__init__(error)
+        self.status_code = int(status_code)
+        self.error = str(error)
+
+
+def _reject_control_json_constant(tok: str) -> None:
+    raise ValueError(f"invalid_json_constant:{tok}")
+
+
 def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
     class ControlHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        timeout = 15.0
+        timeout = 25.0
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -204,26 +243,49 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
             return bool(supplied and hmac.compare_digest(supplied, token))
 
         def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
-            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            if code >= 400:
+                self.close_connection = True
+            raw = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json(self) -> Dict[str, Any]:
-            try:
-                clen = int(self.headers.get("Content-Length") or 0)
-            except (TypeError, ValueError):
-                clen = 0
-            if clen <= 0:
+        def _read_json(self, *, max_bytes: int = 2 * 1024 * 1024) -> Dict[str, Any]:
+            if self.headers.get("Transfer-Encoding") is not None:
+                raise _ControlHTTPError(501, "transfer_encoding_unsupported")
+            clen_all = self.headers.get_all("Content-Length") or []
+            if len(clen_all) > 1:
+                self.close_connection = True
+                raise _ControlHTTPError(400, "duplicate_content_length")
+            raw_clen = clen_all[0] if clen_all else None
+            if raw_clen is None or str(raw_clen).strip() == "":
                 return {}
-            if clen > 2 * 1024 * 1024:
-                raise ValueError("payload_too_large")
+            clen_s = str(raw_clen).strip()
+            if not clen_s.isascii() or not clen_s.isdigit():
+                raise _ControlHTTPError(400, "invalid_content_length")
+            clen = int(clen_s)
+            if clen == 0:
+                return {}
+            if clen > max_bytes:
+                raise _ControlHTTPError(413, "payload_too_large")
             raw = self.rfile.read(clen)
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-            return data if isinstance(data, dict) else {}
+            if len(raw) != clen:
+                raise _ControlHTTPError(400, "incomplete_body")
+            try:
+                data = json.loads(
+                    raw.decode("utf-8", errors="strict"),
+                    parse_constant=_reject_control_json_constant,
+                )
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise _ControlHTTPError(400, f"invalid_json:{type(exc).__name__}")
+            if not isinstance(data, dict):
+                raise _ControlHTTPError(400, "json_object_required")
+            return data
 
         def _run_coro(self, coro: Any, timeout: float = 15.0) -> Any:
             loop = daemon.loop
@@ -324,6 +386,13 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                         res = self._run_coro(daemon.api_send_message(body), timeout=15.0)
                         return self._send_json(200, {"ok": bool(res.get("sent")), **res})
 
+                    if method == "POST" and path == "/api/core/send-voice":
+                        body = self._read_json(max_bytes=MAX_VOICE_API_BODY_BYTES)
+                        res = self._run_coro(daemon.api_send_voice(body), timeout=23.0)
+                        sc = int(res.get("status_code") or (200 if res.get("sent") else 502))
+                        out = {k: v for k, v in res.items() if k != "status_code"}
+                        return self._send_json(sc, {"ok": bool(res.get("sent")), **out})
+
                     if method == "POST" and path == "/api/core/reload":
                         res = self._run_coro(daemon.reload_config(), timeout=15.0)
                         return self._send_json(200, {"ok": True, **res})
@@ -343,8 +412,12 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                         return self._send_json(200, {"ok": True, "summary": summary, "jobs": jobs})
 
                     return self._send_json(404, {"ok": False, "error": "not_found"})
+                except _ControlHTTPError as exc:
+                    return self._send_json(exc.status_code, {"ok": False, "error": exc.error})
                 except ValueError as exc:
                     return self._send_json(400, {"ok": False, "error": str(exc)})
+                except concurrent.futures.TimeoutError:
+                    return self._send_json(504, {"ok": False, "error": "core_operation_timeout"})
                 except Exception as exc:
                     return self._send_json(
                         500, {"ok": False, "error": _san.sanitize_error_text(str(exc) or type(exc).__name__, 120)}
@@ -352,13 +425,316 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
             finally:
                 _release_once()
 
+        def _is_mcp_path(self) -> bool:
+            p = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+            return p == "/api/core/mcp"
+
+        def _send_empty(self, code: int, extra_headers: Optional[Dict[str, str]] = None) -> None:
+            if code >= 400:
+                self.close_connection = True
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(hk, hv)
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+
+        def _handle_mcp_post(self) -> None:
+            mcp_sem = getattr(daemon, "_mcp_sem", None)
+            sem_acquired = False
+            if mcp_sem is not None:
+                sem_acquired = bool(mcp_sem.acquire(blocking=False))
+                if not sem_acquired:
+                    self.close_connection = True
+                    return self._send_json(503, {"error": "too_many_concurrent_mcp_requests"})
+            try:
+                try:
+                    self.connection.settimeout(5.0)
+                except Exception:
+                    pass
+                auth = str(self.headers.get("Authorization") or "").strip()
+                supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+                if not supplied:
+                    return self._send_json(401, {"error": "unauthorized"})
+                is_discovery = hmac.compare_digest(supplied, daemon._mcp_discovery_token)
+                slot_id = ""
+                with daemon._mcp_lock:
+                    slot_items = list(daemon._slot_mcp_tokens.items())
+                for tok_k, sid_v in slot_items:
+                    if hmac.compare_digest(supplied, tok_k):
+                        slot_id = sid_v
+                        break
+                if not is_discovery and not slot_id:
+                    return self._send_json(401, {"error": "unauthorized"})
+
+                if self.headers.get("Transfer-Encoding") is not None:
+                    return self._send_json(411, {"error": "content_length_required"})
+                clen_all = self.headers.get_all("Content-Length") or []
+                if len(clen_all) > 1:
+                    self.close_connection = True
+                    return self._send_json(400, {"error": "duplicate_content_length"})
+                raw_clen = clen_all[0] if clen_all else None
+                clen_s = str(raw_clen or "").strip()
+                if not clen_s or not clen_s.isascii() or not clen_s.isdigit():
+                    return self._send_json(411, {"error": "content_length_required"})
+                clen = int(clen_s)
+                if clen <= 0:
+                    return self._send_json(411, {"error": "content_length_required"})
+                if clen > MAX_MCP_BODY_BYTES:
+                    return self._send_json(413, {"error": "payload_too_large"})
+                raw = self.rfile.read(clen)
+                if len(raw) != clen:
+                    return self._send_json(400, {"error": "incomplete_body"})
+                try:
+                    body = json.loads(
+                        raw.decode("utf-8", errors="strict"),
+                        parse_constant=_reject_control_json_constant,
+                    )
+                except (UnicodeDecodeError, ValueError):
+                    return self._send_json(400, {"error": "invalid_json"})
+                if not isinstance(body, dict):
+                    return self._send_json(400, {"error": "json_object_required"})
+
+                method = str(body.get("method") or "").strip()
+                has_id = "id" in body and body.get("id") is not None
+                rid = body.get("id")
+                params = body.get("params") if isinstance(body.get("params"), dict) else {}
+
+                if (not has_id) or method.startswith("notifications/"):
+                    return self._send_empty(202)
+
+                if method in ("initialize", "server/discover"):
+                    pver = str(params.get("protocolVersion") or "2025-11-25").strip() or "2025-11-25"
+                    return self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "protocolVersion": pver,
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {
+                                    "name": _acp_sandbox.MCP_RO_SERVER_NAME,
+                                    "version": "1.0.0",
+                                },
+                            },
+                        },
+                    )
+
+                if method == "ping":
+                    return self._send_json(200, {"jsonrpc": "2.0", "id": rid, "result": {}})
+
+                if method == "tools/list":
+                    return self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {"tools": [_MCP_QQ_LOOKUP_TOOL_SPEC]},
+                        },
+                    )
+
+                if method == "tools/call":
+                    if not slot_id:
+                        return self._send_json(
+                            403,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "error": {"code": -32001, "message": "discovery_token_cannot_call_tools"},
+                            },
+                        )
+                    tname = str(params.get("name") or "").strip()
+                    if tname != _acp_sandbox.MCP_RO_TOOL_NAME:
+                        return self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "content": [{"type": "text", "text": "未知只读查询工具"}],
+                                    "isError": True,
+                                },
+                            },
+                        )
+                    meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+                    conv_sid = str(
+                        meta.get("antigravity.google/conversation_id")
+                        or meta.get("conversation_id")
+                        or ""
+                    ).strip()
+                    if not conv_sid or not daemon.acp_pool.slot_owns_sid(slot_id, conv_sid):
+                        return self._send_json(
+                            403,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "error": {"code": -32002, "message": "session_not_owned_by_slot"},
+                            },
+                        )
+
+                    with daemon._mcp_lock:
+                        tctx = daemon._active_mcp_turns.get(conv_sid)
+                        if not isinstance(tctx, dict) or (
+                            tctx.get("slot_id") and tctx.get("slot_id") != slot_id
+                        ):
+                            tctx_snap = None
+                        else:
+                            allow_mcp = bool(tctx.get("allow_mcp_lookup", False))
+                            used_calls = int(tctx.get("calls", 0))
+                            if allow_mcp and used_calls < MAX_MCP_CALLS_PER_TURN:
+                                tctx["calls"] = used_calls + 1
+                            tctx_snap = {
+                                "allow_mcp_lookup": allow_mcp,
+                                "used_calls": used_calls,
+                                "chat_key": str(tctx.get("chat_key") or ""),
+                                "is_group": bool(tctx.get("is_group")),
+                                "group_id": str(tctx.get("group_id") or ""),
+                                "user_id": str(tctx.get("user_id") or ""),
+                                "actor_role": str(tctx.get("actor_role") or "member"),
+                                "is_global_admin": bool(tctx.get("is_global_admin")),
+                                "is_admin_dm": bool(tctx.get("is_admin_dm")),
+                                "bot_qq_id": str(tctx.get("bot_qq_id") or ""),
+                                "peer_uids": list(tctx.get("peer_uids") or ()),
+                                "allowed_caps": set(tctx.get("allowed_caps") or ()),
+                                "enabled_plugins": dict(tctx.get("enabled_plugins") or {}),
+                                "plugin_settings": dict(tctx.get("plugin_settings") or {}),
+                            }
+
+                    if tctx_snap is None:
+                        return self._send_json(
+                            403,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "error": {"code": -32003, "message": "no_active_turn_for_session"},
+                            },
+                        )
+                    if not tctx_snap["allow_mcp_lookup"]:
+                        return self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "content": [
+                                        {
+                                            "type": "text",
+                                            "text": "本轮模式（如潜水轮）禁止调用 qq_lookup，请直接回复或输出 <silent/>。",
+                                        }
+                                    ],
+                                    "isError": True,
+                                },
+                            },
+                        )
+                    if tctx_snap["used_calls"] >= MAX_MCP_CALLS_PER_TURN:
+                        return self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "content": [
+                                        {
+                                            "type": "text",
+                                            "text": "本轮 qq_lookup 查询次数已达上限（3次），请直接基于已有上下文作答。",
+                                        }
+                                    ],
+                                    "isError": True,
+                                },
+                            },
+                        )
+
+                    raw_args = params.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            raw_args = json.loads(raw_args) if raw_args.strip() else {}
+                        except Exception:
+                            raw_args = {}
+                    if not isinstance(raw_args, dict):
+                        raw_args = {}
+
+                    # Execute scoped SQLite/sticker lookup OUTSIDE _mcp_lock so sibling chats never block!
+                    res = _qq_lookup.execute_mcp_qq_lookup(
+                        raw_args,
+                        chat_key=tctx_snap["chat_key"],
+                        is_group=tctx_snap["is_group"],
+                        group_id=tctx_snap["group_id"],
+                        user_id=tctx_snap["user_id"],
+                        actor_role=tctx_snap["actor_role"],
+                        is_global_admin=tctx_snap["is_global_admin"],
+                        is_admin_dm=tctx_snap["is_admin_dm"],
+                        bot_qq_id=tctx_snap["bot_qq_id"],
+                        peer_uids=tctx_snap["peer_uids"],
+                        allowed_caps=tctx_snap["allowed_caps"],
+                        enabled_plugins=tctx_snap["enabled_plugins"],
+                        plugin_settings=tctx_snap["plugin_settings"],
+                        runtime_db_path=daemon.runtime_db_path,
+                        mem_db_path=daemon.mem_db_path,
+                    )
+                    if tctx_snap["is_admin_dm"]:
+                        new_taints = list(res.get("taint_reasons") or [])
+                        if res.get("has_taint") and not new_taints:
+                            new_taints = ["mcp_qq_lookup"]
+                        if new_taints:
+                            with daemon._mcp_lock:
+                                daemon._runtime_taint.setdefault(conv_sid, set()).update(new_taints)
+                                daemon._admin_allow_all_sids.discard(conv_sid)
+                            try:
+                                _store_sess.set_untrusted_taint(
+                                    tctx_snap["chat_key"],
+                                    new_taints,
+                                    db_path=daemon.runtime_db_path,
+                                )
+                            except Exception:
+                                pass
+                    return self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "content": [{"type": "text", "text": str(res.get("text") or "")}],
+                                "isError": bool(res.get("is_error")),
+                            },
+                        },
+                    )
+
+                return self._send_json(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "error": {"code": -32601, "message": "Method not found"},
+                    },
+                )
+            except Exception as exc:
+                return self._send_json(
+                    500,
+                    {"error": _san.sanitize_error_text(str(exc) or type(exc).__name__, 120)},
+                )
+            finally:
+                if sem_acquired and mcp_sem is not None:
+                    try:
+                        mcp_sem.release()
+                    except ValueError:
+                        pass
+
         def do_GET(self) -> None:
+            if self._is_mcp_path():
+                return self._send_empty(405, {"Allow": "POST"})
             self._dispatch("GET")
 
         def do_POST(self) -> None:
+            if self._is_mcp_path():
+                return self._handle_mcp_post()
             self._dispatch("POST")
 
         def do_DELETE(self) -> None:
+            if self._is_mcp_path():
+                return self._send_empty(405, {"Allow": "POST"})
             self._dispatch("DELETE")
 
     return ControlHandler
@@ -462,10 +838,18 @@ class HakimiCoreDaemon:
             bot_qq_id=self.bot_qq_id,
             bot_msg_ids=self.bot_msg_ids,
             runtime_db_path=self.runtime_db_path,
+            project_dir=self.project_dir,
         )
         self.coordinator = _qq_sched.ChatTurnCoordinator()
         self.media_helper = _media_helper.MediaHelperClient(project_dir=self.project_dir)
         self.plugin_host = _plugin_host.PluginHostClient(project_dir=self.project_dir)
+        self._mcp_sem = threading.BoundedSemaphore(MAX_MCP_CONCURRENT)
+        self._mcp_lock = threading.Lock()
+        self._mcp_discovery_token = secrets.token_urlsafe(24)
+        self._slot_mcp_tokens: Dict[str, str] = {}
+        self._slot_id_to_token: Dict[str, str] = {}
+        self._active_mcp_turns: Dict[str, Dict[str, Any]] = {}
+        self._slot_seq = 0
         self.acp_pool = _acp_pool.ACPSessionPool(
             chat_cwd=self.chat_cwd,
             admin_cwd=self.admin_cwd,
@@ -478,6 +862,8 @@ class HakimiCoreDaemon:
             runtime_db_path=self.runtime_db_path,
             on_admin_permission=self._handle_admin_permission,
             on_privileged_taint=self._on_privileged_taint,
+            slot_mcp_factory=self._mint_slot_mcp_spec,
+            on_slot_stopped=self._revoke_slot_mcp_token,
         )
 
         self.event_bus = EventBus()
@@ -503,6 +889,14 @@ class HakimiCoreDaemon:
         self._envelope_miss_streaks: Dict[str, int] = {}
         # Per-chat incremental history watermark: chat_key -> (sid, last_ts, last_msg_id)
         self._session_history_watermarks: Dict[str, Tuple[str, float, str]] = {}
+        # Per-chat seen context image message IDs: chat_key -> (sid, bounded set of message_ids)
+        self._session_seen_image_mids: Dict[str, Tuple[str, Set[str]]] = {}
+        # Per-chat seen group member map entries: chat_key -> (sid, bounded set of "uid:name")
+        self._session_seen_members: Dict[str, Tuple[str, Set[str]]] = {}
+        # Per-chat latest context_used tokens: chat_key -> (sid, context_used)
+        self._last_context_used: Dict[str, Tuple[str, int]] = {}
+        # Per-chat consecutive ambient <silent/> streak for 1/3 turn weighting
+        self._silent_turn_streaks: Dict[str, int] = {}
         self._turn_tasks: Set[asyncio.Task] = set()
         # Isolated archival thread pool (prevents 95% ignored chatter from starving default asyncio pool)
         self._archive_executor: concurrent.futures.ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor(
@@ -549,6 +943,13 @@ class HakimiCoreDaemon:
             return False
         env = self._get_env()
         return uid in set(_env.split_csv(env.get("ADMIN_QQ_IDS", "")))
+
+    @staticmethod
+    def _is_sticker_vision_on() -> bool:
+        return bool(
+            _plugins.is_enabled("multimodal_vision")
+            and _plugins.get_setting("multimodal_vision", "sticker_vision", True)
+        )
 
     def _run_in_archive_pool(self, fn: Any, *args: Any) -> asyncio.Future:
         loop = asyncio.get_running_loop()
@@ -627,6 +1028,88 @@ class HakimiCoreDaemon:
             except Exception:
                 pass
 
+    def _mcp_connect_host(self) -> str:
+        h = str(self.api_host or "127.0.0.1").strip()
+        if h in ("", "0.0.0.0"):
+            return "127.0.0.1"
+        if h in ("::", "::1", "[::]", "[::1]"):
+            return "[::1]"
+        return h
+
+    def _is_mcp_pull_enabled(self, env: Optional[Dict[str, str]] = None) -> bool:
+        if not self.enable_control_api or self._http_server is None or self.api_port <= 0:
+            return False
+        src = env if isinstance(env, dict) else self._get_env()
+        mode = str(src.get("BOT_PROMPT_MODE") or os.environ.get("BOT_PROMPT_MODE") or "v4").strip().lower() or "v4"
+        if mode != "v4":
+            return False
+        raw = src.get("BOT_MCP_PULL_ENABLED")
+        if raw is None or str(raw).strip() == "":
+            raw = os.environ.get("BOT_MCP_PULL_ENABLED", "1")
+        return _env.coerce_bool(raw, True)
+
+    def _mint_slot_mcp_spec(self, privileged: bool) -> Tuple[str, List[Dict[str, Any]]]:
+        with self._mcp_lock:
+            self._slot_seq += 1
+            slot_id = f"{'adm' if privileged else 'chat'}_{self._slot_seq}"
+        if not self._is_mcp_pull_enabled():
+            return slot_id, []
+        tok = secrets.token_urlsafe(24)
+        with self._mcp_lock:
+            self._slot_mcp_tokens[tok] = slot_id
+            self._slot_id_to_token[slot_id] = tok
+        url = f"http://{self._mcp_connect_host()}:{self.api_port}/api/core/mcp"
+        spec = [
+            {
+                "type": "http",
+                "name": _acp_sandbox.MCP_RO_SERVER_NAME,
+                "url": url,
+                "headers": [{"name": "Authorization", "value": f"Bearer {tok}"}],
+            }
+        ]
+        return slot_id, spec
+
+    def _revoke_slot_mcp_token(self, slot_id: str) -> None:
+        clean_id = str(slot_id or "").strip()
+        if not clean_id:
+            return
+        with self._mcp_lock:
+            tok = self._slot_id_to_token.pop(clean_id, "")
+            if tok:
+                self._slot_mcp_tokens.pop(tok, None)
+
+    def _write_or_clean_sandbox_mcp_config(self) -> None:
+        agents_dir = os.path.join(self.chat_cwd, ".agents")
+        cfg_path = os.path.join(agents_dir, "mcp_config.json")
+        if not self._is_mcp_pull_enabled():
+            try:
+                if os.path.lexists(cfg_path):
+                    os.unlink(cfg_path)
+            except OSError:
+                pass
+            return
+        os.makedirs(agents_dir, exist_ok=True)
+        url = f"http://{self._mcp_connect_host()}:{self.api_port}/api/core/mcp"
+        payload = {
+            "mcpServers": {
+                _acp_sandbox.MCP_RO_SERVER_NAME: {
+                    "type": "http",
+                    "url": url,
+                    "headers": {
+                        "Authorization": f"Bearer {self._mcp_discovery_token}",
+                    },
+                }
+            }
+        }
+        try:
+            _locks.atomic_write_text(
+                cfg_path,
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                mode=0o600,
+            )
+        except Exception as exc:
+            _log(f"mcp_config write warning: {_san.sanitize_error_text(exc)}")
+
     def _sync_sandbox_files(self) -> None:
         os.makedirs(self.chat_cwd, exist_ok=True)
         os.makedirs(self.admin_cwd, exist_ok=True)
@@ -643,6 +1126,7 @@ class HakimiCoreDaemon:
                     _log(f"sandbox_sync warning: {_san.sanitize_error_text(exc)}")
             except Exception as exc:
                 _log(f"sandbox_sync warning: {_san.sanitize_error_text(exc)}")
+        self._write_or_clean_sandbox_mcp_config()
 
     def start_control_api(self) -> int:
         handler_cls = _make_control_handler(self, self.api_token)
@@ -650,6 +1134,7 @@ class HakimiCoreDaemon:
         self._http_server = srv
         actual_port = int(srv.server_address[1])
         self.api_port = actual_port
+        self._write_or_clean_sandbox_mcp_config()
         t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5}, name="hakimi-core-api", daemon=True)
         t.start()
         self._http_thread = t
@@ -659,6 +1144,7 @@ class HakimiCoreDaemon:
     def stop_control_api(self) -> None:
         srv = self._http_server
         self._http_server = None
+        self._write_or_clean_sandbox_mcp_config()
         if srv is not None:
             try:
                 srv.shutdown()
@@ -676,29 +1162,37 @@ class HakimiCoreDaemon:
                         break
         if len(self._sid_to_chat_key) > max_entries:
             excess = len(self._sid_to_chat_key) - max_entries
-            for s in list(self._sid_to_chat_key.keys())[:excess]:
+            evicted_sids = list(self._sid_to_chat_key.keys())[:excess]
+            for s in evicted_sids:
                 self._sid_to_chat_key.pop(s, None)
-                self._runtime_taint.pop(s, None)
                 self._turn_allow_local_tools.pop(s, None)
-                self._admin_allow_all_sids.discard(s)
-        if len(self._runtime_taint) > max_entries:
-            excess = len(self._runtime_taint) - max_entries
-            for s in list(self._runtime_taint.keys())[:excess]:
-                if s not in self._sid_to_chat_key:
+            with self._mcp_lock:
+                for s in evicted_sids:
                     self._runtime_taint.pop(s, None)
+                    self._admin_allow_all_sids.discard(s)
+        with self._mcp_lock:
+            if len(self._runtime_taint) > max_entries:
+                excess = len(self._runtime_taint) - max_entries
+                for s in list(self._runtime_taint.keys())[:excess]:
+                    if s not in self._sid_to_chat_key:
+                        self._runtime_taint.pop(s, None)
         if len(self._turn_allow_local_tools) > max_entries:
             excess = len(self._turn_allow_local_tools) - max_entries
             for s in list(self._turn_allow_local_tools.keys())[:excess]:
                 if s not in self._sid_to_chat_key:
                     self._turn_allow_local_tools.pop(s, None)
-        if len(self._envelope_miss_streaks) > max_entries:
-            excess = len(self._envelope_miss_streaks) - max_entries
-            for k in list(self._envelope_miss_streaks.keys())[:excess]:
-                self._envelope_miss_streaks.pop(k, None)
-        if len(self._session_history_watermarks) > max_entries:
-            excess = len(self._session_history_watermarks) - max_entries
-            for k in list(self._session_history_watermarks.keys())[:excess]:
-                self._session_history_watermarks.pop(k, None)
+        for m in (
+            self._envelope_miss_streaks,
+            self._session_history_watermarks,
+            self._session_seen_image_mids,
+            self._session_seen_members,
+            self._last_context_used,
+            self._silent_turn_streaks,
+        ):
+            if len(m) > max_entries:
+                excess = len(m) - max_entries
+                for k in list(m.keys())[:excess]:
+                    m.pop(k, None)
 
     def _refresh_loop_status_cache(self) -> None:
         """Refresh thread-safe status caches from the event loop thread."""
@@ -831,7 +1325,7 @@ class HakimiCoreDaemon:
         self.event_bus.publish("status", {"reloaded": True})
         return {"reloaded": True, "ts": int(time.time())}
 
-    async def reset_chat_session(self, chat_key: str) -> None:
+    async def reset_chat_session(self, chat_key: str, *, compact: bool = False) -> None:
         # SYS-H7 / MEM-H9: identify ONLY this chat's old_sid(s) before reset so other chats/admins are unaffected
         old_sids: Set[str] = {s for s, ck in list(self._sid_to_chat_key.items()) if ck == chat_key}
         try:
@@ -850,10 +1344,20 @@ class HakimiCoreDaemon:
                 await asyncio.wait_for(active_task, timeout=2.0)
             except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                 pass
-        await self.acp_pool.reset_session(chat_key)
+        is_priv_admin_dm = bool(chat_key.startswith("dm:") and self._is_admin_sender(chat_key[3:]))
+        try:
+            await self.acp_pool.reset_session(
+                chat_key,
+                preserve_taint=bool(compact and is_priv_admin_dm),
+            )
+        except TypeError:
+            await self.acp_pool.reset_session(chat_key)
+        with self._mcp_lock:
+            for old_sid in old_sids:
+                self._admin_allow_all_sids.discard(old_sid)
+                self._runtime_taint.pop(old_sid, None)
+                self._active_mcp_turns.pop(old_sid, None)
         for old_sid in old_sids:
-            self._admin_allow_all_sids.discard(old_sid)
-            self._runtime_taint.pop(old_sid, None)
             self._turn_allow_local_tools.pop(old_sid, None)
             self._sid_to_chat_key.pop(old_sid, None)
             try:
@@ -862,9 +1366,22 @@ class HakimiCoreDaemon:
                 pass
         self._envelope_miss_streaks.pop(chat_key, None)
         self._session_history_watermarks.pop(chat_key, None)
+        self._session_seen_image_mids.pop(chat_key, None)
+        self._session_seen_members.pop(chat_key, None)
+        self._last_context_used.pop(chat_key, None)
+        self._silent_turn_streaks.pop(chat_key, None)
+        try:
+            await asyncio.to_thread(
+                _store_sess.clear_watermark,
+                chat_key,
+                reset_cutoff_ts=(None if compact else time.time()),
+                db_path=self.runtime_db_path,
+            )
+        except Exception:
+            pass
         self._prune_idle_chat_maps()
         self._refresh_loop_status_cache()
-        self.event_bus.publish("session", {"chat_key": chat_key, "action": "reset"})
+        self.event_bus.publish("session", {"chat_key": chat_key, "action": "compact" if compact else "reset"})
 
     async def api_send_message(self, body: Dict[str, Any]) -> Dict[str, Any]:
         ck = str(body.get("chat_key") or "").strip()
@@ -896,6 +1413,57 @@ class HakimiCoreDaemon:
             actor_role="admin",
             is_global_admin=is_target_global_admin,
             reply_to_id=str(body.get("reply_to_id") or ""),
+        )
+
+    async def api_send_voice(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        for key in ("audio_b64", "data", "file_path", "file", "transcript"):
+            val = body.get(key)
+            if val is not None and not isinstance(val, str):
+                return {"sent": False, "message_id": "", "error": f"{key} 必须是字符串", "status_code": 400}
+
+        b64_keys = [k for k in ("audio_b64", "data") if str(body.get(k) or "").strip()]
+        file_keys = [k for k in ("file_path", "file") if str(body.get(k) or "").strip()]
+        if len(b64_keys) > 1 or len(file_keys) > 1 or (b64_keys and file_keys):
+            return {
+                "sent": False,
+                "message_id": "",
+                "error": "音频输入源冲突（audio_b64/data 与 file/file_path 仅能择一提供）",
+                "status_code": 400,
+            }
+
+        ck_val = body.get("chat_key") if body.get("chat_key") not in (None, "") else body.get("session_key", "")
+        raw_chat_type = body.get("chat_type") if body.get("chat_type") is not None else body.get("target_type")
+        is_grp_opt: Optional[bool] = None
+        if raw_chat_type not in (None, ""):
+            if not isinstance(raw_chat_type, str):
+                return {"sent": False, "message_id": "", "error": "无效的 chat_type", "status_code": 400}
+            ct = raw_chat_type.strip().lower()
+            if ct == "group":
+                is_grp_opt = True
+            elif ct in ("private", "dm", "user"):
+                is_grp_opt = False
+            else:
+                return {"sent": False, "message_id": "", "error": f"不支持的 chat_type: {ct}", "status_code": 400}
+
+        gid_val = body.get("group_id", "")
+        uid_val = body.get("user_id", "")
+        if gid_val in (None, "") and uid_val in (None, "") and body.get("target_id") not in (None, ""):
+            if is_grp_opt is True:
+                gid_val = body.get("target_id")
+            elif is_grp_opt is False:
+                uid_val = body.get("target_id")
+
+        return await asyncio.to_thread(
+            self.actions.send_voice,
+            chat_key=ck_val,
+            is_group=is_grp_opt,
+            group_id=gid_val,
+            user_id=uid_val,
+            audio_b64=body.get(b64_keys[0]) if b64_keys else None,
+            file_path=body.get(file_keys[0]) if file_keys else None,
+            transcript=str(body.get("transcript") or ""),
+            project_dir=self.project_dir,
+            timeout=20.0,
         )
 
     # ------------------------------------------------------------------
@@ -945,56 +1513,43 @@ class HakimiCoreDaemon:
         return True
 
     def _on_privileged_taint(self, sid: str, reason: str) -> None:
-        """Record mid-turn privileged session taint (e.g. Admin DM web_search) immediately + persistently."""
+        """Record mid-turn privileged session taint (thread-safe across asyncio loop & HTTP threads)."""
         if not sid or not reason:
             return
-        self._runtime_taint.setdefault(sid, set()).add(str(reason))
-        ck = self._sid_to_chat_key.get(sid, "")
-        if ck:
+        r_str = str(reason)
+        with self._mcp_lock:
+            self._runtime_taint.setdefault(sid, set()).add(r_str)
+            self._admin_allow_all_sids.discard(sid)
+            ck = self._sid_to_chat_key.get(sid, "")
+            if not ck:
+                tctx = self._active_mcp_turns.get(sid)
+                if isinstance(tctx, dict):
+                    ck = str(tctx.get("chat_key") or "")
+        if not ck:
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None and running_loop.is_running():
             try:
-                asyncio.create_task(
+                running_loop.create_task(
                     asyncio.to_thread(
-                        _store_sess.set_untrusted_taint, ck, [str(reason)], db_path=self.runtime_db_path
+                        _store_sess.set_untrusted_taint, ck, [r_str], db_path=self.runtime_db_path
                     )
                 )
             except Exception:
                 pass
-
-    _PERSISTENT_PERM_RE = re.compile(
-        r"(?:always|session|forever|permanent|(?<![a-z0-9])all(?![a-z0-9]))",
-        re.IGNORECASE,
-    )
+        else:
+            try:
+                _store_sess.set_untrusted_taint(ck, [r_str], db_path=self.runtime_db_path)
+            except Exception:
+                pass
 
     @staticmethod
     def _select_allow_once_permission_outcome(options: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Accept ONLY exact ``kind == 'allow_once'`` or exact ``kind == 'allow'`` without persistent scope tokens."""
-        def _is_persistent_allow(opt: Dict[str, Any]) -> bool:
-            kind = str(opt.get("kind") or "").strip().lower()
-            oid = str(opt.get("optionId") or "").strip().lower()
-            name = str(opt.get("name") or "").strip().lower()
-            return bool(
-                HakimiCoreDaemon._PERSISTENT_PERM_RE.search(kind)
-                or HakimiCoreDaemon._PERSISTENT_PERM_RE.search(oid)
-                or HakimiCoreDaemon._PERSISTENT_PERM_RE.search(name)
-            )
-
-        for opt in options:
-            if (
-                isinstance(opt, dict)
-                and str(opt.get("kind") or "").strip().lower() == "allow_once"
-                and not _is_persistent_allow(opt)
-            ):
-                return {"outcome": "selected", "optionId": str(opt.get("optionId") or "allow_once")}
-        for opt in options:
-            if (
-                isinstance(opt, dict)
-                and str(opt.get("kind") or "").strip().lower() == "allow"
-                and not _is_persistent_allow(opt)
-            ):
-                return {"outcome": "selected", "optionId": str(opt.get("optionId") or "allow")}
-        if not options:
-            return {"outcome": "selected", "optionId": "allow"}
-        return _acp_sandbox.select_reject_permission_outcome(options)
+        """Delegate to canonical ``hakimi.acp.sandbox.select_allow_once_permission_outcome``."""
+        return _acp_sandbox.select_allow_once_permission_outcome(options)
 
     async def _handle_admin_permission(self, sid: str, params: Dict[str, Any]) -> Dict[str, Any]:
         env = self._get_env()
@@ -1076,7 +1631,10 @@ class HakimiCoreDaemon:
                             taint_reasons.append(rs)
                     chat_key = f"dm:{aid}"
                     break
-        for rt in sorted(self._runtime_taint.get(sid, ())):
+        with self._mcp_lock:
+            rt_snap = sorted(self._runtime_taint.get(sid, ()))
+            allow_all_hit = sid in self._admin_allow_all_sids
+        for rt in rt_snap:
             if rt not in taint_reasons:
                 taint_reasons.append(rt)
 
@@ -1084,8 +1642,9 @@ class HakimiCoreDaemon:
         # (regardless of ADMIN_DM_TURBO_STRICT=0!).
         taint_blocks_auto = bool(taint_reasons)
         if taint_blocks_auto:
-            self._admin_allow_all_sids.discard(sid)
-        if (not taint_blocks_auto) and (turbo or sid in self._admin_allow_all_sids):
+            with self._mcp_lock:
+                self._admin_allow_all_sids.discard(sid)
+        if (not taint_blocks_auto) and (turbo or allow_all_hit):
             if is_web_tool:
                 self._on_privileged_taint(sid, "web_search_result")
             return self._select_allow_once_permission_outcome(options)
@@ -1121,7 +1680,9 @@ class HakimiCoreDaemon:
                     self._pending_perm_futures.pop(dm_ck, None)
 
         if decision == "allow_all" and not taint_blocks_auto:
-            self._admin_allow_all_sids.add(sid)
+            with self._mcp_lock:
+                if not self._runtime_taint.get(sid):
+                    self._admin_allow_all_sids.add(sid)
         if decision in ("allow", "allow_all"):
             if is_web_tool:
                 self._on_privileged_taint(sid, "web_search_result")
@@ -1174,10 +1735,10 @@ class HakimiCoreDaemon:
             return True
 
         if cmd in ("/compact", "/compress"):
-            # Reset FIRST via reset_chat_session() so active turns/queues/taint/state clear
-            # and session_generation bumps before enqueuing rollover_summary (CAS match!)
+            # Reset FIRST via reset_chat_session(compact=True) so active turns/queues clear,
+            # privileged taint carries forward if tainted, and session_generation bumps before enqueuing rollover_summary
             latest_id = await asyncio.to_thread(_store_msgs.get_latest_row_id, chat_key, db_path=self.runtime_db_path)
-            await self.reset_chat_session(chat_key)
+            await self.reset_chat_session(chat_key, compact=True)
             sess_after = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
             new_gen = int(sess_after.get("session_generation") or 1)
             await asyncio.to_thread(
@@ -1363,6 +1924,7 @@ class HakimiCoreDaemon:
             event,
             bot_qq_id=self.bot_qq_id,
             bot_msg_ids=self.bot_msg_ids,
+            sticker_vision_on=self._is_sticker_vision_on(),
         )
         sender_name = _onebot.extract_sender_name(event)
         plain = texts["plain_text"]
@@ -1702,6 +2264,7 @@ class HakimiCoreDaemon:
         is_join: bool = False,
         is_soft_call: bool = False,
         first_coalesced_senders: Optional[List[str]] = None,
+        first_coalesced_mids: Optional[List[str]] = None,
     ) -> None:
         try:
             lock = self.coordinator.get_lock(chat_key)
@@ -1713,6 +2276,7 @@ class HakimiCoreDaemon:
                 cur_join = is_join
                 cur_soft_call = is_soft_call
                 cur_coalesced_senders: Optional[List[str]] = first_coalesced_senders
+                cur_coalesced_mids: Optional[List[str]] = first_coalesced_mids
                 while cur_event is not None and not self._is_shutting_down():
                     task = asyncio.current_task()
                     self.coordinator.set_active_task(chat_key, task)
@@ -1720,12 +2284,19 @@ class HakimiCoreDaemon:
                         await self._execute_single_turn(
                             chat_key,
                             cur_event,
-                            cur_texts or _onebot.extract_message_texts(cur_event, bot_qq_id=self.bot_qq_id, bot_msg_ids=self.bot_msg_ids),
+                            cur_texts
+                            or _onebot.extract_message_texts(
+                                cur_event,
+                                bot_qq_id=self.bot_qq_id,
+                                bot_msg_ids=self.bot_msg_ids,
+                                sticker_vision_on=self._is_sticker_vision_on(),
+                            ),
                             is_ambient=cur_ambient,
                             is_poke=cur_poke,
                             is_join=cur_join,
                             is_soft_call=cur_soft_call,
                             coalesced_sender_ids=cur_coalesced_senders,
+                            coalesced_msg_ids=cur_coalesced_mids,
                         )
                     except asyncio.CancelledError:
                         _log(f"turn cancelled for {chat_key}")
@@ -1746,6 +2317,8 @@ class HakimiCoreDaemon:
                     cur_soft_call = bool(meta.get("is_soft_call", False))
                     raw_cs = meta.get("coalesced_sender_ids")
                     cur_coalesced_senders = [str(u) for u in raw_cs if str(u).strip()] if isinstance(raw_cs, list) else None
+                    raw_cm = meta.get("coalesced_msg_ids")
+                    cur_coalesced_mids = [str(m) for m in raw_cm if str(m).strip()] if isinstance(raw_cm, list) else None
         finally:
             if self.coordinator.get_active_task(chat_key) is asyncio.current_task():
                 self.coordinator.set_active_task(chat_key, None)
@@ -1762,11 +2335,18 @@ class HakimiCoreDaemon:
                     else:
                         nxt_ev, nxt_meta = nxt
                         nxt_texts = _onebot.extract_message_texts(
-                            nxt_ev, bot_qq_id=self.bot_qq_id, bot_msg_ids=self.bot_msg_ids
+                            nxt_ev,
+                            bot_qq_id=self.bot_qq_id,
+                            bot_msg_ids=self.bot_msg_ids,
+                            sticker_vision_on=self._is_sticker_vision_on(),
                         )
                         raw_cs = nxt_meta.get("coalesced_sender_ids")
                         nxt_cs = (
                             [str(u) for u in raw_cs if str(u).strip()] if isinstance(raw_cs, list) else None
+                        )
+                        raw_cm = nxt_meta.get("coalesced_msg_ids")
+                        nxt_cm = (
+                            [str(m) for m in raw_cm if str(m).strip()] if isinstance(raw_cm, list) else None
                         )
                         resumed_task = asyncio.create_task(
                             self._run_chat_loop(
@@ -1778,6 +2358,7 @@ class HakimiCoreDaemon:
                                 is_join=bool(nxt_meta.get("is_join", False)),
                                 is_soft_call=bool(nxt_meta.get("is_soft_call", False)),
                                 first_coalesced_senders=nxt_cs,
+                                first_coalesced_mids=nxt_cm,
                             )
                         )
                         self.coordinator.set_active_task(chat_key, resumed_task)
@@ -1797,6 +2378,7 @@ class HakimiCoreDaemon:
         is_join: bool = False,
         is_soft_call: bool = False,
         coalesced_sender_ids: Optional[List[str]] = None,
+        coalesced_msg_ids: Optional[List[str]] = None,
     ) -> None:
         trace_id = _san.new_trace_id()
         e2e_timer = _san.StageTimer()
@@ -1833,6 +2415,48 @@ class HakimiCoreDaemon:
         ).strip()
         has_pending_summary = bool(str(sess_row.get("pending_summary") or "").strip())
 
+        # Measure idle gap, prior turn count & prior context size BEFORE acquire_session updates last_active_ts!
+        now_sec = int(time.time())
+        last_active_ts = int(sess_row.get("last_active_ts") or 0)
+        idle_gap = max(0, now_sec - last_active_ts) if last_active_ts > 0 else 0
+        prev_sid = str(sess_row.get("active_agy_sid") or "").strip()
+        prev_turns = max(0, int(sess_row.get("turns_since_rollover") or 0))
+        rollover_due = bool(sess_row.get("rollover_due"))
+        ctx_entry = self._last_context_used.get(chat_key)
+        prev_ctx = int(ctx_entry[1]) if (ctx_entry and prev_sid and ctx_entry[0] == prev_sid) else 0
+
+        if is_admin_dm:
+            should_rotate = bool(
+                (
+                    has_pending_summary
+                    and (
+                        rollover_due
+                        or (not prev_sid)
+                        or prev_turns == 0
+                        or prev_turns >= 20
+                        or idle_gap >= 900
+                    )
+                )
+                or prev_turns >= 35
+                or (prev_turns >= 10 and prev_ctx >= 45000)
+            )
+        else:
+            should_rotate = bool(
+                (
+                    has_pending_summary
+                    and (
+                        rollover_due
+                        or (not prev_sid)
+                        or prev_turns == 0
+                        or prev_turns >= 16
+                        or prev_ctx >= 22000
+                        or idle_gap >= 900
+                    )
+                )
+                or prev_turns >= 22
+                or (prev_turns >= 8 and prev_ctx >= 28000)
+            )
+
         # Step 1: Resolve local-tool & privilege policy BEFORE acquiring session
         policy_snap = _perm.load_policy_snapshot()
         allow_local_tools = bool(
@@ -1860,7 +2484,7 @@ class HakimiCoreDaemon:
             allow_local_tools=allow_local_tools,
             model=model,
             thought_level=thought_level,
-            force_new=has_pending_summary,
+            force_new=should_rotate,
         )
         self._sid_to_chat_key[sid] = chat_key
         if is_admin_dm:
@@ -1869,8 +2493,19 @@ class HakimiCoreDaemon:
         # Flush any fire-and-forget chatter archives for this chat before reading incremental delta history
         await self._flush_chat_archives(chat_key)
 
-        # Resolve per-chat incremental history watermark (resets automatically on new/rotated sid)
+        # Resolve per-chat incremental history watermark (recovering persisted watermark across restarts)
         wm_entry = self._session_history_watermarks.get(chat_key)
+        if (not is_new) and ((not wm_entry) or (wm_entry[0] != sid)):
+            try:
+                db_wm_sid, db_wm_ts, db_wm_mid = await asyncio.to_thread(
+                    _store_sess.get_watermark, chat_key, db_path=self.runtime_db_path
+                )
+                if db_wm_sid == sid and db_wm_ts > 0.0:
+                    wm_entry = (sid, float(db_wm_ts), str(db_wm_mid or ""))
+                    self._session_history_watermarks[chat_key] = wm_entry
+            except Exception:
+                pass
+
         if is_new or (not wm_entry) or (wm_entry[0] != sid):
             self._session_history_watermarks.pop(chat_key, None)
             session_is_fresh = True
@@ -1881,13 +2516,27 @@ class HakimiCoreDaemon:
             since_ts = float(wm_entry[1])
             since_msg_id = str(wm_entry[2] or "")
 
-        # Compute causal cutoff & excluded message IDs (current trigger + future queued events)
+        seen_img_entry = self._session_seen_image_mids.get(chat_key)
+        if is_new or (not seen_img_entry) or (seen_img_entry[0] != sid):
+            self._session_seen_image_mids.pop(chat_key, None)
+            cur_seen_image_mids: Set[str] = set()
+        else:
+            cur_seen_image_mids = set(seen_img_entry[1])
+
+        seen_mem_entry = self._session_seen_members.get(chat_key)
+        if is_new or session_is_fresh or (not seen_mem_entry) or (seen_mem_entry[0] != sid):
+            self._session_seen_members.pop(chat_key, None)
+            cur_seen_members: Optional[Set[str]] = None
+        else:
+            cur_seen_members = set(seen_mem_entry[1])
+
+        # Compute causal cutoff & excluded message IDs (current/coalesced triggers + strictly future queued events)
         cutoff_ts = (
             float(_onebot.sanitize_event_timestamp(event.get("time"), int(time.time())))
             if event.get("time") is not None
             else 0.0
         )
-        exclude_msg_ids: Set[str] = set()
+        exclude_msg_ids: Set[str] = {str(m).strip() for m in (coalesced_msg_ids or ()) if str(m).strip()}
         cur_ev_mid = str(event.get("message_id") or "").strip()
         if cur_ev_mid:
             exclude_msg_ids.add(cur_ev_mid)
@@ -1897,8 +2546,13 @@ class HakimiCoreDaemon:
                 p_ev = getattr(p_item, "event", None)
                 if isinstance(p_ev, dict):
                     p_mid = str(p_ev.get("message_id") or "").strip()
-                    if p_mid:
-                        exclude_msg_ids.add(p_mid)
+                    if not p_mid:
+                        continue
+                    if cutoff_ts > 0.0 and p_ev.get("time") is not None:
+                        p_ts = float(_onebot.sanitize_event_timestamp(p_ev.get("time"), int(cutoff_ts)))
+                        if not _qq_prompt._is_row_after_watermark(p_ts, p_mid, cutoff_ts, cur_ev_mid):
+                            continue
+                    exclude_msg_ids.add(p_mid)
 
         # Bounded lookup rounds: ambient=1, soft_call=2 (1 lookup + 1 final reply), direct/admin=3
         if is_ambient:
@@ -1908,8 +2562,10 @@ class HakimiCoreDaemon:
         else:
             max_rounds = 3
 
+        eff_mcp_pull = self._is_mcp_pull_enabled(env)
+
         # Step 3: Build V4 turn prompt with authoritative sid + incremental watermark + future cutoff + allow_lookup
-        prepared = await _qq_prompt.build_turn_prompt(
+        btp_kw: Dict[str, Any] = dict(
             event=event,
             texts=texts,
             chat_key=chat_key,
@@ -1931,6 +2587,7 @@ class HakimiCoreDaemon:
             since_msg_id=since_msg_id,
             cutoff_ts=cutoff_ts,
             exclude_msg_ids=exclude_msg_ids,
+            seen_image_mids=cur_seen_image_mids,
             allow_lookup=(1 < max_rounds),
             session_id=sid,
             env=env,
@@ -1939,6 +2596,17 @@ class HakimiCoreDaemon:
             normalize_image_fn=self.media_helper.normalize_image,
             trace_id=trace_id,
         )
+        try:
+            btp_params = inspect.signature(_qq_prompt.build_turn_prompt).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in btp_params.values())
+            if has_var_kw or "seen_member_entries" in btp_params:
+                btp_kw["seen_member_entries"] = cur_seen_members
+            if has_var_kw or "mcp_pull_enabled" in btp_params:
+                btp_kw["mcp_pull_enabled"] = eff_mcp_pull
+        except (TypeError, ValueError):
+            btp_kw["seen_member_entries"] = cur_seen_members
+            btp_kw["mcp_pull_enabled"] = eff_mcp_pull
+        prepared = await _qq_prompt.build_turn_prompt(**btp_kw)
 
         # Optional third-party plugin on_prompt_sections hook (always fenced + taints Admin DM)
         blocks = list(prepared.blocks)
@@ -1979,13 +2647,17 @@ class HakimiCoreDaemon:
         # Step 4: Synchronously record & persist untrusted_taint BEFORE invoking acp_cli.prompt() (MEM-C3)
         if turn_taint_reasons:
             if is_admin_dm:
-                self._runtime_taint.setdefault(sid, set()).update(turn_taint_reasons)
+                with self._mcp_lock:
+                    self._runtime_taint.setdefault(sid, set()).update(turn_taint_reasons)
+                    self._admin_allow_all_sids.discard(sid)
             await asyncio.to_thread(
                 _store_sess.set_untrusted_taint, chat_key, turn_taint_reasons, db_path=self.runtime_db_path
             )
         eff_session_tainted = bool(turn_taint_reasons)
         if is_admin_dm and not eff_session_tainted:
-            if self._runtime_taint.get(sid):
+            with self._mcp_lock:
+                has_rt_taint = bool(self._runtime_taint.get(sid))
+            if has_rt_taint:
                 eff_session_tainted = True
             elif (not is_new) and isinstance(sess_row.get("untrusted_taint"), list) and sess_row["untrusted_taint"]:
                 eff_session_tainted = True
@@ -2027,12 +2699,15 @@ class HakimiCoreDaemon:
         decision: Optional[_outbound.OutboundDecision] = None
         reply_text = ""
 
+        cur_slot_id = str(getattr(acp_cli, "slot_id", "") or "").strip()
+        plugin_settings_snap = dict(_plugins.builtin_settings_snapshot())
         t_llm = time.perf_counter()
         for round_idx in range(1, max_rounds + 1):
             rem_timeout = deadline - time.monotonic()
             prompt_res: Any = None
             round_usage: Optional[Dict[str, Any]] = None
             err = ""
+            round_allow_mcp = bool(eff_mcp_pull and (round_idx < max_rounds) and (not is_ambient))
             if rem_timeout <= 1.0:
                 if round_idx == 1:
                     err = "turn_timeout"
@@ -2040,13 +2715,42 @@ class HakimiCoreDaemon:
                     decision = _outbound.OutboundDecision("silent", "", _outbound.LookupBundle(), False, "lookup_timeout")
                     break
             else:
-                prompt_res = await acp_cli.prompt(
-                    sid,
-                    cur_blocks,
-                    timeout=rem_timeout,
-                    allow_web_search=prepared.allow_web_search,
-                    allow_local_tools=allow_local_tools,
-                )
+                with self._mcp_lock:
+                    self._active_mcp_turns[sid] = {
+                        "slot_id": cur_slot_id,
+                        "allow_mcp_lookup": round_allow_mcp,
+                        "calls": 0,
+                        "chat_key": chat_key,
+                        "is_group": is_group,
+                        "group_id": group_id,
+                        "user_id": user_id,
+                        "actor_role": actor_role,
+                        "is_global_admin": is_global_admin,
+                        "is_admin_dm": is_admin_dm,
+                        "bot_qq_id": self.bot_qq_id,
+                        "peer_uids": list(prepared.peer_uids),
+                        "allowed_caps": set(prepared.allowed_caps),
+                        "enabled_plugins": dict(prepared.enabled_plugins),
+                        "plugin_settings": plugin_settings_snap,
+                    }
+                try:
+                    prompt_kw: Dict[str, Any] = {
+                        "timeout": rem_timeout,
+                        "allow_web_search": prepared.allow_web_search,
+                        "allow_local_tools": allow_local_tools,
+                    }
+                    try:
+                        p_sig = inspect.signature(acp_cli.prompt).parameters
+                        if "allow_mcp_lookup" in p_sig or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in p_sig.values()
+                        ):
+                            prompt_kw["allow_mcp_lookup"] = round_allow_mcp
+                    except (TypeError, ValueError):
+                        prompt_kw["allow_mcp_lookup"] = round_allow_mcp
+                    prompt_res = await acp_cli.prompt(sid, cur_blocks, **prompt_kw)
+                finally:
+                    with self._mcp_lock:
+                        self._active_mcp_turns.pop(sid, None)
                 reply_text, round_usage, err = prompt_res
                 if isinstance(round_usage, dict) and round_usage:
                     has_any_usage = True
@@ -2075,6 +2779,10 @@ class HakimiCoreDaemon:
                     self.coordinator.record_turn_outcome(group_id, is_ambient=True, is_silent=True)
                 if err in ("tool_call_aborted", "permission_request_rejected"):
                     self._session_history_watermarks.pop(chat_key, None)
+                    self._session_seen_image_mids.pop(chat_key, None)
+                    self._session_seen_members.pop(chat_key, None)
+                    self._last_context_used.pop(chat_key, None)
+                    self._silent_turn_streaks.pop(chat_key, None)
                     proc_tainted = bool(
                         getattr(prompt_res, "process_tainted", False)
                         or getattr(acp_cli, "process_tainted", False)
@@ -2132,7 +2840,9 @@ class HakimiCoreDaemon:
                 l_exec = int(lookup_res.get("executed") or 0)
                 if is_admin_dm and (l_exec > 0 or l_text or l_imgs or lookup_res.get("has_taint")):
                     new_taints = list(lookup_res.get("taint_reasons") or []) or ["lookup_result"]
-                    self._runtime_taint.setdefault(sid, set()).update(new_taints)
+                    with self._mcp_lock:
+                        self._runtime_taint.setdefault(sid, set()).update(new_taints)
+                        self._admin_allow_all_sids.discard(sid)
                     await asyncio.to_thread(
                         _store_sess.set_untrusted_taint, chat_key, new_taints, db_path=self.runtime_db_path
                     )
@@ -2165,15 +2875,42 @@ class HakimiCoreDaemon:
                 break
             break
 
-        # Turn completed without ACP error or upstream error -> advance per-chat incremental history watermark
-        if prepared.history_watermark_ts > 0.0 and not (
-            decision is not None and decision.kind == "upstream_error"
-        ):
-            self._session_history_watermarks[chat_key] = (
-                sid,
-                float(prepared.history_watermark_ts),
-                str(prepared.history_watermark_msg_id or ""),
-            )
+        # Turn completed without ACP error or upstream error -> advance watermark, seen images & seen members
+        is_upstream_err = decision is not None and decision.kind == "upstream_error"
+        if prepared.history_watermark_ts > 0.0 and not is_upstream_err:
+            wm_val_ts = float(prepared.history_watermark_ts)
+            wm_val_mid = str(prepared.history_watermark_msg_id or "")
+            self._session_history_watermarks[chat_key] = (sid, wm_val_ts, wm_val_mid)
+            try:
+                await asyncio.to_thread(
+                    _store_sess.set_watermark,
+                    chat_key,
+                    sid,
+                    wm_val_ts,
+                    wm_val_mid,
+                    db_path=self.runtime_db_path,
+                )
+            except Exception:
+                pass
+        if prepared.attached_image_mids and not is_upstream_err:
+            updated_seen = set(cur_seen_image_mids)
+            updated_seen.update(prepared.attached_image_mids)
+            if len(updated_seen) > 128:
+                updated_seen = set(list(updated_seen)[-96:])
+            self._session_seen_image_mids[chat_key] = (sid, updated_seen)
+        emitted_members = list(getattr(prepared, "emitted_member_entries", None) or ())
+        if emitted_members and not is_upstream_err:
+            updated_members = set(cur_seen_members or ())
+            for m_tok in emitted_members:
+                uid_prefix = m_tok.split(":", 1)[0] + ":"
+                for old_tok in [x for x in updated_members if x.startswith(uid_prefix) and x != m_tok]:
+                    updated_members.discard(old_tok)
+                updated_members.add(m_tok)
+            if len(updated_members) > 256:
+                updated_members = set(list(updated_members)[-192:])
+            self._session_seen_members[chat_key] = (sid, updated_members)
+        if latest_context_used > 0 and not is_upstream_err:
+            self._last_context_used[chat_key] = (sid, int(latest_context_used))
 
         llm_ms = int((time.perf_counter() - t_llm) * 1000)
         usage: Optional[Dict[str, int]] = total_usage if has_any_usage else None
@@ -2201,10 +2938,12 @@ class HakimiCoreDaemon:
 
             postprocess_hook = _run_postprocess_sync
 
-        # A P0-2 Path A: refresh session taint RIGHT BEFORE process_model_reply so mid-turn web taint
+        # A P0-2 Path A: refresh session taint RIGHT BEFORE process_model_reply so mid-turn web/MCP taint
         # (recorded via _on_privileged_taint or persisted in runtime.db) IMMEDIATELY blocks
         # [[QQ:image url=...]] and [[QQ:approve_join|reject_join]] in the SAME turn!
-        eff_session_tainted = bool(eff_session_tainted or self._runtime_taint.get(sid))
+        with self._mcp_lock:
+            rt_tainted_now = bool(self._runtime_taint.get(sid))
+        eff_session_tainted = bool(eff_session_tainted or rt_tainted_now)
         if is_admin_dm and not eff_session_tainted:
             try:
                 taint_row = await asyncio.to_thread(
@@ -2300,20 +3039,56 @@ class HakimiCoreDaemon:
             except Exception:
                 pass
 
-        # Update turn counter & trigger Turn-20 async pre-rollover summary in hakimi-worker
+        # Update turn counter (1/3 weight for silent ambient turns), pre-warm capsule at Turn 12,
+        # and guard clear_pending_summary strictly on not is_upstream_err
         cur_sess = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
-        next_turns = 1 if is_new else (int(cur_sess.get("turns_since_rollover") or 0) + 1)
+        base_turns = max(0, int(cur_sess.get("turns_since_rollover") or 0))
+        if is_new:
+            self._silent_turn_streaks[chat_key] = 0
+            next_turns = 1
+        elif is_upstream_err:
+            next_turns = base_turns
+        elif is_ambient and is_turn_silent:
+            streak = self._silent_turn_streaks.get(chat_key, 0) + 1
+            if streak >= 3:
+                self._silent_turn_streaks[chat_key] = 0
+                next_turns = base_turns + 1
+            else:
+                self._silent_turn_streaks[chat_key] = streak
+                next_turns = base_turns
+        else:
+            self._silent_turn_streaks[chat_key] = 0
+            next_turns = base_turns + 1
+
+        consumed_summary = bool((is_new or session_is_fresh) and has_pending_summary and (not is_upstream_err))
+        unconsumed_summary_remains = bool(
+            str(cur_sess.get("pending_summary") or "").strip() and (not consumed_summary)
+        )
+        if is_admin_dm:
+            want_hard_rollover = (next_turns >= 35) or (next_turns >= 10 and latest_context_used >= 45000)
+            want_prewarm = (not want_hard_rollover) and (next_turns >= 18)
+        else:
+            want_hard_rollover = (next_turns >= ROLLOVER_TURN_THRESHOLD) or (
+                next_turns >= 8 and latest_context_used >= 26000
+            )
+            want_prewarm = (not want_hard_rollover) and (
+                next_turns >= PREWARM_TURN_THRESHOLD
+                or (next_turns >= 6 and latest_context_used >= 18000)
+            )
+
         updated_sess = await asyncio.to_thread(
             _store_sess.upsert_session,
             chat_key,
             turns_since_rollover=next_turns,
-            rollover_due=(next_turns >= ROLLOVER_TURN_THRESHOLD),
-            clear_pending_summary=bool(is_new and has_pending_summary),
+            rollover_due=bool(want_hard_rollover),
+            clear_pending_summary=consumed_summary,
             db_path=self.runtime_db_path,
         )
-        if next_turns >= ROLLOVER_TURN_THRESHOLD:
+        if (want_hard_rollover or want_prewarm) and (not unconsumed_summary_remains):
             gen = int(updated_sess.get("session_generation") or 0)
             latest_id = await asyncio.to_thread(_store_msgs.get_latest_row_id, chat_key, db_path=self.runtime_db_path)
+            is_prewarm_job = bool(want_prewarm and not want_hard_rollover)
+            dkey = f"rollover:prewarm:{chat_key}:g{gen}" if is_prewarm_job else f"rollover:{chat_key}:g{gen}"
             await asyncio.to_thread(
                 _store_jobs.enqueue,
                 "rollover_summary",
@@ -2322,8 +3097,9 @@ class HakimiCoreDaemon:
                     "cutoff_row_id": latest_id,
                     "cutoff_ts": int(time.time()),
                     "session_generation": gen,
+                    "prewarm": is_prewarm_job,
                 },
-                dedup_key=f"rollover:{chat_key}:g{gen}",
+                dedup_key=dkey,
                 db_path=self.runtime_db_path,
             )
 
@@ -2365,11 +3141,11 @@ class HakimiCoreDaemon:
         with _locks.file_lock(self.lock_path, exclusive=True, timeout=5.0):
             _rdb.init_db(self.runtime_db_path)
             _mem_db.init_db(self.mem_db_path)
+            if self.enable_control_api:
+                self.start_control_api()
             await asyncio.to_thread(self._sync_sandbox_files)
 
             self._refresh_loop_status_cache()
-            if self.enable_control_api:
-                self.start_control_api()
 
             tasks: List[asyncio.Task] = [asyncio.create_task(self._health_loop(), name="core-health")]
             if self.enable_ws:

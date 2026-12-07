@@ -26,7 +26,7 @@ from . import client as _client
 from . import sandbox as _sandbox
 
 
-def _ensure_gemini_dir(gdir: str) -> None:
+def _ensure_gemini_dir(gdir: str, *, scrub_mcp: bool = False) -> None:
     """Best-effort initialization of an isolated ``--gemini-dir`` via ``agy_home.ensure_home``."""
     clean = str(gdir or "").strip()
     if not clean:
@@ -34,6 +34,8 @@ def _ensure_gemini_dir(gdir: str) -> None:
     try:
         import agy_home as _agy_home  # type: ignore[import-not-found]
         _agy_home.ensure_home(clean)
+        if scrub_mcp and hasattr(_agy_home, "scrub_global_mcp_configs"):
+            _agy_home.scrub_global_mcp_configs(clean)
     except Exception:
         try:
             os.makedirs(clean, mode=0o700, exist_ok=True)
@@ -42,9 +44,10 @@ def _ensure_gemini_dir(gdir: str) -> None:
 
 
 class _PooledSlot:
-    def __init__(self, cli: _client.ACPClient, *, privileged: bool) -> None:
+    def __init__(self, cli: _client.ACPClient, *, privileged: bool, slot_id: str = "") -> None:
         self.cli = cli
         self.privileged = privileged
+        self.slot_id = str(slot_id or getattr(cli, "slot_id", "") or "").strip()
         self.chat_sids: Dict[str, str] = {}  # chat_key -> agy_sid
         self.reserved_chats: Set[str] = set()  # in-flight acquisitions guarded from eviction
         self.chat_last_used: Dict[str, float] = {}
@@ -127,6 +130,8 @@ class ACPSessionPool:
         runtime_db_path: Optional[str] = None,
         on_admin_permission: Optional[_client.PermissionCallback] = None,
         on_privileged_taint: Optional[Any] = None,
+        slot_mcp_factory: Optional[Any] = None,
+        on_slot_stopped: Optional[Any] = None,
     ) -> None:
         self.chat_cwd = os.path.abspath(os.path.expanduser(chat_cwd))
         self.admin_cwd = os.path.abspath(os.path.expanduser(admin_cwd))
@@ -167,6 +172,8 @@ class ACPSessionPool:
         self.runtime_db_path = runtime_db_path
         self.on_admin_permission = on_admin_permission
         self.on_privileged_taint = on_privileged_taint
+        self.slot_mcp_factory = slot_mcp_factory
+        self.on_slot_stopped = on_slot_stopped
 
         self._lock: Optional[asyncio.Lock] = None
         self._admin_spawn_lock: Optional[asyncio.Lock] = None
@@ -200,10 +207,50 @@ class ACPSessionPool:
             self._chat_locks[chat_key] = lk
         return lk
 
+    def _notify_slot_stopped(self, slot: Optional[_PooledSlot]) -> None:
+        if slot is None or not slot.slot_id or not callable(self.on_slot_stopped):
+            return
+        try:
+            self.on_slot_stopped(slot.slot_id)
+        except Exception:
+            pass
+
+    def slot_owns_sid(self, slot_id: str, sid: str) -> bool:
+        """Thread-safe verification that ``slot_id`` is alive and currently owns ``sid``."""
+        clean_slot = str(slot_id or "").strip()
+        clean_sid = str(sid or "").strip()
+        if not clean_slot or not clean_sid:
+            return False
+        cands: List[_PooledSlot] = []
+        for _ in range(3):
+            try:
+                cands = list(self._chat_slots) + list(self._draining_slots)
+                adm = self._admin_slot
+                if adm is not None:
+                    cands.append(adm)
+                break
+            except RuntimeError:
+                continue
+        for s in cands:
+            if s.slot_id == clean_slot and s.cli.is_alive:
+                try:
+                    if clean_sid in s.cli.owned_sids:
+                        return True
+                except RuntimeError:
+                    continue
+        return False
+
     async def _spawn_slot(self, *, privileged: bool, allow_local_tools: Optional[bool] = None) -> _PooledSlot:
         eff_local_caps = bool(allow_local_tools) if (privileged and allow_local_tools is not None) else privileged
         gdir = self.admin_gemini_dir if privileged else self.chat_gemini_dir
-        await asyncio.to_thread(_ensure_gemini_dir, gdir)
+        await asyncio.to_thread(_ensure_gemini_dir, gdir, scrub_mcp=(not privileged))
+        slot_id = ""
+        mcp_servers: List[Dict[str, Any]] = []
+        if callable(self.slot_mcp_factory):
+            res = self.slot_mcp_factory(privileged)
+            if isinstance(res, tuple) and len(res) == 2:
+                slot_id = str(res[0] or "").strip()
+                mcp_servers = list(res[1] or [])
         cli = _client.ACPClient(
             cwd=self.admin_cwd if privileged else self.chat_cwd,
             agy_bin=self.agy_bin,
@@ -214,9 +261,19 @@ class ACPSessionPool:
             allow_local_tools_caps=eff_local_caps,
             on_permission=self.on_admin_permission if privileged else None,
             on_privileged_taint=self.on_privileged_taint,
+            slot_id=slot_id,
+            default_mcp_servers=mcp_servers,
         )
-        await cli.start()
-        return _PooledSlot(cli, privileged=privileged)
+        try:
+            await cli.start()
+        except BaseException:
+            if slot_id and callable(self.on_slot_stopped):
+                try:
+                    self.on_slot_stopped(slot_id)
+                except Exception:
+                    pass
+            raise
+        return _PooledSlot(cli, privileged=privileged, slot_id=slot_id)
 
     async def acquire_session(
         self,
@@ -284,7 +341,10 @@ class ACPSessionPool:
                                         old_admin.chat_sids.clear()
                                         old_admin.reserved_chats.clear()
                             if old_admin is not None:
-                                await old_admin.cli.stop()
+                                try:
+                                    await old_admin.cli.stop()
+                                finally:
+                                    self._notify_slot_stopped(old_admin)
                             if slot is None:
                                 new_admin = await self._spawn_slot(
                                     privileged=True, allow_local_tools=want_local_caps
@@ -347,6 +407,8 @@ class ACPSessionPool:
                                     await bad_slot.cli.stop()
                                 except Exception:
                                     pass
+                                finally:
+                                    self._notify_slot_stopped(bad_slot)
 
                 assert slot is not None
                 try:
@@ -376,20 +438,29 @@ class ACPSessionPool:
 
                     if not sid:
                         # Try resuming persisted active_agy_sid from runtime.db:sessions
+                        persisted = await asyncio.to_thread(
+                            _sessions.get_session, chat_key, db_path=self.runtime_db_path
+                        )
+                        prev_sid = str((persisted or {}).get("active_agy_sid") or "").strip()
+                        prev_tainted = bool((persisted or {}).get("untrusted_taint"))
                         if not force_new and not timeout_tainted:
-                            persisted = await asyncio.to_thread(
-                                _sessions.get_session, chat_key, db_path=self.runtime_db_path
-                            )
-                            prev_sid = str((persisted or {}).get("active_agy_sid") or "").strip()
                             if prev_sid and await slot.cli.load_session(prev_sid):
                                 sid = prev_sid
                         if not sid:
+                            if prev_sid and prev_sid != old_sid and slot.cli.gemini_dir:
+                                await asyncio.to_thread(
+                                    _sandbox.cleanup_session_artifacts,
+                                    slot.cli.gemini_dir,
+                                    prev_sid,
+                                    None,
+                                )
                             sid = await slot.cli.new_session()
                             is_new = True
                         async with self._get_lock():
                             if self._chat_to_slot.get(chat_key) is slot and not slot.draining and not slot.tainted:
                                 slot.chat_sids[chat_key] = sid
                                 slot.chat_configured.pop(chat_key, None)
+                        carry_priv_taint = bool(force_new and privileged and prev_tainted)
                         # Never clear pending_summary before prompt() succeeds (caller clears on success)
                         await asyncio.to_thread(
                             _sessions.upsert_session,
@@ -400,11 +471,23 @@ class ACPSessionPool:
                             thought_level=thought_level or None,
                             bump_generation=force_new,
                             clear_pending_summary=False,
-                            clear_taint=force_new,
+                            clear_taint=bool(force_new and not carry_priv_taint),
                             turns_since_rollover=0 if force_new else None,
                             rollover_due=False if force_new else None,
                             db_path=self.runtime_db_path,
                         )
+                        if carry_priv_taint:
+                            await asyncio.to_thread(
+                                _sessions.set_untrusted_taint,
+                                chat_key,
+                                ["prior_window_taint"],
+                                db_path=self.runtime_db_path,
+                            )
+                            if callable(self.on_privileged_taint):
+                                try:
+                                    self.on_privileged_taint(sid, "prior_window_taint")
+                                except Exception:
+                                    pass
 
                     desired_cfg = (str(model or "").strip(), str(thought_level or "").strip())
                     need_cfg = False
@@ -478,6 +561,8 @@ class ACPSessionPool:
                 await slot.cli.stop()
             except Exception:
                 pass
+            finally:
+                self._notify_slot_stopped(slot)
 
     async def mark_tainted_and_recycle(
         self,
@@ -549,7 +634,10 @@ class ACPSessionPool:
 
         if slot is not None:
             if kill_now:
-                await slot.cli.stop()
+                try:
+                    await slot.cli.stop()
+                finally:
+                    self._notify_slot_stopped(slot)
             elif spawn_drain:
                 self._spawn_drain_task(slot, grace_timeout=drain_grace_timeout)
 
@@ -565,13 +653,20 @@ class ACPSessionPool:
             except Exception:
                 pass
 
-    async def reset_session(self, chat_key: str, *, clear_persisted: bool = True) -> str:
+    async def reset_session(
+        self,
+        chat_key: str,
+        *,
+        clear_persisted: bool = True,
+        preserve_taint: bool = False,
+    ) -> str:
         """Close/evict ONLY ``chat_key``'s session without touching sibling chats or stopping the subprocess.
 
         Calls ``client.drop_session(old_sid)`` (and closes on server when alive), clears persisted
         session record in ``runtime_db`` when ``clear_persisted=True``, and returns ``old_sid``.
         """
         old_sid = ""
+        was_tainted = False
         slot: Optional[_PooledSlot] = None
         async with self._get_chat_lock(chat_key):
             async with self._get_lock():
@@ -598,15 +693,26 @@ class ACPSessionPool:
                             old_sid,
                             {old_sid},
                         )
-            if not old_sid:
-                try:
-                    persisted = await asyncio.to_thread(
-                        _sessions.get_session, chat_key, db_path=self.runtime_db_path
-                    )
+            try:
+                persisted = await asyncio.to_thread(
+                    _sessions.get_session, chat_key, db_path=self.runtime_db_path
+                )
+                was_tainted = bool((persisted or {}).get("untrusted_taint"))
+                if not old_sid:
                     old_sid = str((persisted or {}).get("active_agy_sid") or "").strip()
-                except Exception:
-                    old_sid = ""
+            except Exception:
+                pass
+            if slot is None and old_sid:
+                for gdir in (self.chat_gemini_dir, self.admin_gemini_dir):
+                    if gdir:
+                        await asyncio.to_thread(
+                            _sandbox.cleanup_session_artifacts,
+                            gdir,
+                            old_sid,
+                            None,
+                        )
             if clear_persisted:
+                keep_taint = bool(preserve_taint and was_tainted)
                 await asyncio.to_thread(
                     _sessions.upsert_session,
                     chat_key,
@@ -615,9 +721,16 @@ class ACPSessionPool:
                     rollover_due=False,
                     bump_generation=True,
                     clear_pending_summary=True,
-                    clear_taint=True,
+                    clear_taint=(not keep_taint),
                     db_path=self.runtime_db_path,
                 )
+                if keep_taint:
+                    await asyncio.to_thread(
+                        _sessions.set_untrusted_taint,
+                        chat_key,
+                        ["prior_window_taint"],
+                        db_path=self.runtime_db_path,
+                    )
         return old_sid
 
     async def evict_idle(self) -> int:
@@ -659,7 +772,10 @@ class ACPSessionPool:
             if old_sid and slot.cli.is_alive:
                 await slot.cli.close_session(old_sid)
         for slot in slots_to_stop:
-            await slot.cli.stop()
+            try:
+                await slot.cli.stop()
+            finally:
+                self._notify_slot_stopped(slot)
         return len(sessions_to_close)
 
     def active_stats(self) -> Dict[str, Any]:
@@ -727,6 +843,8 @@ class ACPSessionPool:
                 await slot.cli.stop()
             except Exception:
                 pass
+            finally:
+                self._notify_slot_stopped(slot)
 
 
 class WarmWorkerACPPool:
@@ -799,7 +917,7 @@ class WarmWorkerACPPool:
                 if rss <= 0.0 or rss < self.max_rss_mb:
                     return cli
             await self._stop_client(cli)
-        await asyncio.to_thread(_ensure_gemini_dir, self.gemini_dir)
+        await asyncio.to_thread(_ensure_gemini_dir, self.gemini_dir, scrub_mcp=True)
         cli = _client.ACPClient(
             cwd=self.worker_cwd,
             agy_bin=self.agy_bin,
