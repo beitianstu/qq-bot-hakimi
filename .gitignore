@@ -1,5 +1,6 @@
 # === Secrets, local configs & personal files (NEVER commit) ===
 /bot.env
+/bot.env.lock
 *.env
 !/bot.env.example
 !/installer/templates/bot.env.example
