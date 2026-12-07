@@ -5,6 +5,7 @@ Strictly Python 3.9+ stdlib only.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import collections
 import hashlib
 import hmac
@@ -18,13 +19,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 _TRUTHY_STRS = frozenset({"1", "true", "yes", "on", "y"})
 _FALSY_STRS = frozenset({"0", "false", "no", "off", "n"})
 
-# Properly matches top-level multiline Markdown fenced code blocks (``` or ~~~).
-# Used via ``finditer()`` in ``split_code_fences()`` (note: has two capturing
-# groups for the fence backreference ``\2``, so use ``split_code_fences()``
-# rather than ``re.split()``).
-FENCED_CODE_BLOCK_RE = re.compile(
-    r"(?m)(^[ \t]*(`{3,}|~{3,})[^\n]*\n(?:[\s\S]*?\n)?[ \t]*\2[ \t]*(?=\r?\n|$))"
-)
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}(?=[^`\r\n]*$)|~{3,}(?=[^~\r\n]*$))")
 
 
 def is_ascii_digits(value: Any) -> bool:
@@ -143,20 +138,77 @@ def env_float(
 
 
 def split_code_fences(text: str) -> List[str]:
-    """Split text into alternating [prose, fenced_block, prose, ...].
+    """Strictly O(N log N) CommonMark splitter into alternating [prose, fenced_block, prose, ...].
 
     Even indices are non-code prose; odd indices are Markdown fenced code blocks.
     """
     s = str(text or "")
     if not s or ("```" not in s and "~~~" not in s):
         return [s]
+    lines = s.splitlines(keepends=True)
+    # Only split on \n (keep \r-only lines intact if any)
+    by_char: Dict[str, Tuple[List[int], List[int]]] = {"`": ([], []), "~": ([], [])}
+    for idx_l, ln in enumerate(lines):
+        st = ln.rstrip("\r\n").strip(" \t")
+        if len(st) >= 3 and (st[0] == "`" or st[0] == "~") and all(c == st[0] for c in st):
+            by_char[st[0]][0].append(idx_l)
+            by_char[st[0]][1].append(len(st))
+
+    trees: Dict[str, Tuple[List[int], List[int], int, int]] = {}
+    for ch, (pos_l, len_l) in by_char.items():
+        m = len(pos_l)
+        if not m:
+            continue
+        sz = 1 << (m - 1).bit_length()
+        tr = [0] * (2 * sz)
+        for k, fl in enumerate(len_l):
+            tr[sz + k] = fl
+        for p in range(sz - 1, 0, -1):
+            a, b = tr[p << 1], tr[(p << 1) | 1]
+            tr[p] = a if a >= b else b
+        trees[ch] = (pos_l, tr, sz, m)
+
+    def _first_close(ch: str, open_i: int, open_len: int) -> int:
+        ent = trees.get(ch)
+        if ent is None:
+            return -1
+        pos_l, tr, sz, m = ent
+        sk = bisect_right(pos_l, open_i)
+        if sk >= m or tr[1] < open_len:
+            return -1
+        node = sz + sk
+        while True:
+            if tr[node] >= open_len:
+                while node < sz:
+                    lf = node << 1
+                    node = lf if tr[lf] >= open_len else (lf | 1)
+                rk = node - sz
+                return pos_l[rk] if rk < m else -1
+            if (node & (node + 1)) == 0:
+                return -1
+            while node & 1:
+                node >>= 1
+            node += 1
+
     out: List[str] = []
-    pos = 0
-    for m in FENCED_CODE_BLOCK_RE.finditer(s):
-        out.append(s[pos : m.start()])
-        out.append(m.group(1))
-        pos = m.end()
-    out.append(s[pos:])
+    prose_buf: List[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        m = _FENCE_OPEN_RE.match(ln.rstrip("\r\n")) if ln.endswith("\n") else None
+        if m:
+            tok = m.group(1)
+            j = _first_close(tok[0], i, len(tok))
+            if j != -1:
+                out.append("".join(prose_buf))
+                prose_buf = []
+                out.append("".join(lines[i : j + 1]))
+                i = j + 1
+                continue
+        prose_buf.append(ln)
+        i += 1
+    out.append("".join(prose_buf))
     return out
 
 

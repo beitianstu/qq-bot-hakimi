@@ -188,20 +188,20 @@ class TestPidMetadataAndReuseProtection(_BotRunnerTestBase):
         other_proj = os.path.join(os.path.dirname(self.proj_dir), "unrelated_other_project_xyz")
         cases = [
             # Unrelated process reused the PID
-            ("ws-guard-worker", "/usr/bin/sleep 3600"),
-            # Same script name, but belonging to another project directory
-            ("ws-guard-worker", f"/usr/bin/python3 {os.path.join(other_proj, 'onebot-ws-guard.py')}"),
-            # cc-connect for a different project's config.toml
-            ("cc-connect", f"/opt/cc-connect --config {os.path.join(other_proj, 'config.toml')}"),
-            # ws-guard supervisor for another --project-dir
+            ("hakimi-core", "/usr/bin/sleep 3600"),
+            # Same native daemon role, but belonging to another project directory
+            ("hakimi-core", f"/usr/bin/python3 -m hakimi.daemons.core --project-dir {other_proj}"),
+            # hakimi-worker for a different project
+            ("hakimi-worker", f"/usr/bin/python3 -m hakimi.daemons.worker --project-dir {other_proj}"),
+            # hakimi-supervisor for another --project-dir
             (
-                "ws-guard-supervisor",
-                f"/usr/bin/python3 bot_runner.py --project-dir {other_proj} --supervise-ws-guard",
+                "hakimi-supervisor",
+                f"/usr/bin/python3 -m hakimi.daemons.runner supervise --project-dir {other_proj}",
             ),
             # webui role expecting webui.server, but PID is unrelated python
             ("webui", "/usr/bin/python3 -m http.server 8765"),
             # cmdline unavailable and create_time unverified -> fail-closed
-            ("ws-guard-worker", None),
+            ("hakimi-core", None),
         ]
 
         for role, live_cmdline in cases:
@@ -238,12 +238,12 @@ class TestPidMetadataAndReuseProtection(_BotRunnerTestBase):
         expected_meta = {
             "pid": fake_pid,
             "create_time": expected_ct,
-            "role": "ws-guard-worker",
+            "role": "hakimi-core",
             "project_dir": self.proj_dir,
             "legacy": False,
         }
-        matching_cmd = f"/usr/bin/python3 {os.path.join(self.proj_dir, 'onebot-ws-guard.py')}"
-        stop_file = os.path.join(self.paths["run_dir"], "ws-guard-supervisor.stop")
+        matching_cmd = f"/usr/bin/python3 -m hakimi.daemons.core --project-dir {self.proj_dir}"
+        stop_file = os.path.join(self.paths["run_dir"], "core.stop")
 
         # Alive during initial check, exits right after SIGTERM
         alive_seq = [True, False]
@@ -258,7 +258,7 @@ class TestPidMetadataAndReuseProtection(_BotRunnerTestBase):
                 timeout=1.0,
                 tree=False,
                 expected_meta=expected_meta,
-                expected_role="ws-guard-worker",
+                expected_role="hakimi-core",
                 expected_project_dir=self.proj_dir,
                 stop_file=stop_file,
             )
@@ -268,11 +268,11 @@ class TestPidMetadataAndReuseProtection(_BotRunnerTestBase):
         self.assertTrue(os.path.isfile(stop_file))
 
     def test_is_managed_pid_alive_checks_identity(self) -> None:
-        pid_file = os.path.join(self.paths["run_dir"], "cc-connect.pid")
+        pid_file = os.path.join(self.paths["run_dir"], "hakimi-supervisor.pid")
         bot_runner._write_pid(
             pid_file,
             654321,
-            role="cc-connect",
+            role="hakimi-supervisor",
             project_dir=self.proj_dir,
             create_time="proc:1234567",
         )
@@ -282,95 +282,62 @@ class TestPidMetadataAndReuseProtection(_BotRunnerTestBase):
              mock.patch.object(bot_runner, "_get_process_create_time", return_value="proc:9999999"), \
              mock.patch.object(bot_runner, "_get_process_cmdline", return_value="/bin/zsh"):
             pid, meta = bot_runner._is_managed_pid_alive(
-                pid_file, role="cc-connect", project_dir=self.proj_dir
+                pid_file, role="hakimi-supervisor", project_dir=self.proj_dir
             )
         self.assertIsNone(pid)
         self.assertIsNone(meta)
 
         # Matching process -> returns (pid, meta)
-        good_cmd = f"/opt/cc-connect --config {os.path.join(self.proj_dir, 'config.toml')}"
+        good_cmd = f"/usr/bin/python3 -m hakimi.daemons.runner supervise --project-dir {self.proj_dir}"
         with mock.patch.object(file_lock, "is_pid_alive", return_value=True), \
              mock.patch.object(bot_runner, "_get_process_create_time", return_value="proc:1234567"), \
              mock.patch.object(bot_runner, "_get_process_cmdline", return_value=good_cmd):
             pid, meta = bot_runner._is_managed_pid_alive(
-                pid_file, role="cc-connect", project_dir=self.proj_dir
+                pid_file, role="hakimi-supervisor", project_dir=self.proj_dir
             )
         self.assertEqual(pid, 654321)
         self.assertIsNotNone(meta)
-        self.assertEqual(meta["role"], "cc-connect")
+        self.assertEqual(meta["role"], "hakimi-supervisor")
 
         # Verified create_time allows fallback when cmdline inspection returns None
         with mock.patch.object(file_lock, "is_pid_alive", return_value=True), \
              mock.patch.object(bot_runner, "_get_process_create_time", return_value="proc:1234567"), \
              mock.patch.object(bot_runner, "_get_process_cmdline", return_value=None):
             pid2, _ = bot_runner._is_managed_pid_alive(
-                pid_file, role="cc-connect", project_dir=self.proj_dir
+                pid_file, role="hakimi-supervisor", project_dir=self.proj_dir
             )
         self.assertEqual(pid2, 654321)
 
 
 class TestRuntimeLogRotation(_BotRunnerTestBase):
-    """Runtime log rotation with _RotatingLogWriter and _start_log_pump."""
+    """Runtime log rotation with _rotate_log_if_needed, _append_log_line, and _read_tail_lines."""
 
-    def test_rotating_log_writer_produces_numbered_backups_and_caps_count(self) -> None:
-        log_path = os.path.join(self.paths["data_dir"], "runtime.log")
-        tee = io.StringIO()
-        writer = bot_runner._RotatingLogWriter(
-            log_path, max_bytes=64, backups=3, tee_stream=tee
-        )
-        try:
-            # Write enough lines (each ~22 bytes) to trigger > 6 rotations
-            for i in range(25):
-                writer.write_line(f"entry-{i:03d}-payload-abcdef")
-        finally:
-            writer.close()
+    def test_rotate_log_if_needed_produces_numbered_backups_and_caps_count(self) -> None:
+        log_path = os.path.join(self.paths["data_dir"], "webui.log")
+        # Below threshold -> no rotation
+        bot_runner._append_log_line(log_path, "small-entry")
+        self.assertFalse(bot_runner._rotate_log_if_needed(log_path, max_bytes=64, backups=3))
+        self.assertFalse(os.path.exists(f"{log_path}.1"))
 
-        # Writing after close must be a safe no-op
-        writer.write_line("after-close-ignored")
+        # Trigger 6 consecutive rotations -> caps strictly at .1 .. .3
+        for idx in range(6):
+            bot_runner._append_log_line(log_path, f"batch-{idx:02d}-" + ("x" * 70))
+            self.assertTrue(bot_runner._rotate_log_if_needed(log_path, max_bytes=64, backups=3))
 
-        self.assertTrue(os.path.isfile(log_path))
         self.assertTrue(os.path.isfile(f"{log_path}.1"))
         self.assertTrue(os.path.isfile(f"{log_path}.2"))
         self.assertTrue(os.path.isfile(f"{log_path}.3"))
         self.assertFalse(os.path.exists(f"{log_path}.4"))
         self.assertFalse(os.path.exists(f"{log_path}.5"))
 
-        # Each rotated backup stays within threshold (<= max_bytes)
-        for idx in (1, 2, 3):
-            sz = os.path.getsize(f"{log_path}.{idx}")
-            self.assertGreater(sz, 0)
-            self.assertLessEqual(sz, 64)
-
-        # Latest written entry appears in active log or .1, and tee got all 25 entries
-        combined_recent = ""
-        for p in (log_path, f"{log_path}.1"):
-            with open(p, "r", encoding="utf-8") as fh:
-                combined_recent += fh.read()
-        self.assertIn("entry-024-payload-abcdef", combined_recent)
-        self.assertNotIn("after-close-ignored", combined_recent)
-        self.assertIn("entry-000-payload-abcdef", tee.getvalue())
-        self.assertIn("entry-024-payload-abcdef", tee.getvalue())
-
-    def test_start_log_pump_streams_pipe_and_rotates_backups(self) -> None:
-        log_path = os.path.join(self.paths["data_dir"], "pumped.log")
-        payload = "".join(f"pump-line-{i:03d}-0123456789\n" for i in range(30)).encode("utf-8")
-        pipe = io.BytesIO(payload)
-        writer = bot_runner._RotatingLogWriter(log_path, max_bytes=80, backups=3)
-        try:
-            t = bot_runner._start_log_pump(pipe, writer)
-            t.join(timeout=5.0)
-            self.assertFalse(t.is_alive())
-        finally:
-            writer.close()
-
-        self.assertTrue(os.path.isfile(f"{log_path}.1"))
-        self.assertTrue(os.path.isfile(f"{log_path}.2"))
-        self.assertTrue(os.path.isfile(f"{log_path}.3"))
-        self.assertFalse(os.path.exists(f"{log_path}.4"))
+        with open(f"{log_path}.1", "r", encoding="utf-8") as fh:
+            self.assertIn("batch-05-", fh.read())
 
         # Tail helper reads recent lines accurately
-        tail = bot_runner._read_tail_lines(f"{log_path}.1", count=2)
-        self.assertTrue(1 <= len(tail) <= 2)
+        for i in range(10):
+            bot_runner._append_log_line(log_path, f"tail-line-{i:02d}")
+        tail = bot_runner._read_tail_lines(log_path, count=3)
+        self.assertEqual(tail, ["tail-line-07", "tail-line-08", "tail-line-09"])
 
 
 class TestVenvSymlinkProbe(_BotRunnerTestBase):
@@ -665,121 +632,46 @@ class TestLifecycleLockAndBackoff(_BotRunnerTestBase):
             if holder.stdout:
                 holder.stdout.close()
 
-    def test_compute_backoff_delay_and_wait_stop_or_timeout(self) -> None:
-        self.assertEqual(bot_runner._compute_backoff_delay(0, base=2.0, cap=60.0), 2.0)
-        self.assertEqual(bot_runner._compute_backoff_delay(1, base=2.0, cap=60.0), 4.0)
-        self.assertEqual(bot_runner._compute_backoff_delay(2, base=2.0, cap=60.0), 8.0)
-        self.assertEqual(bot_runner._compute_backoff_delay(3, base=2.0, cap=60.0), 16.0)
-        self.assertEqual(bot_runner._compute_backoff_delay(4, base=2.0, cap=60.0), 32.0)
-        self.assertEqual(bot_runner._compute_backoff_delay(5, base=2.0, cap=60.0), 60.0)
-        self.assertEqual(bot_runner._compute_backoff_delay(50, base=2.0, cap=60.0), 60.0)
-        self.assertEqual(bot_runner._compute_backoff_delay(-5, base=2.0, cap=60.0), 2.0)
-
-        # Wakes immediately on stop_file
-        stop_file = os.path.join(self.paths["run_dir"], "backoff.stop")
-        bot_runner._touch_stop_file(stop_file)
-        ev = threading.Event()
-        t0 = time.monotonic()
-        stopped = bot_runner._wait_stop_or_timeout(ev, stop_file, 10.0)
-        self.assertTrue(stopped)
-        self.assertTrue(ev.is_set())
-        self.assertLess(time.monotonic() - t0, 1.0)
-
-
 class TestConfigValidationAndSyncSandbox(_BotRunnerTestBase):
-    """validate_config consistency validation & sync_sandbox in isolated temp dir."""
+    """Pure-native validate_config & sync_sandbox in isolated temp dir."""
 
-    def _write_consistent_project(self) -> str:
+    def test_validate_config_validates_native_bot_env_without_toml_or_cc(self) -> None:
         p = bot_runner._paths(self.proj_dir)
+        # Missing bot.env -> fails
+        if os.path.exists(p["env"]):
+            os.unlink(p["env"])
+        ok_missing, probs_missing, _ = bot_runner.validate_config(self.proj_dir)
+        self.assertFalse(ok_missing)
+        self.assertTrue(any("bot.env" in msg for msg in probs_missing))
+
+        # Valid pure-native bot.env (NO config.toml and NO cc-connect binary) -> passes
         with open(p["env"], "w", encoding="utf-8") as fh:
             fh.write(
                 "BOT_QQ_ID=1000000001\n"
                 "ADMIN_QQ_IDS=10000001,10000002\n"
                 "NAPCAT_TOKEN=consistent_test_token_abcdef123456\n"
             )
-        with open(p["config"], "w", encoding="utf-8") as fh:
-            fh.write(
-                "[management]\n"
-                "enabled = true\n"
-                "port = 9820\n"
-                'token = "mgmt_token_abcdef123456"\n'
-                "\n"
-                "[[projects]]\n"
-                'name = "qq-gemini-acp"\n'
-                'admin_from = "10000001,10000002"\n'
-                "\n"
-                "[projects.users.roles.admin]\n"
-                'user_ids = ["10000001", "10000002"]\n'
-                "\n"
-                "[projects.platforms.options]\n"
-                'token = "consistent_test_token_abcdef123456"\n'
-            )
-        tools_dir = os.path.join(self.proj_dir, ".tools")
-        os.makedirs(tools_dir, exist_ok=True)
-        bin_name = "cc-connect.exe" if os.name == "nt" else "cc-connect"
-        cc_bin = os.path.join(tools_dir, bin_name)
-        with open(cc_bin, "w", encoding="utf-8") as fh:
-            fh.write("#!/bin/sh\nexit 0\n")
-        if os.name != "nt":
-            os.chmod(cc_bin, 0o755)
-        return cc_bin
-
-    def test_validate_config_passes_when_consistent_and_catches_mismatches(self) -> None:
-        # Initially missing config.toml (empty bot.env) -> fails
-        ok_missing, probs_missing, _ = bot_runner.validate_config(
-            self.proj_dir, check_cc_bin=False
-        )
-        self.assertFalse(ok_missing)
-        self.assertTrue(any("config.toml" in msg for msg in probs_missing))
-
-        # Consistent config + executable binary -> passes
-        cc_bin = self._write_consistent_project()
-        ok, problems, info = bot_runner.validate_config(self.proj_dir, check_cc_bin=True)
-        self.assertTrue(ok, f"Expected valid config, got: {problems}")
+        ok, problems, info = bot_runner.validate_config(self.proj_dir)
+        self.assertTrue(ok, f"Expected valid native config, got: {problems}")
         self.assertEqual(problems, [])
-        self.assertEqual(info["cc_bin"], cc_bin)
-        self.assertTrue(info["cc_bin_ok"])
+        self.assertTrue(info["env_exists"])
 
-        # Mismatched token -> fails
-        p = bot_runner._paths(self.proj_dir)
+        # Missing NAPCAT_TOKEN -> fails
         with open(p["env"], "w", encoding="utf-8") as fh:
-            fh.write(
-                "BOT_QQ_ID=1000000001\n"
-                "ADMIN_QQ_IDS=10000001,10000002\n"
-                "NAPCAT_TOKEN=different_token_xyz\n"
-            )
-        ok_tok, probs_tok, _ = bot_runner.validate_config(self.proj_dir, check_cc_bin=False)
+            fh.write("BOT_QQ_ID=1000000001\nADMIN_QQ_IDS=10000001\nNAPCAT_TOKEN=\n")
+        ok_tok, probs_tok, _ = bot_runner.validate_config(self.proj_dir)
         self.assertFalse(ok_tok)
         self.assertTrue(any("NAPCAT_TOKEN" in msg for msg in probs_tok))
 
-        # Mismatched admin QQ -> fails
+        # Non-numeric BOT_QQ_ID / ADMIN_QQ_IDS -> fails
         with open(p["env"], "w", encoding="utf-8") as fh:
-            fh.write(
-                "BOT_QQ_ID=1000000001\n"
-                "ADMIN_QQ_IDS=99999999\n"
-                "NAPCAT_TOKEN=consistent_test_token_abcdef123456\n"
-            )
-        ok_adm, probs_adm, _ = bot_runner.validate_config(self.proj_dir, check_cc_bin=False)
-        self.assertFalse(ok_adm)
-        self.assertTrue(any("admin_from" in msg for msg in probs_adm))
-        self.assertTrue(any("user_ids" in msg for msg in probs_adm))
+            fh.write("BOT_QQ_ID=not_a_qq\nADMIN_QQ_IDS=10001,bad_admin\nNAPCAT_TOKEN=tok123\n")
+        ok_bad, probs_bad, _ = bot_runner.validate_config(self.proj_dir)
+        self.assertFalse(ok_bad)
+        self.assertTrue(any("BOT_QQ_ID" in msg for msg in probs_bad))
+        self.assertTrue(any("ADMIN_QQ_IDS" in msg for msg in probs_bad))
 
-        # Missing cc-connect binary when check_cc_bin=True -> fails
-        self._write_consistent_project()
-        os.unlink(cc_bin)
-        with mock.patch.object(
-            bot_env,
-            "resolve_cc_connect_bin",
-            return_value=os.path.join(self.proj_dir, ".tools", "cc-connect-missing"),
-        ):
-            ok_bin, probs_bin, info_bin = bot_runner.validate_config(
-                self.proj_dir, check_cc_bin=True
-            )
-        self.assertFalse(ok_bin)
-        self.assertFalse(info_bin["cc_bin_ok"])
-        self.assertTrue(any("cc-connect" in msg for msg in probs_bin))
-
-    def test_sync_sandbox_compiles_via_bot_plugins_and_is_idempotent(self) -> None:
+    def test_sync_sandbox_compiles_via_sandbox_sync_and_is_idempotent(self) -> None:
         p = bot_runner._paths(self.proj_dir)
         # Missing workspace/GEMINI.md -> returns False
         self.assertFalse(bot_runner.sync_sandbox(self.proj_dir, quiet=True))
@@ -789,28 +681,22 @@ class TestConfigValidationAndSyncSandbox(_BotRunnerTestBase):
         with open(p["workspace_gemini"], "w", encoding="utf-8") as fh:
             fh.write(src_text)
 
-        compiled_marker = "# 机器人人设\n你是测试猫猫。\n<!-- compiled-by-plugin -->\n"
-        with mock.patch.object(
-            bot_plugins,
-            "render_sandbox_gemini_md",
-            return_value=compiled_marker,
-        ) as mock_render:
-            ok1 = bot_runner.sync_sandbox(self.proj_dir, quiet=True)
-            self.assertTrue(ok1)
-            mock_render.assert_called_once()
-            self.assertEqual(mock_render.call_args[0][0], src_text)
+        # Pure-native sync defaults to builtins_only=True (strict host isolation)
+        ok1 = bot_runner.sync_sandbox(self.proj_dir, quiet=True)
+        self.assertTrue(ok1)
+        self.assertTrue(os.path.isfile(p["sandbox_gemini"]))
+        with open(p["sandbox_gemini"], "r", encoding="utf-8") as fh:
+            compiled_text = fh.read()
+        self.assertIn("你是测试猫猫", compiled_text)
+        # Source workspace/GEMINI.md remains untouched
+        with open(p["workspace_gemini"], "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), src_text)
 
-            with open(p["sandbox_gemini"], "r", encoding="utf-8") as fh:
-                self.assertEqual(fh.read(), compiled_marker)
-            # Source workspace/GEMINI.md remains untouched
-            with open(p["workspace_gemini"], "r", encoding="utf-8") as fh:
-                self.assertEqual(fh.read(), src_text)
-
-            # Second sync with identical compiled bytes skips unnecessary atomic rewrite
-            with mock.patch.object(bot_runner, "_atomic_write_bytes") as mock_write:
-                ok2 = bot_runner.sync_sandbox(self.proj_dir, quiet=True)
-            self.assertTrue(ok2)
-            mock_write.assert_not_called()
+        # Second sync with identical compiled bytes skips unnecessary atomic rewrite
+        with mock.patch.object(bot_runner, "_atomic_write_bytes") as mock_write:
+            ok2 = bot_runner.sync_sandbox(self.proj_dir, quiet=True)
+        self.assertTrue(ok2)
+        mock_write.assert_not_called()
 
 
 class TestDoctorBotAgyHome(_BotRunnerTestBase):
@@ -1001,6 +887,10 @@ class TestWebuiOpenUrlAndIpv6(_BotRunnerTestBase):
             bot_runner._build_webui_open_url("http://[::1]:8765", "ipv6tok"),
             "http://[::1]:8765?token=ipv6tok",
         )
+        self.assertEqual(
+            bot_runner._build_webui_open_url("http://[::1]:8765", code="otp_abc123"),
+            "http://[::1]:8765?code=otp_abc123",
+        )
 
         # _webui_settings brackets bare IPv6 ::1 and preserves already-bracketed [::1]
         with mock.patch.dict(os.environ, {"WEBUI_HOST": "::1", "WEBUI_PORT": "9123"}, clear=False):
@@ -1036,14 +926,57 @@ class TestWebuiOpenUrlAndIpv6(_BotRunnerTestBase):
             fh.write("bad token with space\n")
         self.assertEqual(bot_runner._read_webui_token(bad_tok_path), "")
 
+        # SYS-M7 (a): When /api/auth/exchange-code is unreachable, open bare URL and NEVER embed master ?token=
+        failing_opener = mock.Mock()
+        failing_opener.open.side_effect = OSError("connection refused")
         with mock.patch.dict(os.environ, {"WEBUI_HOST": "::1", "WEBUI_PORT": "8899"}, clear=False), \
              mock.patch.object(bot_runner, "_is_managed_pid_alive", return_value=(12345, {"pid": 12345})), \
              mock.patch.object(bot_runner, "_tcp_port_open", return_value=True), \
+             mock.patch.object(bot_runner.urllib.request, "build_opener", return_value=failing_opener), \
              mock.patch.object(bot_runner.webbrowser, "open", return_value=True) as mock_open:
             rc = bot_runner.cmd_webui(self.proj_dir, "open")
 
         self.assertEqual(rc, 0)
-        mock_open.assert_called_once_with("http://[::1]:8899?token=local_webui_secret_tok_9876")
+        mock_open.assert_called_once_with("http://[::1]:8899")
+        opened_fallback = mock_open.call_args[0][0]
+        self.assertNotIn("token=", opened_fallback)
+        self.assertNotIn("local_webui_secret_tok_9876", opened_fallback)
+
+        # SYS-M7 (b): Happy path exchanges master token via POST /api/auth/exchange-code for one-time ?code=
+        seen_reqs = []
+
+        class _FakeResp:
+            status = 200
+
+            def read(self, _n=-1):
+                return json.dumps({"ok": True, "data": {"code": "otp_one_time_7788"}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=None):
+                seen_reqs.append(req)
+                return _FakeResp()
+
+        with mock.patch.dict(os.environ, {"WEBUI_HOST": "::1", "WEBUI_PORT": "8899"}, clear=False), \
+             mock.patch.object(bot_runner, "_is_managed_pid_alive", return_value=(12345, {"pid": 12345})), \
+             mock.patch.object(bot_runner, "_tcp_port_open", return_value=True), \
+             mock.patch.object(bot_runner.urllib.request, "build_opener", return_value=_FakeOpener()), \
+             mock.patch.object(bot_runner.webbrowser, "open", return_value=True) as mock_open_code:
+            rc2 = bot_runner.cmd_webui(self.proj_dir, "open")
+
+        self.assertEqual(rc2, 0)
+        self.assertEqual(len(seen_reqs), 1)
+        self.assertEqual(seen_reqs[0].full_url, "http://[::1]:8899/api/auth/exchange-code")
+        self.assertEqual(seen_reqs[0].get_method(), "POST")
+        self.assertEqual(seen_reqs[0].get_header("X-webui-token"), "local_webui_secret_tok_9876")
+        self.assertEqual(seen_reqs[0].get_header("X-requested-with"), "XMLHttpRequest")
+        mock_open_code.assert_called_once_with("http://[::1]:8899?code=otp_one_time_7788")
+        self.assertNotIn("local_webui_secret_tok_9876", mock_open_code.call_args[0][0])
 
 
 class TestPinAgyAndDoctorPinnedStatus(_BotRunnerTestBase):

@@ -20,6 +20,7 @@ Plugins directory: ``plugins/*.py`` (auto-discovered; files starting with ``_`` 
 """
 
 import ast
+import contextlib
 import copy
 import datetime
 import importlib.util
@@ -40,6 +41,28 @@ if _SCRIPT_DIR not in sys.path:
 
 import bot_env  # noqa: E402,F401
 from file_lock import atomic_replace, file_lock  # noqa: E402
+
+_HOST_CUSTOM_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def host_custom_plugins_disabled():
+    """Thread-local guard preventing third-party custom plugin execution in host processes
+    without mutating global ``os.environ`` (safe for WebUI, CLI, and concurrent tests)."""
+    prev = int(getattr(_HOST_CUSTOM_TLS, "disabled", 0) or 0)
+    _HOST_CUSTOM_TLS.disabled = prev + 1
+    try:
+        yield
+    finally:
+        _HOST_CUSTOM_TLS.disabled = prev
+
+
+def _is_host_custom_disabled() -> bool:
+    return bool(int(getattr(_HOST_CUSTOM_TLS, "disabled", 0) or 0) > 0) or (
+        os.environ.get("HAKIMI_DISABLE_HOST_CUSTOM_PLUGINS", "").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+
 
 DEFAULT_PLUGINS_FILE = os.path.join(_SCRIPT_DIR, "data", "bot_plugins.json")
 DEFAULT_PLUGINS_DIR = os.path.join(_SCRIPT_DIR, "plugins")
@@ -933,7 +956,8 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
                         continue
 
                     # Disabled custom plugin: NEVER execute exec_module! Register static stub only.
-                    if not any_enabled:
+                    disable_host_custom = _is_host_custom_disabled()
+                    if (not any_enabled) or disable_host_custom:
                         for meta in valid_metas:
                             stub = _StaticPluginStub(meta, fpath_real)
                             if require_explicit_custom_optin and stub.id not in raw_enabled_map:
@@ -941,21 +965,53 @@ def discover_plugins(force: bool = False) -> Dict[str, BotPlugin]:
                             loaded[stub.id] = stub
                         continue
 
-                # Execute module (verified built-in OR enabled custom plugin)
+                    # Mandatory AST security audit BEFORE exec_module for any enabled custom plugin!
+                    try:
+                        with open(fpath_real, "r", encoding="utf-8-sig") as _af:
+                            _custom_src = _af.read()
+                        from hakimi.infra import plugins as _hplug_audit
+                        _audit_ok, _audit_viols = _hplug_audit.ast_audit_plugin_source(_custom_src)
+                    except Exception as _aexc:
+                        _audit_ok, _audit_viols = False, [f"audit_error:{type(_aexc).__name__}"]
+                    if not _audit_ok:
+                        errors.append(
+                            {
+                                "file": fname,
+                                "error": "安全策略拒绝加载未通过静态 AST 审计的自定义插件 ({})".format(
+                                    ", ".join(_audit_viols[:4])
+                                ),
+                            }
+                        )
+                        continue
+
+                # Execute module (verified built-in OR enabled custom plugin under restricted builtins)
                 stem = fname[:-3]
                 mod_name = "_hajimi_plugin_{}_{}".format(
                     re.sub(r"[^0-9a-zA-Z_]", "_", stem),
                     abs(hash(fpath_real)) % 1000000,
                 )
                 try:
-                    spec = importlib.util.spec_from_file_location(mod_name, fpath_real)
-                    if spec is None or spec.loader is None:
-                        errors.append(
-                            {"file": fname, "error": "无法创建模块加载规范 (spec_from_file_location)"}
-                        )
-                        continue
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
+                    if is_verified_builtin:
+                        spec = importlib.util.spec_from_file_location(mod_name, fpath_real)
+                        if spec is None or spec.loader is None:
+                            errors.append(
+                                {"file": fname, "error": "无法创建模块加载规范 (spec_from_file_location)"}
+                            )
+                            continue
+                        mod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(mod)
+                    else:
+                        import types as _types_mod
+                        from hakimi.infra import plugin_host as _hplug_host
+
+                        bp_shim = _types_mod.ModuleType("bot_plugins")
+                        bp_shim.BotPlugin = BotPlugin  # type: ignore[attr-defined]
+                        safe_bi = _hplug_host._build_restricted_builtins(bot_plugin_shim=bp_shim)
+                        mod = _types_mod.ModuleType(mod_name)
+                        mod.__file__ = os.path.basename(fpath_real)
+                        mod.__dict__["__builtins__"] = safe_bi
+                        code_obj = compile(_custom_src, os.path.basename(fpath_real), "exec")
+                        exec(code_obj, mod.__dict__)
                     instances = _extract_plugin_instances(mod, fpath_real)
                     if not instances:
                         errors.append(
@@ -1139,6 +1195,12 @@ def invalidate_cache() -> None:
         _last_stat_check = 0.0
     with _registry_lock:
         _registry_fp_checked_at = 0.0
+    _hplug = sys.modules.get("hakimi.infra.plugins")
+    if _hplug is not None and hasattr(_hplug, "invalidate_cache"):
+        try:
+            _hplug.invalidate_cache()
+        except Exception:
+            pass
 
 
 def _write_config_locked(cfg: Dict[str, Any], path: str) -> Optional[Tuple[int, int]]:
@@ -1574,6 +1636,8 @@ def render_sandbox_gemini_md(
     workspace_text: str,
     config: Optional[Dict[str, Any]] = None,
     prompt_mode: Optional[str] = None,
+    *,
+    include_follow_repeat: Optional[bool] = None,
 ) -> str:
     """Compile effective ``chat-sandbox/GEMINI.md`` from ``workspace/GEMINI.md``.
 
@@ -1637,6 +1701,7 @@ def render_sandbox_gemini_md(
                 enabled_plugins=enabled_map,
                 plugin_settings=settings_map,
                 max_chars=core_budget,
+                include_follow_repeat=include_follow_repeat,
             )
         except Exception as exc:
             _log_hook_error("prompt_spec", "render_v4_constitution", exc)
@@ -1668,6 +1733,8 @@ def render_sandbox_gemini_md(
 
     for inst in plugins:
         enabled = is_enabled(inst.id, config=cfg)
+        if inst.id == "repeat_chain" and include_follow_repeat is False:
+            enabled = False
         settings = get_settings(inst.id, config=cfg)
         try:
             new_lines = inst.filter_sandbox_gemini_lines(list(lines), enabled, settings)

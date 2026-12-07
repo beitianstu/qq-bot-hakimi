@@ -529,7 +529,7 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
         self.assertEqual(d.napcat_http.base_url, self.napcat.url)
         d.napcat_http.close()
 
-        # P0-6: Busy queue overflow + coalesce returns valid OneBot event dict without TypeError/IndexError
+        # P0-6 + SYS-C1: Busy queue overflow + strict (user_id, role_bucket, trigger_kind) coalescing
         coord = qq_sched.ChatTurnCoordinator(max_queue_per_chat=2)
         for i in range(3):
             coord.enqueue_while_busy(
@@ -545,9 +545,38 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
                 priority=1,
                 meta={"is_ambient": i == 0},
             )
+        # (a) Cross-sender messages MUST NEVER coalesce (SYS-C1); max_queue=2 evicted U0
+        first_ev, first_meta = coord.pop_coalesced_pending("g:100", bot_qq_id="990001")
+        self.assertIsInstance(first_ev, dict)
+        self.assertEqual(first_ev["user_id"], 1001)
+        self.assertEqual(first_meta["coalesced_count"], 1)
+        self.assertFalse(first_meta["is_ambient"])
+        second_ev, second_meta = coord.pop_coalesced_pending("g:100", bot_qq_id="990001")
+        self.assertIsInstance(second_ev, dict)
+        self.assertEqual(second_ev["user_id"], 1002)
+        self.assertEqual(second_meta["coalesced_count"], 1)
+        self.assertFalse(second_meta["is_ambient"])
+        self.assertIsNone(coord.pop_coalesced_pending("g:100", bot_qq_id="990001"))
+
+        # (b) Same-sender, same-role, same-trigger messages DO coalesce
+        for j in range(2):
+            coord.enqueue_while_busy(
+                "g:100",
+                {
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": 100,
+                    "user_id": 2000,
+                    "sender": {"nickname": "SameUser", "role": "member"},
+                    "message": [{"type": "text", "data": {"text": f"same-part-{j}"}}],
+                },
+                priority=1,
+                meta={"is_ambient": False, "actor_role": "member", "trigger_kind": "direct"},
+            )
         merged_ev, merged_meta = coord.pop_coalesced_pending("g:100", bot_qq_id="990001")
         self.assertIsInstance(merged_ev, dict)
         self.assertEqual(merged_meta["coalesced_count"], 2)
+        self.assertEqual(merged_meta["coalesced_sender_ids"], ["2000"])
         self.assertFalse(merged_meta["is_ambient"])
 
         # P0-4: _fetch_and_normalize_images unpacks 3-tuple (raw, mime, err) properly
@@ -729,7 +758,8 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
         self.assertEqual(cfg["ambient_max_per_window"], 3)
         self.assertEqual(cfg["poke_cooldown_secs"], 0.0)
         self.assertFalse(cfg["join_listen"])
-        self.assertFalse(cfg["name_wakeup"])
+        self.assertFalse(cfg["soft_call_wakeup"])
+        self.assertTrue(cfg["name_wakeup"])
 
         # 5. P2-2: Long merged forward strips raw [CQ:...] codes before building nodes
         eng = qq_actions_mod.OutboundActionEngine(

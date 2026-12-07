@@ -78,8 +78,44 @@ _READONLY_POST_PATHS = frozenset({
     "/api/permissions/evaluate",
     "/api/group-requests/policy/test",
 })
+_CORE_RELOAD_EXACT_PATHS = frozenset({
+    "/api/config",
+    "/api/config/env",
+    "/api/config/sync-toml",
+    "/api/workbench",
+    "/api/napcat/whitelist",
+    "/api/group-requests/policy",
+    "/api/permissions",
+    "/api/permissions/template",
+    "/api/permissions/reset",
+    "/api/plugins",
+    "/api/plugins/preset",
+    "/api/plugins/reset",
+    "/api/plugins/rescan",
+    "/api/persona",
+    "/api/persona/gemini",
+    "/api/settings",
+    "/api/groups",
+    "/api/skills",
+    "/api/env",
+    "/api/bot/reload",
+})
+_CORE_RELOAD_PREFIX_PATHS = (
+    "/api/permissions/groups/",
+    "/api/plugins/",
+)
+
+
+def _should_reload_core_for_path(req_path):
+    """Return True ONLY for routes that mutate hakimi-core config/policy/persona/plugins."""
+    norm = str(req_path or "").strip().rstrip("/")
+    if not norm:
+        return False
+    if norm in _CORE_RELOAD_EXACT_PATHS:
+        return True
+    return any(norm.startswith(pfx) for pfx in _CORE_RELOAD_PREFIX_PATHS)
 _ASCII_PORT_RE = re.compile(r"^[0-9]+$")
-_LOG_QUERY_TOKEN_RE = re.compile(r"([?&]token=)[^&\s]+", re.IGNORECASE)
+_LOG_QUERY_TOKEN_RE = re.compile(r"([?&](?:token|code)=)[^&\s]+", re.IGNORECASE)
 
 
 def _build_csp_header():
@@ -118,6 +154,7 @@ def _build_csp_header():
         f"frame-src 'self' http://127.0.0.1:* http://localhost:*; "
         f"object-src 'none'; "
         f"base-uri 'self'; "
+        f"form-action 'self'; "
         f"frame-ancestors 'self'"
     )
 
@@ -279,7 +316,7 @@ def _consume_exchange_code(code):
 
 
 def _is_trusted_https_proxy(handler):
-    if not getattr(handler.server, "allow_remote", False):
+    if not _is_truthy_env("WEBUI_TRUST_PROXY"):
         return False
     xfp = (handler.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
     return xfp == "https"
@@ -576,7 +613,56 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                             return True
         return False
 
-    def _try_handle_query_token_login(self, path, qs):
+    def _validate_login_origin(self, host_info):
+        """Reject cross-site Origin / Referer / Sec-Fetch-Site on login BEFORE touching rate limits (SYS-M8)."""
+        if not self._validate_sec_fetch_site():
+            self.close_connection = True
+            return False
+        req_host, _req_port, allowed_hosts, srv_port = host_info
+        allowed_schemes = ("http", "https") if _is_trusted_https_proxy(self) else ("http",)
+        origin = self.headers.get("Origin")
+        referer = self.headers.get("Referer")
+        if origin is not None:
+            parsed = _parse_origin_url(origin)
+            if not parsed:
+                self.close_connection = True
+                self._send_error_json("拒绝跨站登录请求（非法 Origin）", status_code=HTTPStatus.FORBIDDEN)
+                return False
+            orig_scheme, orig_host, orig_port = parsed
+            if orig_scheme not in allowed_schemes:
+                self.close_connection = True
+                self._send_error_json("拒绝跨站登录请求（Origin 协议不匹配）", status_code=HTTPStatus.FORBIDDEN)
+                return False
+            if orig_host != req_host and orig_host not in allowed_hosts:
+                self.close_connection = True
+                self._send_error_json("拒绝跨站登录请求（Origin 不在允许列表）", status_code=HTTPStatus.FORBIDDEN)
+                return False
+            if srv_port is not None and not (orig_scheme == "https" and orig_port == 443) and orig_port != srv_port:
+                self.close_connection = True
+                self._send_error_json("拒绝跨站登录请求（Origin 端口不匹配）", status_code=HTTPStatus.FORBIDDEN)
+                return False
+        elif referer is not None and referer.strip():
+            parsed = _parse_origin_url(referer)
+            if not parsed:
+                self.close_connection = True
+                self._send_error_json("拒绝跨站登录请求（非法 Referer）", status_code=HTTPStatus.FORBIDDEN)
+                return False
+            ref_scheme, ref_host, ref_port = parsed
+            if ref_scheme not in allowed_schemes:
+                self.close_connection = True
+                self._send_error_json("拒绝跨站登录请求（Referer 协议不匹配）", status_code=HTTPStatus.FORBIDDEN)
+                return False
+            if ref_host != req_host and ref_host not in allowed_hosts:
+                self.close_connection = True
+                self._send_error_json("拒绝跨站登录请求（Referer 不在允许列表）", status_code=HTTPStatus.FORBIDDEN)
+                return False
+            if srv_port is not None and not (ref_scheme == "https" and ref_port == 443) and ref_port != srv_port:
+                self.close_connection = True
+                self._send_error_json("拒绝跨站登录请求（Referer 端口不匹配）", status_code=HTTPStatus.FORBIDDEN)
+                return False
+        return True
+
+    def _try_handle_query_token_login(self, path, qs, host_info=None):
         """Validate `GET /?token=<tok>` or one-time `GET /?code=<code>` -> set HttpOnly cookie & 302 redirect."""
         has_token = "token" in qs
         has_code = "code" in qs
@@ -584,6 +670,8 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             return False
         if not getattr(self.server, "require_auth", True):
             return False
+        if host_info is not None and not self._validate_login_origin(host_info):
+            return True
         client_ip = (self.client_address[0] if self.client_address else "")
         if not _check_login_rate_limit(client_ip):
             self._send_error_json("登录尝试过于频繁，请稍后再试", status_code=HTTPStatus.TOO_MANY_REQUESTS)
@@ -606,7 +694,11 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             if k not in ("token", "code")
             for v in vals
         ]
-        clean_loc = path if path.startswith("/") else "/"
+        clean_loc = (
+            path
+            if (path.startswith("/") and not path.startswith("//") and "\\" not in path)
+            else "/"
+        )
         if remaining_pairs:
             clean_loc = f"{clean_loc}?{urllib.parse.urlencode(remaining_pairs)}"
         try:
@@ -624,7 +716,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             pass
         return True
 
-    def _handle_post_token_login(self):
+    def _handle_post_token_login(self, host_info=None):
         """Validate `POST /auth/login` form submission -> set HttpOnly SameSite=Strict cookie & 303 redirect."""
         if not getattr(self.server, "require_auth", True):
             self.close_connection = True
@@ -634,6 +726,8 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self._send_security_headers()
             self.end_headers()
+            return
+        if host_info is not None and not self._validate_login_origin(host_info):
             return
         client_ip = (self.client_address[0] if self.client_address else "")
         if not _check_login_rate_limit(client_ip):
@@ -841,7 +935,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             services.invalidate_overview_cache()
             self._invalidate_overview_before_ok = False
             req_path = urllib.parse.urlparse(getattr(self, "path", "") or "").path.rstrip("/")
-            if not req_path.startswith("/api/services/"):
+            if _should_reload_core_for_path(req_path):
                 try:
                     if services.control_client.is_native_engine(stores.parse_bot_env()):
                         services.control_client.reload_core()
@@ -977,16 +1071,9 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             self._release_sse()
 
     def _handle_log_stream_inner(self, qs):
-        source = (qs.get("source", ["all"])[0] or "all").strip().lower()
-        if source not in ("all", "cc-connect", "ws-guard"):
-            source = "all"
+        raw_source = (qs.get("source", ["all"])[0] or "all").strip().lower()
         initial = _parse_int_param(qs.get("initial", ["20"])[0], 20, min_val=0, max_val=500)
-
-        files = []
-        if source in ("all", "cc-connect"):
-            files.append(("cc-connect", services.CC_LOG_PATH, services.parse_cc_log_line))
-        if source in ("all", "ws-guard"):
-            files.append(("ws-guard", services.WS_GUARD_LOG_PATH, services.parse_ws_guard_log_line))
+        source, files = services.resolve_log_stream_sources(source=raw_source)
 
         if not self._begin_sse():
             return
@@ -1402,6 +1489,17 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def _dispatch(self, method):
+        try:
+            with stores.bot_plugins.host_custom_plugins_disabled():
+                return self._dispatch_inner(method)
+        finally:
+            try:
+                from memory_engine import db as _mem_db
+                _mem_db.close_connections()
+            except Exception:
+                pass
+
+    def _dispatch_inner(self, method):
         self._invalidate_overview_before_ok = False
         host_info = self._validate_host()
         if host_info is None:
@@ -1427,7 +1525,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             if path in ("/", "/index.html", "/join-monitor", "/join-monitor/"):
-                if self._try_handle_query_token_login(path, qs):
+                if self._try_handle_query_token_login(path, qs, host_info=host_info):
                     return
                 if not self._is_authenticated():
                     return self._send_auth_required(is_api=False)
@@ -1436,7 +1534,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 return self._serve_static("join-monitor.html")
 
         if method == "POST" and path == "/auth/login":
-            return self._handle_post_token_login()
+            return self._handle_post_token_login(host_info=host_info)
 
         if not path.startswith("/api/"):
             return self._send_error_json("接口路径不存在", status_code=404)
@@ -1927,12 +2025,36 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             # --- User & Group Memories (v2 SQLite engine) ---
             if method == "GET" and path == "/api/memories":
                 q = qs.get("q", [""])[0]
+                search = qs.get("search", [""])[0]
                 flt = qs.get("filter", ["all"])[0] or "all"
                 gid = qs.get("group_id", [""])[0]
                 sort_by = qs.get("sort", ["last_seen"])[0] or "last_seen"
+                category = qs.get("category", [""])[0]
+                scope = qs.get("scope", [""])[0]
+                chat_key = qs.get("chat_key", [""])[0]
+                disclosure_policy = qs.get("disclosure_policy", [""])[0]
+                mem_status = qs.get("status", [""])[0]
+                lifecycle_state = qs.get("lifecycle_state", [""])[0]
+                limit = _parse_int_param(qs.get("limit", ["200"])[0], 200, min_val=1, max_val=1000)
+                offset = _parse_int_param(qs.get("offset", ["0"])[0], 0, min_val=0)
                 gmap = services.napcat_get_group_list().get("group_map", {})
                 return self._send_ok(
-                    stores.list_memories(q=q, filter_mode=flt, group_id=gid, sort_by=sort_by, group_map=gmap)
+                    stores.list_memories(
+                        q=q,
+                        filter_mode=flt,
+                        group_id=gid,
+                        sort_by=sort_by,
+                        group_map=gmap,
+                        category=category,
+                        scope=scope,
+                        chat_key=chat_key,
+                        disclosure_policy=disclosure_policy,
+                        status=mem_status,
+                        lifecycle_state=lifecycle_state,
+                        search=search,
+                        limit=limit,
+                        offset=offset,
+                    )
                 )
 
             if path.startswith("/api/memories/"):
@@ -2023,8 +2145,9 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
 
                 if len(parts) == 3 and parts[0] == "items" and parts[2] == "restore" and method == "POST":
                     mem_id = parts[1]
-                    self._read_json_body(allow_empty=True)
-                    return self._send_ok(stores.restore_memory_item(mem_id))
+                    body = self._read_json_body(allow_empty=True)
+                    clear_tomb = bool(body.get("clear_tombstone", False)) if isinstance(body, dict) else False
+                    return self._send_ok(stores.restore_memory_item(mem_id, clear_tombstone=clear_tomb))
 
                 if len(parts) == 2 and parts[1] == "traces" and method == "GET":
                     uid = parts[0]
@@ -2097,9 +2220,22 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             return self._send_error_json(f"未找到路由：{method} {path}", status_code=404)
 
         except stores.SensitiveMemoryError as e:
-            matched_preview = "、".join(sorted({m["matched"] for m in e.matches})[:5])
+            raw_matches = e.matches if isinstance(e.matches, (list, tuple, set)) else ([e.matches] if e.matches else [])
+            matched_tokens = set()
+            norm_matches = []
+            for m in raw_matches:
+                if isinstance(m, dict):
+                    tok = str(m.get("matched") or "").strip()
+                    norm_matches.append(m)
+                else:
+                    tok = str(m or "").strip()
+                    if tok:
+                        norm_matches.append({"field": "text", "matched": tok})
+                if tok:
+                    matched_tokens.add(tok)
+            matched_preview = "、".join(sorted(matched_tokens)[:5])
             msg = f"{e.message}（命中：{matched_preview}）" if matched_preview else e.message
-            return self._send_error_json(msg, status_code=e.status_code, extra={"matches": e.matches})
+            return self._send_error_json(msg, status_code=e.status_code, extra={"matches": norm_matches})
         except stores.StoreError as e:
             return self._send_error_json(e.message, status_code=e.status_code, extra=e.extra)
         except Exception:
@@ -2149,6 +2285,7 @@ def create_server(host=None, port=None, allow_remote=None, auth_token=None, requ
 
 
 def run_server(host=None, port=None, allow_remote=None):
+    os.environ["HAKIMI_DISABLE_HOST_CUSTOM_PLUGINS"] = "1"
     bind_host = (host or os.environ.get("WEBUI_HOST") or "127.0.0.1").strip() or "127.0.0.1"
     bind_port = int(port if port is not None else (os.environ.get("WEBUI_PORT") or 8765))
 
@@ -2207,6 +2344,7 @@ def _reconfigure_stdio():
 
 
 def main():
+    os.environ["HAKIMI_DISABLE_HOST_CUSTOM_PLUGINS"] = "1"
     _reconfigure_stdio()
     parser = argparse.ArgumentParser(description="QQ Bot「哈基米」本地 Web UI 后端")
     parser.add_argument(

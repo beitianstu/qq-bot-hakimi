@@ -70,12 +70,9 @@ _GROUP_ID_RE = re.compile(r"^[0-9]{5,15}$")
 _KEYWORD_SPLIT_RE = re.compile(r"[\r\n,，]+")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _QA_STARTS_WITH_QUESTION_RE = re.compile(r"^\s*问题[0-9]*[：:]")
-_QA_LINE_ANSWER_RE = re.compile(
-    r"(?:^|[\r\n])答案[0-9]*[：:]\s*([\s\S]*?)(?=(?:[\r\n]+(?:问题|答案)[0-9]*[：:])|\Z)"
-)
-_QA_INLINE_QA_RE = re.compile(
-    r"^问题[0-9]*[：:][^\r\n]*?\s+答案[0-9]*[：:]\s*([\s\S]*)$"
-)
+_QA_LINE_ANS_PREFIX_RE = re.compile(r"^答案[0-9]*[：:]")
+_QA_LINE_Q_PREFIX_RE = re.compile(r"^问题[0-9]*[：:]")
+_QA_INLINE_ANS_TOKEN_RE = re.compile(r"答案[0-9]*[：:]")
 
 _MAX_EVENTS_KEEP = 2000
 _EVENTS_PRUNE_INTERVAL = 200
@@ -214,12 +211,40 @@ def _extract_comment_for_matching(comment: str) -> str:
     if not text:
         return ""
     if _QA_STARTS_WITH_QUESTION_RE.match(text):
-        line_matches = _QA_LINE_ANSWER_RE.findall(text)
+        if "答案" not in text:
+            return text
+        # Strictly O(N) line-by-line Q&A answer extractor (zero regex backtracking on long \n runs)
+        line_matches: list[str] = []
+        cur_ans: Optional[list[str]] = None
+        for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            m_ans = _QA_LINE_ANS_PREFIX_RE.match(ln)
+            if m_ans:
+                if cur_ans is not None:
+                    line_matches.append("\n".join(cur_ans).strip())
+                cur_ans = [ln[m_ans.end() :].lstrip()]
+            elif _QA_LINE_Q_PREFIX_RE.match(ln):
+                if cur_ans is not None:
+                    line_matches.append("\n".join(cur_ans).strip())
+                    cur_ans = None
+            elif cur_ans is not None:
+                cur_ans.append(ln)
+        if cur_ans is not None:
+            line_matches.append("\n".join(cur_ans).strip())
         if line_matches:
-            return "\n".join(m.strip() for m in line_matches).strip()
-        inline_m = _QA_INLINE_QA_RE.match(text.strip())
-        if inline_m:
-            return inline_m.group(1).strip()
+            return "\n".join(m for m in line_matches if m).strip()
+        stripped = text.strip()
+        nl_idx = stripped.find("\n")
+        cr_idx = stripped.find("\r")
+        if nl_idx == -1:
+            line_end = cr_idx if cr_idx != -1 else len(stripped)
+        elif cr_idx == -1:
+            line_end = nl_idx
+        else:
+            line_end = min(nl_idx, cr_idx)
+        first_line = stripped[:line_end]
+        for am in _QA_INLINE_ANS_TOKEN_RE.finditer(first_line):
+            if am.start() > 0 and first_line[am.start() - 1] in (" ", "\t"):
+                return stripped[am.end() :].strip()
     return text
 
 
@@ -248,15 +273,18 @@ def _parse_unix_ts(val: Any, fallback: int) -> int:
         return fallback
     try:
         v = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     if not math.isfinite(v) or v <= 0:
         return fallback
-    # Normalize millisecond timestamps into seconds
-    if v > 1e12:
+    # Normalize millisecond timestamps into seconds (1e11..1e14)
+    if 1e11 <= v <= 1e14:
         v /= 1000.0
+    now_ts = int(time.time())
+    if v > now_ts + 86400:
+        return fallback
     n = int(v)
-    return n if n > 0 else fallback
+    return n if 0 < n <= now_ts + 86400 else fallback
 
 
 def _escape_like(text: str) -> str:

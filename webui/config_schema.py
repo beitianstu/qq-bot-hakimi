@@ -49,6 +49,7 @@ ARCH_SYNC_ENV_KEYS = (
     "CORE_API_TOKEN",
     "RUNTIME_DB_PATH",
     "BOT_AGY_HOME",
+    "BOT_AGY_ADMIN_HOME",
     "MEMORY_AGY_TRANSPORT",
     "BOT_LEAN_AGENT",
     "BOT_LEAN_AGENT_ONLY",
@@ -62,6 +63,19 @@ ARCH_SYNC_ENV_KEYS = (
     "BOT_ROUTER_MODEL",
     "BOT_ROUTER_API_KEY",
 )
+
+# Process-level / security-boundary env keys documented for operators but intentionally
+# NOT writable via WebUI settings forms (must be set in bot.env or process env manually).
+PROCESS_ONLY_ENV_DOCS = {
+    "WEBUI_TRUST_PROXY": {
+        "default": "0",
+        "desc": "仅在 WebUI 位于可信 HTTPS 反向代理之后时设为 1，才信任 X-Forwarded-Proto: https（默认 0）。",
+    },
+    "BOT_AGY_ADMIN_HOME": {
+        "default": "",
+        "desc": "可选：管理员私聊专用的独立 agy 数据目录，与群聊 BOT_AGY_HOME 进一步隔离；留空则沿用 BOT_AGY_HOME。",
+    },
+}
 
 # ---------------------------------------------------------------------------
 # Config Schema (8 groups covering every bot.env key)
@@ -915,7 +929,29 @@ CONFIG_SCHEMA = [
                 "max": 50000000,
                 "unit": "tokens",
                 "restart": "full",
-                "desc": "每日记忆提炼与夜间 Sleep 的累计 Token 熔断阈值（0 = 不限；超额后当日跳过后台 LLM 整理）。",
+                "desc": "每日记忆提炼与夜间 Sleep 的累计 Token 熔断阈值（0 = 不限；未设置时整理器默认 2000000；超额后当日跳过后台 LLM 整理）。",
+            },
+            {
+                "key": "MEMORY_DLQ_TRANSIENT_MAX_FAILS",
+                "label": "记忆提炼瞬态异常进 DLQ 次数上限",
+                "type": "number",
+                "default": "12",
+                "min": 1,
+                "max": 100,
+                "unit": "次",
+                "restart": "full",
+                "desc": "单条待整理消息因网络/超时等瞬态异常连续失败达到此次数后隔离进入死信队列（DLQ），防止阻塞同会话后续消息。",
+            },
+            {
+                "key": "MEMORY_HIGH_SIGNAL_COOLDOWN_SECS",
+                "label": "高信号即时提炼冷却间隔",
+                "type": "number",
+                "default": "45",
+                "min": 0,
+                "max": 3600,
+                "unit": "秒",
+                "restart": "full",
+                "desc": "同一会话因高信号事实触发主动提炼的最小冷却秒数（默认 45 秒；0 = 不冷却）。",
             },
             {
                 "key": "MEMORY_FLUSH_MAX_MSGS",

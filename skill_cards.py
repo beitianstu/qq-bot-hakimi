@@ -28,19 +28,18 @@ import bot_permissions
 import bot_plugins
 import onebot_common
 import prompt_diet
+from bot_core import text_sanitize as _text_sanitize
 
 # ---------------------------------------------------------------------------
 # Internal directive parsing (code-fence aware)
 # ---------------------------------------------------------------------------
 
-_FENCE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
-
 SKILL_DIRECTIVE_RE = re.compile(
-    r"\[\[\s*QQ\s*:\s*skill(?:\s+([^\]]*))?\s*\]\]",
+    r"\[\[\s*QQ\s*:\s*skill\b([^\[\]]*)\]\]",
     re.IGNORECASE,
 )
 WIKI_DIRECTIVE_RE = re.compile(
-    r"\[\[\s*QQ\s*:\s*wiki(?:\s+([^\]]*))?\s*\]\]",
+    r"\[\[\s*QQ\s*:\s*wiki\b([^\[\]]*)\]\]",
     re.IGNORECASE,
 )
 
@@ -268,7 +267,13 @@ def _plugin_enabled(plugin_id: Optional[str], enabled_plugins: Optional[Dict[str
         return True
     if enabled_plugins is not None:
         return bool(enabled_plugins.get(plugin_id, True))
-    return bool(bot_plugins.is_enabled(plugin_id))
+    try:
+        from hakimi.infra import plugins as _h_plugins
+        return bool(_h_plugins.is_enabled(plugin_id))
+    except Exception:
+        pass
+    with bot_plugins.host_custom_plugins_disabled():
+        return bool(bot_plugins.is_enabled(plugin_id))
 
 
 def compute_allowed_caps(
@@ -486,9 +491,10 @@ def extract_skill_directives(text: str) -> List[Dict[str, str]]:
     if not text or "skill" not in text.lower():
         return []
     out: List[Dict[str, str]] = []
-    parts = _FENCE_SPLIT_RE.split(str(text))
-    for idx in range(0, len(parts), 2):
-        for m in SKILL_DIRECTIVE_RE.finditer(parts[idx]):
+    for is_fence, chunk in _text_sanitize.split_fenced_blocks(str(text), close_unclosed=True):
+        if is_fence:
+            continue
+        for m in SKILL_DIRECTIVE_RE.finditer(chunk):
             kv = _parse_kv_args(m.group(1) or "")
             raw_q = kv.get("q") or kv.get("id") or kv.get("name") or kv.get("card") or ""
             for token in re.split(r"[,，、/\s]+", raw_q):
@@ -505,9 +511,10 @@ def extract_wiki_directives(text: str) -> List[Dict[str, Any]]:
     if not text or "wiki" not in text.lower():
         return []
     out: List[Dict[str, Any]] = []
-    parts = _FENCE_SPLIT_RE.split(str(text))
-    for idx in range(0, len(parts), 2):
-        for m in WIKI_DIRECTIVE_RE.finditer(parts[idx]):
+    for is_fence, chunk in _text_sanitize.split_fenced_blocks(str(text), close_unclosed=True):
+        if is_fence:
+            continue
+        for m in WIKI_DIRECTIVE_RE.finditer(chunk):
             kv = _parse_kv_args(m.group(1) or "")
             q = kv.get("q") or kv.get("query") or kv.get("topic") or kv.get("who") or ""
             who = kv.get("who") or kv.get("user") or ""
@@ -527,15 +534,17 @@ def strip_skill_and_wiki_directives(text: str) -> str:
     s = str(text)
     if "[[" not in s:
         return s
-    parts = _FENCE_SPLIT_RE.split(s)
+    parts: List[str] = []
     changed = False
-    for idx in range(0, len(parts), 2):
-        seg = parts[idx]
-        new_seg = SKILL_DIRECTIVE_RE.sub("", seg)
-        new_seg = WIKI_DIRECTIVE_RE.sub("", new_seg)
-        if new_seg != seg:
-            parts[idx] = new_seg
-            changed = True
+    for is_fence, chunk in _text_sanitize.split_fenced_blocks(s, close_unclosed=True):
+        if is_fence:
+            parts.append(chunk)
+        else:
+            new_seg = SKILL_DIRECTIVE_RE.sub("", chunk)
+            new_seg = WIKI_DIRECTIVE_RE.sub("", new_seg)
+            if new_seg != chunk:
+                changed = True
+            parts.append(new_seg)
     if not changed:
         return s
     cleaned = "".join(parts)
@@ -547,9 +556,10 @@ def strip_skill_and_wiki_directives(text: str) -> str:
 def has_skill_or_wiki_directive(text: str) -> bool:
     if not text or "[[" not in text:
         return False
-    parts = _FENCE_SPLIT_RE.split(str(text))
-    for idx in range(0, len(parts), 2):
-        if SKILL_DIRECTIVE_RE.search(parts[idx]) or WIKI_DIRECTIVE_RE.search(parts[idx]):
+    for is_fence, chunk in _text_sanitize.split_fenced_blocks(str(text), close_unclosed=True):
+        if is_fence:
+            continue
+        if SKILL_DIRECTIVE_RE.search(chunk) or WIKI_DIRECTIVE_RE.search(chunk):
             return True
     return False
 
@@ -694,9 +704,10 @@ def route_turn_optional_llm(
     session_key: str = "",
     group_id: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Call optional OpenAI-compatible router endpoint (<=600ms, fail-open, SSRF-hardened).
+    """Call optional OpenAI-compatible router endpoint (<=600ms, fail-open, IP-pinned SSRF-hardened).
 
-    Reuses ``memory_engine.embedder`` SSRF/IMDS/no-redirect/no-plaintext-key checks.
+    Routes HTTP POST through L0 ``hakimi.infra.http.post_json_pinned`` to eliminate DNS-rebinding
+    TOCTOU and enforce IMDS/no-redirect/no-plaintext-key checks with zero ``memory_engine`` coupling.
     Returns ``{"cards": [...], "meme_query": str}`` or ``None`` on disabled/error/timeout.
     """
     cfg = get_router_config(env)
@@ -706,22 +717,7 @@ def route_turn_optional_llm(
     if not target_url:
         return None
 
-    from memory_engine import embedder as _embedder
-
-    allowed, is_loopback = _embedder._validate_embed_target(target_url)
-    if not allowed:
-        return None
-
-    try:
-        scheme = urllib.parse.urlsplit(target_url).scheme.lower()
-    except ValueError:
-        return None
-
     api_key = cfg["api_key"]
-    # Never send Bearer credentials in plaintext over non-loopback HTTP
-    if api_key and scheme == "http" and not is_loopback:
-        return None
-
     valid_ids = [c for c in allowed_card_ids if c in CARD_BY_ID]
     if not valid_ids:
         return None
@@ -757,30 +753,22 @@ def route_turn_optional_llm(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    from hakimi.infra import http as _infra_http
+
     t0 = time.monotonic()
     eff_timeout = max(0.1, min(3.0, float(timeout_secs or DEFAULT_ROUTER_TIMEOUT)))
     try:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
-        deadline = time.monotonic() + eff_timeout
-        with _embedder._NO_PROXY_OPENER.open(req, timeout=eff_timeout) as resp:
-            status = getattr(resp, "status", None)
-            if status is not None and not (200 <= int(status) < 300):
-                return None
-            chunks = bytearray()
-            while True:
-                if callable(getattr(resp, "isclosed", None)) and resp.isclosed():
-                    break
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    return None
-                chunk = resp.read(min(8192, (_ROUTER_MAX_RESPONSE_BYTES + 1) - len(chunks)))
-                if not chunk:
-                    break
-                chunks.extend(chunk)
-                if len(chunks) > _ROUTER_MAX_RESPONSE_BYTES:
-                    return None
-        decoded = json.loads(bytes(chunks).decode("utf-8"))
+        status, raw_bytes, _resp_headers = _infra_http.post_json_pinned(
+            target_url,
+            payload,
+            headers=headers,
+            timeout=eff_timeout,
+            allow_local_no_metadata=True,
+            max_bytes=_ROUTER_MAX_RESPONSE_BYTES,
+        )
+        if not (200 <= int(status) < 300):
+            return None
+        decoded = json.loads(raw_bytes.decode("utf-8"))
     except Exception:
         return None
 

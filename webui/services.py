@@ -3,15 +3,16 @@ for QQ Bot「哈基米」Web UI (Python 3.9 stdlib only).
 
 Integrates with:
 - NapCat OneBot v11 HTTP API (short 2s timeouts, 15s group list cache, Docker & Native support)
-- cc-connect Management HTTP API (2.5s timeout, disk fallback to data/sessions/*.json)
+- Native hakimi-core Control API + `data/runtime.db` (sessions, messages, worker_jobs, analytics)
 - Local process table (`ps` on POSIX / `Get-CimInstance Win32_Process` on Windows) cross-checked with `data/run/*.pid`
-- Structured log parsers for `data/cc-connect.log` (Go slog logfmt) and `data/ws-guard.log`
-- Service controls via `bot_runner.py`
+- Unified structured log parser for native `hakimi-core.log`, `hakimi-worker.log`, and supervisor logs
+- Service controls via `bot_runner.py` and `control_client`
 """
 
 import concurrent.futures
 import copy
 import datetime
+import functools
 import hashlib
 import json
 import os
@@ -30,6 +31,7 @@ import urllib.request
 from . import control_client, napcat_api, stores
 import bot_env  # noqa: E402
 from bot_core import sqlite_util as _sqlite_util  # noqa: E402
+from bot_core import text_sanitize as _text_sanitize  # noqa: E402
 import file_lock  # noqa: E402
 import onebot_common  # noqa: E402
 import token_usage  # noqa: E402
@@ -75,12 +77,7 @@ RUN_DIR = os.path.join(DATA_DIR, "run")
 SESSIONS_DIR = os.path.join(DATA_DIR, "sessions")
 CC_LOG_PATH = os.path.join(DATA_DIR, "cc-connect.log")
 WS_GUARD_LOG_PATH = os.path.join(DATA_DIR, "ws-guard.log")
-GUARD_SUP_PID_FILE = os.path.join(RUN_DIR, "ws-guard-supervisor.pid")
-GUARD_WORKER_PID_FILE = os.path.join(RUN_DIR, "ws-guard-worker.pid")
-CC_CONNECT_PID_FILE = os.path.join(RUN_DIR, "cc-connect.pid")
-START_PID_FILE = os.path.join(RUN_DIR, "start.pid")
 WEBUI_PID_FILE = os.path.join(RUN_DIR, "webui.pid")
-GUARD_SCRIPT = os.path.join(PROJECT_DIR, "onebot-ws-guard.py")
 BOT_RUNNER_SCRIPT = os.path.join(PROJECT_DIR, "bot_runner.py")
 
 # 15-second thread-safe cache for NapCat group list
@@ -119,11 +116,10 @@ _overview_compute_lock = threading.Lock()
 _overview_cache = {"ts": 0.0, "data": None}
 _OVERVIEW_CACHE_TTL = 3.0
 
-# 15-second thread-safe cache for get_analytics() keyed by log file mtime/size + local hour
+# 15-second thread-safe cache for get_analytics() keyed by runtime.db stat + local hour
 _analytics_cache_lock = threading.Lock()
 _analytics_cache = {"ts": 0.0, "key": None, "data": None}
 _ANALYTICS_CACHE_TTL = 15.0
-_WS_ANALYTICS_MAX_BYTES = 2 * 1024 * 1024
 
 # Mutexes preventing concurrent service lifecycle / container control races
 _control_lock = threading.Lock()
@@ -172,10 +168,14 @@ _NO_REPLY_RE = re.compile(
     re.IGNORECASE,
 )
 
-_LOGFMT_TOKEN_RE = re.compile(r'([A-Za-z0-9_.-]+)=("(?:\\.|[^"\\])*"|\S+)')
-_WS_GUARD_LINE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]\s+\[ws-guard\]\s+(.*)$")
+_NATIVE_LOG_LINE_RE = re.compile(
+    r"^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2})\]\s+\[([^\]]+)\]\s+(.*)$"
+)
+_NATIVE_TIME_ONLY_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})$")
+_NATIVE_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})$")
+_START_BANNER_TS_RE = re.compile(r"^=+\s*START\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\b")
+_ANY_LINE_DATE_RE = re.compile(r"(?:^=+\s*START\s+|^\[)(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\b")
 _ISO_FRAC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$")
-_GO_DUR_RE = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h)")
 
 
 class ServiceError(stores.StoreError):
@@ -190,6 +190,46 @@ def _now_iso():
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _ts_to_iso(ts_val):
+    """Format a positive Unix timestamp (seconds or ms) into local ISO-8601 string."""
+    if isinstance(ts_val, bool) or not isinstance(ts_val, (int, float)):
+        return ""
+    try:
+        ts_f = float(ts_val)
+        if ts_f != ts_f or ts_f in (float("inf"), float("-inf")):
+            return ""
+        if 100_000_000_000 <= ts_f <= 100_000_000_000_000:
+            ts_f /= 1000.0
+        if 0 < ts_f <= 4_102_444_800:
+            return datetime.datetime.fromtimestamp(ts_f).astimezone().isoformat(timespec="seconds")
+    except (TypeError, ValueError, OSError, OverflowError):
+        pass
+    return ""
+
+
+def _core_api_port(env=None):
+    src = env if isinstance(env, dict) else stores.parse_bot_env()
+    return _env_int(src, "CORE_API_PORT", 9820, minimum=1)
+
+
+def _env_int(env, key, default, minimum=0):
+    try:
+        raw = env.get(key)
+        return max(minimum, int(raw if raw not in (None, "") else default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_agy_pinned(explicit_agy, valid_home, resolved_agy=None):
+    if not (explicit_agy and valid_home and bot_runner is not None):
+        return False
+    try:
+        target = resolved_agy or bot_env.resolve_agy_bin(explicit=explicit_agy)
+        return bool(bot_runner._is_pinned_agy_bin(target, valid_home))
+    except Exception:
+        return False
+
+
 def _parse_iso_dt(ts_str):
     """Python 3.9-safe ISO 8601 parser handling arbitrary fractional second lengths and Z."""
     s = str(ts_str or "").strip()
@@ -199,11 +239,7 @@ def _parse_iso_dt(ts_str):
     if not m:
         return None
     base, frac, tz = m.group(1).replace(" ", "T"), m.group(2), m.group(3)
-    if frac:
-        frac6 = (frac + "000000")[:6]
-        iso = f"{base}.{frac6}"
-    else:
-        iso = base
+    iso = f"{base}.{(frac + '000000')[:6]}" if frac else base
     if tz:
         if tz == "Z":
             tz = "+00:00"
@@ -214,33 +250,6 @@ def _parse_iso_dt(ts_str):
         return datetime.datetime.fromisoformat(iso)
     except ValueError:
         return None
-
-
-def _parse_go_duration(raw):
-    """Parse Go duration strings like '10.907514167s', '1m12.3s', '450ms' into float seconds."""
-    s = str(raw or "").strip()
-    if not s:
-        return None
-    matches = _GO_DUR_RE.findall(s)
-    if not matches:
-        try:
-            return float(s)
-        except ValueError:
-            return None
-    unit_scale = {
-        "ns": 1e-9,
-        "us": 1e-6,
-        "µs": 1e-6,
-        "μs": 1e-6,
-        "ms": 1e-3,
-        "s": 1.0,
-        "m": 60.0,
-        "h": 3600.0,
-    }
-    total = 0.0
-    for val_s, unit in matches:
-        total += float(val_s) * unit_scale.get(unit, 1.0)
-    return total
 
 
 def _http_json(url, method="GET", headers=None, payload=None, timeout=2.5):
@@ -573,7 +582,7 @@ def _format_onebot_segments(segments, raw_message=""):
         if not isinstance(seg, dict):
             continue
         st = str(seg.get("type") or "")
-        dt = seg.get("data") or {}
+        dt = seg.get("data") if isinstance(seg.get("data"), dict) else {}
         if st == "text":
             parts.append(str(dt.get("text") or ""))
         elif st == "at":
@@ -608,8 +617,9 @@ def get_napcat_group_history(group_id, count=30):
     if not _is_ascii_digits(gid_str):
         raise ServiceError("group_id 必须是有效的 QQ 群号")
     cnt = min(max(int(count or 30), 1), 100)
+    fetch_cnt = min(cnt * 2, 200)
 
-    ok, data = _napcat_call("/get_group_msg_history", payload={"group_id": int(gid_str), "count": cnt}, timeout=2.5)
+    ok, data = _napcat_call("/get_group_msg_history", payload={"group_id": int(gid_str), "count": fetch_cnt}, timeout=2.5)
     if not ok:
         raise ServiceError(f"NapCat 获取群聊历史失败：{data}", status_code=502)
 
@@ -628,11 +638,12 @@ def get_napcat_group_history(group_id, count=30):
         sender = m.get("sender") if isinstance(m.get("sender"), dict) else {}
         sender_name = str(sender.get("card") or sender.get("nickname") or uid)
         ts = m.get("time")
-        ts_iso = ""
-        if isinstance(ts, (int, float)) and ts > 0:
-            ts_iso = datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+        ts_iso = _ts_to_iso(ts)
         segs = m.get("message") if isinstance(m.get("message"), list) else []
         text = _format_onebot_segments(segs, m.get("raw_message", ""))
+        is_bot_row = bool(bot_qq and uid == bot_qq)
+        if is_bot_row and _text_sanitize.is_history_control_text(text, privileged=False):
+            continue
 
         formatted.append({
             "message_id": m.get("message_id"),
@@ -647,13 +658,16 @@ def get_napcat_group_history(group_id, count=30):
                 "card": str(sender.get("card") or ""),
                 "role": str(sender.get("role") or ""),
             },
-            "is_bot": bool(bot_qq and uid == bot_qq),
-            "role": "assistant" if (bot_qq and uid == bot_qq) else "user",
+            "is_bot": is_bot_row,
+            "role": "assistant" if is_bot_row else "user",
             "text": text,
             "content": text,
             "raw_message": str(m.get("raw_message") or ""),
             "message": segs,
         })
+
+    if len(formatted) > cnt:
+        formatted = formatted[-cnt:]
 
     return {
         "group_id": gid_str,
@@ -697,7 +711,7 @@ def get_napcat_docker_status(force=False):
         if not force and _docker_cache["data"] is not None and (now - _docker_cache["ts"]) < _DOCKER_CACHE_TTL:
             return dict(_docker_cache["data"])
 
-    env = bot_env.build_subprocess_env()
+    env = _build_docker_cli_env()
     result = {
         "container_name": "napcat",
         "available": False,
@@ -745,24 +759,6 @@ def get_napcat_docker_status(force=False):
     return dict(result)
 
 
-def is_ws_guard_code_stale():
-    """Return True if the running ws-guard worker started before onebot-ws-guard.py's mtime."""
-    try:
-        script_mtime = os.path.getmtime(GUARD_SCRIPT)
-    except OSError:
-        return False
-    procs = inspect_processes()
-    worker = procs.get("ws_guard_worker")
-    if not worker:
-        return False
-    uptime_s = worker.get("uptime_seconds")
-    if uptime_s is None:
-        return False
-    started_epoch = time.time() - float(uptime_s)
-    # Allow 3s tolerance for clock/ps rounding
-    return (started_epoch + 3.0) < script_mtime
-
-
 def update_group_whitelist_action(enabled, group_ids, restart_ws_guard=False):
     res = stores.update_group_whitelist(enabled, group_ids)
     control_result = None
@@ -773,7 +769,7 @@ def update_group_whitelist_action(enabled, group_ids, restart_ws_guard=False):
         "whitelist": res["whitelist"],
         "changed_keys": res.get("changed_keys", []),
         "backup_dir": res.get("backup_dir", ""),
-        "ws_guard_needs_restart": is_ws_guard_code_stale(),
+        "ws_guard_needs_restart": False,
         "control_result": control_result,
     }
 
@@ -815,8 +811,8 @@ def get_napcat_info(force=False):
     ws_url = (env.get("NAPCAT_WS_URL") or "ws://127.0.0.1:3001").strip()
     http_port = _extract_url_port(http_url, 3000)
     ws_port = _extract_url_port(ws_url, 3001)
-    guard_port = int(env.get("GUARD_LISTEN_PORT", "3002") or 3002)
-    _, _, _, mgmt_port = _cc_cfg()
+    mgmt_port = _core_api_port(env)
+    guard_port = mgmt_port
 
     napcat_online = bool(
         (status_info.get("ok") and status_info.get("online"))
@@ -920,7 +916,7 @@ def get_napcat_info(force=False):
         "friends": friends,
         "friend_count": len(friends),
         "group_whitelist": stores.get_group_whitelist(),
-        "ws_guard_needs_restart": is_ws_guard_code_stale(),
+        "ws_guard_needs_restart": False,
         "ports": {
             "http": http_port,
             "ws": ws_port,
@@ -1158,8 +1154,22 @@ def get_napcat_logs(lines=120):
         n = 120
     n = min(max(n, 20), 500)
 
-    env = bot_env.build_subprocess_env()
+    def _err_resp(msg):
+        return {
+            "ok": False,
+            "lines": [],
+            "requested_lines": n,
+            "count": 0,
+            "clean_lines": [],
+            "clean_text": "",
+            "raw": "",
+            "has_qr_hint": False,
+            "has_login_hint": False,
+            "login_hints": [],
+            "error": msg,
+        }
 
+    env = _build_docker_cli_env()
     try:
         proc = subprocess.run(
             ["docker", "logs", "--tail", str(n), "--timestamps", "napcat"],
@@ -1173,47 +1183,11 @@ def get_napcat_logs(lines=120):
             creationflags=bot_env.subprocess_creationflags(),
         )
     except FileNotFoundError:
-        return {
-            "ok": False,
-            "lines": [],
-            "requested_lines": n,
-            "count": 0,
-            "clean_lines": [],
-            "clean_text": "",
-            "raw": "",
-            "has_qr_hint": False,
-            "has_login_hint": False,
-            "login_hints": [],
-            "error": "未检测到 Docker 命令（如使用本机原生 NapCat，请直接在 NapCat WebUI 或本地终端窗口查看日志与扫码二维码）",
-        }
+        return _err_resp("未检测到 Docker 命令（如使用本机原生 NapCat，请直接在 NapCat WebUI 或本地终端窗口查看日志与扫码二维码）")
     except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "lines": [],
-            "requested_lines": n,
-            "count": 0,
-            "clean_lines": [],
-            "clean_text": "",
-            "raw": "",
-            "has_qr_hint": False,
-            "has_login_hint": False,
-            "login_hints": [],
-            "error": "读取 NapCat 容器日志超时（>4s）",
-        }
+        return _err_resp("读取 NapCat 容器日志超时（>4s）")
     except Exception as e:
-        return {
-            "ok": False,
-            "lines": [],
-            "requested_lines": n,
-            "count": 0,
-            "clean_lines": [],
-            "clean_text": "",
-            "raw": "",
-            "has_qr_hint": False,
-            "has_login_hint": False,
-            "login_hints": [],
-            "error": f"执行 docker logs 失败：{e}",
-        }
+        return _err_resp(f"执行 docker logs 失败：{e}")
 
     raw_text = stores.redact_log_secrets(proc.stdout or "")
     raw_lines = raw_text.splitlines()
@@ -1283,50 +1257,44 @@ def _build_docker_cli_env():
     return base
 
 
+def _run_docker_cli(args, timeout, env):
+    proc = subprocess.run(
+        ["docker"] + list(args),
+        cwd=PROJECT_DIR,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+        creationflags=bot_env.subprocess_creationflags(),
+    )
+    return proc.returncode, _ANSI_ESCAPE_RE.sub("", (proc.stdout or "")).strip()
+
+
 def _control_napcat_container_locked(act):
     env = _build_docker_cli_env()
-    cflags = bot_env.subprocess_creationflags()
+    timeouts = {"start": 20.0, "stop": 25.0, "restart": 30.0}
+    ok_msgs = {
+        "start": "NapCat 容器已启动，请稍候几秒等待 QQ 连接就绪。",
+        "stop": "NapCat 容器已停止。",
+        "restart": "NapCat 容器已重启，请稍候几秒刷新在线状态。",
+    }
+    fail_labels = {"stop": "停止", "restart": "重启"}
 
     try:
+        rc, output = _run_docker_cli([act, "napcat"], timeouts[act], env)
+        if rc == 0:
+            _invalidate_napcat_caches()
+            return {"action": act, "ok": True, "message": ok_msgs[act], "output": output}
+
         if act == "start":
-            proc = subprocess.run(
-                ["docker", "start", "napcat"],
-                cwd=PROJECT_DIR,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=20.0,
-                env=env,
-                creationflags=cflags,
-            )
-            output = _ANSI_ESCAPE_RE.sub("", (proc.stdout or "")).strip()
-            if proc.returncode == 0:
-                _invalidate_napcat_caches()
-                return {
-                    "action": act,
-                    "ok": True,
-                    "message": "NapCat 容器已启动，请稍候几秒等待 QQ 连接就绪。",
-                    "output": output,
-                }
             compose_path = os.path.join(PROJECT_DIR, "docker-compose.napcat.yml")
             if not os.path.isfile(compose_path):
                 raise ServiceError(f"docker start 失败且未找到 docker-compose.napcat.yml：{output}", status_code=500)
-            cproc = subprocess.run(
-                ["docker", "compose", "-f", compose_path, "up", "-d"],
-                cwd=PROJECT_DIR,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=45.0,
-                env=env,
-                creationflags=cflags,
-            )
-            coutput = _ANSI_ESCAPE_RE.sub("", (cproc.stdout or "")).strip()
-            if cproc.returncode != 0:
+            crc, coutput = _run_docker_cli(["compose", "-f", compose_path, "up", "-d"], 45.0, env)
+            if crc != 0:
                 raise ServiceError(f"启动 NapCat 容器失败：{coutput or output}", status_code=500)
             _invalidate_napcat_caches()
             return {
@@ -1336,53 +1304,7 @@ def _control_napcat_container_locked(act):
                 "output": coutput,
             }
 
-        if act == "stop":
-            proc = subprocess.run(
-                ["docker", "stop", "napcat"],
-                cwd=PROJECT_DIR,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=25.0,
-                env=env,
-                creationflags=cflags,
-            )
-            output = _ANSI_ESCAPE_RE.sub("", (proc.stdout or "")).strip()
-            if proc.returncode != 0:
-                raise ServiceError(f"停止 NapCat 容器失败：{output}", status_code=500)
-            _invalidate_napcat_caches()
-            return {
-                "action": act,
-                "ok": True,
-                "message": "NapCat 容器已停止。",
-                "output": output,
-            }
-
-        # act == "restart"
-        proc = subprocess.run(
-            ["docker", "restart", "napcat"],
-            cwd=PROJECT_DIR,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30.0,
-            env=env,
-            creationflags=cflags,
-        )
-        output = _ANSI_ESCAPE_RE.sub("", (proc.stdout or "")).strip()
-        if proc.returncode != 0:
-            raise ServiceError(f"重启 NapCat 容器失败：{output}", status_code=500)
-        _invalidate_napcat_caches()
-        return {
-            "action": act,
-            "ok": True,
-            "message": "NapCat 容器已重启，请稍候几秒刷新在线状态。",
-            "output": output,
-        }
+        raise ServiceError(f"{fail_labels[act]} NapCat 容器失败：{output}", status_code=500)
     except ServiceError:
         raise
     except subprocess.TimeoutExpired:
@@ -1392,77 +1314,25 @@ def _control_napcat_container_locked(act):
 
 
 # ---------------------------------------------------------------------------
-# cc-connect Management API Client + Disk Session Fallback
+# Native Sessions (hakimi-core Control API + runtime.db)
 # ---------------------------------------------------------------------------
 
-def _cc_cfg():
-    toml = stores.parse_config_toml()
-    port = toml["management"]["port"]
-    token = toml["management"]["token"]
-    project = toml["project"]["name"] or "qq-gemini-acp"
-    return f"http://127.0.0.1:{port}", token, project, port
-
-
-def _cc_call(path, method="GET", payload=None, timeout=2.5):
-    base, token, _, _ = _cc_cfg()
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    ok, res, status = _http_json(f"{base}{path}", method=method, headers=headers, payload=payload, timeout=timeout)
-    if not ok:
-        return False, res, status
-    if isinstance(res, dict) and "ok" in res:
-        if not res["ok"]:
-            return False, res.get("error") or "cc-connect API 返回失败", status
-        return True, res.get("data"), status
-    return True, res, status
-
-
-def cc_get_status():
-    ok, data, _ = _cc_call("/api/v1/status")
-    return ok, data
-
-
-def _load_disk_session_store():
-    """Read latest data/sessions/*.json as fallback when cc-connect is stopped."""
-    if not os.path.isdir(SESSIONS_DIR):
-        return None
-    candidates = [
-        os.path.join(SESSIONS_DIR, f)
-        for f in os.listdir(SESSIONS_DIR)
-        if f.endswith(".json") and not f.startswith(".")
-    ]
-    if not candidates:
-        return None
-    candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    try:
-        with open(candidates[0], "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return None
-
-
-def _build_sid_to_key_map():
-    store = _load_disk_session_store()
-    if not isinstance(store, dict):
-        return {}, {}
-    sid_to_key = {}
-    user_meta = store.get("user_meta") or {}
-    for skey, sids in (store.get("user_sessions") or {}).items():
-        if isinstance(sids, list):
-            for sid in sids:
-                sid_to_key[str(sid)] = str(skey)
-    for skey, sid in (store.get("active_session") or {}).items():
-        if sid:
-            sid_to_key[str(sid)] = str(skey)
-    return sid_to_key, user_meta
+def _cc_call(*args, **kwargs):
+    """Compatibility stub retained for legacy test patches; native runtime has no cc-connect."""
+    return False, "native_engine_only", 0
 
 
 def _parse_session_key(session_key, admin_ids):
-    sk = str(session_key or "")
+    sk = str(session_key or "").strip()
     if sk.startswith("qq:g:"):
-        gid = sk[len("qq:g:"):]
-        return True, gid, False
+        return True, sk[5:], False
+    if sk.startswith("g:"):
+        return True, sk[2:], False
+    if sk.startswith("dm:"):
+        uid = sk[3:]
+        return False, uid, (uid in admin_ids)
     if sk.startswith("qq:"):
-        uid = sk[len("qq:"):]
+        uid = sk[3:]
         return False, uid, (uid in admin_ids)
     return False, sk, False
 
@@ -1516,16 +1386,32 @@ def _resolve_alias_meta(agent_sid, aliases):
         seen.add(tgt)
         cur = tgt
         hops += 1
-    rollover_count = max(hops, len(history_sids))
     return {
         "agy_session_id": cur,
         "agy_agent": agent,
-        "rollover_count": rollover_count,
+        "rollover_count": max(hops, len(history_sids)),
         "alias_updated_at": updated_at,
     }
 
 
-def _enrich_session_item(raw, group_map, mem_names, admin_ids, disk_agent_sids=None, aliases=None):
+def _is_silent_assistant_text(content, is_admin_dm=False):
+    return bool(
+        _NO_REPLY_RE.match(content)
+        or _text_sanitize.is_silent_marker_only(content)
+        or (
+            (not is_admin_dm)
+            and (
+                _text_sanitize.has_leading_silent_bleed(content, include_follow_repeat=True)
+                or _text_sanitize.is_history_control_text(content, privileged=False)
+                or (bool(content) and not _text_sanitize.strip_thought_leaks(content, privileged=False))
+                or _text_sanitize.is_quota_error_text(content)
+                or _text_sanitize.is_upstream_error_text(content)
+            )
+        )
+    )
+
+
+def _enrich_session_item(raw, group_map, mem_names, admin_ids, aliases=None):
     sid = str(raw.get("id") or "")
     skey = str(raw.get("session_key") or "")
     is_group, target_id, is_admin_dm = _parse_session_key(skey, admin_ids)
@@ -1542,23 +1428,25 @@ def _enrich_session_item(raw, group_map, mem_names, admin_ids, disk_agent_sids=N
     last_msg = raw.get("last_message")
     last_msg_clean = None
     if isinstance(last_msg, dict):
-        lm_content = str(last_msg.get("content") or "")
-        lm_content = _SENDER_HEADER_RE.sub("", lm_content).strip()
+        lm_content = _SENDER_HEADER_RE.sub("", str(last_msg.get("content") or "")).strip()
         last_msg_clean = {
             "role": str(last_msg.get("role") or ""),
             "content": lm_content,
-            "is_silent": bool(last_msg.get("role") == "assistant" and _NO_REPLY_RE.match(lm_content)),
+            "is_silent": bool(
+                last_msg.get("role") == "assistant"
+                and _is_silent_assistant_text(lm_content, is_admin_dm=is_admin_dm)
+            ),
             "timestamp": str(last_msg.get("timestamp") or ""),
         }
 
-    agent_sid = str(raw.get("agent_session_id") or (disk_agent_sids or {}).get(sid) or "").strip()
+    agent_sid = str(raw.get("agent_session_id") or "").strip()
     alias_meta = _resolve_alias_meta(agent_sid, aliases or {})
 
     return {
         "id": sid,
         "session_key": skey,
         "platform": str(raw.get("platform") or "qq"),
-        "agent_type": str(raw.get("agent_type") or "acp"),
+        "agent_type": str(raw.get("agent_type") or "acp-native"),
         "agent_session_id": agent_sid,
         "agy_session_id": alias_meta["agy_session_id"],
         "agy_agent": alias_meta["agy_agent"],
@@ -1592,134 +1480,56 @@ def list_sessions():
     group_map = napcat_get_group_list().get("group_map", {})
     mem_names = stores._memory_user_map()
 
-    if control_client.is_native_engine(env):
-        ok, data = control_client.list_sessions(env)
-        rows = data.get("sessions") if (ok and isinstance(data, dict) and isinstance(data.get("sessions"), list)) else None
-        source = "hakimi-core" if rows is not None else "runtime-db"
-        if rows is None:
-            try:
-                from hakimi.store import sessions as _rt_sess
-                rows = _rt_sess.list_sessions()
-            except Exception:
-                rows = []
-        enriched = []
-        for r in rows or []:
-            ck = str(r.get("chat_key") or "")
-            is_grp = ck.startswith("g:")
-            tid = ck[2:] if is_grp else (ck[3:] if ck.startswith("dm:") else ck)
-            disp = (group_map.get(tid) or f"QQ 群 {tid}") if is_grp else (mem_names.get(tid) or f"QQ {tid}")
-            upd_ts = int(r.get("updated_at") or 0)
-            upd_iso = datetime.datetime.fromtimestamp(upd_ts).astimezone().isoformat(timespec="seconds") if upd_ts > 0 else ""
-            enriched.append({
-                "id": ck,
-                "name": disp,
-                "session_key": ck,
-                "chat_key": ck,
-                "platform": "qq",
-                "is_group": is_grp,
-                "target_id": tid,
-                "is_admin": (not is_grp) and (tid in admin_ids),
-                "display_name": disp,
-                "agent_type": "acp-native",
-                "agent_session_id": str(r.get("active_agy_sid") or ""),
-                "model": str(r.get("model") or ""),
-                "thought_level": str(r.get("thought_level") or ""),
-                "turns_since_rollover": int(r.get("turns_since_rollover") or 0),
-                "active": True,
-                "live": bool(ok and r.get("active_agy_sid")),
-                "history_count": int(r.get("turns_since_rollover") or 0),
-                "updated_at": upd_iso,
-                "last_message": "",
-            })
-        enriched.sort(key=lambda s: (1 if s["live"] else 0, s["updated_at"]), reverse=True)
-        return {
-            "sessions": enriched,
-            "source": source,
-            "total": len(enriched),
-            "live_count": sum(1 for s in enriched if s["live"]),
-            "active_count": len(enriched),
-        }
+    ok, data = control_client.list_sessions(env)
+    rows = data.get("sessions") if (ok and isinstance(data, dict) and isinstance(data.get("sessions"), list)) else None
+    source = "hakimi-core" if rows is not None else "runtime-db"
+    if rows is None:
+        try:
+            from hakimi.store import sessions as _rt_sess
+            rows = _rt_sess.list_sessions(db_path=_resolve_analytics_runtime_db_path(env))
+        except Exception:
+            rows = []
 
-    aliases = _read_session_aliases_readonly()
-    disk = _load_disk_session_store()
-    disk_agent_sids = {}
-    if isinstance(disk, dict):
-        for dsid, dobj in (disk.get("sessions") or {}).items():
-            if isinstance(dobj, dict) and dobj.get("agent_session_id"):
-                disk_agent_sids[str(dsid)] = str(dobj.get("agent_session_id"))
-
-    _, _, proj, _ = _cc_cfg()
-    ok, data, _ = _cc_call(f"/api/v1/projects/{urllib.parse.quote(proj, safe='')}/sessions")
-    source = "cc-connect"
-    raw_list = []
-
-    if ok and isinstance(data, dict) and isinstance(data.get("sessions"), list):
-        raw_list = data["sessions"]
-    else:
-        source = "disk-fallback"
-        if isinstance(disk, dict):
-            sessions_map = disk.get("sessions") or {}
-            active_map = disk.get("active_session") or {}
-            user_meta = disk.get("user_meta") or {}
-            sid_to_key = {}
-            for skey, sids in (disk.get("user_sessions") or {}).items():
-                if isinstance(sids, list):
-                    for sid in sids:
-                        sid_to_key[str(sid)] = str(skey)
-            for sid, sobj in sessions_map.items():
-                if not isinstance(sobj, dict):
-                    continue
-                skey = sid_to_key.get(sid, "")
-                hist = sobj.get("history") or []
-                meta = user_meta.get(skey) or {}
-                raw_list.append({
-                    "id": sid,
-                    "name": sobj.get("name", ""),
-                    "session_key": skey,
-                    "platform": "qq",
-                    "agent_type": sobj.get("agent_type", "acp"),
-                    "agent_session_id": sobj.get("agent_session_id", ""),
-                    "active": active_map.get(skey) == sid,
-                    "live": False,
-                    "history_count": len(hist),
-                    "created_at": sobj.get("created_at", ""),
-                    "updated_at": sobj.get("updated_at", ""),
-                    "last_user_activity": sobj.get("last_user_activity", ""),
-                    "user_name": meta.get("user_name", ""),
-                    "chat_name": meta.get("chat_name", ""),
-                    "last_message": hist[-1] if hist else None,
-                })
-
-    enriched = [
-        _enrich_session_item(
-            item,
-            group_map,
-            mem_names,
-            admin_ids,
-            disk_agent_sids=disk_agent_sids,
-            aliases=aliases,
-        )
-        for item in raw_list
-    ]
-    enriched.sort(
-        key=lambda s: (1 if s["live"] else 0, 1 if s["active"] else 0, s["updated_at"]),
-        reverse=True,
-    )
-
-    live_count = sum(1 for s in enriched if s["live"])
-    active_count = sum(1 for s in enriched if s["active"])
-
+    enriched = []
+    for r in rows or []:
+        ck = str(r.get("chat_key") or "")
+        is_grp = ck.startswith("g:")
+        tid = ck[2:] if is_grp else (ck[3:] if ck.startswith("dm:") else ck)
+        disp = (group_map.get(tid) or f"QQ 群 {tid}") if is_grp else (mem_names.get(tid) or f"QQ {tid}")
+        upd_iso = _ts_to_iso(int(r.get("updated_at") or 0))
+        enriched.append({
+            "id": ck,
+            "name": disp,
+            "session_key": ck,
+            "chat_key": ck,
+            "platform": "qq",
+            "is_group": is_grp,
+            "target_id": tid,
+            "is_admin": (not is_grp) and (tid in admin_ids),
+            "display_name": disp,
+            "agent_type": "acp-native",
+            "agent_session_id": str(r.get("active_agy_sid") or ""),
+            "model": str(r.get("model") or ""),
+            "thought_level": str(r.get("thought_level") or ""),
+            "turns_since_rollover": int(r.get("turns_since_rollover") or 0),
+            "active": True,
+            "live": bool(ok and r.get("active_agy_sid")),
+            "history_count": int(r.get("turns_since_rollover") or 0),
+            "updated_at": upd_iso,
+            "last_message": "",
+        })
+    enriched.sort(key=lambda s: (1 if s["live"] else 0, s["updated_at"]), reverse=True)
     return {
         "sessions": enriched,
         "source": source,
         "total": len(enriched),
-        "live_count": live_count,
-        "active_count": active_count,
+        "live_count": sum(1 for s in enriched if s["live"]),
+        "active_count": len(enriched),
     }
 
 
-def parse_session_messages(history, limit=120, hide_silent=False, query=""):
-    """Clean cc-connect sender prefixes & tag NO_REPLY / FOLLOW_REPEAT messages."""
+def parse_session_messages(history, limit=120, hide_silent=False, query="", is_admin_dm=False):
+    """Clean legacy sender prefixes & tag NO_REPLY / FOLLOW_REPEAT messages."""
     q_low = (query or "").strip().lower()
     silent_count = 0
     replied_count = 0
@@ -1733,10 +1543,10 @@ def parse_session_messages(history, limit=120, hide_silent=False, query=""):
         raw_content = str(msg.get("content") or "")
         ts = str(msg.get("timestamp") or "")
 
-        sender_id = ""
-        sender_name = ""
-        platform = "qq"
-        chat_id = ""
+        sender_id = str(msg.get("sender_id") or "")
+        sender_name = str(msg.get("sender_name") or "")
+        platform = str(msg.get("platform") or "qq")
+        chat_id = str(msg.get("chat_id") or "")
         content = raw_content
 
         m = _SENDER_HEADER_RE.match(raw_content)
@@ -1748,8 +1558,11 @@ def parse_session_messages(history, limit=120, hide_silent=False, query=""):
             content = raw_content[m.end():]
 
         stripped = content.strip()
-        is_silent = bool(role == "assistant" and _NO_REPLY_RE.match(stripped))
-        is_follow_repeat = bool(role == "assistant" and stripped.upper() == "FOLLOW_REPEAT")
+        is_silent = bool(role == "assistant" and _is_silent_assistant_text(stripped, is_admin_dm=is_admin_dm))
+        is_follow_repeat = bool(
+            role == "assistant"
+            and (stripped.upper() == "FOLLOW_REPEAT" or _text_sanitize.is_follow_repeat_only(stripped))
+        )
         media_only = bool(role == "user" and stripped == "")
 
         if role == "assistant":
@@ -1762,10 +1575,8 @@ def parse_session_messages(history, limit=120, hide_silent=False, query=""):
 
         if hide_silent and is_silent:
             continue
-        if q_low:
-            hay = f"{content} {sender_name} {sender_id}".lower()
-            if q_low not in hay:
-                continue
+        if q_low and q_low not in f"{content} {sender_name} {sender_id}".lower():
+            continue
 
         parsed_all.append({
             "index": idx,
@@ -1794,13 +1605,23 @@ def parse_session_messages(history, limit=120, hide_silent=False, query=""):
     }
 
 
+def _normalize_native_chat_key(session_id):
+    sid = str(session_id or "").strip()
+    if sid.startswith(("g:", "dm:")):
+        return sid
+    if sid.startswith("qq:g:"):
+        return f"g:{sid[5:]}"
+    if sid.startswith("qq:"):
+        return f"dm:{sid[3:]}"
+    return ""
+
+
 def get_session_detail(session_id, limit=120, hide_silent=False, query=""):
     sid = str(session_id or "").strip()
     if not sid or "/" in sid or ".." in sid:
         raise ServiceError("无效的会话 ID")
 
     lim = min(max(int(limit or 120), 1), 1000)
-    # Fetch extra history if filtering so caller still gets up to `limit` items
     fetch_lim = min(lim * 3, 1500) if (hide_silent or query) else lim
 
     env = stores.parse_bot_env()
@@ -1808,64 +1629,124 @@ def get_session_detail(session_id, limit=120, hide_silent=False, query=""):
     group_map = napcat_get_group_list().get("group_map", {})
     mem_names = stores._memory_user_map()
 
-    _, _, proj, _ = _cc_cfg()
-    ok, data, status = _cc_call(
-        f"/api/v1/projects/{urllib.parse.quote(proj, safe='')}/sessions/{urllib.parse.quote(sid, safe='')}?history_limit={fetch_lim}"
-    )
-    source = "cc-connect"
-    raw_session = None
+    from hakimi.store import messages as _rt_msgs
+    from hakimi.store import runtime_db as _rt_db
+    from hakimi.store import sessions as _rt_sess
 
-    if ok and isinstance(data, dict):
-        raw_session = data
-    elif status == 404:
+    rt_db_path = _resolve_analytics_runtime_db_path(env)
+    norm_ck = _normalize_native_chat_key(sid)
+
+    sess_row = _rt_sess.get_session(sid, db_path=rt_db_path)
+    if sess_row is None and norm_ck and norm_ck != sid:
+        sess_row = _rt_sess.get_session(norm_ck, db_path=rt_db_path)
+    if sess_row is None:
+        sess_row = _rt_sess.get_session_by_sid(sid, db_path=rt_db_path)
+
+    ck = str((sess_row or {}).get("chat_key") or norm_ck or sid).strip()
+    total_msg_count = 0
+    try:
+        with _rt_db.read_conn(rt_db_path) as conn:
+            cnt_row = conn.execute("SELECT COUNT(*) FROM messages WHERE chat_key = ?", (ck,)).fetchone()
+            total_msg_count = int(cnt_row[0] or 0) if cnt_row else 0
+    except Exception:
+        total_msg_count = 0
+
+    if sess_row is None and total_msg_count == 0:
         raise stores.NotFoundError(f"找不到会话：{sid}")
-    else:
-        source = "disk-fallback"
-        disk = _load_disk_session_store()
-        if isinstance(disk, dict) and sid in (disk.get("sessions") or {}):
-            sobj = disk["sessions"][sid]
-            sid_to_key, user_meta = _build_sid_to_key_map()
-            skey = sid_to_key.get(sid, "")
-            hist = sobj.get("history") or []
-            meta = user_meta.get(skey) or {}
-            raw_session = {
-                "id": sid,
-                "name": sobj.get("name", ""),
-                "session_key": skey,
-                "agent_session_id": sobj.get("agent_session_id", ""),
-                "agent_type": sobj.get("agent_type", "acp"),
-                "platform": "qq",
-                "active": (disk.get("active_session") or {}).get(skey) == sid,
-                "live": False,
-                "history_count": len(hist),
-                "history": hist[-fetch_lim:],
-                "created_at": sobj.get("created_at", ""),
-                "updated_at": sobj.get("updated_at", ""),
-                "user_name": meta.get("user_name", ""),
-                "chat_name": meta.get("chat_name", ""),
-            }
-        else:
-            raise stores.NotFoundError(f"找不到会话：{sid}")
 
+    sess_row = sess_row or {
+        "chat_key": ck,
+        "active_agy_sid": "",
+        "agent_name": "hajimi-chat",
+        "model": "",
+        "thought_level": "",
+        "history_sids": [],
+        "turns_since_rollover": 0,
+        "rollover_due": False,
+        "session_generation": 1,
+        "pending_summary": "",
+        "untrusted_taint": [],
+        "last_active_ts": 0,
+        "updated_at": 0,
+    }
+
+    raw_msgs = (
+        _rt_msgs.search_fts(ck, query, limit=min(fetch_lim, 100), db_path=rt_db_path)
+        if query
+        else _rt_msgs.get_recent(ck, limit=min(fetch_lim, 500), db_path=rt_db_path)
+    )
+
+    is_group, target_id, _ = _parse_session_key(ck, admin_ids)
+    history = [
+        {
+            "role": "assistant" if m.get("is_bot") else "user",
+            "sender_id": str(m.get("user_id") or ""),
+            "sender_name": str(m.get("sender_name") or ""),
+            "platform": "qq",
+            "chat_id": target_id,
+            "content": str(m.get("text") or ""),
+            "timestamp": _ts_to_iso(int(m.get("ts") or 0)),
+        }
+        for m in (raw_msgs or [])
+    ]
+
+    upd_ts = int(sess_row.get("updated_at") or sess_row.get("last_active_ts") or 0)
+    if upd_ts <= 0 and raw_msgs:
+        upd_ts = int(raw_msgs[-1].get("ts") or 0)
+    upd_iso = _ts_to_iso(upd_ts)
+    active_sid = str(sess_row.get("active_agy_sid") or "")
+    core_ok, _ = control_client.get_status(env)
+    disp = (group_map.get(target_id) or f"QQ 群 {target_id}") if is_group else (mem_names.get(target_id) or f"QQ 用户 {target_id}")
+    raw_session = {
+        "id": ck,
+        "name": disp,
+        "session_key": ck,
+        "chat_key": ck,
+        "platform": "qq",
+        "agent_type": "acp-native",
+        "agent_session_id": active_sid,
+        "active": True,
+        "live": bool(core_ok and active_sid),
+        "history_count": total_msg_count,
+        "history": history,
+        "updated_at": upd_iso,
+        "last_user_activity": upd_iso,
+        "last_message": history[-1] if history else None,
+    }
     session_meta = _enrich_session_item(raw_session, group_map, mem_names, admin_ids)
-    session_meta["agent_session_id"] = str(raw_session.get("agent_session_id") or "")
+    session_meta.update({
+        "chat_key": ck,
+        "agent_session_id": active_sid,
+        "agy_session_id": active_sid,
+        "agy_agent": str(sess_row.get("agent_name") or "hajimi-chat"),
+        "model": str(sess_row.get("model") or ""),
+        "thought_level": str(sess_row.get("thought_level") or ""),
+        "turns_since_rollover": int(sess_row.get("turns_since_rollover") or 0),
+        "rollover_due": bool(sess_row.get("rollover_due")),
+        "session_generation": int(sess_row.get("session_generation") or 1),
+        "rollover_count": len(sess_row.get("history_sids") or []),
+        "pending_summary": str(sess_row.get("pending_summary") or ""),
+        "untrusted_taint": list(sess_row.get("untrusted_taint") or []),
+    })
 
     parsed = parse_session_messages(
-        raw_session.get("history") or [],
+        history,
         limit=lim,
         hide_silent=hide_silent,
         query=query,
+        is_admin_dm=bool(session_meta.get("is_admin_dm")),
     )
 
     return {
         "session": session_meta,
         "id": session_meta["id"],
         "session_key": session_meta["session_key"],
+        "chat_key": ck,
         "agent_session_id": session_meta["agent_session_id"],
-        "source": source,
+        "source": "runtime-db",
         "messages": parsed["messages"],
-        "total_history": parsed["total_history"],
-        "history_count": session_meta["history_count"],
+        "total_history": total_msg_count,
+        "history_count": total_msg_count,
         "silent_count": parsed["silent_count"],
         "replied_count": parsed["replied_count"],
         "follow_repeat_count": parsed["follow_repeat_count"],
@@ -1877,26 +1758,16 @@ def delete_session(session_id):
     if not sid or "/" in sid or ".." in sid:
         raise ServiceError("无效的会话 ID")
     env = stores.parse_bot_env()
-    if control_client.is_native_engine(env):
-        ok, data = control_client.delete_session(sid, env=env)
-        if ok:
-            return {"deleted": True, "session_id": sid, "detail": data}
-        try:
-            from hakimi.store import sessions as _rt_sess
-            if _rt_sess.delete_session(sid):
-                return {"deleted": True, "session_id": sid, "detail": {"source": "runtime-db"}}
-        except Exception:
-            pass
-        raise ServiceError(f"删除会话失败：{data}", status_code=502)
-    _, _, proj, _ = _cc_cfg()
-    ok, data, status = _cc_call(
-        f"/api/v1/projects/{urllib.parse.quote(proj, safe='')}/sessions/{urllib.parse.quote(sid, safe='')}",
-        method="DELETE",
-        timeout=3.0,
-    )
-    if not ok:
-        raise ServiceError(f"删除会话失败：{data}", status_code=status or 502)
-    return {"deleted": True, "session_id": sid, "detail": data}
+    ok, data = control_client.delete_session(sid, env=env)
+    if ok:
+        return {"deleted": True, "session_id": sid, "detail": data}
+    try:
+        from hakimi.store import sessions as _rt_sess
+        if _rt_sess.delete_session(sid, db_path=_resolve_analytics_runtime_db_path(env)):
+            return {"deleted": True, "session_id": sid, "detail": {"source": "runtime-db"}}
+    except Exception:
+        pass
+    raise ServiceError(f"删除会话失败：{data}", status_code=502)
 
 
 def send_session_message(payload):
@@ -1910,10 +1781,15 @@ def send_session_message(payload):
     session_key = str(payload.get("session_key") or "").strip()
     chat_type = str(payload.get("chat_type") or payload.get("target_type") or "").strip().lower()
     target_id = str(payload.get("target_id") or payload.get("group_id") or payload.get("user_id") or "").strip()
-    channel = str(payload.get("channel") or payload.get("via") or payload.get("mode") or "cc-connect").strip().lower()
+    channel = str(payload.get("channel") or payload.get("via") or payload.get("mode") or "hakimi-core").strip().lower()
+    force_direct = bool(
+        payload.get("direct_napcat")
+        or payload.get("force_direct")
+        or channel == "napcat-direct"
+    )
 
     if not session_key and target_id:
-        session_key = f"qq:g:{target_id}" if chat_type == "group" else f"qq:{target_id}"
+        session_key = f"g:{target_id}" if chat_type == "group" else f"dm:{target_id}"
 
     if not target_id and session_key:
         is_grp, tid, _ = _parse_session_key(session_key, set())
@@ -1921,41 +1797,59 @@ def send_session_message(payload):
         if not chat_type:
             chat_type = "group" if is_grp else "private"
 
-    if channel != "napcat":
-        env = stores.parse_bot_env()
-        if control_client.is_native_engine(env):
-            ck = (
-                session_key
-                if session_key.startswith(("g:", "dm:"))
-                else (f"g:{target_id}" if (chat_type == "group" or session_key.startswith("qq:g:")) else f"dm:{target_id}")
-            )
-            ok, data = control_client.send_message({"chat_key": ck, "message": message}, env=env)
-            if not ok:
-                raise ServiceError(f"通过 hakimi-core 发送消息失败：{data}", status_code=502)
-            return {"sent": True, "channel": "hakimi-core", "target_id": target_id, "result": data}
+    is_group = bool(chat_type == "group" or session_key.startswith(("qq:g:", "g:")))
+    env = stores.parse_bot_env()
 
-    if channel == "napcat":
+    if session_key.startswith(("g:", "dm:")):
+        ck = session_key
+    elif target_id:
+        ck = f"g:{target_id}" if is_group else f"dm:{target_id}"
+    else:
+        ck = ""
+
+    def _direct_send(path_label, fallback_used=False, fallback_reason=""):
         if not target_id:
             raise ServiceError("缺少目标群号或 QQ 号")
-        if chat_type == "group" or session_key.startswith("qq:g:"):
-            res = napcat_send_group_msg(target_id, message)
-        else:
-            res = napcat_send_private_msg(target_id, message)
-        return {"sent": True, "channel": "napcat", "target_id": target_id, "result": res}
+        res = napcat_send_group_msg(target_id, message) if is_group else napcat_send_private_msg(target_id, message)
+        out = {
+            "sent": True,
+            "channel": "napcat",
+            "requested_channel": channel,
+            "path": path_label,
+            "fallback_used": fallback_used,
+            "target_id": target_id,
+            "chat_key": ck,
+            "result": res,
+        }
+        if fallback_reason:
+            out["fallback_reason"] = fallback_reason
+        return out
 
-    if not session_key:
-        raise ServiceError("缺少 session_key")
+    if force_direct:
+        return _direct_send("napcat_direct_explicit")
 
-    _, _, proj, _ = _cc_cfg()
-    ok, data, status = _cc_call(
-        f"/api/v1/projects/{urllib.parse.quote(proj, safe='')}/send",
-        method="POST",
-        payload={"session_key": session_key, "message": message},
-        timeout=5.0,
-    )
+    if not ck:
+        raise ServiceError("缺少目标群号或 QQ 号")
+
+    if channel == "napcat":
+        # Prefer hakimi-core Control API (OutboundActionEngine + BotMsgIdRing) when Core is reachable
+        core_ok, _ = control_client.get_status(env)
+        if not core_ok:
+            return _direct_send("napcat_direct_fallback", fallback_used=True, fallback_reason="core_offline")
+
+    ok, data = control_client.send_message({"chat_key": ck, "message": message}, env=env)
     if not ok:
-        raise ServiceError(f"cc-connect 发送失败：{data}", status_code=status or 502)
-    return {"sent": True, "channel": "cc-connect", "session_key": session_key, "result": data}
+        raise ServiceError(f"通过 hakimi-core 发送消息失败：{data}", status_code=502)
+    return {
+        "sent": True,
+        "channel": "hakimi-core",
+        "requested_channel": channel,
+        "path": "hakimi-core",
+        "fallback_used": False,
+        "target_id": target_id,
+        "chat_key": ck,
+        "result": data,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2086,26 +1980,21 @@ def _query_processes_windows():
             if isinstance(parsed, dict):
                 parsed = [parsed]
             if isinstance(parsed, list):
+                def _as_int(v):
+                    try:
+                        return int(v or 0)
+                    except (ValueError, TypeError):
+                        return 0
+
                 for item in parsed:
                     if not isinstance(item, dict):
                         continue
-                    try:
-                        pid = int(item.get("ProcessId") or 0)
-                    except (ValueError, TypeError):
-                        continue
+                    pid = _as_int(item.get("ProcessId"))
                     if pid <= 0:
                         continue
-                    try:
-                        ppid = int(item.get("ParentProcessId") or 0)
-                    except (ValueError, TypeError):
-                        ppid = 0
-                    try:
-                        ws_bytes = int(item.get("WorkingSetSize") or 0)
-                    except (ValueError, TypeError):
-                        ws_bytes = 0
-                    rss_kb = max(0, ws_bytes // 1024)
+                    ppid = _as_int(item.get("ParentProcessId"))
+                    rss_kb = max(0, _as_int(item.get("WorkingSetSize")) // 1024)
                     started_str, uptime_s = _parse_win_creation_date(item.get("CreationDate"))
-                    cmd = str(item.get("CommandLine") or "")
                     procs[pid] = {
                         "pid": pid,
                         "ppid": ppid,
@@ -2115,7 +2004,7 @@ def _query_processes_windows():
                         "started": started_str,
                         "started_at": started_str,
                         "uptime_seconds": round(uptime_s, 1) if uptime_s is not None else None,
-                        "command": cmd,
+                        "command": str(item.get("CommandLine") or ""),
                     }
     except Exception:
         pass
@@ -2144,8 +2033,21 @@ def _cmd_lower(cmd):
     return str(cmd or "").replace("\\", "/").lower()
 
 
+def _find_native_proc(procs, pid_file_name, cmd_marker):
+    pid_from_file = _read_pid_file(os.path.join(RUN_DIR, pid_file_name))
+    if pid_from_file and pid_from_file in procs and cmd_marker in _cmd_lower(procs[pid_from_file]["command"]):
+        return procs[pid_from_file]
+    for p in procs.values():
+        clow = _cmd_lower(p["command"])
+        if cmd_marker in clow and "bot_runner.py" not in clow:
+            return p
+    if pid_from_file and _pid_alive(pid_from_file):
+        return procs.get(pid_from_file) or _synthetic_proc(pid_from_file)
+    return None
+
+
 def inspect_processes(force=False):
-    """Inspect local bot processes cross-checked against data/run/*.pid (3s TTL cache)."""
+    """Inspect native hakimi processes cross-checked against data/run/*.pid (3s TTL cache)."""
     now_mono = time.monotonic()
     with _proc_cache_lock:
         if (
@@ -2155,154 +2057,21 @@ def inspect_processes(force=False):
         ):
             return copy.deepcopy(_proc_cache["data"])
 
-    sup_pid_file = _read_pid_file(GUARD_SUP_PID_FILE)
-    worker_pid_file = _read_pid_file(GUARD_WORKER_PID_FILE)
-    cc_pid_file = _read_pid_file(CC_CONNECT_PID_FILE)
-    start_pid_file = _read_pid_file(START_PID_FILE)
-
     procs = _query_processes_windows() if os.name == "nt" else _query_processes_posix()
-
-    def _is_ws_supervisor_cmd(cmd_low):
-        if "bot_runner.py" in cmd_low and "--supervise-ws-guard" in cmd_low:
-            return True
-        if "onebot-ws-guard.py" in cmd_low and ("while true" in cmd_low or "bash -c" in cmd_low):
-            return True
-        return False
-
-    def _is_ws_worker_cmd(cmd_low):
-        return (
-            "onebot-ws-guard.py" in cmd_low
-            and "while true" not in cmd_low
-            and "bash -c" not in cmd_low
-            and "bot_runner.py" not in cmd_low
-            and "--supervise-ws-guard" not in cmd_low
-        )
-
-    def _is_cc_supervisor_cmd(cmd_low):
-        return "bot_runner.py" in cmd_low and "--supervise-cc" in cmd_low
-
-    def _is_cc_connect_cmd(cmd_low):
-        return (
-            ("cc-connect" in cmd_low or "cc-connect.exe" in cmd_low)
-            and "--config" in cmd_low
-            and "config.toml" in cmd_low
-            and "bot_runner.py" not in cmd_low
-            and "--supervise-cc" not in cmd_low
-        )
-
-    ws_sup = None
-    if sup_pid_file and sup_pid_file in procs:
-        cand = procs[sup_pid_file]
-        clow = _cmd_lower(cand["command"])
-        if not clow or _is_ws_supervisor_cmd(clow) or "onebot-ws-guard.py" in clow or "bot_runner.py" in clow:
-            ws_sup = cand
-    if ws_sup is None:
-        for p in procs.values():
-            if _is_ws_supervisor_cmd(_cmd_lower(p["command"])):
-                ws_sup = p
-                break
-    if ws_sup is None and sup_pid_file and _pid_alive(sup_pid_file):
-        ws_sup = _synthetic_proc(sup_pid_file)
-
-    ws_worker = None
-    if worker_pid_file and worker_pid_file in procs:
-        cand = procs[worker_pid_file]
-        clow = _cmd_lower(cand["command"])
-        if not clow or _is_ws_worker_cmd(clow):
-            ws_worker = cand
-    if ws_worker is None:
-        for p in procs.values():
-            if _is_ws_worker_cmd(_cmd_lower(p["command"])):
-                if ws_sup and p["ppid"] == ws_sup["pid"]:
-                    ws_worker = p
-                    break
-                if ws_worker is None:
-                    ws_worker = p
-    if ws_worker is None and worker_pid_file and _pid_alive(worker_pid_file):
-        ws_worker = procs.get(worker_pid_file) or _synthetic_proc(worker_pid_file)
-
-    cc_proc = None
-    if cc_pid_file and cc_pid_file in procs:
-        cand = procs[cc_pid_file]
-        clow = _cmd_lower(cand["command"])
-        if not clow or _is_cc_connect_cmd(clow):
-            cc_proc = cand
-    if cc_proc is None:
-        for p in procs.values():
-            if _is_cc_connect_cmd(_cmd_lower(p["command"])):
-                cc_proc = p
-                break
-    if cc_proc is None and cc_pid_file and _pid_alive(cc_pid_file):
-        cand = procs.get(cc_pid_file)
-        if cand is None or not _is_cc_supervisor_cmd(_cmd_lower(cand["command"])):
-            cc_proc = cand or _synthetic_proc(cc_pid_file)
-
-    my_pid = os.getpid()
-    wrappers = []
-    for p in procs.values():
-        if p["pid"] == my_pid:
-            continue
-        clow = _cmd_lower(p["command"])
-        if (
-            "agy-acp-wrapper.py" in clow
-            and "bot_runner.py" not in clow
-            and "bash -c" not in clow
-            and "sh -c" not in clow
-        ):
-            wrappers.append({
-                "pid": p["pid"],
-                "ppid": p["ppid"],
-                "cpu": p["cpu"],
-                "rss_mb": p["rss_mb"],
-                "started": p["started"],
-                "started_at": p["started_at"],
-                "uptime_seconds": p["uptime_seconds"],
-            })
-    wrappers.sort(key=lambda w: w["pid"])
-
-    start_loop_pid = None
-    if start_pid_file and _pid_alive(start_pid_file):
-        start_loop_pid = start_pid_file
-    else:
-        for p in procs.values():
-            if _is_cc_supervisor_cmd(_cmd_lower(p["command"])):
-                start_loop_pid = p["pid"]
-                break
-
-    core_pid_file = _read_pid_file(os.path.join(RUN_DIR, "hakimi-core.pid"))
-    worker_pid_file = _read_pid_file(os.path.join(RUN_DIR, "hakimi-worker.pid"))
-
-    hakimi_core = None
-    if core_pid_file and core_pid_file in procs and "hakimi.daemons.core" in _cmd_lower(procs[core_pid_file]["command"]):
-        hakimi_core = procs[core_pid_file]
-    if hakimi_core is None:
-        for p in procs.values():
-            if "hakimi.daemons.core" in _cmd_lower(p["command"]) and "bot_runner.py" not in _cmd_lower(p["command"]):
-                hakimi_core = p
-                break
-    if hakimi_core is None and core_pid_file and _pid_alive(core_pid_file):
-        hakimi_core = procs.get(core_pid_file) or _synthetic_proc(core_pid_file)
-
-    hakimi_worker = None
-    if worker_pid_file and worker_pid_file in procs and "hakimi.daemons.worker" in _cmd_lower(procs[worker_pid_file]["command"]):
-        hakimi_worker = procs[worker_pid_file]
-    if hakimi_worker is None:
-        for p in procs.values():
-            if "hakimi.daemons.worker" in _cmd_lower(p["command"]) and "bot_runner.py" not in _cmd_lower(p["command"]):
-                hakimi_worker = p
-                break
-    if hakimi_worker is None and worker_pid_file and _pid_alive(worker_pid_file):
-        hakimi_worker = procs.get(worker_pid_file) or _synthetic_proc(worker_pid_file)
+    hakimi_sup = _find_native_proc(procs, "hakimi-supervisor.pid", "hakimi.daemons.runner")
+    hakimi_core = _find_native_proc(procs, "hakimi-core.pid", "hakimi.daemons.core")
+    hakimi_worker = _find_native_proc(procs, "hakimi-worker.pid", "hakimi.daemons.worker")
 
     result = {
-        "start_loop_pid": start_loop_pid,
-        "ws_guard_supervisor": ws_sup,
-        "ws_guard_worker": ws_worker,
-        "cc_connect": cc_proc,
+        "hakimi_supervisor": hakimi_sup,
         "hakimi_core": hakimi_core,
         "hakimi_worker": hakimi_worker,
-        "acp_wrappers": wrappers,
-        "acp_total_rss_mb": round(sum(w["rss_mb"] for w in wrappers), 1),
+        "start_loop_pid": None,
+        "ws_guard_supervisor": None,
+        "ws_guard_worker": None,
+        "cc_connect": None,
+        "acp_wrappers": [],
+        "acp_total_rss_mb": 0.0,
     }
     with _proc_cache_lock:
         _proc_cache["ts"] = time.monotonic()
@@ -2311,108 +2080,12 @@ def inspect_processes(force=False):
 
 
 # ---------------------------------------------------------------------------
-# Log Parsers (cc-connect slog logfmt + ws-guard)
+# Unified Structured Log Parser (Native Daemons)
 # ---------------------------------------------------------------------------
-
-def _unescape_logfmt_val(val):
-    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        try:
-            return json.loads(val)
-        except Exception:
-            return val[1:-1]
-    return val
-
 
 def _make_log_id(source, offset, raw_line):
     digest = hashlib.sha1(raw_line.encode("utf-8", errors="replace")).hexdigest()[:8]
     return f"{source}:{offset}:{digest}"
-
-
-def parse_cc_log_line(raw_line, offset=0):
-    line = stores.redact_log_secrets(raw_line.rstrip("\r\n"))
-    entry_id = _make_log_id("cc-connect", offset, line)
-
-    if line.startswith("time=") and " level=" in line:
-        pairs = _LOGFMT_TOKEN_RE.findall(line)
-        fields = {}
-        ts = ""
-        level = "INFO"
-        msg = ""
-        for k, v in pairs:
-            uv = _unescape_logfmt_val(v)
-            if k == "time":
-                ts = str(uv)
-            elif k == "level":
-                level = str(uv).upper()
-            elif k == "msg":
-                msg = str(uv)
-            else:
-                fields[k] = uv
-        return {
-            "id": entry_id,
-            "source": "cc-connect",
-            "time": ts,
-            "ts": ts,
-            "level": level,
-            "msg": msg or line,
-            "fields": fields,
-            "raw": line,
-        }
-
-    # Banner / shell line in cc-connect.log
-    level = "INFO"
-    low = line.lower()
-    if "error" in low or "失败" in line or "panic" in low:
-        level = "ERROR"
-    elif "warn" in low or "异常退出" in line:
-        level = "WARN"
-    return {
-        "id": entry_id,
-        "source": "cc-connect",
-        "time": "",
-        "ts": "",
-        "level": level,
-        "msg": line,
-        "fields": {},
-        "raw": line,
-    }
-
-
-def parse_ws_guard_log_line(raw_line, offset=0):
-    line = stores.redact_log_secrets(raw_line.rstrip("\r\n"))
-    entry_id = _make_log_id("ws-guard", offset, line)
-
-    m = _WS_GUARD_LINE_RE.match(line)
-    if m:
-        ts = m.group(1)
-        msg = m.group(2)
-    else:
-        ts = ""
-        msg = line
-
-    low = msg.lower()
-    if any(k in low for k in ("error", "traceback", "exception", "failed")):
-        level = "ERROR"
-    elif any(k in low for k in ("exited", "closed", "timeout", "terminated", "rejected", "retry", "fallback", "busy ttl")):
-        level = "WARN"
-    else:
-        level = "INFO"
-
-    fields = {}
-    gm = re.search(r"\b(g:\d+|u:\d+)\b", msg)
-    if gm:
-        fields["chat"] = gm.group(1)
-
-    return {
-        "id": entry_id,
-        "source": "ws-guard",
-        "time": ts,
-        "ts": ts,
-        "level": level,
-        "msg": msg,
-        "fields": fields,
-        "raw": line,
-    }
 
 
 def _read_tail_lines_with_offsets(path, max_lines=200, max_bytes=512 * 1024):
@@ -2453,65 +2126,249 @@ def _read_tail_lines_with_offsets(path, max_lines=200, max_bytes=512 * 1024):
 
 
 def _entry_sort_ts(entry):
-    ts = entry.get("time") or ""
-    dt = _parse_iso_dt(ts)
-    if dt:
-        if dt.tzinfo is None:
-            return dt.timestamp()
-        return dt.timestamp()
-    return 0.0
+    raw_time = str(entry.get("time") or entry.get("ts") or "").strip()
+    if not raw_time:
+        return 0.0
+    dt = _parse_iso_dt(raw_time)
+    if dt is None and _NATIVE_TIME_ONLY_RE.match(raw_time):
+        today = datetime.date.today().isoformat()
+        dt = _parse_iso_dt(f"{today} {raw_time}")
+    return dt.timestamp() if dt else 0.0
 
 
 def get_worker_jobs(status="", job_type="", limit=100):
     """Fetch background ``worker_jobs`` via Control API or direct ``runtime.db`` read."""
     env = stores.parse_bot_env()
-    if control_client.is_native_engine(env):
-        ok, data = control_client.get_jobs(status=status, job_type=job_type, limit=limit, env=env)
-        if ok and isinstance(data, dict):
-            return {
-                "source": "hakimi-core",
-                "summary": data.get("summary") or {},
-                "jobs": data.get("jobs") or [],
-            }
+    ok, data = control_client.get_jobs(status=status, job_type=job_type, limit=limit, env=env)
+    if ok and isinstance(data, dict):
+        return {
+            "source": "hakimi-core",
+            "summary": data.get("summary") or {},
+            "jobs": data.get("jobs") or [],
+        }
     try:
         from hakimi.store import jobs as _rt_jobs
+        rt_db = _resolve_analytics_runtime_db_path(env)
         return {
             "source": "runtime-db",
-            "summary": _rt_jobs.queue_stats(),
-            "jobs": _rt_jobs.list_jobs(status=status, job_type=job_type, limit=limit),
+            "summary": _rt_jobs.queue_stats(db_path=rt_db),
+            "jobs": _rt_jobs.list_jobs(status=status, job_type=job_type, limit=limit, db_path=rt_db),
         }
     except Exception:
         return {"source": "unavailable", "summary": {}, "jobs": []}
 
 
-def tail_logs(source="all", lines=150, level="", query="", max_bytes=512 * 1024):
+def parse_native_log_line(source, raw_line, offset=0, *, default_date=""):
+    """Unified structured parser for native daemon & fallback log lines."""
+    src = str(source or "hakimi-core").strip()
+    line = stores.redact_log_secrets(raw_line.rstrip("\r\n"))
+    entry_id = _make_log_id(src, offset, line)
+
+    m = _NATIVE_LOG_LINE_RE.match(line)
+    if m:
+        ts, tag, msg = m.group(1), m.group(2), m.group(3)
+        if default_date and _NATIVE_TIME_ONLY_RE.match(ts):
+            ts = f"{default_date} {ts}"
+    else:
+        bm = _START_BANNER_TS_RE.match(line)
+        if bm:
+            ts, tag, msg = f"{bm.group(1)} {bm.group(2)}", "", line
+        else:
+            ts, tag, msg = "", "", line
+
+    low = msg.lower()
+    if any(k in low for k in ("error", "traceback", "exception", "failed", "fatal", "panic", "失败")):
+        level = "ERROR"
+    elif any(k in low for k in ("warn", "warning", "exited", "closed", "timeout", "terminated", "rejected", "retry", "fallback", "lost lease", "offline", "异常退出")):
+        level = "WARN"
+    else:
+        level = "INFO"
+
+    fields = {}
+    if tag and tag != src:
+        fields["tag"] = tag
+    gm = re.search(r"\b(g:\d+|dm:\d+|u:\d+)\b", msg)
+    if gm:
+        fields["chat"] = gm.group(1)
+
+    return {
+        "id": entry_id,
+        "source": src,
+        "time": ts,
+        "ts": ts,
+        "level": level,
+        "msg": msg,
+        "fields": fields,
+        "raw": line,
+    }
+
+
+def _file_mtime_date_str(path):
+    try:
+        st = os.stat(path)
+        return datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
+    except OSError:
+        return ""
+
+
+def _infer_log_anchor_before_offset(path, before_offset=0, max_scan_bytes=256 * 1024):
+    """Scan backwards up to ``max_scan_bytes`` before ``before_offset`` for the latest YYYY-MM-DD HH:MM:SS anchor."""
+    if not path or before_offset <= 0 or not os.path.isfile(path):
+        return "", ""
+    try:
+        start = max(0, int(before_offset) - max_scan_bytes)
+        length = int(before_offset) - start
+        if length <= 0:
+            return "", ""
+        with open(path, "rb") as f:
+            f.seek(start)
+            chunk = f.read(length)
+    except OSError:
+        return "", ""
+    text = chunk.decode("utf-8", errors="replace")
+    last_date = ""
+    last_hms = ""
+    for raw_l in text.splitlines():
+        am = _ANY_LINE_DATE_RE.match(raw_l)
+        if am:
+            last_date = am.group(1)
+            last_hms = am.group(2)
+    return last_date, last_hms
+
+
+def _hms_to_seconds(hms):
+    m = _NATIVE_TIME_ONLY_RE.match(str(hms or ""))
+    if not m:
+        return -1
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+
+
+def _make_native_log_parser(src_name, fpath):
+    """Return a stateful per-file parser that infers YYYY-MM-DD for legacy [HH:MM:SS] lines."""
+    state = {
+        "initialized": False,
+        "date": "",
+        "date_from_file": False,
+        "last_hms": "",
+        "mtime_date": "",
+    }
+
+    def _ensure_init(offset):
+        if state["initialized"]:
+            return
+        state["initialized"] = True
+        mtime_date = _file_mtime_date_str(fpath)
+        state["mtime_date"] = mtime_date
+        anchor_date, anchor_hms = _infer_log_anchor_before_offset(fpath, before_offset=offset)
+        if anchor_date:
+            state["date"] = anchor_date
+            state["date_from_file"] = True
+            state["last_hms"] = anchor_hms
+        else:
+            state["date"] = mtime_date or datetime.date.today().isoformat()
+            state["date_from_file"] = False
+
+    def _parse(raw_line, offset=0):
+        _ensure_init(offset)
+        line_stripped = raw_line.rstrip("\r\n")
+        bm = _START_BANNER_TS_RE.match(line_stripped)
+        if bm:
+            state["date"] = bm.group(1)
+            state["date_from_file"] = True
+            state["last_hms"] = bm.group(2)
+            return parse_native_log_line(src_name, raw_line, offset=offset)
+
+        m = _NATIVE_LOG_LINE_RE.match(line_stripped)
+        if m:
+            raw_ts = m.group(1)
+            dm = _NATIVE_DATE_PREFIX_RE.match(raw_ts)
+            if dm:
+                state["date"] = dm.group(1)
+                state["date_from_file"] = True
+                state["last_hms"] = dm.group(2)
+                return parse_native_log_line(src_name, raw_line, offset=offset)
+            if _NATIVE_TIME_ONLY_RE.match(raw_ts):
+                if state["date_from_file"] and state["date"] and state["last_hms"]:
+                    prev_s = _hms_to_seconds(state["last_hms"])
+                    cur_s = _hms_to_seconds(raw_ts)
+                    if prev_s >= 0 and cur_s >= 0 and (prev_s - cur_s) > (6 * 3600):
+                        try:
+                            next_day = (
+                                datetime.date.fromisoformat(state["date"]) + datetime.timedelta(days=1)
+                            ).isoformat()
+                            cap_day = max(
+                                state["mtime_date"] or "",
+                                datetime.date.today().isoformat(),
+                            )
+                            if not cap_day or next_day <= cap_day:
+                                state["date"] = next_day
+                        except ValueError:
+                            pass
+                state["last_hms"] = raw_ts
+                eff_date = state["date"] or _file_mtime_date_str(fpath) or datetime.date.today().isoformat()
+                return parse_native_log_line(src_name, raw_line, offset=offset, default_date=eff_date)
+
+        return parse_native_log_line(src_name, raw_line, offset=offset)
+
+    return _parse
+
+
+def _find_supervisor_log_path():
+    for fname in ("hakimi-supervisor.log", "supervisor.log", "bot-runner.log"):
+        cand = os.path.join(DATA_DIR, fname)
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def resolve_log_stream_sources(source="all", *, env=None):
+    """Return ``(normalized_source, [(src_name, file_path, parser_fn), ...])`` for logs tail/stream."""
     src = str(source or "all").strip().lower()
-    if src not in ("all", "cc-connect", "ws-guard", "hakimi-core", "hakimi-worker"):
+    if src not in ("all", "hakimi-core", "hakimi-worker", "supervisor", "cc-connect", "ws-guard"):
         src = "all"
+
+    eff_env = env if isinstance(env, dict) else stores.parse_bot_env()
+    is_native = control_client.is_native_engine(eff_env)
+
+    core_log_path = os.path.join(DATA_DIR, "hakimi-core.log")
+    worker_log_path = os.path.join(DATA_DIR, "hakimi-worker.log")
+    sup_log_path = _find_supervisor_log_path()
+
+    def _spec(name, path):
+        return (name, path, _make_native_log_parser(name, path))
+
+    if src == "all":
+        if is_native:
+            files = [_spec("hakimi-core", core_log_path), _spec("hakimi-worker", worker_log_path)]
+            if sup_log_path:
+                files.append(_spec("supervisor", sup_log_path))
+        else:
+            files = [_spec("cc-connect", CC_LOG_PATH), _spec("ws-guard", WS_GUARD_LOG_PATH)]
+    else:
+        path_map = {
+            "hakimi-core": core_log_path,
+            "hakimi-worker": worker_log_path,
+            "supervisor": sup_log_path or os.path.join(DATA_DIR, "hakimi-supervisor.log"),
+            "cc-connect": CC_LOG_PATH,
+            "ws-guard": WS_GUARD_LOG_PATH,
+        }
+        files = [_spec(src, path_map[src])]
+
+    return src, files
+
+
+def tail_logs(source="all", lines=150, level="", query="", max_bytes=512 * 1024):
+    src, files = resolve_log_stream_sources(source=source)
     lim = min(max(int(lines or 150), 1), 2000)
     lvl_filter = str(level or "").strip().upper()
     q_low = str(query or "").strip().lower()
     read_bytes = max(1024, int(max_bytes or (512 * 1024)))
-    core_log_path = os.path.join(DATA_DIR, "hakimi-core.log")
-    worker_log_path = os.path.join(DATA_DIR, "hakimi-worker.log")
 
     entries = []
-    if src in ("all", "cc-connect"):
-        for off, line in _read_tail_lines_with_offsets(CC_LOG_PATH, max_lines=lim, max_bytes=read_bytes):
-            entries.append(parse_cc_log_line(line, offset=off))
-    if src in ("all", "ws-guard"):
-        for off, line in _read_tail_lines_with_offsets(WS_GUARD_LOG_PATH, max_lines=lim, max_bytes=read_bytes):
-            entries.append(parse_ws_guard_log_line(line, offset=off))
-    if src in ("all", "hakimi-core") and os.path.isfile(core_log_path):
-        for off, line in _read_tail_lines_with_offsets(core_log_path, max_lines=lim, max_bytes=read_bytes):
-            ent = parse_ws_guard_log_line(line, offset=off)
-            ent["source"] = "hakimi-core"
-            entries.append(ent)
-    if src in ("all", "hakimi-worker") and os.path.isfile(worker_log_path):
-        for off, line in _read_tail_lines_with_offsets(worker_log_path, max_lines=lim, max_bytes=read_bytes):
-            ent = parse_ws_guard_log_line(line, offset=off)
-            ent["source"] = "hakimi-worker"
-            entries.append(ent)
+    for _src_name, fpath, parser in files:
+        if os.path.isfile(fpath):
+            for off, line in _read_tail_lines_with_offsets(fpath, max_lines=lim, max_bytes=read_bytes):
+                entries.append(parser(line, offset=off))
 
     if src == "all":
         entries.sort(key=_entry_sort_ts)
@@ -2554,11 +2411,22 @@ def _file_stat_sig(path):
         return (0, 0)
 
 
+def _resolve_analytics_runtime_db_path(env=None):
+    if isinstance(env, dict) and str(env.get("RUNTIME_DB_PATH") or "").strip():
+        return os.path.abspath(os.path.expanduser(str(env["RUNTIME_DB_PATH"]).strip()))
+    env_val = str(os.environ.get("RUNTIME_DB_PATH") or "").strip()
+    if env_val:
+        return os.path.abspath(os.path.expanduser(env_val))
+    return os.path.join(DATA_DIR, "runtime.db")
+
+
 def get_analytics(force=False):
+    env = stores.parse_bot_env()
     now_local = datetime.datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
-    cc_sig = _file_stat_sig(CC_LOG_PATH)
-    ws_sig = _file_stat_sig(WS_GUARD_LOG_PATH)
-    cache_key = (cc_sig[0], cc_sig[1], ws_sig[0], ws_sig[1], now_local.strftime("%Y-%m-%dT%H"))
+    rt_db = _resolve_analytics_runtime_db_path(env)
+    rt_sig = _file_stat_sig(rt_db)
+    wal_sig = _file_stat_sig(rt_db + "-wal")
+    cache_key = ("native", rt_sig[0], rt_sig[1], wal_sig[0], wal_sig[1], now_local.strftime("%Y-%m-%dT%H"))
     now_mono = time.monotonic()
 
     with _analytics_cache_lock:
@@ -2570,7 +2438,6 @@ def get_analytics(force=False):
         ):
             return copy.deepcopy(_analytics_cache["data"])
 
-    sid_to_key, user_meta = _build_sid_to_key_map()
     group_map = napcat_get_group_list().get("group_map", {})
     mem_names = stores._memory_user_map()
 
@@ -2579,9 +2446,8 @@ def get_analytics(force=False):
         is_grp, tid, _ = _parse_session_key(sk, set())
         if is_grp:
             return group_map.get(tid) or f"QQ 群 {tid}", True
-        if sk.startswith("qq:"):
-            uname = (user_meta.get(sk) or {}).get("user_name") or mem_names.get(tid) or f"QQ {tid}"
-            return uname, False
+        if sk.startswith(("dm:", "qq:")):
+            return mem_names.get(tid) or f"QQ {tid}", False
         return sk or "未知会话", False
 
     # Prepare last 24 local hourly buckets
@@ -2602,112 +2468,95 @@ def get_analytics(force=False):
             "dur_cnt": 0,
         }
 
-    msg_meta = {}  # msg_id -> {"session_key": ..., "user": ...}
     turns = []
     durations = []
-    chat_stats = {}  # session_key -> {"total", "replied", "silent"}
-
-    # Scan up to last 4 MB of cc-connect.log
-    if os.path.isfile(CC_LOG_PATH):
-        try:
-            size = os.path.getsize(CC_LOG_PATH)
-            start = max(0, size - 4 * 1024 * 1024)
-            with open(CC_LOG_PATH, "rb") as f:
-                f.seek(start)
-                if start > 0:
-                    f.readline()
-                for raw_bytes in f:
-                    line = raw_bytes.decode("utf-8", errors="replace")
-                    if 'msg="message received"' in line:
-                        pairs = dict(_LOGFMT_TOKEN_RE.findall(line))
-                        mid = _unescape_logfmt_val(pairs.get("msg_id", ""))
-                        if mid:
-                            msg_meta[str(mid)] = {
-                                "session_key": str(_unescape_logfmt_val(pairs.get("session", ""))),
-                                "user": str(_unescape_logfmt_val(pairs.get("user", ""))),
-                            }
-                    elif 'msg="turn complete"' in line:
-                        pairs = dict(_LOGFMT_TOKEN_RE.findall(line))
-                        ts_s = str(_unescape_logfmt_val(pairs.get("time", "")))
-                        sid = str(_unescape_logfmt_val(pairs.get("session", "")))
-                        mid = str(_unescape_logfmt_val(pairs.get("msg_id", "")))
-                        dur = _parse_go_duration(_unescape_logfmt_val(pairs.get("turn_duration", "")))
-                        resp_len = 0
-                        try:
-                            resp_len = int(_unescape_logfmt_val(pairs.get("response_len", "0")))
-                        except ValueError:
-                            pass
-                        silent = str(_unescape_logfmt_val(pairs.get("silent", "false"))).lower() == "true"
-
-                        meta = msg_meta.get(mid) or {}
-                        skey = meta.get("session_key") or sid_to_key.get(sid) or sid
-                        user = meta.get("user") or ""
-
-                        if dur is not None and dur >= 0:
-                            durations.append(dur)
-
-                        dt = _parse_iso_dt(ts_s)
-                        if dt:
-                            dt_local = dt.astimezone()
-                            hkey = dt_local.strftime("%Y-%m-%dT%H:00")
-                            if hkey in hourly_buckets:
-                                hb = hourly_buckets[hkey]
-                                hb["total"] += 1
-                                if silent:
-                                    hb["silent"] += 1
-                                else:
-                                    hb["replied"] += 1
-                                if dur is not None and dur >= 0:
-                                    hb["dur_sum"] += dur
-                                    hb["dur_cnt"] += 1
-                            time_short = dt_local.strftime("%H:%M:%S")
-                        else:
-                            time_short = ts_s
-
-                        cs = chat_stats.setdefault(skey, {"total": 0, "replied": 0, "silent": 0, "dur_sum": 0.0, "dur_cnt": 0})
-                        cs["total"] += 1
-                        if silent:
-                            cs["silent"] += 1
-                        else:
-                            cs["replied"] += 1
-                        if dur is not None and dur >= 0:
-                            cs["dur_sum"] += dur
-                            cs["dur_cnt"] += 1
-
-                        turns.append({
-                            "time": ts_s,
-                            "time_short": time_short,
-                            "session_id": sid,
-                            "session": skey,
-                            "user": user,
-                            "duration_sec": round(dur, 2) if dur is not None else 0.0,
-                            "response_len": resp_len,
-                            "silent": silent,
-                        })
-        except OSError:
-            pass
-
-    # Count repeat joins & forward cards from last 2 MB of ws-guard.log
+    chat_stats = {}
     repeat_joins = 0
     repeat_offers = 0
     forward_cards = 0
-    if os.path.isfile(WS_GUARD_LOG_PATH):
+
+    if rt_db and os.path.isfile(rt_db):
         try:
-            ws_size = os.path.getsize(WS_GUARD_LOG_PATH)
-            ws_start = max(0, ws_size - _WS_ANALYTICS_MAX_BYTES)
-            with open(WS_GUARD_LOG_PATH, "rb") as f:
-                f.seek(ws_start)
-                if ws_start > 0:
-                    f.readline()
-                for raw_bytes in f:
-                    line = raw_bytes.decode("utf-8", errors="replace")
-                    if "Joining repeat chain" in line or "Following repeat chain" in line:
-                        repeat_joins += 1
-                    elif "asking the model whether to join" in line:
-                        repeat_offers += 1
-                    elif "send_group_forward_msg" in line or "send_private_forward_msg" in line:
-                        forward_cards += 1
-        except OSError:
+            cutoff_ts = (now_local - datetime.timedelta(days=7)).timestamp()
+            cutoff_day = (now_local - datetime.timedelta(days=7)).strftime("%Y-%m-%d")
+            with _sqlite_util.read_conn(rt_db) as conn:
+                rows = conn.execute(
+                    "SELECT ts, hour_key, session_key, chat_type, group_id, "
+                    "sender_id, sender_name, agent_session_id, is_silent, "
+                    "duration_ms, response_len "
+                    "FROM token_events "
+                    "WHERE ts >= ? AND source IN ('chat', 'history_followup') "
+                    "ORDER BY ts DESC, id DESC LIMIT 2000",
+                    (cutoff_ts,),
+                ).fetchall()
+                for r in reversed(rows):
+                    ts_f = float(r["ts"] or 0.0)
+                    dur_ms = int(r["duration_ms"] or 0)
+                    dur = (dur_ms / 1000.0) if dur_ms > 0 else 0.0
+                    resp_len = int(r["response_len"] or 0)
+                    silent = bool(int(r["is_silent"] or 0))
+                    skey = str(r["session_key"] or "").strip()
+                    if not skey:
+                        gid = str(r["group_id"] or "").strip()
+                        suid = str(r["sender_id"] or "").strip()
+                        skey = f"g:{gid}" if gid else (f"dm:{suid}" if suid else "unknown")
+                    sid = str(r["agent_session_id"] or "")
+                    user = str(r["sender_name"] or r["sender_id"] or "")
+
+                    if dur_ms > 0:
+                        durations.append(dur)
+
+                    dt_local = datetime.datetime.fromtimestamp(ts_f).astimezone() if ts_f > 0 else None
+                    hkey = str(r["hour_key"] or "").strip()
+                    if (not hkey or hkey not in hourly_buckets) and dt_local is not None:
+                        hkey = dt_local.strftime("%Y-%m-%dT%H:00")
+                    if hkey in hourly_buckets:
+                        hb = hourly_buckets[hkey]
+                        hb["total"] += 1
+                        hb["silent" if silent else "replied"] += 1
+                        if dur_ms > 0:
+                            hb["dur_sum"] += dur
+                            hb["dur_cnt"] += 1
+
+                    ts_iso = dt_local.isoformat(timespec="seconds") if dt_local is not None else ""
+                    time_short = dt_local.strftime("%H:%M:%S") if dt_local is not None else ""
+
+                    cs = chat_stats.setdefault(
+                        skey,
+                        {"total": 0, "replied": 0, "silent": 0, "dur_sum": 0.0, "dur_cnt": 0},
+                    )
+                    cs["total"] += 1
+                    cs["silent" if silent else "replied"] += 1
+                    if dur_ms > 0:
+                        cs["dur_sum"] += dur
+                        cs["dur_cnt"] += 1
+
+                    turns.append({
+                        "time": ts_iso,
+                        "time_short": time_short,
+                        "session_id": sid,
+                        "session": skey,
+                        "user": user,
+                        "duration_sec": round(dur, 2),
+                        "response_len": resp_len,
+                        "silent": silent,
+                    })
+
+                cnt_rows = conn.execute(
+                    "SELECT metric, COALESCE(SUM(count), 0) AS total "
+                    "FROM event_counters WHERE day_key >= ? GROUP BY metric",
+                    (cutoff_day,),
+                ).fetchall()
+                for cr in cnt_rows:
+                    mname = str(cr["metric"] or "").strip()
+                    mval = int(cr["total"] or 0)
+                    if mname in ("repeat_replies", "repeat_joins"):
+                        repeat_joins += mval
+                    elif mname == "repeat_offers":
+                        repeat_offers += mval
+                    elif mname == "forward_sends":
+                        forward_cards += mval
+        except (sqlite3.Error, OSError):
             pass
 
     total_turns = len(turns)
@@ -2720,10 +2569,8 @@ def get_analytics(force=False):
     p50_dur = round(_percentile(durations_sorted, 50), 2)
     p95_dur = round(_percentile(durations_sorted, 95), 2)
 
-    hourly = []
-    for hkey in hour_keys:
-        hb = hourly_buckets[hkey]
-        hourly.append({
+    hourly = [
+        {
             "hour": hb["hour"],
             "label": hb["label"],
             "hour_iso": hb["hour_iso"],
@@ -2731,7 +2578,10 @@ def get_analytics(force=False):
             "replied": hb["replied"],
             "silent": hb["silent"],
             "avg_sec": round(hb["dur_sum"] / hb["dur_cnt"], 2) if hb["dur_cnt"] > 0 else 0.0,
-        })
+        }
+        for hkey in hour_keys
+        for hb in (hourly_buckets[hkey],)
+    ]
 
     top_chats = []
     for skey, cs in chat_stats.items():
@@ -2784,21 +2634,18 @@ def get_analytics(force=False):
 
 
 # ---------------------------------------------------------------------------
-# Token Usage Analytics (SQLite Ledger + Incremental cc-connect.log Backfill)
+# Token Usage Analytics (SQLite Ledger)
 # ---------------------------------------------------------------------------
 
 def get_token_usage(range_key="24h", chat_filter="all", query="", sort_by="total_tokens"):
-    _, user_meta = _build_sid_to_key_map()
-    group_map = napcat_get_group_list().get("group_map", {})
-    mem_names = stores._memory_user_map()
     return token_usage.get_usage_dashboard(
         range_key=range_key,
         chat_filter=chat_filter,
         query=query,
         sort_by=sort_by,
-        group_map=group_map,
-        user_meta=user_meta,
-        mem_names=mem_names,
+        group_map=napcat_get_group_list().get("group_map", {}),
+        user_meta={},
+        mem_names=stores._memory_user_map(),
         cc_log_path=CC_LOG_PATH,
         sessions_dir=SESSIONS_DIR,
     )
@@ -2808,16 +2655,13 @@ def get_token_chat_detail(session_key, range_key="24h", limit=50):
     skey = str(session_key or "").strip()
     if not skey or "/" in skey or ".." in skey:
         raise ServiceError("无效的会话标识")
-    _, user_meta = _build_sid_to_key_map()
-    group_map = napcat_get_group_list().get("group_map", {})
-    mem_names = stores._memory_user_map()
     return token_usage.get_chat_detail(
         skey,
         range_key=range_key,
         limit=limit,
-        group_map=group_map,
-        user_meta=user_meta,
-        mem_names=mem_names,
+        group_map=napcat_get_group_list().get("group_map", {}),
+        user_meta={},
+        mem_names=stores._memory_user_map(),
         cc_log_path=CC_LOG_PATH,
         sessions_dir=SESSIONS_DIR,
     )
@@ -2883,7 +2727,8 @@ def _build_group_requests_context(force_groups=False):
 
     try:
         procs = inspect_processes()
-        ws_guard_running = bool(procs.get("ws_guard_worker") is not None)
+        core_p = procs.get("hakimi_core")
+        ws_guard_running = bool(core_p and core_p.get("pid") is not None)
     except Exception:
         ws_guard_running = False
 
@@ -3012,6 +2857,23 @@ def _build_group_requests_groups(gr, policy, ctx, extra_items=None):
     return groups_out
 
 
+_EMPTY_REQ_COUNTS = {"pending": 0, "approved": 0, "rejected": 0, "failed": 0, "total": 0}
+
+
+def _fetch_request_counts(gr):
+    return (gr.list_requests(status="all", limit=1, offset=0) or {}).get("counts") or dict(_EMPTY_REQ_COUNTS)
+
+
+def _build_policy_groups_response(gr, policy):
+    ctx = _build_group_requests_context()
+    extra_items = []
+    try:
+        extra_items = (gr.list_requests(status="all", limit=500, offset=0) or {}).get("items") or []
+    except Exception:
+        pass
+    return {"policy": policy, "groups": _build_group_requests_groups(gr, policy, ctx, extra_items=extra_items)}
+
+
 def list_group_requests(
     status="all",
     group_id="",
@@ -3052,13 +2914,7 @@ def list_group_requests(
 
     return {
         "items": items,
-        "counts": res.get("counts") or {
-            "pending": 0,
-            "approved": 0,
-            "rejected": 0,
-            "failed": 0,
-            "total": 0,
-        },
+        "counts": res.get("counts") or dict(_EMPTY_REQ_COUNTS),
         "policy": policy,
         "groups": groups,
         "napcat_online": ctx["napcat_online"],
@@ -3091,13 +2947,7 @@ def sync_group_requests(count=50):
     ]
     return {
         "sync": sync_out,
-        "counts": res.get("counts") or {
-            "pending": 0,
-            "approved": 0,
-            "rejected": 0,
-            "failed": 0,
-            "total": 0,
-        },
+        "counts": res.get("counts") or dict(_EMPTY_REQ_COUNTS),
         "items": items,
         "latest_seq": int(res.get("latest_seq") or 0),
     }
@@ -3126,13 +2976,7 @@ def _execute_single_group_request(req_id, approve, reason="", send_welcome=True)
     if req_obj is None:
         req_obj = gr.get_request(rid)
     enriched_req = _enrich_group_request_item(req_obj, ctx["group_map"], ctx["role_map"])
-    counts = (gr.list_requests(status="all", limit=1, offset=0) or {}).get("counts") or {
-        "pending": 0,
-        "approved": 0,
-        "rejected": 0,
-        "failed": 0,
-        "total": 0,
-    }
+    counts = _fetch_request_counts(gr)
 
     if not res.get("ok"):
         already = bool(res.get("already_handled"))
@@ -3234,36 +3078,18 @@ def batch_group_requests(ids, action="approve", reason=""):
                 "request": None,
             })
 
-    counts = (gr.list_requests(status="all", limit=1, offset=0) or {}).get("counts") or {
-        "pending": 0,
-        "approved": 0,
-        "rejected": 0,
-        "failed": 0,
-        "total": 0,
-    }
     return {
         "processed": len(clean_ids),
         "succeeded": succeeded,
         "failed": failed,
         "results": results,
-        "counts": counts,
+        "counts": _fetch_request_counts(gr),
     }
 
 
 def get_group_requests_policy():
     gr = _get_group_requests_mod()
-    policy = gr.load_policy(force=True)
-    ctx = _build_group_requests_context()
-    extra_items = []
-    try:
-        extra_items = (gr.list_requests(status="all", limit=500, offset=0) or {}).get("items") or []
-    except Exception:
-        pass
-    groups = _build_group_requests_groups(gr, policy, ctx, extra_items=extra_items)
-    return {
-        "policy": policy,
-        "groups": groups,
-    }
+    return _build_policy_groups_response(gr, gr.load_policy(force=True))
 
 
 def _validate_group_request_rule_enums(gr, rule_obj, *, scope_label="global"):
@@ -3321,17 +3147,7 @@ def update_group_requests_policy(payload):
     except ValueError as exc:
         raise stores.StoreError(str(exc), status_code=400)
 
-    ctx = _build_group_requests_context()
-    extra_items = []
-    try:
-        extra_items = (gr.list_requests(status="all", limit=500, offset=0) or {}).get("items") or []
-    except Exception:
-        pass
-    groups = _build_group_requests_groups(gr, saved, ctx, extra_items=extra_items)
-    return {
-        "policy": saved,
-        "groups": groups,
-    }
+    return _build_policy_groups_response(gr, saved)
 
 
 def test_group_requests_policy(payload):
@@ -3344,8 +3160,7 @@ def test_group_requests_policy(payload):
         raise stores.StoreError("policy 必须是对象", status_code=400)
 
     if isinstance(draft_policy, dict):
-        cur = gr.load_policy(force=True)
-        policy = copy.deepcopy(cur)
+        policy = copy.deepcopy(gr.load_policy(force=True))
         if "enabled" in draft_policy:
             policy["enabled"] = bool(draft_policy["enabled"])
         if isinstance(draft_policy.get("global"), dict):
@@ -3355,10 +3170,9 @@ def test_group_requests_policy(payload):
     else:
         policy = gr.load_policy(force=True)
 
-    if isinstance(payload.get("request"), dict):
-        req = dict(payload["request"])
-    else:
-        req = {k: v for k, v in payload.items() if k != "policy"}
+    req = dict(payload["request"]) if isinstance(payload.get("request"), dict) else {
+        k: v for k, v in payload.items() if k != "policy"
+    }
     req.setdefault("sub_type", "add")
     req.setdefault("group_id", "")
     req.setdefault("user_id", "")
@@ -3379,17 +3193,7 @@ def clear_group_requests(before_days=0):
     if days < 0:
         raise stores.StoreError("before_days 不能为负数", status_code=400)
     deleted = int(gr.clear_handled_requests(before_days=days) or 0)
-    counts = (gr.list_requests(status="all", limit=1, offset=0) or {}).get("counts") or {
-        "pending": 0,
-        "approved": 0,
-        "rejected": 0,
-        "failed": 0,
-        "total": 0,
-    }
-    return {
-        "deleted": deleted,
-        "counts": counts,
-    }
+    return {"deleted": deleted, "counts": _fetch_request_counts(gr)}
 
 
 # ---------------------------------------------------------------------------
@@ -3448,9 +3252,8 @@ def get_overview(force=False):
 
 
 def _compute_overview_locked():
-
     env = stores.parse_bot_env()
-    _, _, _, mgmt_port = _cc_cfg()
+    core_port = _core_api_port(env)
     webui_meta = stores.get_napcat_webui_meta()
 
     procs = inspect_processes()
@@ -3459,7 +3262,6 @@ def _compute_overview_locked():
     nc_groups = napcat_get_group_list()
     docker_info = get_napcat_docker_status()
 
-    cc_ok, cc_status_data = cc_get_status()
     sess_data = list_sessions()
     consistency = stores.check_config_consistency()
     plugins_state = stores.get_plugins_state()
@@ -3467,13 +3269,8 @@ def _compute_overview_locked():
     mem_data = stores.get_memory_summary_stats()
     mem_stats = mem_data["stats"]
 
-    ws_sup = procs["ws_guard_supervisor"]
-    ws_worker = procs["ws_guard_worker"]
-    cc_proc = procs["cc_connect"]
-    wrappers = procs["acp_wrappers"]
-
-    ws_tail = tail_logs(source="ws-guard", lines=5, max_bytes=16384).get("entries") or []
-    ws_last_event = ws_tail[-1]["msg"] if ws_tail else ""
+    recent_tail = tail_logs(source="hakimi-core", lines=5, max_bytes=16384).get("entries") or []
+    last_event = recent_tail[-1]["msg"] if recent_tail else ""
 
     http_url = (env.get("NAPCAT_HTTP_URL") or "http://127.0.0.1:3000").strip()
     ws_url = (env.get("NAPCAT_WS_URL") or "ws://127.0.0.1:3001").strip()
@@ -3525,74 +3322,45 @@ def _compute_overview_locked():
         "error": login_info.get("error") or nc_status.get("error") or "",
     }
 
-    ws_ok = bool(ws_worker is not None)
-    ws_service = {
-        "ok": ws_ok,
-        "running": ws_ok,
-        "status": "running" if ws_ok else "stopped",
-        "pid": ws_worker.get("pid") if ws_worker else None,
-        "worker_pid": ws_worker.get("pid") if ws_worker else None,
-        "worker_alive": ws_ok,
-        "supervisor_pid": ws_sup.get("pid") if ws_sup else None,
-        "supervisor_alive": bool(ws_sup is not None and ws_sup.get("pid") is not None),
-        "rss_mb": ws_worker.get("rss_mb", 0.0) if ws_worker else 0.0,
-        "started": ws_worker.get("started", "") if ws_worker else "",
-        "uptime_seconds": ws_worker.get("uptime_seconds") if ws_worker else None,
-        "listen_port": int(env.get("GUARD_LISTEN_PORT", "3002") or 3002),
-        "udp_port": int(env.get("GUARD_UDP_PORT", "3003") or 3003),
-        "last_event": ws_last_event,
-    }
-
-    cc_running = bool(cc_ok or (cc_proc is not None and cc_proc.get("pid") is not None))
-    cc_version = ""
-    cc_uptime = cc_proc.get("uptime_seconds") if cc_proc else None
-    cc_platforms = []
-    cc_projects_count = 0
-    if cc_ok and isinstance(cc_status_data, dict):
-        cc_version = str(cc_status_data.get("version") or "")
-        if cc_status_data.get("uptime_seconds") is not None:
-            cc_uptime = cc_status_data.get("uptime_seconds")
-        cc_platforms = cc_status_data.get("connected_platforms") or []
-        cc_projects_count = int(cc_status_data.get("projects_count") or 0)
-
-    cc_service = {
-        "ok": bool(cc_ok),
-        "running": cc_running,
-        "status": "running" if cc_ok else ("degraded" if cc_running else "stopped"),
-        "pid": cc_proc.get("pid") if cc_proc else None,
-        "rss_mb": cc_proc.get("rss_mb", 0.0) if cc_proc else 0.0,
-        "started": cc_proc.get("started", "") if cc_proc else "",
-        "version": cc_version,
-        "uptime_seconds": cc_uptime,
-        "connected_platforms": cc_platforms,
-        "projects_count": cc_projects_count,
-        "sessions_count": sess_data["total"],
-        "active_sessions": sess_data["live_count"],
-        "live_sessions": sess_data["live_count"],
-        "acp_processes": len(wrappers),
-        "management_port": mgmt_port,
-        "start_loop_pid": procs["start_loop_pid"],
-        "error": "" if cc_ok else str(cc_status_data),
-    }
-
-    acp_service = {
-        "ok": len(wrappers) > 0 or cc_ok,
-        "running": len(wrappers) > 0,
-        "count": len(wrappers),
-        "process_count": len(wrappers),
-        "active_count": len(wrappers),
-        "rss_mb": procs["acp_total_rss_mb"],
-        "total_rss_mb": procs["acp_total_rss_mb"],
-        "workers": wrappers,
-        "processes": wrappers,
-    }
-
-    is_native = control_client.is_native_engine(env)
+    sup_proc = procs.get("hakimi_supervisor")
     core_proc = procs.get("hakimi_core")
     worker_proc = procs.get("hakimi_worker")
-    core_ok, core_live = control_client.get_status(env) if is_native else (False, {})
+    core_ok, core_live = control_client.get_status(env)
+    core_live = core_live if isinstance(core_live, dict) else {}
     core_running = bool(core_ok or (core_proc is not None and core_proc.get("pid") is not None))
     worker_running = bool(worker_proc is not None and worker_proc.get("pid") is not None)
+    acp_pool_info = core_live.get("acp_pool") if (core_ok and isinstance(core_live.get("acp_pool"), dict)) else {}
+    raw_chat_procs = acp_pool_info.get("chat_procs")
+    chat_procs_list = [p for p in raw_chat_procs if isinstance(p, dict)] if isinstance(raw_chat_procs, list) else []
+    raw_admin_proc = acp_pool_info.get("admin_proc")
+    admin_proc_dict = raw_admin_proc if isinstance(raw_admin_proc, dict) else None
+
+    acp_proc_entries = []
+    for p in chat_procs_list:
+        if p.get("alive", True):
+            item = dict(p)
+            item.setdefault("role", "chat")
+            acp_proc_entries.append(item)
+    if admin_proc_dict is not None and admin_proc_dict.get("alive", True):
+        item = dict(admin_proc_dict)
+        item.setdefault("role", "admin")
+        acp_proc_entries.append(item)
+
+    acp_proc_count = len(acp_proc_entries)
+    try:
+        acp_active_chats = max(0, int(acp_pool_info.get("active_chats") or 0))
+    except (TypeError, ValueError):
+        acp_active_chats = 0
+    legacy_acp_count = 0
+    for _acp_k in ("active_sessions", "size"):
+        if acp_pool_info.get(_acp_k) is not None:
+            try:
+                legacy_acp_count = max(0, int(acp_pool_info.get(_acp_k) or 0))
+                break
+            except (TypeError, ValueError):
+                pass
+    acp_count = acp_proc_count if acp_proc_count > 0 else (acp_active_chats if acp_active_chats > 0 else legacy_acp_count)
+    acp_active_count = acp_active_chats if acp_active_chats > 0 else (legacy_acp_count if legacy_acp_count > 0 else acp_proc_count)
 
     hakimi_core_service = {
         "ok": bool(core_ok),
@@ -3602,7 +3370,7 @@ def _compute_overview_locked():
         "rss_mb": core_proc.get("rss_mb", 0.0) if core_proc else 0.0,
         "uptime_seconds": core_live.get("uptime_secs") if core_ok else (core_proc.get("uptime_seconds") if core_proc else None),
         "napcat_ws_connected": bool(core_live.get("napcat_ws_connected")) if core_ok else False,
-        "acp_pool": core_live.get("acp_pool") if core_ok else {},
+        "acp_pool": acp_pool_info,
         "worker_jobs": core_live.get("worker_jobs") if core_ok else {},
     }
     hakimi_worker_service = {
@@ -3614,25 +3382,58 @@ def _compute_overview_locked():
         "uptime_seconds": worker_proc.get("uptime_seconds") if worker_proc else None,
     }
 
-    if is_native:
-        # Mirror live native health cleanly onto overview summary cards
-        cc_service["ok"] = bool(core_ok)
-        cc_service["running"] = core_running
-        cc_service["status"] = hakimi_core_service["status"]
-        cc_service["pid"] = hakimi_core_service["pid"]
-        cc_service["rss_mb"] = hakimi_core_service["rss_mb"]
-        cc_service["uptime_seconds"] = hakimi_core_service["uptime_seconds"]
-        cc_service["version"] = "hakimi-core (native)"
-        cc_service["error"] = "" if core_ok else str(core_live.get("error") or "")
-        ws_service["ok"] = bool(core_ok and hakimi_core_service["napcat_ws_connected"])
-        ws_service["running"] = core_running
-        ws_service["status"] = "running" if ws_service["ok"] else ("degraded" if core_running else "stopped")
-        ws_service["pid"] = hakimi_core_service["pid"]
-        up_count = sum(1 for x in (napcat_ok, core_ok, worker_running) if x)
-        overall = "healthy" if up_count == 3 else ("stopped" if up_count == 0 else "degraded")
-    else:
-        up_count = sum(1 for x in (napcat_ok, ws_ok, cc_ok) if x)
-        overall = "healthy" if up_count == 3 and consistency["valid"] else ("stopped" if up_count == 0 else "degraded")
+    # Backwards-compatible summary cards mirroring live native health for WebUI JS views
+    ws_ok = bool(core_ok and hakimi_core_service["napcat_ws_connected"])
+    ws_service = {
+        "ok": ws_ok,
+        "running": core_running,
+        "status": "running" if ws_ok else ("degraded" if core_running else "stopped"),
+        "pid": hakimi_core_service["pid"],
+        "worker_pid": hakimi_worker_service["pid"],
+        "worker_alive": worker_running,
+        "supervisor_pid": sup_proc.get("pid") if sup_proc else None,
+        "supervisor_alive": bool(sup_proc is not None and sup_proc.get("pid") is not None),
+        "rss_mb": hakimi_core_service["rss_mb"],
+        "started": core_proc.get("started", "") if core_proc else "",
+        "uptime_seconds": hakimi_core_service["uptime_seconds"],
+        "listen_port": core_port,
+        "udp_port": int(env.get("GUARD_UDP_PORT", "3003") or 3003),
+        "last_event": last_event,
+    }
+    cc_service = {
+        "ok": bool(core_ok),
+        "running": core_running,
+        "status": hakimi_core_service["status"],
+        "pid": hakimi_core_service["pid"],
+        "rss_mb": hakimi_core_service["rss_mb"],
+        "started": core_proc.get("started", "") if core_proc else "",
+        "version": "hakimi-core (native)",
+        "uptime_seconds": hakimi_core_service["uptime_seconds"],
+        "connected_platforms": ["qq"] if ws_ok else [],
+        "projects_count": 1 if core_ok else 0,
+        "sessions_count": sess_data["total"],
+        "active_sessions": sess_data["live_count"],
+        "live_sessions": sess_data["live_count"],
+        "acp_processes": acp_count,
+        "management_port": core_port,
+        "start_loop_pid": sup_proc.get("pid") if sup_proc else None,
+        "error": "" if core_ok else str(core_live.get("error") or ""),
+    }
+    acp_service = {
+        "ok": bool(core_ok or acp_count > 0 or acp_active_count > 0),
+        "running": bool(core_ok and (acp_count > 0 or acp_active_count > 0)),
+        "count": acp_count,
+        "process_count": acp_proc_count if acp_proc_count > 0 else acp_count,
+        "active_count": acp_active_count,
+        "active_chats": acp_active_chats,
+        "rss_mb": 0.0,
+        "total_rss_mb": 0.0,
+        "workers": acp_proc_entries,
+        "processes": acp_proc_entries,
+    }
+
+    up_count = sum(1 for x in (napcat_ok, core_ok, worker_running) if x)
+    overall = "healthy" if up_count == 3 else ("stopped" if up_count == 0 else "degraded")
 
     group_sess_cnt = sum(1 for s in sess_data["sessions"] if s["is_group"])
     dm_sess_cnt = sess_data["total"] - group_sess_cnt
@@ -3658,27 +3459,20 @@ def _compute_overview_locked():
         if not isinstance(_p, dict):
             continue
         _pid = _p.get("id")
+        _eff = bool(_p.get("effective_enabled", _p.get("enabled", True)))
         if _pid == "poke_wakeup":
-            poke_plugin_on = bool(_p.get("effective_enabled", _p.get("enabled", True)))
+            poke_plugin_on = _eff
         elif _pid == "group_join_welcome":
-            join_plugin_on = bool(_p.get("effective_enabled", _p.get("enabled", True)))
+            join_plugin_on = _eff
         elif _pid == "multimodal_vision":
-            _v_on = bool(_p.get("effective_enabled", _p.get("enabled", True)))
             _v_set = _p.get("settings") if isinstance(_p.get("settings"), dict) else {}
-            vision_quoted_plugin_on = _v_on and bool(_v_set.get("quoted_images", True))
+            vision_quoted_plugin_on = _eff and bool(_v_set.get("quoted_images", True))
         elif _pid == "forward_msg_read":
-            forward_read_plugin_on = bool(_p.get("effective_enabled", _p.get("enabled", True)))
+            forward_read_plugin_on = _eff
 
     raw_agy_home = str(env.get("BOT_AGY_HOME") or "").strip()
     valid_agy_home, agy_home_err = bot_env.validate_bot_agy_home(raw_agy_home, project_dir=PROJECT_DIR)
-    explicit_agy_bin = str(env.get("AGY_BIN") or "").strip()
-    agy_pinned = False
-    if explicit_agy_bin and valid_agy_home and bot_runner is not None:
-        try:
-            resolved_agy = bot_env.resolve_agy_bin(explicit=explicit_agy_bin)
-            agy_pinned = bool(bot_runner._is_pinned_agy_bin(resolved_agy, valid_agy_home))
-        except Exception:
-            agy_pinned = False
+    agy_pinned = _is_agy_pinned(str(env.get("AGY_BIN") or "").strip(), valid_agy_home)
 
     prompt_mode = stores._resolve_prompt_mode(env)
     lean_agent_enabled = stores._bool_flag(env.get("BOT_LEAN_AGENT", "0"), False)
@@ -3699,7 +3493,7 @@ def _compute_overview_locked():
     aliases_map = _read_session_aliases_readonly()
 
     runtime = {
-        "core_engine": "native" if control_client.is_native_engine(env) else "cc_connect",
+        "core_engine": "native",
         "dlq_count": int(mem_stats.get("dlq_count") or 0),
         "tombstones_count": int(mem_stats.get("tombstones_count") or 0),
         "thought_level": env.get("AGY_THOUGHT_LEVEL", "medium"),
@@ -3802,11 +3596,7 @@ def _compute_overview_locked():
         "lean_agent_in_sync": lean_agent_in_sync,
         "problems": consistency["problems"],
         "checks": consistency["checks"] + [
-            {
-                "name": "chat-sandbox 人设同步",
-                "ok": effective_sandbox_ok,
-                "detail": sync_detail,
-            },
+            {"name": "chat-sandbox 人设同步", "ok": effective_sandbox_ok, "detail": sync_detail},
             {
                 "name": "chat-sandbox 目录洁净",
                 "ok": sandbox_clean,
@@ -3847,20 +3637,17 @@ def _compute_overview_locked():
         "source": sess_data["source"],
     }
 
-    _, ov_user_meta = _build_sid_to_key_map()
-    ov_mem_names = stores._memory_user_map()
     token_summary = token_usage.get_overview_summary(
         group_map=nc_groups.get("group_map"),
-        user_meta=ov_user_meta,
-        mem_names=ov_mem_names,
+        user_meta={},
+        mem_names=stores._memory_user_map(),
         cc_log_path=CC_LOG_PATH,
         sessions_dir=SESSIONS_DIR,
     )
 
     group_requests_summary = {}
     try:
-        gr_mod = _get_group_requests_mod()
-        group_requests_summary = gr_mod.get_summary() or {}
+        group_requests_summary = _get_group_requests_mod().get_summary() or {}
     except Exception:
         group_requests_summary = {}
 
@@ -3916,8 +3703,8 @@ def _compute_overview_locked():
             "napcat_http": http_port,
             "napcat_ws": ws_port,
             "napcat_webui": webui_meta["port"],
-            "ws_guard": ws_service["listen_port"],
-            "cc_connect": mgmt_port,
+            "ws_guard": core_port,
+            "cc_connect": core_port,
         },
         "counts": {
             "groups": napcat_service["groups_count"],
@@ -3926,7 +3713,7 @@ def _compute_overview_locked():
             "memory_users": mem_stats["total_users"],
             "memory_facts": mem_stats["total_facts"],
         },
-        "recent_events": ws_tail,
+        "recent_events": recent_tail,
     }
     with _overview_cache_lock:
         _overview_cache["ts"] = time.monotonic()
@@ -3935,7 +3722,7 @@ def _compute_overview_locked():
 
 
 # ---------------------------------------------------------------------------
-# Service Control Actions (bot_runner.py cross-platform)
+# Service Control Actions (bot_runner.py + control_client)
 # ---------------------------------------------------------------------------
 
 def _run_bot_runner(subcommand, timeout=30.0):
@@ -4005,38 +3792,30 @@ def _run_control_locked(act, action):
             if saved_tok > 0
             else "已将 workspace/GEMINI.md 同步到 chat-sandbox/GEMINI.md"
         )
-        return {
-            "action": act,
-            "ok": True,
-            "message": msg,
-            "detail": res,
-        }
+        return {"action": act, "ok": True, "message": msg, "detail": res}
 
-    if act == "reload-cc-connect":
-        ok, data, status = _cc_call("/api/v1/reload", method="POST", payload={}, timeout=5.0)
+    if act in ("reload-cc-connect", "reload-core", "restart-ws-guard"):
+        ok, data = control_client.reload_core()
         invalidate_overview_cache()
-        if not ok:
-            raise ServiceError(f"cc-connect 重载失败：{data}", status_code=status or 502)
-        return {
-            "action": act,
-            "ok": True,
-            "message": "cc-connect 配置已热重载",
-            "detail": data,
-        }
-
-    if act == "restart-ws-guard":
-        os.makedirs(RUN_DIR, exist_ok=True)
+        if ok:
+            return {
+                "action": act,
+                "ok": True,
+                "mode": "native-control-api",
+                "supervisor_pid": _read_pid_file(os.path.join(RUN_DIR, "hakimi-supervisor.pid")),
+                "detail": data,
+                "message": "已通过 Native Control API 完成 hakimi-core 配置热重载。",
+            }
         rc, output = _run_bot_runner("restart-ws-guard", timeout=25.0)
         if rc != 0:
-            raise ServiceError(f"重启 ws-guard 失败：{output or f'退出码 {rc}'}", status_code=500)
-        sup_pid = _read_pid_file(GUARD_SUP_PID_FILE)
+            raise ServiceError(f"热重载 hakimi-core 失败：{output or data}", status_code=502)
         return {
             "action": act,
             "ok": True,
             "mode": "bot-runner",
-            "supervisor_pid": sup_pid,
+            "supervisor_pid": _read_pid_file(os.path.join(RUN_DIR, "hakimi-supervisor.pid")),
             "output": output,
-            "message": "已触发 ws-guard 无感重启，数秒内将自动用最新配置恢复运行，cc-connect 会自动重连。",
+            "message": "已触发 hakimi-core 配置热重载。",
         }
 
     if act == "stop-bot":
@@ -4050,35 +3829,21 @@ def _run_control_locked(act, action):
         }
 
     if act == "start-bot":
-        is_native = control_client.is_native_engine(stores.parse_bot_env())
-        if not is_native:
-            consistency = stores.check_config_consistency()
-            if not consistency["valid"]:
-                raise ServiceError(
-                    "配置校验未通过，拒绝启动：" + "；".join(consistency["problems"]),
-                    status_code=400,
-                    extra={"problems": consistency["problems"]},
-                )
         procs = inspect_processes(force=True)
-        existing_proc = procs.get("hakimi_core") if is_native else procs.get("cc_connect")
-        if existing_proc is not None:
-            pname = "hakimi-core" if is_native else "cc-connect"
+        existing_proc = procs.get("hakimi_core")
+        if existing_proc is not None and existing_proc.get("pid") is not None:
             return {
                 "action": act,
                 "ok": True,
                 "already_running": True,
                 "pid": existing_proc["pid"],
-                "message": f"{pname} 已在运行中（PID {existing_proc['pid']}），无需重复启动。",
+                "message": f"hakimi-core 已在运行中（PID {existing_proc['pid']}），无需重复启动。",
             }
 
         rc, output = _run_bot_runner("start-bg", timeout=30.0)
         time.sleep(0.5)
         after = inspect_processes(force=True)
-        pid = (
-            (after.get("hakimi_core") or {}).get("pid")
-            if is_native
-            else ((after.get("cc_connect") or {}).get("pid") or after.get("start_loop_pid"))
-        )
+        pid = (after.get("hakimi_core") or {}).get("pid")
         ok = rc == 0
         return {
             "action": act,
@@ -4093,23 +3858,10 @@ def _run_control_locked(act, action):
         }
 
     if act == "restart-bot":
-        is_native = control_client.is_native_engine(stores.parse_bot_env())
-        if not is_native:
-            consistency = stores.check_config_consistency()
-            if not consistency["valid"]:
-                raise ServiceError(
-                    "配置校验未通过，拒绝重启（避免停机后无法启动）：" + "；".join(consistency["problems"]),
-                    status_code=400,
-                    extra={"problems": consistency["problems"]},
-                )
         rc, output = _run_bot_runner("restart", timeout=45.0)
         time.sleep(0.5)
         after = inspect_processes(force=True)
-        pid = (
-            (after.get("hakimi_core") or {}).get("pid")
-            if is_native
-            else ((after.get("cc_connect") or {}).get("pid") or after.get("start_loop_pid"))
-        )
+        pid = (after.get("hakimi_core") or {}).get("pid")
         ok = rc == 0
         return {
             "action": act,
@@ -4166,87 +3918,98 @@ def get_session_archive(chat_key="", session_key="", is_group=None, target_id=""
 
     env = stores.parse_bot_env()
     enabled = stores._bool_flag(env.get("CHAT_HISTORY_ENABLED", "1"), True)
-    try:
-        raw_ret = env.get("CHAT_HISTORY_RETENTION_DAYS")
-        retention_days = max(0, int(raw_ret)) if raw_ret not in (None, "") else 0
-    except (TypeError, ValueError):
-        retention_days = 0
+    retention_days = _env_int(env, "CHAT_HISTORY_RETENTION_DAYS", 0, minimum=0)
+
+    def _unavailable():
+        return {
+            "available": False,
+            "enabled": enabled,
+            "retention_days": retention_days,
+            "chat_key": resolved_key,
+            "total": 0,
+            "messages": [],
+        }
 
     db_path = (
         chat_history._resolve_history_db_path()
         if (chat_history is not None and hasattr(chat_history, "_resolve_history_db_path"))
-        else (
-            chat_history.HISTORY_DB_PATH
-            if chat_history is not None
-            else os.path.join(DATA_DIR, "chat_history.db")
-        )
+        else (chat_history.HISTORY_DB_PATH if chat_history is not None else os.path.join(DATA_DIR, "chat_history.db"))
     )
     if not os.path.isfile(db_path):
-        return {
-            "available": False,
-            "enabled": enabled,
-            "retention_days": retention_days,
-            "chat_key": resolved_key,
-            "total": 0,
-            "messages": [],
-        }
+        return _unavailable()
 
     lim = max(1, min(200, int(limit or 80)))
     off = max(0, int(offset or 0))
     q = str(query or "").strip()
-    uri = _sqlite_util.sqlite_ro_uri(db_path)
-    conn = None
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=3.0)
-        conn.row_factory = sqlite3.Row
-        where = "chat_key = ?"
-        params = [resolved_key]
-        if q:
-            q_esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            like = f"%{q_esc}%"
-            where += " AND (text LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\' OR user_id LIKE ? ESCAPE '\\')"
-            params.extend([like, like, like])
-        total_row = conn.execute(f"SELECT COUNT(1) AS cnt FROM messages WHERE {where}", params).fetchone()
-        total = int(total_row["cnt"] if total_row else 0)
-        rows = conn.execute(
-            f"""
-            SELECT id, message_id, ts, user_id, sender_name, is_bot, reply_to_id, text, has_image, source
-            FROM messages
-            WHERE {where}
-            ORDER BY ts DESC, id DESC
-            LIMIT ? OFFSET ?
-            """,
-            params + [lim, off],
-        ).fetchall()
-    except sqlite3.Error:
-        return {
-            "available": False,
-            "enabled": enabled,
-            "retention_days": retention_days,
-            "chat_key": resolved_key,
-            "total": 0,
-            "messages": [],
-        }
-    finally:
-        if conn is not None:
+        with _sqlite_util.read_conn(db_path) as conn:
+            where = "chat_key = ?"
+            params = [resolved_key]
+            if q:
+                q_esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                like = f"%{q_esc}%"
+                where += " AND (text LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\' OR user_id LIKE ? ESCAPE '\\')"
+                params.extend([like, like, like])
+            total_row = conn.execute(f"SELECT COUNT(1) AS cnt FROM messages WHERE {where}", params).fetchone()
+            raw_total = int(total_row["cnt"] if total_row else 0)
+            admin_ids = set(stores._split_csv(env.get("ADMIN_QQ_IDS", "")))
+            is_admin_dm_arch = bool(resolved_key.startswith("dm:") and resolved_key[3:] in admin_ids)
+
+            # Over-fetch in batches so filtering legacy polluted bot rows NEVER truncates a requested page!
+            clean_rows = []
+            clean_seen = 0
+            db_off = 0
+            batch_sz = max(lim * 2, 50)
+            max_scan = off + lim + 5000
+            filtered_out_scan = 0
+            while len(clean_rows) < lim and db_off < max_scan:
+                batch = conn.execute(
+                    f"SELECT id, message_id, ts, user_id, sender_name, is_bot, reply_to_id, text, has_image, source "
+                    f"FROM messages WHERE {where} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+                    params + [batch_sz, db_off],
+                ).fetchall()
+                if not batch:
+                    break
+                db_off += len(batch)
+                for row in batch:
+                    row_text = str(row["text"] or "")
+                    if bool(row["is_bot"]) and _text_sanitize.is_history_control_text(
+                        row_text, privileged=is_admin_dm_arch
+                    ):
+                        filtered_out_scan += 1
+                        continue
+                    if clean_seen >= off:
+                        clean_rows.append(row)
+                        if len(clean_rows) >= lim:
+                            break
+                    clean_seen += 1
+                if len(batch) < batch_sz:
+                    break
+
+            polluted_bot_total = filtered_out_scan
             try:
-                conn.close()
-            except Exception:
+                bot_rows_all = conn.execute(
+                    f"SELECT text FROM messages WHERE {where} AND is_bot = 1 LIMIT 20000",
+                    params,
+                ).fetchall()
+                polluted_bot_total = sum(
+                    1
+                    for br in bot_rows_all
+                    if _text_sanitize.is_history_control_text(str(br["text"] or ""), privileged=is_admin_dm_arch)
+                )
+            except sqlite3.Error:
                 pass
+    except sqlite3.Error:
+        return _unavailable()
 
     messages = []
-    for row in reversed(rows):
+    for row in reversed(clean_rows):
         ts_val = int(row["ts"] or 0)
-        time_iso = (
-            datetime.datetime.fromtimestamp(ts_val).astimezone().isoformat(timespec="seconds")
-            if ts_val > 0
-            else ""
-        )
         messages.append({
             "id": int(row["id"] or 0),
             "message_id": str(row["message_id"] or ""),
             "ts": ts_val,
-            "time_iso": time_iso,
+            "time_iso": _ts_to_iso(ts_val),
             "user_id": str(row["user_id"] or ""),
             "sender_name": str(row["sender_name"] or ""),
             "is_bot": bool(row["is_bot"]),
@@ -4261,7 +4024,7 @@ def get_session_archive(chat_key="", session_key="", is_group=None, target_id=""
         "enabled": enabled,
         "retention_days": retention_days,
         "chat_key": resolved_key,
-        "total": total,
+        "total": max(len(messages), raw_total - polluted_bot_total),
         "offset": off,
         "limit": lim,
         "messages": messages,
@@ -4317,10 +4080,7 @@ def get_runtime_status(window_days=7.0):
     env = stores.parse_bot_env()
     prompt_mode = stores._resolve_prompt_mode(env)
     history_delta = stores._bool_flag(env.get("BOT_HISTORY_DELTA", "1"), True)
-    try:
-        refresh_turns = max(0, int(env.get("BOT_PROMPT_REFRESH_TURNS", "30") or 30))
-    except (TypeError, ValueError):
-        refresh_turns = 30
+    refresh_turns = _env_int(env, "BOT_PROMPT_REFRESH_TURNS", 30, minimum=0)
     mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "print").strip().lower()
     if mem_transport not in ("print", "acp"):
         mem_transport = "print"
@@ -4331,12 +4091,7 @@ def get_runtime_status(window_days=7.0):
     default_root = os.path.abspath(os.path.expanduser("~/.gemini"))
     explicit_agy = str(env.get("AGY_BIN") or "").strip()
     resolved_agy = bot_env.resolve_agy_bin(explicit=explicit_agy)
-    agy_pinned = False
-    if explicit_agy and valid_home and bot_runner is not None:
-        try:
-            agy_pinned = bool(bot_runner._is_pinned_agy_bin(resolved_agy, valid_home))
-        except Exception:
-            agy_pinned = False
+    agy_pinned = _is_agy_pinned(explicit_agy, valid_home, resolved_agy=resolved_agy)
 
     launcher_name = "agy-pinned.cmd" if os.name == "nt" else "agy-pinned"
     pinned_launcher_path = os.path.join(valid_home, "bin", launcher_name) if valid_home else ""
@@ -4352,8 +4107,7 @@ def get_runtime_status(window_days=7.0):
         try:
             alias_path = agy_session_alias.get_alias_file() if agy_session_alias is not None else ""
             refs = agy_home.referenced_session_ids(SESSIONS_DIR, alias_file=alias_path)
-            rows = agy_home.plan_restore(valid_home, default_root, refs)
-            restore_preview = rows[:50]
+            restore_preview = agy_home.plan_restore(valid_home, default_root, refs)[:50]
         except Exception as exc:
             restore_error = str(exc)
 
@@ -4387,11 +4141,9 @@ def get_runtime_status(window_days=7.0):
     agent_mtime = stores._mtime_iso(agent_path)
 
     aliases_raw = _read_session_aliases_readonly()
-    # Map agent_session_id -> cc session info for friendly display
     sess_by_agent_sid = {}
     try:
-        sess_data = list_sessions()
-        for s in sess_data.get("sessions") or []:
+        for s in list_sessions().get("sessions") or []:
             asid = str(s.get("agent_session_id") or "").strip()
             if asid:
                 sess_by_agent_sid[asid] = s
@@ -4410,11 +4162,7 @@ def get_runtime_status(window_days=7.0):
             "agent": meta["agy_agent"] or str(ent.get("agent") or ""),
             "rollover_count": meta["rollover_count"],
             "updated_at": meta["alias_updated_at"],
-            "updated_iso": (
-                datetime.datetime.fromtimestamp(meta["alias_updated_at"]).astimezone().isoformat(timespec="seconds")
-                if meta["alias_updated_at"] > 0
-                else ""
-            ),
+            "updated_iso": _ts_to_iso(meta["alias_updated_at"]),
             "session_key": str(s_info.get("session_key") or ""),
             "display_name": str(s_info.get("display_name") or ""),
             "is_group": bool(s_info.get("is_group", False)),
@@ -4435,9 +4183,7 @@ def get_runtime_status(window_days=7.0):
 
     # 3. Silence judge
     try:
-        wd = float(window_days)
-        if wd < 0:
-            wd = 0.0
+        wd = max(0.0, float(window_days))
     except (TypeError, ValueError):
         wd = 7.0
     judge_mode = silence_judge.get_judge_mode(env) if silence_judge is not None else "off"
@@ -4450,33 +4196,16 @@ def get_runtime_status(window_days=7.0):
         log_bytes = os.path.getsize(log_path) if log_exists else 0
     except OSError:
         log_bytes = 0
-    if silence_judge is not None:
-        judge_summary = silence_judge.summarize_shadow_agreement(log_path, window_days=wd)
-    else:
-        judge_summary = {
-            "total": 0,
-            "ok_count": 0,
-            "agreed": 0,
-            "agreement_rate": 0.0,
-            "false_silence": 0,
-            "false_silence_rate": 0.0,
-            "false_speak": 0,
-            "active_bypassed": 0,
-            "by_mode": {},
+    judge_summary = (
+        silence_judge.summarize_shadow_agreement(log_path, window_days=wd)
+        if silence_judge is not None
+        else {
+            "total": 0, "ok_count": 0, "agreed": 0, "agreement_rate": 0.0,
+            "false_silence": 0, "false_silence_rate": 0.0, "false_speak": 0,
+            "active_bypassed": 0, "by_mode": {},
         }
+    )
 
-    try:
-        rollover_turns = max(0, int(env.get("BOT_ROLLOVER_TURNS", "40") or 40))
-    except (TypeError, ValueError):
-        rollover_turns = 40
-    try:
-        rollover_keep_recent = max(1, int(env.get("BOT_ROLLOVER_KEEP_RECENT", "8") or 8))
-    except (TypeError, ValueError):
-        rollover_keep_recent = 8
-    try:
-        rollover_max_tokens = max(0, int(env.get("BOT_ROLLOVER_MAX_TOKENS", "100000") or 100000))
-    except (TypeError, ValueError):
-        rollover_max_tokens = 100000
     router_url = str(env.get("BOT_ROUTER_URL") or "").strip()
     router_model = str(env.get("BOT_ROUTER_MODEL") or "").strip()
 
@@ -4488,9 +4217,9 @@ def get_runtime_status(window_days=7.0):
         "memory_agy_transport": mem_transport,
         "memory_model": str(env.get("MEMORY_MODEL") or "gemini-4-neon"),
         "v4_rollover": {
-            "rollover_turns": rollover_turns,
-            "rollover_keep_recent": rollover_keep_recent,
-            "rollover_max_tokens": rollover_max_tokens,
+            "rollover_turns": _env_int(env, "BOT_ROLLOVER_TURNS", 40, minimum=0),
+            "rollover_keep_recent": _env_int(env, "BOT_ROLLOVER_KEEP_RECENT", 8, minimum=1),
+            "rollover_max_tokens": _env_int(env, "BOT_ROLLOVER_MAX_TOKENS", 100000, minimum=0),
             "router_configured": bool(router_url and router_model),
             "router_model": router_model,
         },
@@ -4602,13 +4331,7 @@ def run_doctor_checks(force=False):
                     ver_note = vs
             except Exception:
                 pass
-        pin_note = ""
-        if explicit_agy and bot_home_valid and bot_runner is not None:
-            try:
-                if bot_runner._is_pinned_agy_bin(agy_bin, bot_home_valid):
-                    pin_note = "（已固定版本）"
-            except Exception:
-                pass
+        pin_note = "（已固定版本）" if _is_agy_pinned(explicit_agy, bot_home_valid, resolved_agy=agy_bin) else ""
         _add(
             "agy",
             3,
@@ -4624,41 +4347,69 @@ def run_doctor_checks(force=False):
         _add("agy", 3, "Antigravity CLI (agy)", "fail", f"未找到可执行文件（当前解析：{_friendly_path(agy_bin)}）")
         next_steps.append("请先安装 Antigravity CLI (agy) 并登录，再检查 bot.env 中的 AGY_BIN。")
 
-    # 4. cc-connect
-    cc_bin = bot_env.resolve_cc_connect_bin(PROJECT_DIR)
-    cc_found = bool(cc_bin and os.path.isfile(cc_bin) and os.access(cc_bin, os.X_OK))
-    if cc_found:
-        ver_note = "可执行"
-        if bot_runner is not None and hasattr(bot_runner, "_probe_version"):
-            try:
-                vok, vs = bot_runner._probe_version([cc_bin, "--version"], env=sub_env, timeout=4.0)
-                if vok and vs:
-                    ver_note = vs
-            except Exception:
-                pass
-        _add("cc_connect_bin", 4, "cc-connect 二进制", "ok", f"{_friendly_path(cc_bin)} ({ver_note})")
-    else:
-        core_ok = False
-        _add("cc_connect_bin", 4, "cc-connect 二进制", "fail", f"未找到可执行文件（期望位置：{_friendly_path(cc_bin)}）")
-        next_steps.append("请编译或放置补丁版 cc-connect 至 .tools/cc-connect。")
+    # 4. Native runtime storage
+    rt_db_path = _resolve_analytics_runtime_db_path(env_cfg)
+    try:
+        mem_db_path = stores._get_memory_db_path()
+    except Exception:
+        mem_db_path = os.path.join(DATA_DIR, "memory.db")
 
-    # 5. bot.env + config.toml consistency
-    consistency = stores.check_config_consistency()
-    if consistency["valid"]:
-        _add("config", 5, "配置文件一致性", "ok", "bot.env 与 config.toml 关键字段校验通过")
+    def _probe_sqlite_accessible(db_path):
+        p = str(db_path or "").strip()
+        if not p:
+            return False, "路径未配置"
+        if os.path.isfile(p):
+            try:
+                c = sqlite3.connect(f"file:{urllib.parse.quote(p)}?mode=ro", uri=True, timeout=2.0)
+                try:
+                    c.execute("SELECT 1").fetchone()
+                finally:
+                    c.close()
+                return True, "正常"
+            except Exception as exc:
+                return False, f"不可读 ({type(exc).__name__})"
+        parent = os.path.dirname(os.path.abspath(p))
+        if parent and os.path.isdir(parent) and os.access(parent, os.W_OK):
+            return True, "待初始化（目录可写）"
+        return False, "父目录不可写"
+
+    rt_ok, rt_note = _probe_sqlite_accessible(rt_db_path)
+    mem_ok, mem_note = _probe_sqlite_accessible(mem_db_path)
+    db_ok = rt_ok and mem_ok
+    if not db_ok:
+        core_ok = False
+        next_steps.append("请检查 data/runtime.db 与 data/memory.db 文件权限与完整性。")
+    _add(
+        "native_storage",
+        4,
+        "Native 引擎与数据库",
+        "ok" if db_ok else "fail",
+        f"Native 模式（无需 cc-connect）· runtime.db:{rt_note} · memory.db:{mem_note}",
+    )
+
+    # 5. bot.env validation
+    bot_qq_id = str(env_cfg.get("BOT_QQ_ID") or "").strip()
+    admin_ids_raw = str(env_cfg.get("ADMIN_QQ_IDS") or "").strip()
+    env_problems = []
+    if not bot_qq_id:
+        env_problems.append("bot.env 里 BOT_QQ_ID 为空")
+    if not admin_ids_raw:
+        env_problems.append("bot.env 里 ADMIN_QQ_IDS 为空")
+    if not env_problems:
+        _add("config", 5, "配置文件校验", "ok", "bot.env 关键字段校验通过（Native 模式不依赖 config.toml）")
     else:
         core_ok = False
         _add(
             "config",
             5,
-            "配置文件一致性",
+            "配置文件校验",
             "fail",
-            "；".join(consistency["problems"][:3]) or "存在配置不一致",
+            "；".join(env_problems),
             action_route="settings",
             action_tab="system",
             action_label="前往修复",
         )
-        next_steps.append("前往「行为配置 → 基础与连接」一键同步 bot.env 与 config.toml。")
+        next_steps.append("前往「行为配置 → 基础与连接」填写 BOT_QQ_ID 与 ADMIN_QQ_IDS。")
 
     # 6. Persona & chat-sandbox sync
     psync = stores.get_persona_sync_status()
@@ -4719,23 +4470,27 @@ def run_doctor_checks(force=False):
     if not nc_online:
         next_steps.append("前往「QQ 连接」启动 NapCat 或扫码登录机器人 QQ。")
 
-    # 8. Running services
+    # 8. Running native daemons
     procs = inspect_processes(force=force)
-    ws_up = procs.get("ws_guard_worker") is not None
-    cc_ok_flag, _ = cc_get_status()
-    cc_up = bool(cc_ok_flag or procs.get("cc_connect") is not None)
-    acp_cnt = len(procs.get("acp_wrappers") or [])
+    core_api_ok, core_status = control_client.get_status(env_cfg)
+    core_proc = procs.get("hakimi_core")
+    worker_proc = procs.get("hakimi_worker")
+    core_up = bool(core_api_ok or (core_proc is not None and core_proc.get("pid") is not None))
+    worker_up = bool(worker_proc is not None and worker_proc.get("pid") is not None)
+    ws_conn = bool(core_status.get("napcat_ws_connected")) if (core_api_ok and isinstance(core_status, dict)) else False
+    svc_status = "ok" if (core_up and worker_up) else ("warn" if (core_up or worker_up) else "info")
     _add(
         "services",
         8,
-        "机器人服务状态",
-        "ok" if (ws_up and cc_up) else "info",
-        f"ws-guard:{'运行中' if ws_up else '未运行'} · cc-connect:{'运行中' if cc_up else '未运行'} · ACP 进程:{acp_cnt} 个",
+        "Native 守护进程状态",
+        svc_status,
+        f"hakimi-core:{'运行中' if core_up else '未运行'} (Control API:{'正常' if core_api_ok else '离线'}) · "
+        f"hakimi-worker:{'运行中' if worker_up else '未运行'} · NapCat WS:{'已连' if ws_conn else '未连'}",
         action_route="overview",
         action_label="运行总览",
     )
-    if core_ok and not cc_up:
-        next_steps.append("可在「运行总览」点击「启动机器人」拉起服务。")
+    if core_ok and not (core_up and worker_up):
+        next_steps.append("可在「运行总览」点击「启动机器人」拉起 hakimi-core 与 hakimi-worker 服务。")
 
     # 9. BOT_AGY_HOME
     raw_home = str(env_cfg.get("BOT_AGY_HOME") or "").strip()
@@ -4769,6 +4524,7 @@ def run_doctor_checks(force=False):
 
     result = {
         "ok": core_ok,
+        "engine": "native",
         "checked_at": _now_iso(),
         "pass_count": sum(1 for c in checks if c["status"] == "ok"),
         "warn_count": sum(1 for c in checks if c["status"] == "warn"),
@@ -4783,17 +4539,24 @@ def run_doctor_checks(force=False):
     return result
 
 
-def ensure_bot_agy_home():
-    """Initialize BOT_AGY_HOME directory and seed settings.json if absent."""
-    if agy_home is None:
-        raise ServiceError("缺少 agy_home 模块", status_code=500)
+def _require_bot_agy_home(missing_msg):
     env = stores.parse_bot_env()
     raw_home = str(env.get("BOT_AGY_HOME") or "").strip()
     valid_home, home_err = bot_env.validate_bot_agy_home(raw_home, project_dir=PROJECT_DIR)
     if home_err:
         raise ServiceError(f"BOT_AGY_HOME 配置无效：{home_err}", status_code=400)
     if not valid_home:
-        raise ServiceError("尚未配置 BOT_AGY_HOME，请先在「行为配置 → 精简架构与隔离」中设置独立目录（如 ~/.gemini-hajimi）", status_code=400)
+        raise ServiceError(missing_msg, status_code=400)
+    return valid_home
+
+
+def ensure_bot_agy_home():
+    """Initialize BOT_AGY_HOME directory and seed settings.json if absent."""
+    if agy_home is None:
+        raise ServiceError("缺少 agy_home 模块", status_code=500)
+    valid_home = _require_bot_agy_home(
+        "尚未配置 BOT_AGY_HOME，请先在「行为配置 → 精简架构与隔离」中设置独立目录（如 ~/.gemini-hajimi）"
+    )
     res = agy_home.ensure_home(valid_home)
     invalidate_overview_cache()
     with _doctor_cache_lock:
@@ -4819,22 +4582,14 @@ def pin_agy_binary():
     if not _control_lock.acquire(timeout=5.0):
         raise ServiceError("另一项服务操作正在执行中，请稍候再试", status_code=409)
     try:
-        env = stores.parse_bot_env()
-        raw_home = str(env.get("BOT_AGY_HOME") or "").strip()
-        valid_home, home_err = bot_env.validate_bot_agy_home(raw_home, project_dir=PROJECT_DIR)
-        if home_err:
-            raise ServiceError(f"BOT_AGY_HOME 无效：{home_err}", status_code=400)
-        if not valid_home:
-            raise ServiceError("请先配置 BOT_AGY_HOME（如 ~/.gemini-hajimi）后再固定 agy 版本", status_code=400)
+        _require_bot_agy_home("请先配置 BOT_AGY_HOME（如 ~/.gemini-hajimi）后再固定 agy 版本")
         rc, output = _run_bot_runner("pin-agy", timeout=45.0)
         with _doctor_cache_lock:
             _doctor_cache["ts"] = 0.0
-        suggested_line = ""
-        for line in (output or "").splitlines():
-            s = line.strip()
-            if s.startswith("AGY_BIN="):
-                suggested_line = s
-                break
+        suggested_line = next(
+            (s for line in (output or "").splitlines() if (s := line.strip()).startswith("AGY_BIN=")),
+            "",
+        )
         if rc != 0:
             raise ServiceError(output or f"固定 agy 版本失败（退出码 {rc}）", status_code=400)
         return {
@@ -4921,11 +4676,7 @@ def get_prompt_audit(root_choice="auto", conv_id="", days=7):
             "chat": str(info.get("chat") or ""),
             "user_turns": int(info.get("user_turns") or 0),
             "mtime": float(info.get("mtime") or 0.0),
-            "mtime_iso": (
-                datetime.datetime.fromtimestamp(float(info["mtime"])).astimezone().isoformat(timespec="seconds")
-                if info.get("mtime")
-                else ""
-            ),
+            "mtime_iso": _ts_to_iso(info.get("mtime")),
         })
 
     if not qq_convs:

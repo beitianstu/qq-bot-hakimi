@@ -17,6 +17,71 @@ import {
 
 const USER_FACT_CATS = ['喜好', '生活', '事件', '性格', '技术', '身份', '关系', '其他'];
 const GROUP_ITEM_CATS = ['事件', '共识', '群规', '梗', '活动', '喜好', '技术', '其他'];
+const DISCLOSURE_POLICY_OPTIONS = [
+  { value: 'normal', label: '正常提及 (normal)' },
+  { value: 'implicit_only', label: '仅隐式理解 (implicit_only)' },
+  { value: 'on_request_only', label: '仅问起时提 (on_request_only)' },
+  { value: 'never', label: '永不提及 (never)' },
+];
+const DISCLOSURE_LABELS = {
+  normal: '',
+  implicit_only: '隐式理解',
+  on_request_only: '仅问起时提',
+  never: '永不提及',
+};
+const ARCHIVE_STATUS_LABELS = {
+  archived: '已归档',
+  deleted: '已软删除',
+  retracted: '已撤回(墓碑)',
+  ended: '已结束',
+  superseded: '已取代',
+};
+
+let _clientItemSeq = 0;
+function nextClientItemId() {
+  _clientItemSeq += 1;
+  return `tmp_${_clientItemSeq}`;
+}
+
+function stableItemKey(scope, listKey, item) {
+  const idPart = String((item && (item.id || item._clientId)) || '');
+  return `${scope}:${listKey}:${idPart}`;
+}
+
+function stripItemClientFields(items) {
+  return (Array.isArray(items) ? items : []).map((it) => {
+    const copy = { ...it };
+    delete copy._clientId;
+    return copy;
+  });
+}
+
+function stripProfileClientFields(prof) {
+  if (!prof || typeof prof !== 'object') return prof;
+  return {
+    ...prof,
+    facts: stripItemClientFields(prof.facts),
+    inside_jokes: stripItemClientFields(prof.inside_jokes),
+  };
+}
+
+function hasRemovedPersistedItems(baseList, draftList) {
+  const baseIds = new Set(
+    (Array.isArray(baseList) ? baseList : [])
+      .map((it) => String(it?.id || '').trim())
+      .filter(Boolean)
+  );
+  if (!baseIds.size) return false;
+  const draftIds = new Set(
+    (Array.isArray(draftList) ? draftList : [])
+      .map((it) => String(it?.id || '').trim())
+      .filter(Boolean)
+  );
+  for (const id of baseIds) {
+    if (!draftIds.has(id)) return true;
+  }
+  return false;
+}
 
 function avatarUrl(uid) {
   return qqAvatarUrl(uid);
@@ -28,6 +93,7 @@ function normalizeGroupDraft(det) {
     summary: String(d.summary || ''),
     items: (Array.isArray(d.items) ? d.items : []).map((it) => ({
       id: String(it.id || ''),
+      _clientId: String(it.id || it._clientId || nextClientItemId()),
       text: String(it.text || ''),
       category: String(it.category || '事件'),
       kind: String(it.kind || 'group_event'),
@@ -35,6 +101,7 @@ function normalizeGroupDraft(det) {
       importance: Number(it.importance || 3),
       proof_count: Number(it.proof_count || 1),
       occurred_at: String(it.occurred_at || ''),
+      disclosure_policy: String(it.disclosure_policy || 'normal'),
     })),
   };
 }
@@ -43,6 +110,7 @@ function normalizeProfile(raw) {
   const p = raw && typeof raw === 'object' ? raw : {};
   const normItem = (it, isJoke) => ({
     id: String(it.id || ''),
+    _clientId: String(it.id || it._clientId || nextClientItemId()),
     text: String(it.text || ''),
     category: String(it.category || (isJoke ? '梗' : '其他')),
     kind: String(it.kind || (isJoke ? 'joke' : 'stable')),
@@ -50,6 +118,7 @@ function normalizeProfile(raw) {
     importance: Number(it.importance || 3),
     proof_count: Number(it.proof_count || 1),
     occurred_at: String(it.occurred_at || ''),
+    disclosure_policy: String(it.disclosure_policy || 'normal'),
     updated_at: String(it.updated_at || ''),
   });
   return {
@@ -70,7 +139,7 @@ function normalizeUserDraft(rec) {
 }
 
 export async function mount(container, ctx) {
-  const validTopTabs = new Set(['users', 'groups', 'conflicts']);
+  const validTopTabs = new Set(['users', 'groups', 'conflicts', 'dlq', 'tombstones']);
   let topTab = validTopTabs.has(ctx.params?.tab) ? ctx.params.tab : 'users';
 
   // List & stats state
@@ -91,6 +160,7 @@ export async function mount(container, ctx) {
   let userDraft = null;
   let clearPendingPublic = false;
   let clearPendingDm = false;
+  let userRetractFalseClaim = false;
   let expandedMeta = new Set();
   let expandedPending = new Set();
   let tracesData = null;
@@ -108,14 +178,25 @@ export async function mount(container, ctx) {
   let groupLoadSeq = 0;
   let baseGroupDraft = null;
   let groupDraft = null;
+  let groupRetractFalseClaim = false;
 
   // Conflicts state
   let conflicts = [];
   let loadingConflicts = false;
 
+  // DLQ & Tombstones state
+  let dlqItems = [];
+  let dlqTotal = 0;
+  let loadingDlq = false;
+  let tombstones = [];
+  let tombstonesTotal = 0;
+  let loadingTombstones = false;
+
   let usersListSeq = 0;
   let groupsListSeq = 0;
   let conflictsSeq = 0;
+  let dlqSeq = 0;
+  let tombstonesSeq = 0;
   let tracesLoadSeq = 0;
 
   let busyMaint = '';
@@ -196,6 +277,21 @@ export async function mount(container, ctx) {
     return Math.max(1, cnt);
   }
 
+  function hasUserRemovedItems() {
+    if (!baseUserDraft || !userDraft) return false;
+    return (
+      hasRemovedPersistedItems(baseUserDraft.public_profile?.facts, userDraft.public_profile?.facts) ||
+      hasRemovedPersistedItems(baseUserDraft.public_profile?.inside_jokes, userDraft.public_profile?.inside_jokes) ||
+      hasRemovedPersistedItems(baseUserDraft.dm_profile?.facts, userDraft.dm_profile?.facts) ||
+      hasRemovedPersistedItems(baseUserDraft.dm_profile?.inside_jokes, userDraft.dm_profile?.inside_jokes)
+    );
+  }
+
+  function hasGroupRemovedItems() {
+    if (!baseGroupDraft || !groupDraft) return false;
+    return hasRemovedPersistedItems(baseGroupDraft.items, groupDraft.items);
+  }
+
   function renderTopBar() {
     const bar = container.querySelector('#mem-top-bar');
     const banner = container.querySelector('#mem-disabled-banner');
@@ -203,6 +299,8 @@ export async function mount(container, ctx) {
 
     const st = listData?.stats || {};
     const conflictCnt = Number(st.conflicts_count ?? conflicts.length ?? 0);
+    const dlqCnt = Number(st.dlq_count ?? dlqTotal ?? 0);
+    const tombCnt = Number(st.tombstones_count ?? tombstonesTotal ?? 0);
     const pendingQueueCount = Number(st.pending_queue ?? 0);
 
     bar.innerHTML = `
@@ -215,6 +313,12 @@ export async function mount(container, ctx) {
         </button>
         <button type="button" class="page-tab ${topTab === 'conflicts' ? 'active' : ''}" data-mtab="conflicts">
           冲突裁决 <span class="count ${conflictCnt > 0 ? 'text-amber' : ''}">${conflictCnt}</span>
+        </button>
+        <button type="button" class="page-tab ${topTab === 'dlq' ? 'active' : ''}" data-mtab="dlq">
+          死信队列 <span class="count ${dlqCnt > 0 ? 'text-amber' : ''}">${dlqCnt}</span>
+        </button>
+        <button type="button" class="page-tab ${topTab === 'tombstones' ? 'active' : ''}" data-mtab="tombstones">
+          防复活墓碑 <span class="count">${tombCnt}</span>
         </button>
       </div>
 
@@ -259,6 +363,8 @@ export async function mount(container, ctx) {
         if (topTab === 'users') loadUsersList();
         if (topTab === 'groups') loadGroupsList();
         if (topTab === 'conflicts') loadConflicts();
+        if (topTab === 'dlq') loadDlq();
+        if (topTab === 'tombstones') loadTombstones();
       });
     });
 
@@ -433,6 +539,7 @@ export async function mount(container, ctx) {
     loadingTraces = false;
     clearPendingPublic = false;
     clearPendingDm = false;
+    userRetractFalseClaim = false;
     expandedMeta.clear();
     expandedPending.clear();
     loadingUser = true;
@@ -462,23 +569,25 @@ export async function mount(container, ctx) {
     return `
       <div class="stack-xs">
         ${items.map((item, idx) => {
-          const mk = `${scope}:${listKey}:${idx}`;
+          const mk = stableItemKey(scope, listKey, item);
           const openMeta = expandedMeta.has(mk);
           const kindLabel = item.kind === 'episodic' ? '短期事件' : (isJoke ? '内部梗' : '长期特征');
+          const curDp = String(item.disclosure_policy || 'normal');
+          const dpLabel = DISCLOSURE_LABELS[curDp] || '';
           return `
             <div class="mem-fact-row">
               <div class="row-sm">
                 ${!isJoke ? `
-                  <select class="select select-sm" data-mscope="${scope}" data-mlist="${listKey}" data-midx="${idx}" data-mfield="category" style="width:74px;">
+                  <select class="select select-sm" data-mscope="${escapeHtml(scope)}" data-mlist="${escapeHtml(listKey)}" data-midx="${idx}" data-mfield="category" style="width:74px;">
                     ${cats.map((c) => `<option value="${escapeHtml(c)}" ${item.category === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
                   </select>
                 ` : ''}
-                <input type="text" class="input input-sm flex-1" data-mscope="${scope}" data-mlist="${listKey}" data-midx="${idx}" data-mfield="text" value="${escapeHtml(item.text)}" placeholder="${isJoke ? '记录共同梗 / 笑点...' : '记录客观事实或偏好...'}" />
+                <input type="text" class="input input-sm flex-1" data-mscope="${escapeHtml(scope)}" data-mlist="${escapeHtml(listKey)}" data-midx="${idx}" data-mfield="text" value="${escapeHtml(item.text)}" placeholder="${isJoke ? '记录共同梗 / 笑点...' : '记录客观事实或偏好...'}" />
                 <button type="button" class="btn btn-ghost btn-xs" data-toggle-meta="${escapeHtml(mk)}" title="展开或收起元信息">${openMeta ? '收起' : '元信息'}</button>
-                <button type="button" class="btn btn-ghost btn-icon btn-xs text-danger" data-del-item="${escapeHtml(mk)}" title="删除">${createIcon('x', 13)}</button>
+                <button type="button" class="btn btn-ghost btn-icon btn-xs text-danger" data-del-item="${escapeHtml(mk)}" data-del-scope="${escapeHtml(scope)}" data-del-list="${escapeHtml(listKey)}" data-del-idx="${idx}" title="删除">${createIcon('x', 13)}</button>
               </div>
               <div class="row-between text-xs text-muted" style="padding:0 2px;">
-                <span>${kindLabel} · ★${item.importance || 3} · 印证 ×${item.proof_count || 1}${item.fact_key ? ` · ${escapeHtml(item.fact_key)}` : ''}${item.occurred_at ? ` · ${escapeHtml(item.occurred_at)}` : ''}</span>
+                <span>${kindLabel} · ★${item.importance || 3} · 印证 ×${item.proof_count || 1}${item.fact_key ? ` · ${escapeHtml(item.fact_key)}` : ''}${item.occurred_at ? ` · ${escapeHtml(item.occurred_at)}` : ''}${dpLabel ? ` · <span class="text-amber">${escapeHtml(dpLabel)}</span>` : ''}</span>
               </div>
               ${openMeta ? `
                 <div class="mem-meta-editor">
@@ -486,22 +595,28 @@ export async function mount(container, ctx) {
                     <label class="text-xs text-muted">类型 / 重要度 (1-5)</label>
                     <div class="row-sm">
                       ${!isJoke ? `
-                        <select class="select select-sm flex-1" data-mscope="${scope}" data-mlist="${listKey}" data-midx="${idx}" data-mfield="kind">
+                        <select class="select select-sm flex-1" data-mscope="${escapeHtml(scope)}" data-mlist="${escapeHtml(listKey)}" data-midx="${idx}" data-mfield="kind">
                           <option value="stable" ${item.kind === 'stable' ? 'selected' : ''}>长期 stable</option>
                           <option value="episodic" ${item.kind === 'episodic' ? 'selected' : ''}>短期 episodic</option>
                           ${scope === 'group' ? `<option value="group_event" ${item.kind === 'group_event' ? 'selected' : ''}>群事件</option>` : ''}
                         </select>
                       ` : ''}
-                      <input type="number" class="input input-sm mono" min="1" max="5" data-mscope="${scope}" data-mlist="${listKey}" data-midx="${idx}" data-mfield="importance" value="${item.importance || 3}" style="width:62px;" />
+                      <input type="number" class="input input-sm mono" min="1" max="5" data-mscope="${escapeHtml(scope)}" data-mlist="${escapeHtml(listKey)}" data-midx="${idx}" data-mfield="importance" value="${item.importance || 3}" style="width:62px;" />
                     </div>
                   </div>
                   <div class="stack-xs">
                     <label class="text-xs text-muted">属性键 (fact_key)</label>
-                    <input type="text" class="input input-sm mono" data-mscope="${scope}" data-mlist="${listKey}" data-midx="${idx}" data-mfield="fact_key" value="${escapeHtml(item.fact_key || '')}" placeholder="如 job / city" />
+                    <input type="text" class="input input-sm mono" data-mscope="${escapeHtml(scope)}" data-mlist="${escapeHtml(listKey)}" data-midx="${idx}" data-mfield="fact_key" value="${escapeHtml(item.fact_key || '')}" placeholder="如 job / city" />
                   </div>
                   <div class="stack-xs">
                     <label class="text-xs text-muted">发生日期</label>
-                    <input type="text" class="input input-sm mono" data-mscope="${scope}" data-mlist="${listKey}" data-midx="${idx}" data-mfield="occurred_at" value="${escapeHtml(item.occurred_at || '')}" placeholder="YYYY-MM-DD" />
+                    <input type="text" class="input input-sm mono" data-mscope="${escapeHtml(scope)}" data-mlist="${escapeHtml(listKey)}" data-midx="${idx}" data-mfield="occurred_at" value="${escapeHtml(item.occurred_at || '')}" placeholder="YYYY-MM-DD" />
+                  </div>
+                  <div class="stack-xs">
+                    <label class="text-xs text-muted">披露策略 (disclosure_policy)</label>
+                    <select class="select select-sm" data-mscope="${escapeHtml(scope)}" data-mlist="${escapeHtml(listKey)}" data-midx="${idx}" data-mfield="disclosure_policy">
+                      ${DISCLOSURE_POLICY_OPTIONS.map((opt) => `<option value="${escapeHtml(opt.value)}" ${curDp === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`).join('')}
+                    </select>
                   </div>
                 </div>
               ` : ''}
@@ -509,7 +624,7 @@ export async function mount(container, ctx) {
           `;
         }).join('')}
         <div>
-          <button type="button" class="btn btn-ghost btn-xs text-accent" data-add-item="${scope}:${listKey}">
+          <button type="button" class="btn btn-ghost btn-xs text-accent" data-add-item="${escapeHtml(scope)}:${escapeHtml(listKey)}">
             ${createIcon('plus', 12)} 添加${isJoke ? '内部梗' : '事实条目'}
           </button>
         </div>
@@ -635,36 +750,51 @@ export async function mount(container, ctx) {
             <div class="card-body">
               ${relations.length ? `
                 <div class="stack-xs">
-                  ${relations.map((r) => `
+                  ${relations.map((r) => {
+                    const srcId = String(r.src_id || '');
+                    const dstId = String(r.dst_id || '');
+                    const jumpTarget = srcId === String(selectedUid) ? dstId : srcId;
+                    const srcHtml = srcId === jumpTarget && jumpTarget
+                      ? `<button type="button" class="btn btn-ghost btn-xs text-accent font-semibold" style="height:auto;padding:0;" data-jump-rel="${escapeHtml(jumpTarget)}">${escapeHtml(r.src_name || srcId)}</button>`
+                      : `<span class="font-semibold">${escapeHtml(r.src_name || srcId)}</span>`;
+                    const dstHtml = dstId === jumpTarget && jumpTarget
+                      ? `<button type="button" class="btn btn-ghost btn-xs text-accent font-semibold" style="height:auto;padding:0;" data-jump-rel="${escapeHtml(jumpTarget)}">${escapeHtml(r.dst_name || dstId)}</button>`
+                      : `<span class="font-semibold">${escapeHtml(r.dst_name || dstId)}</span>`;
+                    return `
                     <div class="row-between wrap text-xs" style="padding:7px 10px;border-radius:8px;background:var(--bg-elevated);">
                       <div class="row-sm wrap">
-                        <span class="font-semibold">${escapeHtml(r.src_name || r.src_id)}</span>
+                        ${srcHtml}
                         <span class="badge badge-sm badge-accent">${escapeHtml(r.rel_type)}</span>
-                        <button type="button" class="btn btn-ghost btn-xs text-accent" style="height:auto;padding:0;" data-jump-rel="${escapeHtml(r.dst_id)}">${escapeHtml(r.dst_name || r.dst_id)}</button>
+                        ${dstHtml}
                         ${r.note ? `<span class="text-muted">· ${escapeHtml(r.note)}</span>` : ''}
                       </div>
                       <span class="text-muted">印证 ×${r.proof_count || 1}</span>
                     </div>
-                  `).join('')}
+                  `;
+                  }).join('')}
                 </div>
               ` : '<div class="text-xs text-muted">暂无关系记录</div>'}
             </div>
           </div>
 
           <div class="card">
-            <div class="card-header"><h3 class="card-title">历史 / 已取代 / 已归档条目 (${archived.length})</h3></div>
+            <div class="card-header"><h3 class="card-title">历史 / 已删除 / 已撤回 / 已归档条目 (${archived.length})</h3></div>
             <div class="card-body">
               ${archived.length ? `
                 <div class="stack-xs">
-                  ${archived.map((it) => `
+                  ${archived.map((it) => {
+                    const st = String(it.status || 'archived');
+                    const stLabel = ARCHIVE_STATUS_LABELS[st] || st;
+                    return `
                     <div class="row-between wrap" style="padding:8px 10px;border-radius:8px;background:var(--bg-elevated);">
                       <div class="flex-1" style="min-width:0;">
                         <div class="text-sm">${escapeHtml(it.text || '')}</div>
-                        <div class="text-xs text-muted mt-4">${it.status === 'ended' ? '已结束' : escapeHtml(it.status || 'archived')} · ${escapeHtml(it.scope || '')} · ${escapeHtml(it.ended_at || it.updated_at || '')}</div>
+                        <div class="text-xs text-muted mt-4">${escapeHtml(stLabel)} · ${escapeHtml(it.scope || '')} · ${escapeHtml(it.ended_at || it.updated_at || '')}</div>
                       </div>
-                      <button type="button" class="btn btn-secondary btn-xs" data-restore-item="${escapeHtml(it.id)}">恢复</button>
+                      <button type="button" class="btn btn-secondary btn-xs" data-restore-item="${escapeHtml(it.id)}" data-restore-status="${escapeHtml(st)}">恢复</button>
                     </div>
-                  `).join('')}
+                  `;
+                  }).join('')}
                 </div>
               ` : '<div class="text-xs text-muted">暂无历史归档条目</div>'}
             </div>
@@ -789,10 +919,13 @@ export async function mount(container, ctx) {
       <div class="pane-scroll" style="padding:16px 20px;">
         <div class="stack">${tabBodyHtml}</div>
         <div class="sticky-action-bar" id="mem-user-sticky" style="${dirty ? '' : 'display:none;'}" ${dirty ? '' : 'hidden'}>
-          <div class="row-between wrap">
-            <div class="row-sm">
+          <div class="row-between wrap" style="gap:8px;">
+            <div class="row-sm wrap">
               <span class="dirty-dot"></span>
               <span class="font-semibold text-sm" data-sticky-label>${dirty ? `记忆有 ${countUserDirtyChanges()} 处未保存的修改` : '记忆有未保存的修改'}</span>
+              <label class="row-sm text-xs text-muted" id="mem-user-retract-wrap" style="cursor:pointer;${hasUserRemovedItems() ? '' : 'display:none;'}" title="勾选后将把本次删除的条目记为错误声明并写入防复活墓碑">
+                <input type="checkbox" id="mem-user-retract-cb" ${userRetractFalseClaim ? 'checked' : ''} /> 标为错误声明并写入墓碑
+              </label>
             </div>
             <div class="row-sm">
               <button type="button" class="btn btn-ghost btn-sm" id="mem-user-revert">放弃</button>
@@ -901,9 +1034,16 @@ export async function mount(container, ctx) {
 
     pane.querySelectorAll('[data-del-item]').forEach((b) => {
       b.addEventListener('click', () => {
-        const [scope, listKey, idxStr] = b.dataset.delItem.split(':');
+        const scope = b.dataset.delScope || '';
+        const listKey = b.dataset.delList || '';
+        const idx = Number(b.dataset.delIdx);
+        const mk = b.dataset.delItem || '';
         const prof = scope === 'dm' ? userDraft.dm_profile : userDraft.public_profile;
-        prof[listKey]?.splice(Number(idxStr), 1);
+        if (prof && Array.isArray(prof[listKey]) && Number.isInteger(idx) && idx >= 0) {
+          prof[listKey].splice(idx, 1);
+        }
+        if (mk) expandedMeta.delete(mk);
+        if (!hasUserRemovedItems()) userRetractFalseClaim = false;
         renderUserDetailPane();
       });
     });
@@ -914,6 +1054,7 @@ export async function mount(container, ctx) {
         const prof = scope === 'dm' ? userDraft.dm_profile : userDraft.public_profile;
         prof[listKey].push({
           id: '',
+          _clientId: nextClientItemId(),
           text: '',
           category: listKey === 'inside_jokes' ? '梗' : '其他',
           kind: listKey === 'inside_jokes' ? 'joke' : 'stable',
@@ -921,6 +1062,7 @@ export async function mount(container, ctx) {
           importance: 3,
           proof_count: 1,
           occurred_at: '',
+          disclosure_policy: 'normal',
         });
         renderUserDetailPane();
       });
@@ -963,15 +1105,28 @@ export async function mount(container, ctx) {
         const uid = selectedUid;
         const seq = userLoadSeq;
         const dirty = isUserDirty();
-        if (dirty) {
+        const st = String(b.dataset.restoreStatus || '').trim().toLowerCase();
+        let clearTombstone = false;
+        if (st === 'retracted') {
+          const okTomb = await confirmModal({
+            title: '恢复已撤回的错误声明记忆？',
+            message: '该记忆曾作为错误声明被撤回并写入防复活墓碑。恢复将同时清除对应的墓碑记录，是否确认继续？',
+            confirmText: '清除墓碑并恢复',
+            danger: true,
+          });
+          if (!okTomb || destroyed || saving || seq !== userLoadSeq) return;
+          clearTombstone = true;
+        } else if (dirty) {
           const ok = await confirmModal({ title: '恢复将重新加载档案', message: '当前有未保存草稿，是否放弃并恢复该条目？', confirmText: '继续', danger: true });
           if (!ok || destroyed || saving || seq !== userLoadSeq) return;
         }
         const previousDraft = stableJson(userDraft);
         const pendingBeforeRestore = [clearPendingPublic, clearPendingDm];
         try {
-          await apiPost(`/api/memories/items/${encodeURIComponent(b.dataset.restoreItem)}/restore`, {});
-          showToast('已恢复该记忆条目', 'success');
+          await apiPost(`/api/memories/items/${encodeURIComponent(b.dataset.restoreItem)}/restore`, {
+            clear_tombstone: clearTombstone,
+          });
+          showToast(clearTombstone ? '已清除墓碑并恢复该记忆条目' : '已恢复该记忆条目', 'success');
           if (seq === userLoadSeq && previousDraft === stableJson(userDraft)
             && clearPendingPublic === pendingBeforeRestore[0] && clearPendingDm === pendingBeforeRestore[1]) {
             await selectUser(uid, { discardDraft: dirty });
@@ -990,10 +1145,15 @@ export async function mount(container, ctx) {
       b.addEventListener('click', () => { previewSubTab = b.dataset.psub; renderUserDetailPane(); });
     });
 
+    pane.querySelector('#mem-user-retract-cb')?.addEventListener('change', (e) => {
+      userRetractFalseClaim = Boolean(e.target.checked);
+    });
+
     pane.querySelector('#mem-user-revert')?.addEventListener('click', () => {
       userDraft = deepClone(baseUserDraft);
       clearPendingPublic = false;
       clearPendingDm = false;
+      userRetractFalseClaim = false;
       renderUserDetailPane();
     });
     pane.querySelector('#mem-user-save')?.addEventListener('click', saveUserMemory);
@@ -1043,11 +1203,16 @@ export async function mount(container, ctx) {
       const changes = {
         clear_pending_public: clearPendingPublic,
         clear_pending_dm: clearPendingDm,
+        retract_false_claim: Boolean(userRetractFalseClaim && hasUserRemovedItems()),
         loaded_at: userLoadedAt,
         revisions: userDetail.revisions,
       };
       for (const key of Object.keys(userDraft)) {
-        if (stableJson(userDraft[key]) !== stableJson(baseUserDraft[key])) changes[key] = userDraft[key];
+        if (stableJson(userDraft[key]) !== stableJson(baseUserDraft[key])) {
+          changes[key] = (key === 'public_profile' || key === 'dm_profile')
+            ? stripProfileClientFields(userDraft[key])
+            : userDraft[key];
+        }
       }
       const det = await apiPut(`/api/memories/${encodeURIComponent(targetUid)}`, changes);
       if (destroyed) return;
@@ -1059,6 +1224,7 @@ export async function mount(container, ctx) {
         userDraft = deepClone(fresh);
         clearPendingPublic = false;
         clearPendingDm = false;
+        userRetractFalseClaim = false;
       }
       showToast('用户长期记忆已保存', 'success');
       await loadUsersList({ keepSelection: true });
@@ -1136,6 +1302,7 @@ export async function mount(container, ctx) {
     groupDetail = null;
     groupDraft = null;
     baseGroupDraft = null;
+    groupRetractFalseClaim = false;
     loadingGroup = true;
     renderGroupListItems();
     renderGroupDetailPane();
@@ -1221,19 +1388,28 @@ export async function mount(container, ctx) {
           <div class="card">
             <div class="card-header"><h3 class="card-title">群记忆历史 (${archived.length})</h3></div>
             <div class="card-body stack-xs">
-              ${archived.map((it) => `
+              ${archived.map((it) => {
+                const st = String(it.status || 'archived');
+                const stLabel = ARCHIVE_STATUS_LABELS[st] || st;
+                return `
                 <div class="row-between text-xs" style="padding:7px 10px;border-radius:8px;background:var(--bg-elevated);">
-                  <span>${escapeHtml(it.text || '')}${it.status === 'ended' ? ` · 已结束 ${escapeHtml(it.ended_at || '')}` : ''}</span>
-                  <button type="button" class="btn btn-secondary btn-xs" data-restore-gitem="${escapeHtml(it.id)}">恢复</button>
+                  <span>${escapeHtml(it.text || '')} · <span class="text-muted">${escapeHtml(stLabel)}${it.ended_at ? ` ${escapeHtml(it.ended_at)}` : ''}</span></span>
+                  <button type="button" class="btn btn-secondary btn-xs" data-restore-gitem="${escapeHtml(it.id)}" data-restore-status="${escapeHtml(st)}">恢复</button>
                 </div>
-              `).join('')}
+              `;
+              }).join('')}
             </div>
           </div>
         ` : ''}
 
         <div class="sticky-action-bar" id="mem-grp-sticky" style="${dirty ? '' : 'display:none;'}" ${dirty ? '' : 'hidden'}>
-          <div class="row-between">
-            <span class="badge badge-amber" data-sticky-label>${dirty ? `群共享记忆有 ${countGroupDirtyChanges()} 处未保存修改` : '群共享记忆有未保存修改'}</span>
+          <div class="row-between wrap" style="gap:8px;">
+            <div class="row-sm wrap">
+              <span class="badge badge-amber" data-sticky-label>${dirty ? `群共享记忆有 ${countGroupDirtyChanges()} 处未保存修改` : '群共享记忆有未保存修改'}</span>
+              <label class="row-sm text-xs text-muted" id="mem-grp-retract-wrap" style="cursor:pointer;${hasGroupRemovedItems() ? '' : 'display:none;'}" title="勾选后将把本次删除的群记忆记为错误声明并写入防复活墓碑">
+                <input type="checkbox" id="mem-grp-retract-cb" ${groupRetractFalseClaim ? 'checked' : ''} /> 标为错误声明并写入墓碑
+              </label>
+            </div>
             <div class="row-sm">
               <button type="button" class="btn btn-ghost btn-sm" id="mem-grp-revert">放弃</button>
               <button type="button" class="btn btn-primary btn-sm" id="mem-grp-save" ${saving ? 'disabled' : ''}>保存 (${saveShortcutLabel()})</button>
@@ -1266,12 +1442,27 @@ export async function mount(container, ctx) {
     });
     pane.querySelectorAll('[data-del-item]').forEach((b) => {
       b.addEventListener('click', () => {
-        groupDraft.items.splice(Number(b.dataset.delItem.split(':')[2]), 1);
+        const idx = Number(b.dataset.delIdx);
+        const mk = b.dataset.delItem || '';
+        if (Number.isInteger(idx) && idx >= 0) groupDraft.items.splice(idx, 1);
+        if (mk) expandedMeta.delete(mk);
+        if (!hasGroupRemovedItems()) groupRetractFalseClaim = false;
         renderGroupDetailPane();
       });
     });
     pane.querySelector('[data-add-item="group:items"]')?.addEventListener('click', () => {
-      groupDraft.items.push({ id: '', text: '', category: '事件', kind: 'group_event', fact_key: '', importance: 3, proof_count: 1, occurred_at: '' });
+      groupDraft.items.push({
+        id: '',
+        _clientId: nextClientItemId(),
+        text: '',
+        category: '事件',
+        kind: 'group_event',
+        fact_key: '',
+        importance: 3,
+        proof_count: 1,
+        occurred_at: '',
+        disclosure_policy: 'normal',
+      });
       renderGroupDetailPane();
     });
     pane.querySelectorAll('[data-restore-gitem]').forEach((b) => {
@@ -1279,7 +1470,18 @@ export async function mount(container, ctx) {
         const gid = selectedGid;
         const seq = groupLoadSeq;
         const dirty = isGroupDirty();
-        if (dirty) {
+        const st = String(b.dataset.restoreStatus || '').trim().toLowerCase();
+        let clearTombstone = false;
+        if (st === 'retracted') {
+          const okTomb = await confirmModal({
+            title: '恢复已撤回的错误声明群记忆？',
+            message: '该记忆曾作为错误声明被撤回并写入防复活墓碑。恢复将同时清除对应的墓碑记录，是否确认继续？',
+            confirmText: '清除墓碑并恢复',
+            danger: true,
+          });
+          if (!okTomb || destroyed || saving || seq !== groupLoadSeq) return;
+          clearTombstone = true;
+        } else if (dirty) {
           const ok = await confirmModal({
             title: '恢复将重新加载群记忆',
             message: '当前有未保存草稿，是否放弃并恢复该群记忆条目？',
@@ -1289,16 +1491,22 @@ export async function mount(container, ctx) {
           if (!ok || destroyed || saving || seq !== groupLoadSeq) return;
         }
         try {
-          await apiPost(`/api/memories/items/${encodeURIComponent(b.dataset.restoreGitem)}/restore`, {});
-          showToast('已恢复群记忆条目', 'success');
+          await apiPost(`/api/memories/items/${encodeURIComponent(b.dataset.restoreGitem)}/restore`, {
+            clear_tombstone: clearTombstone,
+          });
+          showToast(clearTombstone ? '已清除墓碑并恢复群记忆条目' : '已恢复群记忆条目', 'success');
           if (seq === groupLoadSeq) await selectGroupMemory(gid, { discardDraft: dirty });
         } catch (err) {
           showToast(`恢复失败: ${err.message}`, 'error');
         }
       });
     });
+    pane.querySelector('#mem-grp-retract-cb')?.addEventListener('change', (e) => {
+      groupRetractFalseClaim = Boolean(e.target.checked);
+    });
     pane.querySelector('#mem-grp-revert')?.addEventListener('click', () => {
       groupDraft = deepClone(baseGroupDraft);
+      groupRetractFalseClaim = false;
       renderGroupDetailPane();
     });
     pane.querySelector('#mem-grp-save')?.addEventListener('click', saveGroupMemory);
@@ -1312,7 +1520,9 @@ export async function mount(container, ctx) {
     if (pane) pane.inert = true;
     try {
       const det = await apiPut(`/api/memories/groups/${encodeURIComponent(targetGid)}`, {
-        ...groupDraft,
+        summary: groupDraft.summary,
+        items: stripItemClientFields(groupDraft.items),
+        retract_false_claim: Boolean(groupRetractFalseClaim && hasGroupRemovedItems()),
         loaded_at: groupLoadedAt,
         revision: groupDetail.revision,
       });
@@ -1323,6 +1533,7 @@ export async function mount(container, ctx) {
         const freshDraft = normalizeGroupDraft(det);
         baseGroupDraft = deepClone(freshDraft);
         groupDraft = deepClone(freshDraft);
+        groupRetractFalseClaim = false;
       }
       const grpEntry = groupsList.find((g) => String(g.group_id) === String(targetGid));
       if (grpEntry) {
@@ -1422,12 +1633,163 @@ export async function mount(container, ctx) {
     });
   }
 
+  // ---------- Tab 4: DLQ ----------
+  function renderDlqTab(body) {
+    if (loadingDlq) {
+      body.innerHTML = `<div class="loading-skeleton" style="height:200px;border-radius:12px;"></div>`;
+      return;
+    }
+    if (!dlqItems.length) {
+      body.innerHTML = `
+        <div class="card"><div class="empty-state">
+          <div class="empty-state-icon">${createIcon('checkCircle', 22)}</div>
+          <div class="empty-state-title">死信队列为空</div>
+          <div class="text-sm text-muted">没有被隔离的异常待整理消息。</div>
+          <button type="button" class="btn btn-secondary btn-sm mt-8" id="mem-reload-dlq">刷新</button>
+        </div></div>
+      `;
+      body.querySelector('#mem-reload-dlq')?.addEventListener('click', loadDlq);
+      return;
+    }
+    body.innerHTML = `
+      <div class="card">
+        <div class="card-header row-between">
+          <h3 class="card-title">死信隔离消息 (${dlqTotal})</h3>
+          <button type="button" class="btn btn-ghost btn-xs" id="mem-reload-dlq">${createIcon('refresh', 12)} 刷新</button>
+        </div>
+        <div class="card-body stack-sm">
+          ${dlqItems.map((it) => `
+            <div class="row-between wrap" style="padding:10px 12px;border-radius:8px;background:var(--bg-elevated);gap:10px;">
+              <div class="flex-1 stack-xs" style="min-width:220px;">
+                <div class="row-sm wrap text-xs text-muted">
+                  <span class="mono">#${escapeHtml(String(it.id))}</span>
+                  <span class="badge badge-sm badge-muted">${escapeHtml(it.chat_key || '')}</span>
+                  <span>${escapeHtml(it.sender_name || it.sender_uid || it.role || '')}</span>
+                  <span class="mono">${escapeHtml(it.time_str || '')}</span>
+                  ${it.fail_count ? `<span class="text-amber">失败 ×${escapeHtml(String(it.fail_count))}</span>` : ''}
+                </div>
+                <div class="text-sm">${escapeHtml(it.text || '')}</div>
+                ${it.last_error ? `<div class="text-xs text-danger mono">原因：${escapeHtml(it.last_error)}</div>` : ''}
+              </div>
+              <div class="row-sm">
+                <button type="button" class="btn btn-secondary btn-xs" data-dlq-replay="${escapeHtml(String(it.id))}">重放</button>
+                <button type="button" class="btn btn-danger btn-xs" data-dlq-discard="${escapeHtml(String(it.id))}">丢弃</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+
+    body.querySelector('#mem-reload-dlq')?.addEventListener('click', loadDlq);
+    body.querySelectorAll('[data-dlq-replay]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const mid = b.dataset.dlqReplay;
+        try {
+          await apiPost(`/api/memories/dlq/${encodeURIComponent(mid)}/replay`, {});
+          showToast(`已重放死信消息 #${mid}`, 'success');
+          await Promise.all([loadDlq(), loadUsersList({ keepSelection: true })]);
+        } catch (err) {
+          showToast(`重放失败: ${err.message}`, 'error');
+        }
+      });
+    });
+    body.querySelectorAll('[data-dlq-discard]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const mid = b.dataset.dlqDiscard;
+        const ok = await confirmModal({
+          title: `永久丢弃死信消息 #${mid}？`,
+          message: '丢弃后该消息将标记为已跳过，不再参与长期记忆提炼。',
+          confirmText: '确认丢弃',
+          danger: true,
+        });
+        if (!ok || destroyed) return;
+        try {
+          await apiPost(`/api/memories/dlq/${encodeURIComponent(mid)}/discard`, {});
+          showToast(`已丢弃死信消息 #${mid}`, 'success');
+          await Promise.all([loadDlq(), loadUsersList({ keepSelection: true })]);
+        } catch (err) {
+          showToast(`丢弃失败: ${err.message}`, 'error');
+        }
+      });
+    });
+  }
+
+  // ---------- Tab 5: Tombstones ----------
+  function renderTombstonesTab(body) {
+    if (loadingTombstones) {
+      body.innerHTML = `<div class="loading-skeleton" style="height:200px;border-radius:12px;"></div>`;
+      return;
+    }
+    if (!tombstones.length) {
+      body.innerHTML = `
+        <div class="card"><div class="empty-state">
+          <div class="empty-state-icon">${createIcon('checkCircle', 22)}</div>
+          <div class="empty-state-title">暂无防复活墓碑</div>
+          <div class="text-sm text-muted">被撤回的错误声明会在此展示，防止后台整理再次写入同类错误事实。</div>
+          <button type="button" class="btn btn-secondary btn-sm mt-8" id="mem-reload-tombs">刷新</button>
+        </div></div>
+      `;
+      body.querySelector('#mem-reload-tombs')?.addEventListener('click', loadTombstones);
+      return;
+    }
+    body.innerHTML = `
+      <div class="card">
+        <div class="card-header row-between">
+          <h3 class="card-title">错误声明防复活墓碑 (${tombstonesTotal})</h3>
+          <button type="button" class="btn btn-ghost btn-xs" id="mem-reload-tombs">${createIcon('refresh', 12)} 刷新</button>
+        </div>
+        <div class="card-body stack-sm">
+          ${tombstones.map((t) => `
+            <div class="row-between wrap" style="padding:10px 12px;border-radius:8px;background:var(--bg-elevated);gap:10px;">
+              <div class="flex-1 stack-xs" style="min-width:220px;">
+                <div class="row-sm wrap text-xs text-muted">
+                  <span class="mono">#${escapeHtml(String(t.id))}</span>
+                  <span class="badge badge-sm badge-muted">${escapeHtml(t.scope || '')}</span>
+                  ${t.owner_uid ? `<span class="mono">QQ ${escapeHtml(t.owner_uid)}</span>` : ''}
+                  ${t.fact_key ? `<span class="badge badge-sm mono">${escapeHtml(t.fact_key)}</span>` : ''}
+                  <span class="mono">${escapeHtml(t.retracted_at || t.created_at || '')}</span>
+                </div>
+                <div class="text-sm">${escapeHtml(t.normalized_text || '')}</div>
+                ${t.reason ? `<div class="text-xs text-muted">原因：${escapeHtml(t.reason)}</div>` : ''}
+              </div>
+              <button type="button" class="btn btn-danger btn-xs" data-del-tomb="${escapeHtml(String(t.id))}">移除墓碑</button>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+
+    body.querySelector('#mem-reload-tombs')?.addEventListener('click', loadTombstones);
+    body.querySelectorAll('[data-del-tomb]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const tid = b.dataset.delTomb;
+        const ok = await confirmModal({
+          title: `移除防复活墓碑 #${tid}？`,
+          message: '移除后，后续对话中若再次明确提到相关事实将允许重新学习入库。',
+          confirmText: '确认移除',
+          danger: true,
+        });
+        if (!ok || destroyed) return;
+        try {
+          await apiDelete(`/api/memories/tombstones/${encodeURIComponent(tid)}`);
+          showToast(`已移除墓碑 #${tid}`, 'success');
+          await Promise.all([loadTombstones(), loadUsersList({ keepSelection: true })]);
+        } catch (err) {
+          showToast(`移除失败: ${err.message}`, 'error');
+        }
+      });
+    });
+  }
+
   function renderBody() {
     const body = container.querySelector('#mem-body');
     if (!body) return;
     if (topTab === 'users') renderUsersTab(body);
     else if (topTab === 'groups') renderGroupsTab(body);
     else if (topTab === 'conflicts') renderConflictsTab(body);
+    else if (topTab === 'dlq') renderDlqTab(body);
+    else if (topTab === 'tombstones') renderTombstonesTab(body);
   }
 
   async function loadUsersList({ keepSelection = true } = {}) {
@@ -1496,6 +1858,50 @@ export async function mount(container, ctx) {
     }
   }
 
+  async function loadDlq() {
+    const seq = ++dlqSeq;
+    loadingDlq = true;
+    if (topTab === 'dlq') renderDlqTab(container.querySelector('#mem-body'));
+    try {
+      const data = await apiGet('/api/memories/dlq?limit=100');
+      if (destroyed || seq !== dlqSeq) return;
+      dlqItems = data?.items || [];
+      dlqTotal = Number(data?.total ?? dlqItems.length);
+    } catch (err) {
+      if (!destroyed && seq === dlqSeq) showToast(`加载死信队列失败: ${err.message}`, 'error');
+    } finally {
+      if (seq === dlqSeq) {
+        loadingDlq = false;
+        if (!destroyed) {
+          renderTopBar();
+          if (topTab === 'dlq') renderDlqTab(container.querySelector('#mem-body'));
+        }
+      }
+    }
+  }
+
+  async function loadTombstones() {
+    const seq = ++tombstonesSeq;
+    loadingTombstones = true;
+    if (topTab === 'tombstones') renderTombstonesTab(container.querySelector('#mem-body'));
+    try {
+      const data = await apiGet('/api/memories/tombstones?limit=200');
+      if (destroyed || seq !== tombstonesSeq) return;
+      tombstones = data?.items || [];
+      tombstonesTotal = Number(data?.total ?? tombstones.length);
+    } catch (err) {
+      if (!destroyed && seq === tombstonesSeq) showToast(`加载墓碑列表失败: ${err.message}`, 'error');
+    } finally {
+      if (seq === tombstonesSeq) {
+        loadingTombstones = false;
+        if (!destroyed) {
+          renderTopBar();
+          if (topTab === 'tombstones') renderTombstonesTab(container.querySelector('#mem-body'));
+        }
+      }
+    }
+  }
+
   const onKeyDown = (e) => {
     if (!container.isConnected) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -1514,6 +1920,8 @@ export async function mount(container, ctx) {
   await loadUsersList({ keepSelection: true });
   if (topTab === 'groups') await loadGroupsList();
   else if (topTab === 'conflicts') await loadConflicts();
+  else if (topTab === 'dlq') await loadDlq();
+  else if (topTab === 'tombstones') await loadTombstones();
 
   return {
     cleanup() {
@@ -1527,6 +1935,8 @@ export async function mount(container, ctx) {
       if (topTab === 'users' && userDetail && !loadingUser) await selectUser(selectedUid);
       if (topTab === 'groups') await loadGroupsList();
       if (topTab === 'conflicts') await loadConflicts();
+      if (topTab === 'dlq') await loadDlq();
+      if (topTab === 'tombstones') await loadTombstones();
     },
   };
 }

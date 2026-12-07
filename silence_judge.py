@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 import re
 import tempfile
@@ -59,7 +60,6 @@ _JUDGE_AGENT_MD = (
     "你是一个纯文本分类判官，禁止调用任何工具。只根据输入的群聊片段输出单个 JSON 对象。\n"
 )
 
-_JSON_OBJ_RE = re.compile(r"\{[^{}]*\}")
 _WS_RE = re.compile(r"\s+")
 _CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
 _QQ_DIR_OPEN_RE = re.compile(r"\[\[\s*(?=QQ\s*:)", re.IGNORECASE)
@@ -290,6 +290,27 @@ def build_judge_prompt(
     return "\n".join(parts)
 
 
+def _extract_json_objects(text: str) -> list[dict[str, Any]]:
+    """Extract balanced-brace JSON objects (including nested objects) via JSONDecoder.raw_decode."""
+    out: list[dict[str, Any]] = []
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(text)
+    while idx < n:
+        brace = text.find("{", idx)
+        if brace == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, brace)
+        except ValueError:
+            idx = brace + 1
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+        idx = max(brace + 1, end)
+    return out
+
+
 def parse_judge_decision(raw_text: str, *, allow_repeat: bool = False) -> tuple[str, bool]:
     """Parse judge text into ``(decision, parsed_ok)``.
 
@@ -299,14 +320,10 @@ def parse_judge_decision(raw_text: str, *, allow_repeat: bool = False) -> tuple[
     if not s:
         return "SPEAK", False
 
-    # Try JSON object extraction first
+    # Try balanced-brace JSON object extraction first (supports nested JSON objects)
     cand = ""
-    for m in _JSON_OBJ_RE.finditer(s):
-        try:
-            obj = json.loads(m.group(0))
-        except (ValueError, TypeError):
-            continue
-        if isinstance(obj, dict) and "decision" in obj:
+    for obj in _extract_json_objects(s):
+        if "decision" in obj:
             cand = str(obj.get("decision") or "").strip().upper()
             break
 
@@ -635,7 +652,12 @@ def summarize_shadow_agreement(
                         continue
                     if not isinstance(rec, dict):
                         continue
-                    ts = float(rec.get("ts") or 0)
+                    try:
+                        ts = float(rec.get("ts") or 0)
+                        if not math.isfinite(ts):
+                            ts = 0.0
+                    except (TypeError, ValueError, OverflowError):
+                        ts = 0.0
                     if cutoff > 0 and ts < cutoff:
                         continue
                     s_mode = str(rec.get("shadow_mode") or "shadow").strip().lower()

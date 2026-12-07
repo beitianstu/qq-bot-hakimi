@@ -24,43 +24,28 @@ import struct
 import threading
 import time
 from typing import Any, Callable, Optional
-import urllib.error
 import urllib.parse
 import urllib.request
+
+from hakimi.infra import http as _infra_http
 
 ENV_EMBED_URL = "MEMORY_EMBED_URL"
 ENV_EMBED_MODEL = "MEMORY_EMBED_MODEL"
 ENV_EMBED_API_KEY = "MEMORY_EMBED_API_KEY"
 ENV_EMBED_MIGRATION_BACKFILL_LIMIT = "MEMORY_EMBED_MIGRATION_BACKFILL_LIMIT"
+ENV_EMBED_MAX_INPUT_CHARS = "MEMORY_EMBED_MAX_INPUT_CHARS"
 
 DEFAULT_TIMEOUT = 0.8
 DEFAULT_BACKFILL_TIMEOUT = 5.0
 DEFAULT_BATCH_SIZE = 32
 DEFAULT_MIGRATION_BACKFILL_LIMIT = 500
+MAX_EMBED_INPUT_CHARS = 2000
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap per embedding response
 _READ_CHUNK_BYTES = 16384  # 16 KiB chunked read for real wall-clock timeout enforcement
 _FLOAT32_MAX = 3.4028234663852886e38
 
-_BLOCKED_METADATA_HOSTS = frozenset(
-    {
-        "metadata.google.internal",
-        "metadata.goog",
-        "metadata",
-        "instance-data",
-        "instance-data.ec2.internal",
-    }
-)
-
-_BLOCKED_IP_NETS = (
-    ipaddress.ip_network("169.254.0.0/16"),     # IPv4 link-local & AWS/GCP/Azure IMDS
-    ipaddress.ip_network("fe80::/10"),          # IPv6 link-local
-    ipaddress.ip_network("fd00:ec2::254/128"),  # AWS IPv6 IMDS
-    ipaddress.ip_network("100.100.100.200/32"), # Alibaba Cloud IMDS
-    ipaddress.ip_network("0.0.0.0/8"),          # Unspecified / current network
-    ipaddress.ip_network("::/128"),             # IPv6 unspecified
-    ipaddress.ip_network("224.0.0.0/4"),        # IPv4 multicast
-    ipaddress.ip_network("ff00::/8"),           # IPv6 multicast
-)
+_BLOCKED_METADATA_HOSTS = _infra_http._BLOCKED_METADATA_HOSTS
+_BLOCKED_IP_NETS = _infra_http._BLOCKED_METADATA_IP_NETS
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -85,95 +70,78 @@ def _unwrap_ip(
 
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if IP is a cloud metadata, link-local, unspecified, or multicast address."""
-    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip]
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            candidates.append(ip.ipv4_mapped)
-        if ip.sixtofour is not None:
-            candidates.append(ip.sixtofour)
-        if ip.teredo is not None:
-            candidates.extend(ip.teredo)
-    for cand in candidates:
-        if cand.is_link_local or cand.is_unspecified or cand.is_multicast:
-            return True
-        for net in _BLOCKED_IP_NETS:
-            if cand.version == net.version and cand in net:
-                return True
-    return False
+    """Return True if IP (or embedded ipv4_mapped/6to4/Teredo IPv4) is metadata/link-local/unspecified/multicast."""
+    return _infra_http._is_metadata_or_blocked_ip(ip)
 
 
 def _is_loopback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return bool(_unwrap_ip(ip).is_loopback)
+    return _infra_http._is_loopback_ip(ip)
 
 
 def _is_static_blocked_host(hostname: str) -> bool:
-    """Fast non-DNS check rejecting known metadata hostnames and blocked literal IPs."""
+    """Fast non-DNS check rejecting metadata hosts, non-canonical/malformed literals, and blocked IPs (D-R3 P3-1)."""
     host = str(hostname or "").strip().lower().rstrip(".")
     if not host:
         return True
-    if host in _BLOCKED_METADATA_HOSTS:
+    if "%" in host or not host.isascii():
+        return True
+    if host in _infra_http._BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
+        return True
+    if _infra_http._is_non_canonical_ipv4(host):
         return True
     try:
-        ip = ipaddress.ip_address(host.split("%", 1)[0])
-        return _is_blocked_ip(ip)
+        ip = ipaddress.ip_address(host)
+        return _infra_http._is_metadata_or_blocked_ip(ip)
     except ValueError:
+        if ":" in host:
+            return True
         return False
 
 
-def _validate_embed_target(target_url: str) -> tuple[bool, bool]:
-    """Validate embedding URL host/IPs before connecting.
+def _validate_embed_target(url: str, has_api_key: bool = False) -> tuple[bool, bool]:
+    """Validate embedding URL host/IPs before connecting via L0 IP-pinned validator.
 
-    Returns ``(allowed, is_loopback)``. Blocks cloud metadata and link-local
-    destinations while allowing local loopback and LAN endpoints (e.g. Ollama/vLLM).
+    Returns ``(allowed, is_loopback)``. Blocks cloud metadata, link-local,
+    unspecified, and multicast destinations (including ipv4_mapped/6to4/Teredo)
+    while allowing local loopback and LAN endpoints (e.g. Ollama/vLLM).
+    When ``has_api_key=True``, also rejects plaintext ``http://`` to non-loopback IPs.
     """
-    try:
-        parsed = urllib.parse.urlsplit(target_url)
-        port = parsed.port
-    except ValueError:
+    headers = {"Authorization": "Bearer redaction-probe"} if has_api_key else None
+    ok, _err, info = _infra_http.validate_target_ip_pinned(
+        url,
+        allow_local_no_metadata=True,
+        headers=headers,
+    )
+    if not ok or info is None:
         return False, False
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.netloc:
-        return False, False
-    hostname = (parsed.hostname or "").strip()
-    if not hostname:
-        return False, False
-    norm_host = hostname.lower().rstrip(".")
-    if norm_host in _BLOCKED_METADATA_HOSTS:
-        return False, False
+    return True, bool(info.get("is_loopback"))
 
-    ip_text = hostname.split("%", 1)[0]
-    try:
-        ip = ipaddress.ip_address(ip_text)
-        if _is_blocked_ip(ip):
-            return False, False
-        return True, _is_loopback_ip(ip)
-    except ValueError:
-        pass
 
-    eff_port = port if port is not None else (443 if scheme == "https" else 80)
-    try:
-        infos = socket.getaddrinfo(hostname, eff_port, type=socket.SOCK_STREAM)
-    except OSError:
-        return False, False
-    if not infos:
-        return False, False
-    resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        addr_str = str(sockaddr[0]).split("%", 1)[0]
+def _get_max_embed_input_chars() -> int:
+    """Return configured max character cap for embedding API inputs."""
+    raw = os.environ.get(ENV_EMBED_MAX_INPUT_CHARS, "").strip()
+    if raw:
         try:
-            ip = ipaddress.ip_address(addr_str)
+            val = int(raw)
+            if val > 0:
+                return val
         except ValueError:
-            return False, False
-        if _is_blocked_ip(ip):
-            return False, False
-        resolved_ips.append(ip)
-    if not resolved_ips:
-        return False, False
-    return True, all(_is_loopback_ip(ip) for ip in resolved_ips)
+            pass
+    try:
+        return max(1, int(MAX_EMBED_INPUT_CHARS))
+    except (TypeError, ValueError):
+        return 2000
+
+
+def _truncate_embed_input(text: str) -> str:
+    """Truncate input text to a safe max character cap before calling the embedding API."""
+    max_chars = _get_max_embed_input_chars()
+    if len(text) <= max_chars:
+        return text
+    truncated = text[:max_chars]
+    if truncated.strip():
+        return truncated
+    return text.strip()[:max_chars]
 
 
 def _sanitize_url_for_fingerprint(url: str) -> str:
@@ -214,10 +182,12 @@ __all__ = [
     "ENV_EMBED_MODEL",
     "ENV_EMBED_API_KEY",
     "ENV_EMBED_MIGRATION_BACKFILL_LIMIT",
+    "ENV_EMBED_MAX_INPUT_CHARS",
     "DEFAULT_TIMEOUT",
     "DEFAULT_BACKFILL_TIMEOUT",
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_MIGRATION_BACKFILL_LIMIT",
+    "MAX_EMBED_INPUT_CHARS",
     "EMBED_CACHE_MAXSIZE",
     "CIRCUIT_FAILURE_THRESHOLD",
     "CIRCUIT_OPEN_SECS",
@@ -525,10 +495,14 @@ def _resolve_endpoint(raw_url: str) -> tuple[str, str] | None:
 
     Returns `None` for non-HTTP(S) or malformed URLs.
     """
+    if not raw_url or any(c in raw_url for c in ("\r", "\n", "\x00")):
+        return None
     try:
         parsed = urllib.parse.urlsplit(raw_url)
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
+        return None
+    if port is not None and port <= 0:
         return None
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return None
@@ -685,26 +659,18 @@ def _post_json(
     api_key: str,
     timeout_val: float,
 ) -> tuple[object | None, str]:
-    """Perform a bounded HTTP POST JSON request.
+    """Perform an IP-pinned, redirect-blocking, bounded HTTP(S) POST JSON request.
+
+    Delegates target validation (SSRF/IMDS/plaintext-auth) and IP-pinned HTTP(S)
+    transport (with TLS SNI/cert verification and 3xx redirect rejection) directly
+    to L0 ``hakimi.infra.http.post_json_pinned``.
 
     Returns ``(decoded_json, error_kind)`` where ``error_kind`` is:
     - ``""`` on HTTP 2xx with valid JSON
-    - ``"http_client_error"`` on HTTP 4xx (e.g. unsupported batch format)
-    - ``"network_or_server"`` on HTTP 5xx, timeout, connection error, blocked target, or parse failure
+    - ``"http_client_error"`` on HTTP 4xx client errors excluding 429 (never trips circuit breaker)
+    - ``"network_or_server"`` on HTTP 429, 5xx, 3xx redirect, timeout, connection error,
+      blocked target, or parse failure
     """
-    allowed, is_loopback = _validate_embed_target(target_url)
-    if not allowed:
-        return None, "network_or_server"
-
-    try:
-        scheme = urllib.parse.urlsplit(target_url).scheme.lower()
-    except ValueError:
-        return None, "network_or_server"
-
-    # Never send Bearer credentials in plaintext over non-loopback HTTP
-    if api_key and scheme == "http" and not is_loopback:
-        return None, "network_or_server"
-
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -713,60 +679,22 @@ def _post_json(
         headers["Authorization"] = f"Bearer {api_key}"
 
     try:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
+        status, raw_body, _resp_hdrs = _infra_http.post_json_pinned(
             target_url,
-            data=body,
+            payload,
             headers=headers,
-            method="POST",
+            timeout=timeout_val,
+            allow_local_no_metadata=True,
+            max_bytes=_MAX_RESPONSE_BYTES,
         )
-        deadline = time.monotonic() + timeout_val
-        with _NO_PROXY_OPENER.open(req, timeout=timeout_val) as resp:
-            status = getattr(resp, "status", None)
-            if status is not None and not (200 <= int(status) < 300):
+        if 200 <= status < 300:
+            if not raw_body or len(raw_body) > _MAX_RESPONSE_BYTES:
                 return None, "network_or_server"
-            resp_headers = getattr(resp, "headers", None)
-            if resp_headers is not None:
-                cl_raw = str(resp_headers.get("Content-Length") or "").strip()
-                if cl_raw and cl_raw.isascii() and cl_raw.isdigit():
-                    if int(cl_raw) > _MAX_RESPONSE_BYTES:
-                        return None, "network_or_server"
-            chunks = bytearray()
-            while True:
-                if callable(getattr(resp, "isclosed", None)) and resp.isclosed():
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return None, "network_or_server"
-                cur_fp = getattr(resp, "fp", None)
-                cur_raw = getattr(cur_fp, "raw", None)
-                cur_sock = getattr(cur_raw, "_sock", None)
-                if cur_sock is not None and hasattr(cur_sock, "settimeout"):
-                    try:
-                        if not getattr(cur_sock, "_closed", False) and cur_sock.fileno() >= 0:
-                            cur_sock.settimeout(remaining)
-                    except (OSError, ValueError):
-                        pass
-                to_read = min(_READ_CHUNK_BYTES, (_MAX_RESPONSE_BYTES + 1) - len(chunks))
-                if to_read <= 0:
-                    return None, "network_or_server"
-                chunk = resp.read(to_read)
-                if not chunk:
-                    break
-                chunks.extend(chunk)
-                if len(chunks) > _MAX_RESPONSE_BYTES:
-                    return None, "network_or_server"
-        raw_body = bytes(chunks)
-        if not raw_body or len(raw_body) > _MAX_RESPONSE_BYTES:
-            return None, "network_or_server"
-        return json.loads(raw_body.decode("utf-8")), ""
-    except urllib.error.HTTPError as exc:
-        code = int(getattr(exc, "code", 0) or 0)
-        if 400 <= code < 500:
+            return json.loads(raw_body.decode("utf-8")), ""
+        if 400 <= status < 500 and status != 429:
             return None, "http_client_error"
         return None, "network_or_server"
     except (
-        urllib.error.URLError,
         http.client.HTTPException,
         TimeoutError,
         socket.timeout,
@@ -790,11 +718,16 @@ def embed_text(
 ) -> list[float] | None:
     """Fetch an embedding vector for `text`, or return `None` on any error.
 
-    Features a thread-safe LRU query cache (maxsize=256) and a per-endpoint
-    failure circuit breaker (3 consecutive failures -> open for 60s before
-    half-open retry) so a dead embedding endpoint never blocks hot-path recall.
+    Features input character truncation (`MAX_EMBED_INPUT_CHARS`), a thread-safe
+    LRU query cache (maxsize=256), and a per-endpoint failure circuit breaker
+    (3 consecutive network/timeout/429/5xx failures -> open for 60s before
+    half-open retry; HTTP 4xx client errors never trip the breaker) so a dead
+    embedding endpoint never blocks hot-path recall.
     """
     if not isinstance(text, str) or not text.strip():
+        return None
+    norm_text = _truncate_embed_input(text)
+    if not norm_text.strip():
         return None
     try:
         timeout_val = float(timeout)
@@ -814,7 +747,7 @@ def embed_text(
     target_url, style = resolved
     model_name = cfg["model"]
 
-    cached = _cache_get(target_url, model_name, text)
+    cached = _cache_get(target_url, model_name, norm_text)
     if cached is not None:
         return cached
 
@@ -823,11 +756,12 @@ def embed_text(
         return None
 
     if style == "ollama_legacy":
-        payload = {"model": model_name, "prompt": text}
+        payload = {"model": model_name, "prompt": norm_text}
     else:
-        payload = {"model": model_name, "input": text}
+        payload = {"model": model_name, "input": norm_text}
 
     vec: list[float] | None = None
+    err_kind = "network_or_server"
     try:
         data, err_kind = _post_json(target_url, payload, cfg["api_key"], timeout_val)
         if not err_kind and data is not None:
@@ -835,7 +769,10 @@ def embed_text(
     finally:
         if vec is not None:
             _circuit_record_success(target_url)
-            _cache_put(target_url, model_name, text, vec)
+            _cache_put(target_url, model_name, norm_text, vec)
+        elif err_kind == "http_client_error":
+            # HTTP 4xx client errors (400/401/403/404/413/422) must NEVER trip global breaker
+            _circuit_release_probe(target_url)
         else:
             _circuit_record_failure(target_url, was_half_open=is_half_open)
 
@@ -879,21 +816,24 @@ def embed_texts(
     model_name = cfg["model"]
     chunk_size = min(32, max(1, int(batch_size or DEFAULT_BATCH_SIZE)))
 
-    # Map unique valid texts -> indices, filling LRU cache hits immediately
+    # Map unique valid (truncated) texts -> indices, filling LRU cache hits immediately
     unique_missing: list[str] = []
     text_to_indices: dict[str, list[int]] = {}
     for idx, item in enumerate(texts):
         if not isinstance(item, str) or not item.strip():
             continue
-        cached = _cache_get(target_url, model_name, item)
+        norm_item = _truncate_embed_input(item)
+        if not norm_item.strip():
+            continue
+        cached = _cache_get(target_url, model_name, norm_item)
         if cached is not None:
             results[idx] = cached
             continue
-        if item not in text_to_indices:
-            text_to_indices[item] = [idx]
-            unique_missing.append(item)
+        if norm_item not in text_to_indices:
+            text_to_indices[norm_item] = [idx]
+            unique_missing.append(norm_item)
         else:
-            text_to_indices[item].append(idx)
+            text_to_indices[norm_item].append(idx)
 
     if not unique_missing:
         return results
@@ -1046,7 +986,8 @@ def embed_memories_batch(mem_ids: list[str], db_path: str | None = None) -> int:
                 fetched = conn.execute(
                     f"SELECT id, text FROM memories "
                     f"WHERE id IN ({placeholders}) "
-                    "AND status = 'active' AND embedding IS NULL AND TRIM(text) != ''",
+                    "AND status = 'active' AND COALESCE(disclosure_policy, 'normal') != 'never' "
+                    "AND embedding IS NULL AND TRIM(text) != ''",
                     chunk_ids,
                 ).fetchall()
                 for row in fetched:
@@ -1090,7 +1031,8 @@ def embed_memories_batch(mem_ids: list[str], db_path: str | None = None) -> int:
                     continue
                 cur = conn.execute(
                     "UPDATE memories SET embedding = ? "
-                    "WHERE id = ? AND text = ? AND status = 'active' AND embedding IS NULL",
+                    "WHERE id = ? AND text = ? AND status = 'active' "
+                    "AND COALESCE(disclosure_policy, 'normal') != 'never' AND embedding IS NULL",
                     (blob, mid, text),
                 )
                 if cur.rowcount and cur.rowcount > 0:
@@ -1192,7 +1134,8 @@ def backfill_missing_embeddings(
             if need_probe:
                 p_row = conn.execute(
                     "SELECT text FROM memories "
-                    "WHERE status = 'active' AND TRIM(text) != '' "
+                    "WHERE status = 'active' AND COALESCE(disclosure_policy, 'normal') != 'never' "
+                    "  AND TRIM(text) != '' "
                     "ORDER BY updated_at DESC LIMIT 1"
                 ).fetchone()
                 if p_row is not None and isinstance(p_row[0], str) and p_row[0].strip():
@@ -1209,29 +1152,93 @@ def backfill_missing_embeddings(
             return 0
         probe_dim = len(probe_vec)
 
-        if not model_switched and existing_dim > 0 and probe_dim != existing_dim:
-            model_switched = True
-
+        aborted_cas = False
+        need_chunked_wipe = False
         write_ctx = write_tx() if db_path is None else write_tx(db_path)
         with write_ctx as conn:
-            if model_switched:
-                conn.execute(
-                    "UPDATE memories SET embedding = NULL WHERE embedding IS NOT NULL"
-                )
-                if cur_model or stored_model:
-                    set_meta(conn, "embedding_model", cur_model)
-                if cur_fp:
-                    set_meta(conn, "embedding_fingerprint", cur_fp)
-                set_meta(conn, "embedding_dim", str(probe_dim))
+            # Cross-process Compare-And-Swap inside BEGIN IMMEDIATE write_tx:
+            # re-verify embedding_fingerprint before wiping embeddings so two
+            # concurrent processes migrating to the same model never erase each
+            # other's freshly computed vectors.
+            live_fp = get_meta(conn, "embedding_fingerprint", "").strip()
+            live_model = get_meta(conn, "embedding_model", "").strip()
+            if cur_fp and live_fp == cur_fp:
+                live_dim = _read_stored_dim(conn)
+                if live_dim > 0 and live_dim != probe_dim:
+                    aborted_cas = True
+                else:
+                    if live_dim <= 0:
+                        set_meta(conn, "embedding_dim", str(probe_dim))
+                    stored_dim = live_dim if live_dim > 0 else probe_dim
+                model_switched = False
+            elif live_fp != stored_fp or (not stored_fp and live_model != stored_model):
+                aborted_cas = True
             else:
-                if cur_model:
-                    set_meta(conn, "embedding_model", cur_model)
-                if cur_fp:
-                    set_meta(conn, "embedding_fingerprint", cur_fp)
-                set_meta(conn, "embedding_dim", str(probe_dim))
+                live_switched = bool(
+                    (live_fp and cur_fp and live_fp != cur_fp)
+                    or (not live_fp and live_model and cur_model and live_model != cur_model)
+                )
+                if not live_switched:
+                    live_emb_row = conn.execute(
+                        "SELECT embedding FROM memories WHERE embedding IS NOT NULL LIMIT 1"
+                    ).fetchone()
+                    live_existing_dim = (
+                        _blob_dim(live_emb_row[0]) if live_emb_row is not None else 0
+                    )
+                    if live_existing_dim > 0 and probe_dim != live_existing_dim:
+                        live_switched = True
+                model_switched = live_switched
+                if live_switched:
+                    # C-P1-2: Chunk embedding invalidation in 200-row WAL write_tx batches
+                    # so model switches never hold the SQLite write lock across full tables.
+                    cur_wipe = conn.execute(
+                        "UPDATE memories SET embedding = NULL "
+                        "WHERE rowid IN (SELECT rowid FROM memories WHERE embedding IS NOT NULL LIMIT 200)"
+                    )
+                    if int(cur_wipe.rowcount or 0) >= 200:
+                        need_chunked_wipe = True
+                    else:
+                        if cur_model or live_model:
+                            set_meta(conn, "embedding_model", cur_model)
+                        if cur_fp:
+                            set_meta(conn, "embedding_fingerprint", cur_fp)
+                        set_meta(conn, "embedding_dim", str(probe_dim))
+                else:
+                    if cur_model:
+                        set_meta(conn, "embedding_model", cur_model)
+                    if cur_fp:
+                        set_meta(conn, "embedding_fingerprint", cur_fp)
+                    set_meta(conn, "embedding_dim", str(probe_dim))
+                stored_dim = probe_dim
+
+        while need_chunked_wipe and not aborted_cas:
+            write_ctx = write_tx() if db_path is None else write_tx(db_path)
+            with write_ctx as conn:
+                live_fp = get_meta(conn, "embedding_fingerprint", "").strip()
+                live_model = get_meta(conn, "embedding_model", "").strip()
+                if cur_fp and live_fp == cur_fp:
+                    need_chunked_wipe = False
+                    model_switched = False
+                    break
+                if live_fp != stored_fp or (not stored_fp and live_model != stored_model):
+                    aborted_cas = True
+                    break
+                cur_wipe = conn.execute(
+                    "UPDATE memories SET embedding = NULL "
+                    "WHERE rowid IN (SELECT rowid FROM memories WHERE embedding IS NOT NULL LIMIT 200)"
+                )
+                if int(cur_wipe.rowcount or 0) < 200:
+                    if cur_model or live_model:
+                        set_meta(conn, "embedding_model", cur_model)
+                    if cur_fp:
+                        set_meta(conn, "embedding_fingerprint", cur_fp)
+                    set_meta(conn, "embedding_dim", str(probe_dim))
+                    need_chunked_wipe = False
+
+        if aborted_cas:
+            return 0
         stored_fp = cur_fp
         stored_model = cur_model
-        stored_dim = probe_dim
 
     effective_limit = max_rows
     if use_batch and model_switched:
@@ -1252,7 +1259,8 @@ def backfill_missing_embeddings(
     with read_ctx as conn:
         rows = conn.execute(
             "SELECT id, text FROM memories "
-            "WHERE status = 'active' AND embedding IS NULL AND TRIM(text) != '' "
+            "WHERE status = 'active' AND COALESCE(disclosure_policy, 'normal') != 'never' "
+            "  AND embedding IS NULL AND TRIM(text) != '' "
             "ORDER BY updated_at DESC "
             "LIMIT ?",
             (effective_limit,),
@@ -1301,32 +1309,39 @@ def backfill_missing_embeddings(
     if not updates:
         return 0
 
+    # C-R2 P2-1: Chunk BLOB UPDATEs into short 50-row write_tx batches so large
+    # migration backfills never hold the SQLite WAL write lock across hundreds of BLOBs.
     updated = 0
     written_dim = 0
-    write_ctx = write_tx() if db_path is None else write_tx(db_path)
-    with write_ctx as conn:
-        if use_batch and not is_db_embedding_compatible(conn, cfg):
-            return 0
-        tx_dim = _read_stored_dim(conn) if use_batch else 0
-        for blob, mem_id, text, vdim in updates:
-            if use_batch and tx_dim > 0 and vdim != tx_dim:
-                continue
-            cur = conn.execute(
-                "UPDATE memories SET embedding = ? "
-                "WHERE id = ? AND text = ? AND status = 'active' AND embedding IS NULL",
-                (blob, mem_id, text),
-            )
-            if cur.rowcount and cur.rowcount > 0:
-                updated += int(cur.rowcount)
-                written_dim = vdim
-                if use_batch and tx_dim <= 0:
-                    tx_dim = vdim
-        if use_batch and updated > 0:
-            if cur_model:
-                set_meta(conn, "embedding_model", cur_model)
-            if cur_fp:
-                set_meta(conn, "embedding_fingerprint", cur_fp)
-            if written_dim > 0:
-                set_meta(conn, "embedding_dim", str(written_dim))
+    for start in range(0, len(updates), 50):
+        batch = updates[start : start + 50]
+        batch_updated = 0
+        write_ctx = write_tx() if db_path is None else write_tx(db_path)
+        with write_ctx as conn:
+            if use_batch and not is_db_embedding_compatible(conn, cfg):
+                return updated
+            tx_dim = _read_stored_dim(conn) if use_batch else 0
+            for blob, mem_id, text, vdim in batch:
+                if use_batch and tx_dim > 0 and vdim != tx_dim:
+                    continue
+                cur = conn.execute(
+                    "UPDATE memories SET embedding = ? "
+                    "WHERE id = ? AND text = ? AND status = 'active' "
+                    "  AND COALESCE(disclosure_policy, 'normal') != 'never' AND embedding IS NULL",
+                    (blob, mem_id, text),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    batch_updated += int(cur.rowcount)
+                    written_dim = vdim
+                    if use_batch and tx_dim <= 0:
+                        tx_dim = vdim
+            if use_batch and batch_updated > 0:
+                if cur_model:
+                    set_meta(conn, "embedding_model", cur_model)
+                if cur_fp:
+                    set_meta(conn, "embedding_fingerprint", cur_fp)
+                if written_dim > 0:
+                    set_meta(conn, "embedding_dim", str(written_dim))
+        updated += batch_updated
 
     return updated

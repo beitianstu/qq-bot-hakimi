@@ -1,7 +1,8 @@
-"""SQLite WAL database layer, schema, and privacy-isolation primitives for memory_engine.
+"""SQLite WAL database layer, schema integration, and privacy-isolation primitives for memory_engine.
 
-Standard-library only. Safe for concurrent multi-process / multi-thread access
-via WAL mode, busy_timeout, and BEGIN IMMEDIATE retry loops.
+Standard-library + ``hakimi.infra.*`` ONLY. Safe for concurrent multi-process /
+multi-thread access via WAL mode, busy_timeout, BEGIN IMMEDIATE retry loops, and
+Read-Probe-CAS cross-process leases (strictly <5ms write-lock budget).
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import sys
 import threading
 import time
 import uuid
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # Project root & bot_env bootstrap (no hardcoded personal paths)
@@ -31,11 +33,35 @@ try:
 except Exception:
     pass
 
+from hakimi.infra import locks as _infra_locks  # noqa: E402
+
+from . import normalize, schema  # noqa: E402
+
+# Re-export Schema v5 constants & FTS5 helpers from schema.py (100% backward compat)
+from .schema import (  # noqa: E402,F401
+    FTS_INDEXABLE_STATUSES,
+    RAW_DISTILLED_DLQ,
+    RAW_DISTILLED_DONE,
+    RAW_DISTILLED_PENDING,
+    RAW_DISTILLED_WEBUI_CLEARED,
+    SCHEMA_STATEMENTS,
+    SCHEMA_VERSION,
+    SCHEMA_VERSION_INT,
+    USER_DELETED_WATERMARK_PREFIX,
+    USER_MEMORY_DELETE_GENERATION,
+    VALID_DISCLOSURE_POLICIES,
+    VALID_PROVENANCES,
+    _SCHEMA_STATEMENTS,
+    delete_memory_fts,
+    rebuild_fts_index,
+    sync_memory_fts,
+)
+
 # ---------------------------------------------------------------------------
 # Time & Date Helpers (UTC+8)
 # ---------------------------------------------------------------------------
 
-TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
+TZ_CN = normalize.TZ_CN
 
 _ISO_FRAC_RE = re.compile(r"(\.\d+)")
 _NUM_STR_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
@@ -59,21 +85,29 @@ def parse_ts(val, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
 
-    if isinstance(val, (int, float)):
-        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+    def _norm_epoch(raw_num) -> int:
+        try:
+            num = float(raw_num)
+        except (TypeError, ValueError, OverflowError):
             return default
-        num = float(val)
-        if abs(num) >= 1e12:
+        if math.isnan(num) or math.isinf(num):
+            return default
+        if 100_000_000_000 <= num <= 100_000_000_000_000:
             num /= 1000.0
+        if num < 0 or num > 4_102_444_800:  # reject negative & absurd > 2100-01-01 / int64 overflow
+            return default
         return int(num)
+
+    if isinstance(val, (int, float)):
+        return _norm_epoch(val)
 
     if isinstance(val, datetime.datetime):
         dt = val if val.tzinfo is not None else val.replace(tzinfo=TZ_CN)
-        return int(dt.timestamp())
+        return _norm_epoch(dt.timestamp())
 
     if isinstance(val, datetime.date):
         dt = datetime.datetime(val.year, val.month, val.day, tzinfo=TZ_CN)
-        return int(dt.timestamp())
+        return _norm_epoch(dt.timestamp())
 
     if not isinstance(val, str):
         return default
@@ -83,15 +117,7 @@ def parse_ts(val, default: int = 0) -> int:
         return default
 
     if _NUM_STR_RE.match(s):
-        try:
-            num = float(s)
-            if math.isnan(num) or math.isinf(num):
-                return default
-            if abs(num) >= 1e12:
-                num /= 1000.0
-            return int(num)
-        except ValueError:
-            return default
+        return _norm_epoch(s)
 
     for fmt in _DATE_FORMATS:
         try:
@@ -104,6 +130,7 @@ def parse_ts(val, default: int = 0) -> int:
     iso = s
     if iso.endswith(("Z", "z")):
         iso = iso[:-1] + "+00:00"
+
     # Normalize fractional seconds to 6 digits for Python 3.9 fromisoformat()
     def _norm_frac(match: re.Match) -> str:
         digits = match.group(1)[1:]
@@ -131,10 +158,8 @@ def now_str(ts=None) -> str:
         val = parse_ts(ts, -1)
         if val < 0:
             return ""
-    try:
-        return datetime.datetime.fromtimestamp(val, TZ_CN).strftime("%Y-%m-%d %H:%M")
-    except (OSError, OverflowError, ValueError):
-        return ""
+    dt = normalize.safe_fromtimestamp(val, TZ_CN)
+    return dt.strftime("%Y-%m-%d %H:%M") if dt is not None else ""
 
 
 def today_str(ts=None) -> str:
@@ -145,10 +170,8 @@ def today_str(ts=None) -> str:
         val = parse_ts(ts, -1)
         if val < 0:
             return ""
-    try:
-        return datetime.datetime.fromtimestamp(val, TZ_CN).strftime("%Y-%m-%d")
-    except (OSError, OverflowError, ValueError):
-        return ""
+    dt = normalize.safe_fromtimestamp(val, TZ_CN)
+    return dt.strftime("%Y-%m-%d") if dt is not None else ""
 
 
 def ts_to_date(ts) -> str:
@@ -156,10 +179,8 @@ def ts_to_date(ts) -> str:
     val = parse_ts(ts, 0)
     if val <= 0:
         return ""
-    try:
-        return datetime.datetime.fromtimestamp(val, TZ_CN).strftime("%Y-%m-%d")
-    except (OSError, OverflowError, ValueError):
-        return ""
+    dt = normalize.safe_fromtimestamp(val, TZ_CN)
+    return dt.strftime("%Y-%m-%d") if dt is not None else ""
 
 
 # ---------------------------------------------------------------------------
@@ -232,34 +253,14 @@ def is_group_memory_enabled() -> bool:
 # Identifiers, Chat Keys & Privacy Hard-Isolation Helpers
 # ---------------------------------------------------------------------------
 
-_UID_STRIP_RE = re.compile(r"[^0-9A-Za-z_-]")
-
-
-def sanitize_uid(user_id) -> str:
-    """Keep only [0-9A-Za-z_-] characters from a user/group identifier."""
-    return _UID_STRIP_RE.sub("", str(user_id or ""))
+sanitize_uid = normalize.sanitize_uid
+parse_chat_key = normalize.parse_chat_key
 
 
 def make_chat_key(is_group: bool, group_id: str = "", user_id: str = "") -> str:
     if is_group:
         return f"g:{sanitize_uid(group_id)}"
     return f"dm:{sanitize_uid(user_id)}"
-
-
-def parse_chat_key(chat_key: str) -> tuple[bool, str, str]:
-    """Parse chat_key into (is_group, group_id, user_id)."""
-    s = str(chat_key or "").strip()
-    if not s:
-        return (False, "", "")
-    if s.startswith("g:"):
-        return (True, sanitize_uid(s[2:]), "")
-    if s.startswith("group:"):
-        return (True, sanitize_uid(s[6:]), "")
-    if s.startswith("dm:"):
-        return (False, "", sanitize_uid(s[3:]))
-    if s.startswith("private:"):
-        return (False, "", sanitize_uid(s[8:]))
-    return (False, "", sanitize_uid(s))
 
 
 def chat_scope_for(is_group: bool, group_id: str = "", user_id: str = "") -> str:
@@ -338,6 +339,10 @@ def new_window_id() -> str:
     return "win_" + uuid.uuid4().hex[:16]
 
 
+def new_event_uid() -> str:
+    return "evt_" + uuid.uuid4().hex[:16]
+
+
 # ---------------------------------------------------------------------------
 # JSON Helpers
 # ---------------------------------------------------------------------------
@@ -376,229 +381,6 @@ def json_loads_safe(raw, default):
 def json_dumps_compact(obj) -> str:
     """Serialize object to compact UTF-8 JSON without ASCII escaping."""
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-
-
-# ---------------------------------------------------------------------------
-# SQLite Schema (8 Core Tables + meta_kv)
-# ---------------------------------------------------------------------------
-
-SCHEMA_VERSION = "4"
-USER_MEMORY_DELETE_GENERATION = "user_memory_delete_generation"
-USER_DELETED_WATERMARK_PREFIX = "deleted_user_ts:"
-RAW_DISTILLED_PENDING = 0
-RAW_DISTILLED_DONE = 1
-RAW_DISTILLED_WEBUI_CLEARED = 2
-RAW_DISTILLED_DLQ = 3
-
-_SCHEMA_STATEMENTS: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS raw_messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        chat_key TEXT NOT NULL,
-        scope TEXT NOT NULL,
-        group_id TEXT NOT NULL DEFAULT '',
-        sender_uid TEXT NOT NULL DEFAULT '',
-        sender_name TEXT NOT NULL DEFAULT '',
-        role TEXT NOT NULL DEFAULT 'user',
-        text TEXT NOT NULL,
-        dedup_hash TEXT NOT NULL DEFAULT '',
-        ts INTEGER NOT NULL,
-        distilled INTEGER NOT NULL DEFAULT 0,
-        window_id TEXT NOT NULL DEFAULT '',
-        event_uid TEXT NOT NULL DEFAULT '',
-        content_sha256 TEXT NOT NULL DEFAULT '',
-        corrects_event_uid TEXT NOT NULL DEFAULT ''
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_raw_messages_chat_distilled ON raw_messages(chat_key, distilled, id)",
-    "CREATE INDEX IF NOT EXISTS idx_raw_messages_chat_ts ON raw_messages(chat_key, ts)",
-    "CREATE INDEX IF NOT EXISTS idx_raw_messages_dedup ON raw_messages(chat_key, dedup_hash, ts)",
-    "CREATE INDEX IF NOT EXISTS idx_raw_messages_sender_ts ON raw_messages(sender_uid, ts)",
-    "CREATE INDEX IF NOT EXISTS idx_raw_messages_window ON raw_messages(window_id)",
-    "CREATE INDEX IF NOT EXISTS idx_raw_messages_undistilled ON raw_messages(chat_key, scope, ts) WHERE distilled = 0",
-    "CREATE INDEX IF NOT EXISTS idx_raw_messages_chat_id ON raw_messages(chat_key, id)",
-    """
-    CREATE TABLE IF NOT EXISTS session_handoffs (
-        window_id TEXT PRIMARY KEY,
-        chat_key TEXT NOT NULL,
-        scope TEXT NOT NULL,
-        msg_start_id INTEGER NOT NULL DEFAULT 0,
-        msg_end_id INTEGER NOT NULL DEFAULT 0,
-        summary TEXT NOT NULL DEFAULT '',
-        open_threads TEXT NOT NULL DEFAULT '',
-        created_at INTEGER NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_session_handoffs_chat_created ON session_handoffs(chat_key, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_session_handoffs_scope_created ON session_handoffs(scope, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_handoffs_created ON session_handoffs(created_at DESC)",
-    """
-    CREATE TABLE IF NOT EXISTS profiles (
-        profile_key TEXT PRIMARY KEY,
-        scope TEXT NOT NULL,
-        entity_id TEXT NOT NULL,
-        nicknames_json TEXT NOT NULL DEFAULT '[]',
-        seen_groups_json TEXT NOT NULL DEFAULT '[]',
-        relationship TEXT NOT NULL DEFAULT '',
-        summary TEXT NOT NULL DEFAULT '',
-        msg_count INTEGER NOT NULL DEFAULT 0,
-        first_seen_ts INTEGER NOT NULL DEFAULT 0,
-        last_seen_ts INTEGER NOT NULL DEFAULT 0,
-        updated_at INTEGER NOT NULL DEFAULT 0,
-        profile_updated_at INTEGER NOT NULL DEFAULT 0
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_profiles_scope_entity ON profiles(scope, entity_id)",
-    "CREATE INDEX IF NOT EXISTS idx_profiles_entity ON profiles(entity_id)",
-    "CREATE INDEX IF NOT EXISTS idx_profiles_last_seen ON profiles(last_seen_ts DESC)",
-    """
-    CREATE TABLE IF NOT EXISTS group_members (
-        group_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        last_seen_ts INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (group_id, user_id)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id, last_seen_ts DESC)",
-    """
-    CREATE TABLE IF NOT EXISTS memories (
-        id TEXT PRIMARY KEY,
-        scope TEXT NOT NULL,
-        owner_uid TEXT NOT NULL DEFAULT '',
-        group_id TEXT NOT NULL DEFAULT '',
-        kind TEXT NOT NULL DEFAULT 'stable',
-        category TEXT NOT NULL DEFAULT '其他',
-        fact_key TEXT NOT NULL DEFAULT '',
-        text TEXT NOT NULL,
-        keywords_json TEXT NOT NULL DEFAULT '[]',
-        importance INTEGER NOT NULL DEFAULT 3,
-        proof_count INTEGER NOT NULL DEFAULT 1,
-        occurred_at TEXT NOT NULL DEFAULT '',
-        ended_at INTEGER NOT NULL DEFAULT 0,
-        last_mentioned_ts INTEGER NOT NULL DEFAULT 0,
-        last_recalled_ts INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL DEFAULT 'active',
-        superseded_by TEXT NOT NULL DEFAULT '',
-        history_json TEXT NOT NULL DEFAULT '[]',
-        source_window_id TEXT NOT NULL DEFAULT '',
-        embedding BLOB,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        source_event_ids_json TEXT NOT NULL DEFAULT '[]',
-        provenance TEXT NOT NULL DEFAULT 'user_stated',
-        root_lineage_id TEXT NOT NULL DEFAULT '',
-        wiki_version INTEGER NOT NULL DEFAULT 1,
-        conflict_group_id TEXT NOT NULL DEFAULT '',
-        confidence REAL NOT NULL DEFAULT 0.8,
-        disclosure_policy TEXT NOT NULL DEFAULT 'normal',
-        evidence_origin TEXT NOT NULL DEFAULT 'legacy_v3',
-        distinct_sessions_json TEXT NOT NULL DEFAULT '[]'
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_memories_scope_status_owner ON memories(scope, status, owner_uid)",
-    "CREATE INDEX IF NOT EXISTS idx_memories_scope_status_group ON memories(scope, status, group_id)",
-    "CREATE INDEX IF NOT EXISTS idx_memories_fact_key ON memories(scope, owner_uid, group_id, fact_key, status)",
-    "CREATE INDEX IF NOT EXISTS idx_memories_status_kind_updated ON memories(status, kind, updated_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_memories_owner_status ON memories(owner_uid, status)",
-    "CREATE INDEX IF NOT EXISTS idx_memories_source_window ON memories(source_window_id)",
-    """
-    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-        mem_id UNINDEXED,
-        scope UNINDEXED,
-        owner_uid UNINDEXED,
-        group_id UNINDEXED,
-        tokens,
-        keywords,
-        raw_text,
-        tokenize = 'unicode61 remove_diacritics 0'
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS relations (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        scope TEXT NOT NULL,
-        group_id TEXT NOT NULL DEFAULT '',
-        src_type TEXT NOT NULL DEFAULT 'user',
-        src_id TEXT NOT NULL,
-        rel_type TEXT NOT NULL,
-        dst_type TEXT NOT NULL DEFAULT 'user',
-        dst_id TEXT NOT NULL,
-        note TEXT NOT NULL DEFAULT '',
-        proof_count INTEGER NOT NULL DEFAULT 1,
-        source_window_id TEXT NOT NULL DEFAULT '',
-        updated_at INTEGER NOT NULL
-    )
-    """,
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_relations_unique ON relations(scope, group_id, src_type, src_id, rel_type, dst_type, dst_id)",
-    "CREATE INDEX IF NOT EXISTS idx_relations_src ON relations(scope, src_type, src_id)",
-    "CREATE INDEX IF NOT EXISTS idx_relations_dst ON relations(scope, dst_type, dst_id)",
-    "CREATE INDEX IF NOT EXISTS idx_relations_group ON relations(scope, group_id)",
-    """
-    CREATE TABLE IF NOT EXISTS audit_logs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        run_type TEXT NOT NULL,
-        chat_key TEXT NOT NULL DEFAULT '',
-        action TEXT NOT NULL,
-        target_id TEXT NOT NULL DEFAULT '',
-        detail_json TEXT NOT NULL DEFAULT '{}',
-        created_at INTEGER NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_audit_logs_chat_created ON audit_logs(chat_key, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_audit_logs_run_action ON audit_logs(run_type, action, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_audit_logs_target ON audit_logs(target_id)",
-    """
-    CREATE TABLE IF NOT EXISTS recall_traces (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        chat_key TEXT NOT NULL,
-        session_id TEXT NOT NULL DEFAULT '',
-        sender_uid TEXT NOT NULL DEFAULT '',
-        query_text TEXT NOT NULL DEFAULT '',
-        gate_info_json TEXT NOT NULL DEFAULT '{}',
-        selected_json TEXT NOT NULL DEFAULT '[]',
-        omitted_json TEXT NOT NULL DEFAULT '[]',
-        created_at INTEGER NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_recall_traces_chat_created ON recall_traces(chat_key, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_recall_traces_session ON recall_traces(session_id, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_recall_traces_sender ON recall_traces(sender_uid, created_at DESC)",
-    """
-    CREATE TABLE IF NOT EXISTS meta_kv (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS wiki_versions (
-        version INTEGER PRIMARY KEY AUTOINCREMENT,
-        status TEXT NOT NULL DEFAULT 'candidate',
-        model TEXT NOT NULL DEFAULT '',
-        parent_version INTEGER NOT NULL DEFAULT 0,
-        validation_report_json TEXT NOT NULL DEFAULT '{}',
-        created_at INTEGER NOT NULL,
-        activated_at INTEGER NOT NULL DEFAULT 0
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_wiki_versions_status ON wiki_versions(status, version DESC)",
-    """
-    CREATE TABLE IF NOT EXISTS memory_tombstones (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        scope TEXT NOT NULL,
-        owner_uid TEXT NOT NULL DEFAULT '',
-        group_id TEXT NOT NULL DEFAULT '',
-        fact_key TEXT NOT NULL DEFAULT '',
-        normalized_text TEXT NOT NULL,
-        retracted_at_ts INTEGER NOT NULL,
-        cause_event_uid TEXT NOT NULL DEFAULT '',
-        reason TEXT NOT NULL DEFAULT '',
-        created_at INTEGER NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_tombstones_scope_owner ON memory_tombstones(scope, owner_uid, group_id, retracted_at_ts DESC)",
-)
 
 
 # ---------------------------------------------------------------------------
@@ -752,166 +534,12 @@ def checkpoint_wal(db_path: str | None = None, mode: str = "TRUNCATE") -> dict:
 
 
 def _schema_exists(conn: sqlite3.Connection) -> bool:
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_kv'"
-        ).fetchone()
-        return row is not None
-    except sqlite3.Error:
-        return False
+    return schema.schema_exists(conn)
 
 
 def _ensure_schema(conn: sqlite3.Connection, retries: int = 5) -> None:
-    """Create all tables, additive columns, and indexes idempotently inside BEGIN IMMEDIATE."""
-    attempts = max(1, int(retries))
-    for attempt in range(attempts):
-        started = False
-        try:
-            if not conn.in_transaction:
-                conn.execute("BEGIN IMMEDIATE")
-                started = True
-            for stmt in _SCHEMA_STATEMENTS:
-                conn.execute(stmt)
-            # Additive migration for existing live DBs missing profiles.profile_updated_at
-            prof_cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(profiles)").fetchall()
-                if len(r) >= 2
-            }
-            added_profile_updated_at = False
-            if "profile_updated_at" not in prof_cols:
-                conn.execute(
-                    "ALTER TABLE profiles ADD COLUMN profile_updated_at INTEGER NOT NULL DEFAULT 0"
-                )
-                added_profile_updated_at = True
-            mig_row = conn.execute(
-                "SELECT value FROM meta_kv WHERE key = 'mig:profile_updated_at'"
-            ).fetchone()
-            if added_profile_updated_at or mig_row is None:
-                conn.execute(
-                    "UPDATE profiles SET profile_updated_at = updated_at "
-                    "WHERE profile_updated_at = 0 AND (summary != '' OR relationship != '')"
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta_kv(key, value, updated_at) VALUES (?, ?, ?)",
-                    ("mig:profile_updated_at", "1", now_ts()),
-                )
-            memory_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)")}
-            if "ended_at" not in memory_cols:
-                conn.execute("ALTER TABLE memories ADD COLUMN ended_at INTEGER NOT NULL DEFAULT 0")
-                archived_rows = conn.execute(
-                    "SELECT id, history_json, updated_at FROM memories WHERE status = 'archived'"
-                ).fetchall()
-                for row in archived_rows:
-                    history = json_loads_safe(row["history_json"], [])
-                    last_entry = history[-1] if isinstance(history, list) and history else None
-                    if isinstance(last_entry, dict) and last_entry.get("action") == "end":
-                        conn.execute(
-                            "UPDATE memories SET status = 'ended', ended_at = ? WHERE id = ?",
-                            (parse_ts(last_entry.get("ts"), int(row["updated_at"])), row["id"]),
-                        )
-            # Schema v3 & v4 additive migrations (idempotent for live v2/v3 DBs)
-            raw_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_messages)")}
-            for col_name, col_ddl in (
-                ("event_uid", "TEXT NOT NULL DEFAULT ''"),
-                ("content_sha256", "TEXT NOT NULL DEFAULT ''"),
-                ("corrects_event_uid", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if col_name not in raw_cols:
-                    conn.execute(f"ALTER TABLE raw_messages ADD COLUMN {col_name} {col_ddl}")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_raw_messages_event_uid ON raw_messages(event_uid)"
-            )
-            for col_name, col_ddl in (
-                ("source_event_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
-                ("provenance", "TEXT NOT NULL DEFAULT 'user_stated'"),
-                ("root_lineage_id", "TEXT NOT NULL DEFAULT ''"),
-                ("wiki_version", "INTEGER NOT NULL DEFAULT 1"),
-                ("conflict_group_id", "TEXT NOT NULL DEFAULT ''"),
-                ("confidence", "REAL NOT NULL DEFAULT 0.8"),
-                ("disclosure_policy", "TEXT NOT NULL DEFAULT 'normal'"),
-                ("evidence_origin", "TEXT NOT NULL DEFAULT 'legacy_v3'"),
-                ("distinct_sessions_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ):
-                if col_name not in memory_cols:
-                    conn.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_ddl}")
-            if not get_meta(conn, "mig:backfill_raw_event_uid"):
-                conn.execute(
-                    "UPDATE raw_messages SET event_uid = 'legacy_raw:' || id WHERE event_uid = ''"
-                )
-                set_meta(conn, "mig:backfill_raw_event_uid", "1")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_wiki_status ON memories(status, wiki_version)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_lineage ON memories(root_lineage_id)"
-            )
-            # Performance indexes eliminating full-table scans in sleep, consolidation, and temporal recall
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_raw_messages_ts ON raw_messages(ts)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_recall_traces_created_at ON recall_traces(created_at)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_audit_logs_action_ts ON audit_logs(action, created_at)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_status_scope_owner_grp_upd "
-                "ON memories(status, scope, owner_uid, group_id, updated_at)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_scope_status_occurred "
-                "ON memories(scope, status, occurred_at)"
-            )
-            # Ensure baseline wiki version 1 row exists
-            wv_exists = conn.execute("SELECT 1 FROM wiki_versions LIMIT 1").fetchone()
-            if wv_exists is None:
-                cur_ts = now_ts()
-                conn.execute(
-                    "INSERT INTO wiki_versions(version, status, model, parent_version, validation_report_json, created_at, activated_at) "
-                    "VALUES (1, 'active', 'baseline', 0, '{}', ?, ?)",
-                    (cur_ts, cur_ts),
-                )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta_kv(key, value, updated_at) VALUES (?, ?, ?)",
-                ("schema_version", SCHEMA_VERSION, now_ts()),
-            )
-            if not get_meta(conn, "mig:index_archived_memories"):
-                missing = conn.execute(
-                    "SELECT id, scope, owner_uid, group_id, text, keywords_json FROM memories AS m "
-                    "WHERE status = 'archived' AND id NOT IN "
-                    "(SELECT mem_id FROM memories_fts WHERE mem_id IS NOT NULL)"
-                ).fetchall()
-                for row in missing:
-                    sync_memory_fts(conn, *row)
-                set_meta(conn, "mig:index_archived_memories", "1")
-            if not get_meta(conn, "mig:fts_rowid_aligned"):
-                rebuild_fts_index(conn)
-                set_meta(conn, "mig:fts_rowid_aligned", "1")
-            # Stamp PRAGMA user_version = 4 alongside authoritative meta_kv('schema_version')='4'
-            # so read-only / returning connections skip _ensure_schema() with zero startup write lock.
-            conn.execute("PRAGMA user_version = 4")
-            if started:
-                conn.execute("COMMIT")
-            return
-        except sqlite3.OperationalError as exc:
-            if started and conn.in_transaction:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-            if _is_locked_error(exc) and attempt + 1 < attempts:
-                time.sleep(min(2.0, 0.05 * (2 ** attempt)))
-                continue
-            raise
-        except BaseException:
-            if started and conn.in_transaction:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-            raise
+    """Delegate Schema v5 creation & atomic v4 -> v5 migration to ``schema.ensure_schema``."""
+    schema.ensure_schema(conn, retries=retries)
 
 
 def _open_configured_connection(resolved: str) -> tuple[sqlite3.Connection, tuple[int, int] | None]:
@@ -934,30 +562,17 @@ def _open_configured_connection(resolved: str) -> tuple[sqlite3.Connection, tupl
         if _is_file_db(resolved) and file_id is not None:
             with _INIT_LOCK:
                 in_cache = (resolved, file_id) in _INIT_PATHS
-            if in_cache:
-                # Perform SQLite I/O outside _INIT_LOCK to avoid blocking other threads.
-                if _schema_exists(conn):
-                    need_init = False
-                else:
+            # Strict Fast-Path (MEM-H4): skip _ensure_schema() ONLY when user_version >= 5
+            # AND schema_version=='5', mig:v5_complete=='1', mig:fts_rowid_aligned=='1',
+            # mig:backfill_raw_event_uid=='1' are ALL satisfied.
+            if schema.is_schema_ready_fast_path(conn):
+                need_init = False
+                if not in_cache:
                     with _INIT_LOCK:
-                        _INIT_PATHS.discard((resolved, file_id))
-            else:
-                try:
-                    uv_row = conn.execute("PRAGMA user_version").fetchone()
-                    uv = int(uv_row[0]) if uv_row else 0
-                    if uv >= int(SCHEMA_VERSION) and _schema_exists(conn):
-                        gm_row = conn.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_members'"
-                        ).fetchone()
-                        mig_row = conn.execute(
-                            "SELECT value FROM meta_kv WHERE key = 'mig:index_archived_memories'"
-                        ).fetchone()
-                        if gm_row is not None and mig_row is not None and str(mig_row[0] or "") == "1":
-                            need_init = False
-                            with _INIT_LOCK:
-                                _INIT_PATHS.add((resolved, file_id))
-                except sqlite3.Error:
-                    pass
+                        _INIT_PATHS.add((resolved, file_id))
+            elif in_cache:
+                with _INIT_LOCK:
+                    _INIT_PATHS.discard((resolved, file_id))
         if need_init:
             _ensure_schema(conn)
             file_id = _file_identity(resolved)
@@ -974,7 +589,7 @@ def _open_configured_connection(resolved: str) -> tuple[sqlite3.Connection, tupl
 
 
 def get_connection(db_path: str | None = None) -> sqlite3.Connection:
-    """Return a configured thread-local SQLite connection with schema guaranteed ready."""
+    """Return a configured thread-local SQLite connection with Schema v5 guaranteed ready."""
     resolved = _resolve_db_path(db_path)
     conns = _thread_conns()
     cached = conns.get(resolved)
@@ -1010,7 +625,7 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
 
 
 def init_db(db_path: str | None = None) -> str:
-    """Create parent directory, initialize schema idempotently, and return resolved db_path."""
+    """Create parent directory, initialize Schema v5 idempotently, and return resolved db_path."""
     resolved = _resolve_db_path(db_path)
     if _is_file_db(resolved):
         parent = os.path.dirname(resolved)
@@ -1026,8 +641,19 @@ def init_db(db_path: str | None = None) -> str:
 
 
 def close_connections(db_path: str | None = None) -> None:
-    """Close thread-local cached SQLite connection(s) cleanly (useful for tests/cleanup)."""
-    conns = _thread_conns()
+    """Close and remove thread-local cached SQLite connection(s) cleanly (MEM-M7)."""
+    conns = getattr(_THREAD_LOCAL, "conns", None)
+    if not conns:
+        if db_path is not None:
+            resolved = _resolve_db_path(db_path)
+            with _INIT_LOCK:
+                for item in [x for x in _INIT_PATHS if x[0] == resolved]:
+                    _INIT_PATHS.discard(item)
+        else:
+            with _INIT_LOCK:
+                _INIT_PATHS.clear()
+        return
+
     if db_path is not None:
         resolved = _resolve_db_path(db_path)
         entry = conns.pop(resolved, None)
@@ -1043,8 +669,7 @@ def close_connections(db_path: str | None = None) -> None:
             except sqlite3.Error:
                 pass
         with _INIT_LOCK:
-            to_drop = [item for item in _INIT_PATHS if item[0] == resolved]
-            for item in to_drop:
+            for item in [x for x in _INIT_PATHS if x[0] == resolved]:
                 _INIT_PATHS.discard(item)
         return
 
@@ -1062,6 +687,7 @@ def close_connections(db_path: str | None = None) -> None:
                 conn.close()
             except sqlite3.Error:
                 pass
+    conns.clear()
     with _INIT_LOCK:
         _INIT_PATHS.clear()
 
@@ -1136,26 +762,8 @@ def write_tx(db_path: str | None = None, retries: int = 5):
 
 
 # ---------------------------------------------------------------------------
-# FTS5 Index Sync Helpers
+# History, Profile Column & Audit / Meta KV Helpers
 # ---------------------------------------------------------------------------
-
-def _parse_keywords_list(keywords) -> list[str]:
-    if keywords is None:
-        return []
-    if isinstance(keywords, (list, tuple, set)):
-        return [str(k).strip() for k in keywords if str(k).strip()]
-    if isinstance(keywords, str):
-        s = keywords.strip()
-        if not s:
-            return []
-        if s.startswith("[") and s.endswith("]"):
-            parsed = json_loads_safe(s, None)
-            if isinstance(parsed, list):
-                return [str(k).strip() for k in parsed if str(k).strip()]
-        return [part for part in s.split() if part]
-    s = str(keywords).strip()
-    return [s] if s else []
-
 
 def append_history(history_json: Any, entry: dict[str, Any], max_entries: int = 20) -> str:
     """Append an audit entry to a JSON-encoded history list, capped at ``max_entries``."""
@@ -1177,132 +785,12 @@ def profiles_has_profile_updated_at(conn: sqlite3.Connection) -> bool:
         return False
 
 
-def _tokenize_for_fts_fallback(raw_text: str, kw_text: str | list[str] = "") -> str:
-    try:
-        from . import tokenizer as _tokenizer
-
-        tok_fn = getattr(_tokenizer, "tokenize_for_fts", None)
-        if callable(tok_fn):
-            kw_list = _parse_keywords_list(kw_text)
-            tokenized = str(tok_fn(raw_text, extra_keywords=kw_list or None) or "").strip()
-            if tokenized:
-                return tokenized
-    except Exception:
-        pass
-    return raw_text
-
-
-def sync_memory_fts(
-    conn: sqlite3.Connection,
-    mem_id: str,
-    scope: str,
-    owner_uid: str,
-    group_id: str,
-    text: str,
-    keywords: list[str] | str,
-    tokens_str: str = "",
-) -> None:
-    """Replace the FTS5 index row for `mem_id`, aligned to `memories.rowid` for O(log N) deletes."""
-    mid = str(mem_id or "").strip()
-    if not mid:
-        return
-    raw_text = str(text or "")
-    kw_list = _parse_keywords_list(keywords)
-    kw_text = " ".join(kw_list)
-    tokens_val = str(tokens_str or "").strip()
-    if not tokens_val:
-        tokens_val = _tokenize_for_fts_fallback(raw_text, kw_list)
-
-    row = conn.execute("SELECT rowid FROM memories WHERE id = ?", (mid,)).fetchone()
-    if row is not None:
-        mem_rowid = int(row[0])
-        conn.execute("DELETE FROM memories_fts WHERE rowid = ?", (mem_rowid,))
-        conn.execute(
-            "INSERT INTO memories_fts(rowid, mem_id, scope, owner_uid, group_id, tokens, keywords, raw_text) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                mem_rowid,
-                mid,
-                str(scope or ""),
-                str(owner_uid or ""),
-                str(group_id or ""),
-                tokens_val,
-                kw_text,
-                raw_text,
-            ),
-        )
-        return
-
-    conn.execute("DELETE FROM memories_fts WHERE mem_id = ?", (mid,))
-    conn.execute(
-        "INSERT INTO memories_fts(mem_id, scope, owner_uid, group_id, tokens, keywords, raw_text) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (
-            mid,
-            str(scope or ""),
-            str(owner_uid or ""),
-            str(group_id or ""),
-            tokens_val,
-            kw_text,
-            raw_text,
-        ),
-    )
-
-
-def delete_memory_fts(conn: sqlite3.Connection, mem_id: str) -> None:
-    """Remove `mem_id` from the FTS5 index using exact `rowid = memories.rowid` lookup."""
-    mid = str(mem_id or "").strip()
-    if not mid:
-        return
-    row = conn.execute("SELECT rowid FROM memories WHERE id = ?", (mid,)).fetchone()
-    if row is not None:
-        conn.execute(
-            "DELETE FROM memories_fts WHERE rowid = ? AND mem_id = ?",
-            (int(row[0]), mid),
-        )
-        return
-    conn.execute("DELETE FROM memories_fts WHERE mem_id = ?", (mid,))
-
-
-def rebuild_fts_index(conn: sqlite3.Connection) -> int:
-    """Rebuild the FTS index with exact `memories.rowid` alignment, including ended rows."""
-    conn.execute("DELETE FROM memories_fts")
-    rows = conn.execute(
-        "SELECT rowid, id, scope, owner_uid, group_id, text, keywords_json "
-        "FROM memories WHERE status IN ('active', 'archived', 'ended')"
-    ).fetchall()
-    count = 0
-    for row in rows:
-        mem_rowid = int(row[0])
-        mem_id = str(row[1] or "").strip()
-        if not mem_id:
-            continue
-        scope = str(row[2] or "")
-        owner_uid = str(row[3] or "")
-        group_id = str(row[4] or "")
-        raw_text = str(row[5] or "")
-        kw_list = _parse_keywords_list(row[6])
-        kw_text = " ".join(kw_list)
-        tokens_val = _tokenize_for_fts_fallback(raw_text, kw_list)
-        conn.execute(
-            "INSERT INTO memories_fts(rowid, mem_id, scope, owner_uid, group_id, tokens, keywords, raw_text) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (mem_rowid, mem_id, scope, owner_uid, group_id, tokens_val, kw_text, raw_text),
-        )
-        count += 1
-    return count
-
-
-# ---------------------------------------------------------------------------
-# Audit Logs, Meta KV & Profile Touch Helpers
-# ---------------------------------------------------------------------------
-
 def record_user_deleted_watermark(
     conn: sqlite3.Connection,
     user_id: str,
     ts: int | None = None,
 ) -> None:
-    """Persist monotonic deletion watermark for `user_id` in `meta_kv` (survives audit pruning & restarts)."""
+    """Persist monotonic deletion watermark for ``user_id`` in ``meta_kv`` (survives audit pruning & restarts)."""
     uid = sanitize_uid(user_id)
     if not uid:
         return
@@ -1314,12 +802,13 @@ def record_user_deleted_watermark(
 
 
 def get_user_deleted_watermarks(conn: sqlite3.Connection) -> dict[str, int]:
-    """Return `{uid: deleted_ts}` merged from persistent `meta_kv` and `audit_logs`."""
+    """Return ``{uid: deleted_ts}`` merged from persistent ``meta_kv`` and ``audit_logs``."""
     watermarks: dict[str, int] = {}
     pfx = USER_DELETED_WATERMARK_PREFIX
+    like_pat = f"{normalize.escape_like(pfx)}%"
     for row in conn.execute(
-        "SELECT key, value FROM meta_kv WHERE key LIKE ?",
-        (f"{pfx}%",),
+        "SELECT key, value FROM meta_kv WHERE key LIKE ? ESCAPE '\\'",
+        (like_pat,),
     ).fetchall():
         uid = sanitize_uid(str(row[0] or "")[len(pfx) :])
         ts_val = parse_ts(row[1], 0)
@@ -1403,6 +892,21 @@ def set_meta(
     )
 
 
+# ---------------------------------------------------------------------------
+# Read-Probe-CAS Cross-Platform Dead-PID Leases (MEM-M7 + P0-5)
+# NEVER calls is_pid_alive() inside write_tx!
+# ---------------------------------------------------------------------------
+
+def _parse_lease_pid(raw_pid: Any) -> int:
+    if raw_pid is None or isinstance(raw_pid, bool):
+        return 0
+    try:
+        pid_i = int(raw_pid)
+        return pid_i if pid_i > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def acquire_lease(
     lease_key: str,
     owner: str = "",
@@ -1412,7 +916,14 @@ def acquire_lease(
 ) -> tuple[bool, str]:
     """Atomically acquire a cross-process lease stored as ``lease:{lease_key}`` in ``meta_kv``.
 
-    Succeeds if missing or expired (``expires_at <= now``).
+    Uses strict **Read-Probe-CAS** to honor the WAL ``<5ms`` write-lock budget:
+      1. Read existing lease in ``read_conn`` (outside ``write_tx``).
+      2. If unexpired, probe owner PID via ``hakimi.infra.locks.is_pid_alive()``
+         strictly **outside** ``write_tx`` (never spawning ``ps`` under write lock).
+      3. Enter ``write_tx`` ONLY for an atomic ``<0.3ms`` CAS (``INSERT OR IGNORE``
+         when missing, or ``UPDATE ... WHERE key = ? AND value = ?`` when expired or
+         owned by a dead PID).
+
     Returns ``(True, owner_token)`` on acquisition or ``(False, existing_owner)`` if held.
     """
     clean_key = str(lease_key or "").strip()
@@ -1422,28 +933,63 @@ def acquire_lease(
     cur_epoch = int(time.time())
     now = cur_epoch if now_ts is None else int(parse_ts(now_ts, cur_epoch))
     ttl = max(5, int(ttl_secs))
-    token = str(owner or "").strip() or f"pid{os.getpid()}_{uuid.uuid4().hex[:12]}"
+    my_pid = os.getpid()
+    token = str(owner or "").strip() or f"pid{my_pid}_{uuid.uuid4().hex[:12]}"
 
-    with write_tx(db_path) as conn:
-        row = conn.execute(
-            "SELECT value FROM meta_kv WHERE key = ?",
-            (meta_key,),
-        ).fetchone()
-        if row is not None and row[0]:
-            existing = json_loads_safe(row[0], {})
-            existing_exp = parse_ts(existing.get("expires_at"), 0)
-            existing_owner = str(existing.get("owner") or "")
-            if existing_exp > now:
-                return False, existing_owner
-
-        payload = {
+    new_payload = json_dumps_compact(
+        {
             "owner": token,
-            "pid": os.getpid(),
+            "pid": my_pid,
             "acquired_at": now,
             "expires_at": now + ttl,
         }
-        set_meta(conn, meta_key, json_dumps_compact(payload), updated_at=now)
-        return True, token
+    )
+
+    last_owner = ""
+    for _attempt in range(3):
+        # 1. Read outside write_tx
+        with read_conn(db_path) as rconn:
+            row = rconn.execute(
+                "SELECT value FROM meta_kv WHERE key = ?",
+                (meta_key,),
+            ).fetchone()
+            observed_raw: str | None = None if row is None else ("" if row[0] is None else str(row[0]))
+
+        # 2. Probe expiration & PID liveness strictly OUTSIDE write_tx
+        if observed_raw is not None:
+            existing = json_loads_safe(observed_raw, {})
+            existing_exp = parse_ts(existing.get("expires_at"), 0)
+            existing_owner = str(existing.get("owner") or "")
+            last_owner = existing_owner
+            if existing_exp > now:
+                existing_pid = _parse_lease_pid(existing.get("pid"))
+                if existing_pid <= 0 or existing_pid == my_pid:
+                    return False, existing_owner
+                if _infra_locks.is_pid_alive(existing_pid):
+                    return False, existing_owner
+                # Owner PID is confirmed dead -> proceed to CAS steal
+
+        # 3. Atomic CAS write (<0.3ms write lock, zero external syscalls/subprocesses)
+        with write_tx(db_path) as wconn:
+            if observed_raw is None:
+                cur = wconn.execute(
+                    "INSERT OR IGNORE INTO meta_kv(key, value, updated_at) VALUES (?, ?, ?)",
+                    (meta_key, new_payload, now),
+                )
+            else:
+                cur = wconn.execute(
+                    "UPDATE meta_kv SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+                    (new_payload, now, meta_key, observed_raw),
+                )
+            if int(cur.rowcount or 0) == 1:
+                return True, token
+
+    # Concurrent race lost after 3 CAS rounds: read current holder
+    with read_conn(db_path) as rconn:
+        row = rconn.execute("SELECT value FROM meta_kv WHERE key = ?", (meta_key,)).fetchone()
+        if row is not None and row[0]:
+            last_owner = str(json_loads_safe(row[0], {}).get("owner") or last_owner)
+    return False, last_owner
 
 
 def release_lease(
@@ -1508,6 +1054,16 @@ def renew_lease(
         return True
 
 
+def _is_bot_uid(uid: str) -> bool:
+    clean = sanitize_uid(uid)
+    if not clean:
+        return True
+    if clean.lower() == "bot":
+        return True
+    bot_qq = sanitize_uid(os.environ.get("BOT_QQ_ID", ""))
+    return bool(bot_qq and clean == bot_qq)
+
+
 def upsert_profile_touch(
     conn: sqlite3.Connection,
     profile_key: str,
@@ -1520,10 +1076,11 @@ def upsert_profile_touch(
 ) -> None:
     """Atomically create or update a profile's nicknames, seen groups, and activity stats.
 
-    - `nicknames_json`: capped at 8 most recent (newest at the end).
-    - `seen_groups_json`: capped at 30 most recent (newest at the end).
-    - NEVER bumps `profile_updated_at` (stays 0 on INSERT, untouched on UPDATE) so
+    - ``nicknames_json``: capped at 8 most recent (newest at the end).
+    - ``seen_groups_json``: capped at 30 most recent (newest at the end).
+    - NEVER bumps ``profile_updated_at`` (stays 0 on INSERT, untouched on UPDATE) so
       L0 recall can distinguish semantic profile updates from message activity touches.
+    - Never writes bot UIDs into ``group_members``.
     """
     pkey = str(profile_key or "").strip()
     if not pkey:
@@ -1532,6 +1089,7 @@ def upsert_profile_touch(
     nick = str(nickname or "").strip()
     gid = sanitize_uid(group_id)
     inc = int(inc_msg or 0)
+    clean_eid = sanitize_uid(entity_id)
 
     row = conn.execute(
         "SELECT nicknames_json, seen_groups_json, msg_count, first_seen_ts, last_seen_ts "
@@ -1559,11 +1117,11 @@ def upsert_profile_touch(
                 now,
             ),
         )
-        if gid and str(scope or "") == "user_public" and sanitize_uid(entity_id):
+        if gid and str(scope or "") == "user_public" and clean_eid and not _is_bot_uid(clean_eid):
             conn.execute(
                 "INSERT INTO group_members(group_id, user_id, last_seen_ts) VALUES (?, ?, ?) "
                 "ON CONFLICT(group_id, user_id) DO UPDATE SET last_seen_ts = MAX(last_seen_ts, excluded.last_seen_ts)",
-                (gid, sanitize_uid(entity_id), now),
+                (gid, clean_eid, now),
             )
         return
 
@@ -1609,23 +1167,16 @@ def upsert_profile_touch(
             pkey,
         ),
     )
-    if gid and str(scope or "") == "user_public" and sanitize_uid(entity_id):
+    if gid and str(scope or "") == "user_public" and clean_eid and not _is_bot_uid(clean_eid):
         conn.execute(
             "INSERT INTO group_members(group_id, user_id, last_seen_ts) VALUES (?, ?, ?) "
             "ON CONFLICT(group_id, user_id) DO UPDATE SET last_seen_ts = MAX(last_seen_ts, excluded.last_seen_ts)",
-            (gid, sanitize_uid(entity_id), last_seen),
+            (gid, clean_eid, last_seen),
         )
 
 
-def new_event_uid() -> str:
-    return "evt_" + uuid.uuid4().hex[:16]
-
-
-VALID_PROVENANCES = frozenset({"user_stated", "tool_verified", "model_inferred"})
-
-
 def stage_wiki_candidate(*args, **kwargs) -> dict[str, Any]:
-    """Forwarder to ``memory_engine.wiki.stage_wiki_candidate`` (preserves v4 columns)."""
+    """Forwarder to ``memory_engine.wiki.stage_wiki_candidate``."""
     from . import wiki as _wiki
     return _wiki.stage_wiki_candidate(*args, **kwargs)
 
@@ -1654,13 +1205,19 @@ def rollback_wiki_version(*args, **kwargs) -> dict[str, Any]:
 
 
 __all__ = [
+    "FTS_INDEXABLE_STATUSES",
     "PROJECT_DIR",
     "RAW_DISTILLED_DLQ",
     "RAW_DISTILLED_DONE",
     "RAW_DISTILLED_PENDING",
     "RAW_DISTILLED_WEBUI_CLEARED",
+    "SCHEMA_STATEMENTS",
     "SCHEMA_VERSION",
+    "SCHEMA_VERSION_INT",
     "TZ_CN",
+    "USER_DELETED_WATERMARK_PREFIX",
+    "USER_MEMORY_DELETE_GENERATION",
+    "VALID_DISCLOSURE_POLICIES",
     "VALID_PROVENANCES",
     "acquire_lease",
     "allowed_scopes_for_chat",
@@ -1671,13 +1228,14 @@ __all__ = [
     "default_db_path",
     "default_extractor_cwd",
     "delete_memory_fts",
-    "get_connection",
     "get_active_wiki_version",
+    "get_connection",
     "get_env_bool",
     "get_env_float",
     "get_env_int",
     "get_env_str",
     "get_meta",
+    "get_user_deleted_watermarks",
     "init_db",
     "is_group_memory_enabled",
     "is_memory_enabled",
@@ -1697,8 +1255,10 @@ __all__ = [
     "promote_wiki_candidate",
     "read_conn",
     "rebuild_fts_index",
+    "record_user_deleted_watermark",
     "release_lease",
     "renew_lease",
+    "resolve_db_path",
     "rollback_wiki_version",
     "sanitize_uid",
     "set_meta",

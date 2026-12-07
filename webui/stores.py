@@ -14,15 +14,18 @@ import copy
 import datetime
 import difflib
 import hashlib
+import inspect
 import ipaddress
 import json
 import math
 import os
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 from typing import Any, Dict, Tuple
 
@@ -62,7 +65,11 @@ from .config_schema import (  # noqa: E402,F401
     _WORKBENCH_TOML_SPEC,
 )
 
-BOT_ENV_PATH = os.path.join(PROJECT_DIR, "bot.env")
+BOT_ENV_PATH = (
+    os.path.abspath(os.path.expanduser(os.environ.get("BOT_ENV_FILE", "").strip()))
+    if os.environ.get("BOT_ENV_FILE", "").strip()
+    else os.path.join(PROJECT_DIR, "bot.env")
+)
 CONFIG_TOML_PATH = os.path.join(PROJECT_DIR, "config.toml")
 WORKSPACE_DIR = os.path.join(PROJECT_DIR, "workspace")
 SANDBOX_DIR = os.path.join(PROJECT_DIR, "chat-sandbox")
@@ -104,21 +111,41 @@ _IGNORED_BROWSER_NAMES = {
     "__pycache__", ".git", "node_modules", ".cc-connect",
 }
 
-_SECRET_FIELD_NAME_PAT = (
-    r"(?:[A-Za-z0-9_.-]*[._-])?"
+_SECRET_CORE_PAT = (
     r"(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|auth[_-]?key|credential)"
 )
+_SECRET_SUFFIX_PAT = r"(?:[_-][A-Za-z0-9_-]+)?"
+_SECRET_FIELD_NAME_PAT = r"[A-Za-z0-9_.-]*" + _SECRET_CORE_PAT + _SECRET_SUFFIX_PAT
+_TOML_SECRET_KEY_PAT = (
+    r"""[A-Za-z0-9_."'-]*""" + _SECRET_CORE_PAT + _SECRET_SUFFIX_PAT + r"""["']?"""
+)
 _REDACT_ENV_RE = re.compile(
-    r"^(\s*(?:export\s+|\$env:)?(?:[A-Za-z0-9_]*_)?(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)(?:_[A-Za-z0-9_]*)?\s*=\s*)(.+)$",
+    r"^(\s*(?:export\s+|\$env:)?[A-Za-z0-9_]*" + _SECRET_CORE_PAT + r"(?:_[A-Za-z0-9_]*)?\s*=\s*)(.+)$",
     re.IGNORECASE,
 )
 _REDACT_TOML_DQ_RE = re.compile(
-    r'^(\s*' + _SECRET_FIELD_NAME_PAT + r'\s*=\s*")((?:\\.|[^"\\])*)(".*)$',
+    r'^(\s*' + _TOML_SECRET_KEY_PAT + r'\s*=\s*")((?:\\.|[^"\\])*)(".*)$',
     re.IGNORECASE,
 )
 _REDACT_TOML_SQ_RE = re.compile(
-    r"^(\s*" + _SECRET_FIELD_NAME_PAT + r"\s*=\s*')([^']*)('.*)$",
+    r"^(\s*" + _TOML_SECRET_KEY_PAT + r"\s*=\s*')([^']*)('.*)$",
     re.IGNORECASE,
+)
+_REDACT_TOML_INLINE_DQ_RE = re.compile(
+    r'((?:^|[{,\s])' + _TOML_SECRET_KEY_PAT + r'\s*=\s*")((?:\\.|[^"\\])+)(")',
+    re.IGNORECASE,
+)
+_REDACT_TOML_INLINE_SQ_RE = re.compile(
+    r"((?:^|[{,\s])" + _TOML_SECRET_KEY_PAT + r"\s*=\s*')([^']+)(')",
+    re.IGNORECASE,
+)
+_REDACT_TOML_TDQ_RE = re.compile(
+    r'((?:^|[{,\s])' + _TOML_SECRET_KEY_PAT + r'\s*=\s*""")([\s\S]*?)("""|\Z)',
+    re.IGNORECASE | re.MULTILINE,
+)
+_REDACT_TOML_TSQ_RE = re.compile(
+    r"((?:^|[{,\s])" + _TOML_SECRET_KEY_PAT + r"\s*=\s*''')([\s\S]*?)('''|\Z)",
+    re.IGNORECASE | re.MULTILINE,
 )
 _REDACT_JSON_KV_RE = re.compile(
     r'("' + _SECRET_FIELD_NAME_PAT + r'"\s*:\s*")((?:\\.|[^"\\])+)(")',
@@ -135,12 +162,20 @@ _REDACT_BEARER_RE = re.compile(
 _REDACT_BARE_BEARER_RE = re.compile(
     r'(\bBearer\s+)([A-Za-z0-9._~+/=-]{6,})',
 )
+_REDACT_URL_USERINFO_RE = re.compile(
+    r'(\b[A-Za-z][A-Za-z0-9+.-]{1,15}://)([^\s/"\'<>@]+)@',
+)
 _REDACT_QUERY_SECRET_RE = re.compile(
-    r"([?&](?:access_token|token|api_key|secret|password|credential)=)([^&\s\"'#]+)",
+    r"([?&](?:access_token|token|api_key|secret|password|credential|code)=)([^&\s\"'#]+)",
     re.IGNORECASE,
 )
+_LOG_SECRET_KEY_PAT = (
+    r'(?:"' + _SECRET_FIELD_NAME_PAT + r'"'
+    r"|'" + _SECRET_FIELD_NAME_PAT + r"'"
+    r'|\b' + _SECRET_FIELD_NAME_PAT + r'\b)'
+)
 _REDACT_LOG_KV_RE = re.compile(
-    r'(\b(?:' + _SECRET_FIELD_NAME_PAT + r')\s*[=:]\s*)(?:"((?:\\.|[^"\\])+)"|\'([^\']+)\'|([^\s,&;\'"\}\]]+))',
+    r'(' + _LOG_SECRET_KEY_PAT + r'\s*[=:]\s*)(?:"((?:\\.|[^"\\])+)"|\'([^\']+)\'|([^\s,&;\'"\}\]]+))',
     re.IGNORECASE,
 )
 
@@ -148,13 +183,17 @@ _LOOPBACK_HOST_SET = frozenset({"127.0.0.1", "localhost", "::1"})
 _METADATA_HOST_SET = frozenset({
     "metadata.google.internal",
     "metadata.goog",
+    "metadata.tencentyun.com",
     "metadata",
     "instance-data",
+    "instance-data.ec2.internal",
     "169.254.169.254",
     "169.254.170.2",
     "100.100.100.200",
     "fd00:ec2::254",
 })
+_FULLWIDTH_HOST_DOTS = frozenset({"\u3002", "\uff0e", "\uff61", "\ufe52"})
+_DISALLOWED_HOST_UNICODE_CATS = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Zs"})
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +300,8 @@ def redact_log_secrets(text):
         val = dq if dq is not None else (sq if sq is not None else bare)
         if not val or _is_masked_placeholder(val):
             return m.group(0)
+        if bare is not None and bare.lower() in ("true", "false", "null", "none"):
+            return m.group(0)
         masked = _mask_secret(val)
         if dq is not None:
             return f'{prefix}"{masked}"'
@@ -268,6 +309,23 @@ def redact_log_secrets(text):
             return f"{prefix}'{masked}'"
         return f"{prefix}{masked}"
 
+    def _repl_userinfo(m):
+        scheme = m.group(1)
+        userinfo = m.group(2)
+        if ":" in userinfo:
+            user_part, _sep, pass_part = userinfo.partition(":")
+            if pass_part:
+                if _is_masked_placeholder(pass_part):
+                    return m.group(0)
+                return f"{scheme}{user_part}:••••••••@"
+            if not user_part or _is_masked_placeholder(user_part):
+                return m.group(0)
+            return f"{scheme}••••••••@"
+        if _is_masked_placeholder(userinfo):
+            return m.group(0)
+        return f"{scheme}••••••••@"
+
+    s = _REDACT_URL_USERINFO_RE.sub(_repl_userinfo, s)
     s = _REDACT_BEARER_RE.sub(_repl_bearer, s)
     s = _REDACT_BARE_BEARER_RE.sub(_repl_bearer, s)
     s = _REDACT_QUERY_SECRET_RE.sub(_repl_query, s)
@@ -277,6 +335,38 @@ def redact_log_secrets(text):
     )
     s = _REDACT_LOG_KV_RE.sub(_repl_kv, s)
     return s
+
+
+def _normalize_ascii_host(host):
+    """Validate and IDNA-normalize a hostname to canonical lowercase ASCII.
+
+    Rejects fullwidth/ideographic dots, non-ASCII digits, halfwidth/fullwidth ASCII forms,
+    control/format/whitespace Unicode characters, and invalid IDNA labels.
+    """
+    h = str(host or "").strip().strip("[]").lower()
+    if not h:
+        return None
+    if not h.isascii():
+        for ch in h:
+            if ch in _FULLWIDTH_HOST_DOTS:
+                return None
+            if not ch.isascii():
+                if ch.isdigit() or ("\uff01" <= ch <= "\uff5e"):
+                    return None
+                if unicodedata.category(ch) in _DISALLOWED_HOST_UNICODE_CATS:
+                    return None
+        try:
+            h = h.encode("idna").decode("ascii").lower()
+        except (UnicodeError, ValueError):
+            return None
+    if ".." in h or h.startswith("."):
+        return None
+    h = h.rstrip(".")
+    if not h or not h.isascii():
+        return None
+    if any(ord(c) <= 32 or ord(c) == 127 for c in h):
+        return None
+    return h
 
 
 def _parse_url_host_and_port(netloc):
@@ -297,13 +387,13 @@ def _parse_url_host_and_port(netloc):
         if not rest.startswith(":"):
             return None, None
         port_s = rest[1:]
-        if not _ASCII_UINT_RE.match(port_s):
+        if not (port_s.isascii() and _ASCII_UINT_RE.match(port_s)):
             return None, None
         port = int(port_s)
         return (host, port) if 1 <= port <= 65535 else (None, None)
     if ":" in nl:
         host, port_s = nl.rsplit(":", 1)
-        if not host or ":" in host or not _ASCII_UINT_RE.match(port_s):
+        if not host or ":" in host or not (port_s.isascii() and _ASCII_UINT_RE.match(port_s)):
             return None, None
         port = int(port_s)
         return (host.lower(), port) if 1 <= port <= 65535 else (None, None)
@@ -342,6 +432,15 @@ def validate_loopback_url(raw_url, allowed_schemes=("http", "https"), label="URL
     return s
 
 
+_EMBED_IPV4_THIS_NET = ipaddress.ip_network("0.0.0.0/8")
+_EMBED_IPV4_ALIBABA_META_IP = ipaddress.IPv4Address("100.100.100.200")
+_EMBED_IPV6_AWS_META_NET = ipaddress.ip_network("fd00:ec2::254/128")
+_EMBED_IPV6_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+_EMBED_IPV6_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_EMBED_IPV6_V4_COMPAT_NET = ipaddress.ip_network("::/96")
+_EMBED_IPV6_V4_TRANSLATED_NET = ipaddress.ip_network("::ffff:0:0:0/96")
+
+
 def _is_blocked_embed_ip(ip_obj):
     if isinstance(ip_obj, ipaddress.IPv6Address):
         if ip_obj.ipv4_mapped is not None and _is_blocked_embed_ip(ip_obj.ipv4_mapped):
@@ -352,10 +451,18 @@ def _is_blocked_embed_ip(ip_obj):
             srv_ip, cli_ip = ip_obj.teredo
             if _is_blocked_embed_ip(srv_ip) or _is_blocked_embed_ip(cli_ip):
                 return True
-        if ip_obj == ipaddress.IPv6Address("fd00:ec2::254"):
+        if ip_obj in _EMBED_IPV6_NAT64_LOCAL_NET:
+            return True
+        if ip_obj in _EMBED_IPV6_NAT64_NET or ip_obj in _EMBED_IPV6_V4_TRANSLATED_NET:
+            if _is_blocked_embed_ip(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)):
+                return True
+        if ip_obj in _EMBED_IPV6_V4_COMPAT_NET and not ip_obj.is_loopback and not ip_obj.is_unspecified:
+            if _is_blocked_embed_ip(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)):
+                return True
+        if ip_obj in _EMBED_IPV6_AWS_META_NET:
             return True
     if isinstance(ip_obj, ipaddress.IPv4Address):
-        if ip_obj == ipaddress.IPv4Address("100.100.100.200"):
+        if ip_obj == _EMBED_IPV4_ALIBABA_META_IP or ip_obj in _EMBED_IPV4_THIS_NET:
             return True
     if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
         return True
@@ -383,12 +490,29 @@ def _validate_embed_url(raw_url, label="MEMORY_EMBED_URL"):
         raise StoreError(f"{label} 缺少合法主机名或端口无效", status_code=400)
     if "%" in host:
         raise StoreError(f"{label} 不允许包含 IPv6 区域标识", status_code=400)
-    host_clean = host.rstrip(".")
-    if not host_clean or host_clean in _METADATA_HOST_SET or host_clean.endswith(".internal"):
+    host_clean = _normalize_ascii_host(host)
+    if not host_clean:
+        raise StoreError(f"{label} 主机名无效或包含非法非 ASCII 字符", status_code=400)
+    if host_clean in _METADATA_HOST_SET or host_clean.endswith(".internal"):
         raise StoreError(f"{label} 禁止指向云元数据或内部保留地址", status_code=400)
+    # Reject non-canonical IPv4 literals (octal 0177.0.0.1, decimal 2130706433, hex, short 127.1) (SYS-M5)
+    if ":" not in host_clean:
+        try:
+            packed_v4 = socket.inet_aton(host_clean)
+        except OSError:
+            packed_v4 = None
+        if packed_v4 is not None:
+            canon_v4 = ipaddress.IPv4Address(packed_v4)
+            if str(canon_v4) != host_clean:
+                raise StoreError(
+                    f"{label} 禁止使用非标准 IPv4 字面量（八进制/十六进制/十进制整数或省略写法）",
+                    status_code=400,
+                )
     try:
         ip_obj = ipaddress.ip_address(host_clean)
     except ValueError:
+        if ":" in host_clean:
+            raise StoreError(f"{label} 包含无效的 IPv6 地址字面量", status_code=400)
         ip_obj = None
     if ip_obj is not None and _is_blocked_embed_ip(ip_obj):
         raise StoreError(f"{label} 禁止指向链路本地、云元数据或未指定地址", status_code=400)
@@ -405,10 +529,11 @@ def _embed_url_origin(raw_url):
         return None
     scheme = (parsed.scheme or "").lower()
     host, port = _parse_url_host_and_port(parsed.netloc)
-    if not scheme or not host:
+    host_clean = _normalize_ascii_host(host) if host else None
+    if not scheme or not host_clean:
         return None
-    eff_port = port if port is not None else (443 if scheme == "https" else 80)
-    return (scheme, host.rstrip("."), eff_port)
+    eff_port = port if port is not None else (443 if scheme in ("https", "wss") else 80)
+    return (scheme, host_clean, eff_port)
 
 
 def _is_secret_env_key(key):
@@ -662,16 +787,14 @@ def _backup_file_once(src_path, backup_dir, dest_name):
 
 
 def check_config_consistency():
-    """Mirror start.sh consistency checks between bot.env and config.toml."""
+    """Validate bot.env essentials (plus legacy config.toml consistency when config.toml exists)."""
     env = parse_bot_env()
-    toml = parse_config_toml()
+    has_toml = os.path.isfile(CONFIG_TOML_PATH)
+    toml = parse_config_toml() if has_toml else {}
 
     bot_qq_id = (env.get("BOT_QQ_ID") or "").strip()
     want_admins = _norm_id_csv(env.get("ADMIN_QQ_IDS", ""))
-    cfg_admin_from = _norm_id_csv(toml["project"].get("admin_from", ""))
-    cfg_admin_role = _norm_id_csv(",".join(toml.get("admin_role_user_ids") or []))
     env_token = (env.get("NAPCAT_TOKEN") or "").strip()
-    cfg_token = (toml["platform_options"].get("token") or "").strip()
 
     checks = []
     problems = []
@@ -693,24 +816,35 @@ def check_config_consistency():
         f"当前值：{want_admins}" if want_admins else "bot.env 里 ADMIN_QQ_IDS 为空",
         "bot.env 里 ADMIN_QQ_IDS 为空",
     )
-    _add(
-        "admin_from 一致性",
-        cfg_admin_from == want_admins and bool(want_admins),
-        f"config.toml=[{cfg_admin_from}] vs bot.env=[{want_admins}]",
-        f"config.toml admin_from=[{cfg_admin_from}] 与 bot.env ADMIN_QQ_IDS=[{want_admins}] 不一致",
-    )
-    _add(
-        "roles.admin.user_ids 一致性",
-        cfg_admin_role == want_admins and bool(want_admins),
-        f"config.toml=[{cfg_admin_role}] vs bot.env=[{want_admins}]",
-        f"config.toml users.roles.admin.user_ids=[{cfg_admin_role}] 与 bot.env ADMIN_QQ_IDS=[{want_admins}] 不一致",
-    )
-    _add(
-        "NAPCAT_TOKEN 一致性",
-        bool(env_token) and cfg_token == env_token,
-        f"config.toml={_mask_secret(cfg_token) or '(空)'} vs bot.env={_mask_secret(env_token) or '(空)'}",
-        "config.toml platforms.options.token 与 bot.env NAPCAT_TOKEN 不一致",
-    )
+    if has_toml:
+        cfg_admin_from = _norm_id_csv((toml.get("project") or {}).get("admin_from", ""))
+        cfg_admin_role = _norm_id_csv(",".join(toml.get("admin_role_user_ids") or []))
+        cfg_token = ((toml.get("platform_options") or {}).get("token") or "").strip()
+        _add(
+            "admin_from 一致性",
+            cfg_admin_from == want_admins and bool(want_admins),
+            f"config.toml=[{cfg_admin_from}] vs bot.env=[{want_admins}]",
+            f"config.toml admin_from=[{cfg_admin_from}] 与 bot.env ADMIN_QQ_IDS=[{want_admins}] 不一致",
+        )
+        _add(
+            "roles.admin.user_ids 一致性",
+            cfg_admin_role == want_admins and bool(want_admins),
+            f"config.toml=[{cfg_admin_role}] vs bot.env=[{want_admins}]",
+            f"config.toml users.roles.admin.user_ids=[{cfg_admin_role}] 与 bot.env ADMIN_QQ_IDS=[{want_admins}] 不一致",
+        )
+        _add(
+            "NAPCAT_TOKEN 一致性",
+            bool(env_token) and cfg_token == env_token,
+            f"config.toml={_mask_secret(cfg_token) or '(空)'} vs bot.env={_mask_secret(env_token) or '(空)'}",
+            "config.toml platforms.options.token 与 bot.env NAPCAT_TOKEN 不一致",
+        )
+    else:
+        _add(
+            "NAPCAT_TOKEN 非空",
+            bool(env_token),
+            f"当前值：{_mask_secret(env_token)}" if env_token else "bot.env 里 NAPCAT_TOKEN 为空",
+            "bot.env 里 NAPCAT_TOKEN 为空",
+        )
 
     return {
         "valid": len(problems) == 0,
@@ -1028,14 +1162,15 @@ def get_config():
     except OSError:
         pass
 
-    plugin_cfg = bot_plugins.load_config(force=True)
-    plugin_flags = {
-        p.id: {
-            "enabled": bot_plugins.is_enabled(p.id, config=plugin_cfg),
-            "name": p.name,
+    with bot_plugins.host_custom_plugins_disabled():
+        plugin_cfg = bot_plugins.load_config(force=True)
+        plugin_flags = {
+            p.id: {
+                "enabled": bot_plugins.is_enabled(p.id, config=plugin_cfg),
+                "name": p.name,
+            }
+            for p in bot_plugins.list_plugins()
         }
-        for p in bot_plugins.list_plugins()
-    }
 
     return {
         "env": _mask_secret_env(env),
@@ -1221,10 +1356,12 @@ def _validate_env_updates(updates, current_env=None):
 
         normalized_updates[key] = val
 
-    # Prevent exfiltrating existing API keys when changing external endpoint URL origin
+    # Prevent exfiltrating existing API keys / tokens when changing endpoint URL origin (SYS-M6)
     for _url_key, _secret_key in (
         ("MEMORY_EMBED_URL", "MEMORY_EMBED_API_KEY"),
         ("BOT_ROUTER_URL", "BOT_ROUTER_API_KEY"),
+        ("NAPCAT_HTTP_URL", "NAPCAT_TOKEN"),
+        ("NAPCAT_WS_URL", "NAPCAT_TOKEN"),
     ):
         if _url_key in normalized_updates:
             new_u = normalized_updates[_url_key]
@@ -1282,6 +1419,33 @@ def _write_bot_env_updates(changed_map, backup_dir=None):
     _atomic_write_text(BOT_ENV_PATH, "".join(new_lines), mode=0o600)
 
 
+def _maybe_sync_env_to_toml(changed_keys, fresh_env, backup_path, *, skip_if_missing_toml=False, allow_empty_admins_token=True):
+    """Best-effort sync of overlapping bot.env keys into legacy config.toml when present."""
+    sync_admins_token = "ADMIN_QQ_IDS" in changed_keys or "NAPCAT_TOKEN" in changed_keys
+    sync_http_url = "NAPCAT_HTTP_URL" in changed_keys
+    sync_ws_port = "GUARD_LISTEN_PORT" in changed_keys
+    if not (sync_admins_token or sync_http_url or sync_ws_port):
+        return False
+    if (skip_if_missing_toml or not sync_admins_token) and not os.path.isfile(CONFIG_TOML_PATH):
+        return False
+    admins = _split_csv(fresh_env.get("ADMIN_QQ_IDS", "")) if sync_admins_token else None
+    token = (fresh_env.get("NAPCAT_TOKEN") or "").strip() if sync_admins_token else None
+    if sync_admins_token and not allow_empty_admins_token and not (admins and token):
+        admins, token = None, None
+    http_url = (fresh_env.get("NAPCAT_HTTP_URL") or "").strip() if sync_http_url else None
+    guard_port = (fresh_env.get("GUARD_LISTEN_PORT") or "").strip() if sync_ws_port else None
+    if not any(x is not None for x in (admins, token, http_url, guard_port)):
+        return False
+    updated_map = _rewrite_config_toml_fields(
+        admin_ids_list=admins,
+        napcat_token=token,
+        backup_dir=backup_path,
+        http_url=http_url,
+        guard_listen_port=guard_port,
+    )
+    return bool(sync_admins_token or any(updated_map.values()))
+
+
 def update_bot_env(updates, sync_toml=True):
     """Backup and update bot.env in-place preserving comments/order & mode 0o600."""
     with _file_tx_lock(_config_tx_lock, BOT_ENV_PATH + ".lock", exclusive=True):
@@ -1292,7 +1456,7 @@ def update_bot_env(updates, sync_toml=True):
             consistency = check_config_consistency()
             synced = False
             backup_rel = ""
-            if sync_toml and not consistency["valid"]:
+            if sync_toml and not consistency["valid"] and os.path.isfile(CONFIG_TOML_PATH):
                 sync_res = sync_env_to_toml()
                 synced = True
                 backup_rel = sync_res.get("backup_dir", "")
@@ -1311,24 +1475,11 @@ def update_bot_env(updates, sync_toml=True):
         fresh_env = parse_bot_env()
         _sync_live_memory_runtime_config(fresh_env)
 
-        synced_toml = False
-        sync_admins_token = "ADMIN_QQ_IDS" in changed_keys or "NAPCAT_TOKEN" in changed_keys
-        sync_http_url = "NAPCAT_HTTP_URL" in changed_keys
-        sync_ws_port = "GUARD_LISTEN_PORT" in changed_keys
-        should_sync = bool(sync_toml) and (sync_admins_token or sync_http_url or sync_ws_port)
-        if should_sync and (sync_admins_token or os.path.isfile(CONFIG_TOML_PATH)):
-            admins = _split_csv(fresh_env.get("ADMIN_QQ_IDS", "")) if sync_admins_token else None
-            token = (fresh_env.get("NAPCAT_TOKEN") or "").strip() if sync_admins_token else None
-            http_url = (fresh_env.get("NAPCAT_HTTP_URL") or "").strip() if sync_http_url else None
-            guard_port = (fresh_env.get("GUARD_LISTEN_PORT") or "").strip() if sync_ws_port else None
-            updated_map = _rewrite_config_toml_fields(
-                admin_ids_list=admins,
-                napcat_token=token,
-                backup_dir=backup_path,
-                http_url=http_url,
-                guard_listen_port=guard_port,
-            )
-            synced_toml = bool(sync_admins_token or any(updated_map.values()))
+        synced_toml = (
+            _maybe_sync_env_to_toml(changed_keys, fresh_env, backup_path, skip_if_missing_toml=False)
+            if sync_toml
+            else False
+        )
 
         if any(k in changed_keys for k in ("BOT_PROMPT_MODE", "BOT_LEAN_AGENT")):
             _sync_sandbox_with_plugins()
@@ -1379,6 +1530,20 @@ def sync_env_to_toml():
 _PRESET_EXCLUDED_ENV_KEYS = frozenset(ARCH_SYNC_ENV_KEYS)
 
 
+def _is_preset_safe_env_key(key):
+    ks = str(key or "").strip()
+    if (
+        not ks
+        or not _ENV_KEY_RE.match(ks)
+        or ks in _PRESET_EXCLUDED_ENV_KEYS
+        or bot_env.is_dangerous_env_key(ks)
+        or _is_secret_env_key(ks)
+    ):
+        return False
+    sitem = _SCHEMA_BY_KEY.get(ks)
+    return bool(sitem and sitem.get("type") != "secret" and not sitem.get("readonly"))
+
+
 def _sanitize_custom_preset_record(item):
     if not isinstance(item, dict):
         return None
@@ -1391,15 +1556,7 @@ def _sanitize_custom_preset_record(item):
     if isinstance(raw_env, dict):
         for k, v in raw_env.items():
             ks = str(k or "").strip()
-            if (
-                not _ENV_KEY_RE.match(ks)
-                or ks in _PRESET_EXCLUDED_ENV_KEYS
-                or bot_env.is_dangerous_env_key(ks)
-                or _is_secret_env_key(ks)
-            ):
-                continue
-            schema_item = _SCHEMA_BY_KEY.get(ks)
-            if not schema_item or schema_item.get("type") == "secret" or schema_item.get("readonly"):
+            if not _is_preset_safe_env_key(ks):
                 continue
             if isinstance(v, bool):
                 env_clean[ks] = "1" if v else "0"
@@ -1431,6 +1588,30 @@ def _sanitize_custom_preset_record(item):
     }
 
 
+def _load_custom_presets_strict_unlocked():
+    """Read custom presets strictly for mutating writes (refuses to overwrite corrupt files)."""
+    existing = []
+    if not os.path.isfile(WEBUI_PRESETS_PATH):
+        return existing
+    try:
+        with open(WEBUI_PRESETS_PATH, "r", encoding="utf-8") as f:
+            raw_file = json.load(f)
+        if not isinstance(raw_file, (dict, list)):
+            raise StoreError("自定义预设文件格式损坏，拒绝覆盖，请先检查 data/webui_presets.json", status_code=409)
+        raw_items = raw_file.get("presets") if isinstance(raw_file, dict) else raw_file
+        if not isinstance(raw_items, list):
+            raise StoreError("自定义预设文件结构损坏，拒绝覆盖，请先检查 data/webui_presets.json", status_code=409)
+        for it in raw_items:
+            clean = _sanitize_custom_preset_record(it)
+            if clean:
+                existing.append(clean)
+        return existing
+    except StoreError:
+        raise
+    except Exception as exc:
+        raise StoreError(f"读取自定义预设文件失败，拒绝覆盖：{exc}", status_code=409) from exc
+
+
 def _read_custom_presets_unlocked():
     if not os.path.isfile(WEBUI_PRESETS_PATH):
         return []
@@ -1442,8 +1623,7 @@ def _read_custom_presets_unlocked():
     raw_list = data.get("presets") if isinstance(data, dict) else (data if isinstance(data, list) else [])
     if not isinstance(raw_list, list):
         return []
-    out = []
-    seen = set()
+    out, seen = [], set()
     for item in raw_list:
         clean = _sanitize_custom_preset_record(item)
         if clean and clean["id"] not in seen:
@@ -1492,30 +1672,14 @@ def save_custom_preset(payload):
         suffix = hashlib.sha1(f"{name}:{time.time()}".encode("utf-8")).hexdigest()[:6]
         pid = f"custom-{_ts_tag()}-{suffix}"
 
-    raw_env = payload.get("env")
-    raw_toml = payload.get("toml")
-    if raw_env is None:
-        raw_env = {}
-    if raw_toml is None:
-        raw_toml = {}
+    raw_env = payload.get("env") or {}
+    raw_toml = payload.get("toml") or {}
     if not isinstance(raw_env, dict):
         raise StoreError("env 必须是键值对象")
     if not isinstance(raw_toml, dict):
         raise StoreError("toml 必须是键值对象")
 
-    # Strip secrets, readonly keys, and machine-local path keys before validating/saving
-    safe_env_in = {}
-    for k, v in raw_env.items():
-        ks = str(k or "").strip()
-        if not ks:
-            continue
-        if ks in _PRESET_EXCLUDED_ENV_KEYS or _is_secret_env_key(ks) or bot_env.is_dangerous_env_key(ks):
-            continue
-        sitem = _SCHEMA_BY_KEY.get(ks)
-        if not sitem or sitem.get("type") == "secret" or sitem.get("readonly"):
-            continue
-        safe_env_in[ks] = v
-
+    safe_env_in = {str(k or "").strip(): v for k, v in raw_env.items() if _is_preset_safe_env_key(k)}
     norm_env, _ = _validate_env_updates(safe_env_in)
     norm_toml, _ = _validate_workbench_toml_updates(raw_toml)
 
@@ -1525,26 +1689,7 @@ def save_custom_preset(payload):
     now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
     with _file_tx_lock(_presets_lock, WEBUI_PRESETS_PATH + ".lock", exclusive=True):
-        existing = []
-        if os.path.isfile(WEBUI_PRESETS_PATH):
-            try:
-                with open(WEBUI_PRESETS_PATH, "r", encoding="utf-8") as f:
-                    raw_file = json.load(f)
-                if not isinstance(raw_file, (dict, list)):
-                    raise StoreError("自定义预设文件格式损坏，拒绝覆盖，请先检查 data/webui_presets.json", status_code=409)
-                raw_items = raw_file.get("presets") if isinstance(raw_file, dict) else raw_file
-                if not isinstance(raw_items, list):
-                    raise StoreError("自定义预设文件结构损坏，拒绝覆盖，请先检查 data/webui_presets.json", status_code=409)
-                for it in raw_items:
-                    clean = _sanitize_custom_preset_record(it)
-                    if clean:
-                        existing.append(clean)
-            except StoreError:
-                raise
-            except Exception as exc:
-                raise StoreError(f"读取自定义预设文件失败，拒绝覆盖：{exc}", status_code=409) from exc
-
-        created_at = now_iso
+        existing = _load_custom_presets_strict_unlocked()
         updated = False
         new_rec = {
             "id": pid,
@@ -1554,7 +1699,7 @@ def save_custom_preset(payload):
             "builtin": False,
             "env": norm_env,
             "toml": norm_toml,
-            "created_at": created_at,
+            "created_at": now_iso,
             "updated_at": now_iso,
         }
         for idx, it in enumerate(existing):
@@ -1567,10 +1712,7 @@ def save_custom_preset(payload):
             existing.append(new_rec)
         _write_custom_presets_unlocked(existing)
 
-    return {
-        "preset": new_rec,
-        "state": get_workbench_state(),
-    }
+    return {"preset": new_rec, "state": get_workbench_state()}
 
 
 def delete_custom_preset(preset_id):
@@ -1582,35 +1724,13 @@ def delete_custom_preset(preset_id):
         raise StoreError("内置场景预设不可删除")
 
     with _file_tx_lock(_presets_lock, WEBUI_PRESETS_PATH + ".lock", exclusive=True):
-        existing = []
-        if os.path.isfile(WEBUI_PRESETS_PATH):
-            try:
-                with open(WEBUI_PRESETS_PATH, "r", encoding="utf-8") as f:
-                    raw_file = json.load(f)
-                if not isinstance(raw_file, (dict, list)):
-                    raise StoreError("自定义预设文件格式损坏，拒绝覆盖，请先检查 data/webui_presets.json", status_code=409)
-                raw_items = raw_file.get("presets") if isinstance(raw_file, dict) else raw_file
-                if not isinstance(raw_items, list):
-                    raise StoreError("自定义预设文件结构损坏，拒绝覆盖，请先检查 data/webui_presets.json", status_code=409)
-                for it in raw_items:
-                    clean = _sanitize_custom_preset_record(it)
-                    if clean:
-                        existing.append(clean)
-            except StoreError:
-                raise
-            except Exception as exc:
-                raise StoreError(f"读取自定义预设文件失败，拒绝覆盖：{exc}", status_code=409) from exc
-
+        existing = _load_custom_presets_strict_unlocked()
         kept = [it for it in existing if it["id"] != pid]
         if len(kept) == len(existing):
             raise NotFoundError(f"找不到自定义预设：{pid}")
         _write_custom_presets_unlocked(kept)
 
-    return {
-        "deleted": True,
-        "id": pid,
-        "state": get_workbench_state(),
-    }
+    return {"deleted": True, "id": pid, "state": get_workbench_state()}
 
 
 def _detect_active_preset_id(env_map, toml_map, presets):
@@ -1721,25 +1841,13 @@ def update_workbench(env_updates=None, toml_updates=None):
             _write_bot_env_updates({k: norm_env[k] for k in changed_env_keys}, backup_dir=backup_path)
             fresh_env = parse_bot_env()
             _sync_live_memory_runtime_config(fresh_env)
-            sync_admins_token = "ADMIN_QQ_IDS" in changed_env_keys or "NAPCAT_TOKEN" in changed_env_keys
-            sync_http_url = "NAPCAT_HTTP_URL" in changed_env_keys
-            sync_ws_port = "GUARD_LISTEN_PORT" in changed_env_keys
-            if (sync_admins_token or sync_http_url or sync_ws_port) and os.path.isfile(CONFIG_TOML_PATH):
-                admins = _split_csv(fresh_env.get("ADMIN_QQ_IDS", "")) if sync_admins_token else None
-                token = (fresh_env.get("NAPCAT_TOKEN") or "").strip() if sync_admins_token else None
-                if sync_admins_token and not (admins and token):
-                    admins = None
-                    token = None
-                http_url = (fresh_env.get("NAPCAT_HTTP_URL") or "").strip() if sync_http_url else None
-                guard_port = (fresh_env.get("GUARD_LISTEN_PORT") or "").strip() if sync_ws_port else None
-                if any(x is not None for x in (admins, token, http_url, guard_port)):
-                    _rewrite_config_toml_fields(
-                        admin_ids_list=admins,
-                        napcat_token=token,
-                        backup_dir=backup_path,
-                        http_url=http_url,
-                        guard_listen_port=guard_port,
-                    )
+            _maybe_sync_env_to_toml(
+                changed_env_keys,
+                fresh_env,
+                backup_path,
+                skip_if_missing_toml=True,
+                allow_empty_admins_token=False,
+            )
 
         if changed_toml_keys:
             _rewrite_workbench_toml_fields(
@@ -2010,57 +2118,62 @@ def _sandbox_lean_agent_path() -> str:
     return os.path.join(SANDBOX_DIR, ".agents", "agents", _SANDBOX_ALLOWED_AGENT_FILE)
 
 
-def _write_sandbox_compiled(compiled_text: str, *, plugin_config=None) -> str:
-    """Atomically write chat-sandbox/GEMINI.md and chat-sandbox/.agents/agents/hajimi-chat.md."""
-    os.makedirs(SANDBOX_DIR, exist_ok=True)
-    _atomic_write_text(SANDBOX_GEMINI_PATH, compiled_text)
-    lean_md = bot_plugins.render_lean_chat_agent_md(compiled_text, config=plugin_config)
+def _compile_persona_sync(gem_text, gem_exists, sb_text, sb_exists, env, plugin_config=None):
+    """Compile sandbox artifacts (pure-native, zero host custom-plugin exec) and return sync tuple."""
+    prompt_mode = _resolve_prompt_mode(env)
+    sandbox_extra = _scan_sandbox_extra_files(SANDBOX_DIR)
     agent_path = _sandbox_lean_agent_path()
-    os.makedirs(os.path.dirname(agent_path), exist_ok=True)
-    _atomic_write_text(agent_path, lean_md)
-    return lean_md
+    agent_text, agent_exists = _read_text_optional(agent_path)
+    if gem_exists:
+        artifacts = _sandbox_sync.compile_sandbox_artifacts(
+            PROJECT_DIR,
+            gem_text,
+            prompt_mode=prompt_mode,
+            plugin_config=plugin_config,
+            prefer_disk_env=True,
+            include_follow_repeat=False,
+            builtins_only=True,
+        )
+        compiled_text = str(artifacts["compiled_text"])
+        expected_agent_text = str(artifacts["lean_agent_text"])
+        prompt_mode = str(artifacts["prompt_mode"])
+    else:
+        compiled_text = ""
+        expected_agent_text = ""
+    in_sync = bool(gem_exists and sb_exists and sb_text == compiled_text)
+    lean_agent_in_sync = bool(gem_exists and agent_exists and agent_text == expected_agent_text)
+    return {
+        "prompt_mode": prompt_mode,
+        "sandbox_extra": sandbox_extra,
+        "agent_path": agent_path,
+        "agent_exists": agent_exists,
+        "compiled_text": compiled_text,
+        "expected_agent_text": expected_agent_text,
+        "in_sync": in_sync,
+        "lean_agent_in_sync": lean_agent_in_sync,
+    }
 
 
 def get_persona_sync_status(plugin_config=None):
     """Lightweight persona/sandbox sync check without walking backup/ or reading CHARACTER_CARD.md."""
     gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
     sb_text, sb_exists = _read_text_optional(SANDBOX_GEMINI_PATH)
-    env = parse_bot_env()
-    prompt_mode = _resolve_prompt_mode(env)
-
-    sandbox_extra = _scan_sandbox_extra_files(SANDBOX_DIR)
-
-    if plugin_config is None:
-        plugin_config = bot_plugins.load_config(force=False)
-    compiled_text = (
-        bot_plugins.render_sandbox_gemini_md(gem_text, config=plugin_config, prompt_mode=prompt_mode)
-        if gem_exists
-        else ""
-    )
-    in_sync = bool(gem_exists and sb_exists and sb_text == compiled_text)
-    agent_path = _sandbox_lean_agent_path()
-    agent_text, agent_exists = _read_text_optional(agent_path)
-    expected_agent_text = (
-        bot_plugins.render_lean_chat_agent_md(compiled_text, config=plugin_config)
-        if gem_exists
-        else ""
-    )
-    lean_agent_in_sync = bool(gem_exists and agent_exists and agent_text == expected_agent_text)
+    cs = _compile_persona_sync(gem_text, gem_exists, sb_text, sb_exists, parse_bot_env(), plugin_config=plugin_config)
     saved_tokens = (
-        max(0, bot_plugins.estimate_tokens(gem_text) - bot_plugins.estimate_tokens(compiled_text))
+        max(0, bot_plugins.estimate_tokens(gem_text) - bot_plugins.estimate_tokens(cs["compiled_text"]))
         if gem_exists
         else 0
     )
     return {
         "gemini_exists": gem_exists,
         "sandbox_exists": sb_exists,
-        "in_sync": in_sync,
-        "prompt_mode": prompt_mode,
-        "lean_agent_exists": agent_exists,
-        "lean_agent_in_sync": lean_agent_in_sync,
+        "in_sync": cs["in_sync"],
+        "prompt_mode": cs["prompt_mode"],
+        "lean_agent_exists": cs["agent_exists"],
+        "lean_agent_in_sync": cs["lean_agent_in_sync"],
         "saved_tokens": saved_tokens,
-        "sandbox_clean": len(sandbox_extra) == 0,
-        "sandbox_extra_files": sandbox_extra,
+        "sandbox_clean": len(cs["sandbox_extra"]) == 0,
+        "sandbox_extra_files": cs["sandbox_extra"],
     }
 
 
@@ -2069,26 +2182,14 @@ def get_persona():
     sb_text, sb_exists = _read_text_optional(SANDBOX_GEMINI_PATH)
     card_text, card_exists = _read_text_optional(CHARACTER_CARD_PATH)
     env = parse_bot_env()
-    prompt_mode = _resolve_prompt_mode(env)
-
-    sandbox_extra = _scan_sandbox_extra_files(SANDBOX_DIR)
-
-    plugin_cfg = bot_plugins.load_config(force=True)
-    compiled_text = (
-        bot_plugins.render_sandbox_gemini_md(gem_text, config=plugin_cfg, prompt_mode=prompt_mode)
-        if gem_exists
-        else ""
-    )
-    in_sync = bool(gem_exists and sb_exists and sb_text == compiled_text)
-    agent_path = _sandbox_lean_agent_path()
-    agent_text, agent_exists = _read_text_optional(agent_path)
-    expected_agent_text = (
-        bot_plugins.render_lean_chat_agent_md(compiled_text, config=plugin_cfg)
-        if gem_exists
-        else ""
-    )
-    lean_agent_in_sync = bool(gem_exists and agent_exists and agent_text == expected_agent_text)
-    agent_mtime = _mtime_iso(agent_path)
+    cs = _compile_persona_sync(gem_text, gem_exists, sb_text, sb_exists, env)
+    compiled_text = cs["compiled_text"]
+    expected_agent_text = cs["expected_agent_text"]
+    prompt_mode = cs["prompt_mode"]
+    in_sync = cs["in_sync"]
+    lean_agent_in_sync = cs["lean_agent_in_sync"]
+    sandbox_extra = cs["sandbox_extra"]
+    agent_mtime = _mtime_iso(cs["agent_path"])
 
     workspace_chars = len(gem_text)
     compiled_chars = len(compiled_text)
@@ -2154,7 +2255,7 @@ def get_persona():
             "prompt_mode": prompt_mode,
         },
         "lean_agent": {
-            "exists": agent_exists,
+            "exists": cs["agent_exists"],
             "path": "chat-sandbox/.agents/agents/hajimi-chat.md",
             "enabled": _bool_flag(env.get("BOT_LEAN_AGENT", "0"), False),
             "in_sync": lean_agent_in_sync,
@@ -2180,19 +2281,31 @@ def _persona_lock_path():
     return os.path.join(DATA_DIR, ".webui_persona.lock")
 
 
+def _backup_persona_file(src_path, prefix, filename):
+    if not os.path.isfile(src_path):
+        return ""
+    _ensure_dir_mode(BACKUP_DIR, 0o700)
+    backup_id = f"{prefix}-{_ts_tag()}"
+    bdir = os.path.join(BACKUP_DIR, backup_id)
+    _ensure_dir_mode(bdir, 0o700)
+    dst = os.path.join(bdir, filename)
+    shutil.copy2(src_path, dst)
+    _ensure_file_mode(dst, 0o600)
+    return backup_id
+
+
 def _sync_sandbox_with_plugins() -> Tuple[bool, str]:
-    """Compile workspace/GEMINI.md via active plugins and write atomically via bot_core.sandbox_sync."""
+    """Compile workspace/GEMINI.md via active built-in plugin config (zero host exec_module) and write atomically."""
     try:
         with _persona_tx_lock:
-            cfg = bot_plugins.load_config(force=True)
-            prompt_mode = _resolve_prompt_mode()
             res = _sandbox_sync.sync_chat_sandbox(
                 PROJECT_DIR,
                 workspace_gemini_path=GEMINI_PATH,
                 sandbox_dir=SANDBOX_DIR,
-                prompt_mode=prompt_mode,
-                plugin_config=cfg,
+                prompt_mode=_resolve_prompt_mode(parse_bot_env()),
+                include_follow_repeat=False,
                 lock_path=_persona_lock_path(),
+                builtins_only=True,
             )
             if res.get("missing_source"):
                 return False, "找不到 workspace/GEMINI.md"
@@ -2202,18 +2315,18 @@ def _sync_sandbox_with_plugins() -> Tuple[bool, str]:
 
 
 def sync_sandbox():
-    """Immediately compile workspace/GEMINI.md (with active plugins & prompt mode) -> chat-sandbox/ atomically."""
+    """Immediately compile workspace/GEMINI.md (with active built-in plugins & prompt mode) -> chat-sandbox/ atomically."""
     with _persona_tx_lock:
-        cfg = bot_plugins.load_config(force=True)
-        prompt_mode = _resolve_prompt_mode()
+        prompt_mode = _resolve_prompt_mode(parse_bot_env())
         try:
             res = _sandbox_sync.sync_chat_sandbox(
                 PROJECT_DIR,
                 workspace_gemini_path=GEMINI_PATH,
                 sandbox_dir=SANDBOX_DIR,
                 prompt_mode=prompt_mode,
-                plugin_config=cfg,
+                include_follow_repeat=False,
                 lock_path=_persona_lock_path(),
+                builtins_only=True,
             )
         except TimeoutError as exc:
             raise StoreError("并发写锁超时，请稍后重试", status_code=409) from exc
@@ -2240,30 +2353,27 @@ def save_gemini(content, create_backup=True, sync_to_sandbox=True):
         raise StoreError("GEMINI.md 内容不能为空")
 
     with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
-        backup_id = ""
-        if create_backup and os.path.isfile(GEMINI_PATH):
-            _ensure_dir_mode(BACKUP_DIR, 0o700)
-            backup_id = f"webui-persona-{_ts_tag()}"
-            bdir = os.path.join(BACKUP_DIR, backup_id)
-            _ensure_dir_mode(bdir, 0o700)
-            dst = os.path.join(bdir, "GEMINI.md")
-            shutil.copy2(GEMINI_PATH, dst)
-            _ensure_file_mode(dst, 0o600)
-
+        backup_id = _backup_persona_file(GEMINI_PATH, "webui-persona", "GEMINI.md") if create_backup else ""
         _atomic_write_text(GEMINI_PATH, content)
         synced = False
         if sync_to_sandbox:
-            cfg = bot_plugins.load_config(force=True)
-            prompt_mode = _resolve_prompt_mode()
-            compiled = bot_plugins.render_sandbox_gemini_md(content, config=cfg, prompt_mode=prompt_mode)
-            _write_sandbox_compiled(compiled, plugin_config=cfg)
+            artifacts = _sandbox_sync.compile_sandbox_artifacts(
+                PROJECT_DIR,
+                content,
+                prompt_mode=_resolve_prompt_mode(parse_bot_env()),
+                prefer_disk_env=True,
+                include_follow_repeat=False,
+                builtins_only=True,
+            )
+            os.makedirs(SANDBOX_DIR, exist_ok=True)
+            _atomic_write_text(SANDBOX_GEMINI_PATH, str(artifacts["compiled_text"]))
+            agent_path = _sandbox_lean_agent_path()
+            os.makedirs(os.path.dirname(agent_path), exist_ok=True)
+            _atomic_write_text(agent_path, str(artifacts["lean_agent_text"]))
             synced = True
 
         data = get_persona()
-        data["saved"] = {
-            "backup_id": backup_id,
-            "synced_sandbox": synced,
-        }
+        data["saved"] = {"backup_id": backup_id, "synced_sandbox": synced}
         return data
 
 
@@ -2272,16 +2382,7 @@ def save_character_card(content, create_backup=True):
         raise StoreError("CHARACTER_CARD.md 内容不能为空")
 
     with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
-        backup_id = ""
-        if create_backup and os.path.isfile(CHARACTER_CARD_PATH):
-            _ensure_dir_mode(BACKUP_DIR, 0o700)
-            backup_id = f"webui-card-{_ts_tag()}"
-            bdir = os.path.join(BACKUP_DIR, backup_id)
-            _ensure_dir_mode(bdir, 0o700)
-            dst = os.path.join(bdir, "CHARACTER_CARD.md")
-            shutil.copy2(CHARACTER_CARD_PATH, dst)
-            _ensure_file_mode(dst, 0o600)
-
+        backup_id = _backup_persona_file(CHARACTER_CARD_PATH, "webui-card", "CHARACTER_CARD.md") if create_backup else ""
         _atomic_write_text(CHARACTER_CARD_PATH, content)
         data = get_persona()
         data["saved"] = {"backup_id": backup_id}
@@ -2522,7 +2623,7 @@ def test_repeat_text(text):
 
     return _result(
         True,
-        f"符合复读条件！当群内至少 2 位不同成员连续发送 {min_count} 条相同内容（相邻间隔 ≤ {window_secs:g} 秒、同群冷却 ≥ {cooldown_secs:g} 秒）时，ws-guard 将把它交给模型决定是否跟风复读。",
+        f"符合复读条件！当群内至少 2 位不同成员连续发送 {min_count} 条相同内容（相邻间隔 ≤ {window_secs:g} 秒、同群冷却 ≥ {cooldown_secs:g} 秒）时，原生引擎将自动跟风复读。",
         key_desc=trimmed,
     )
 
@@ -2621,7 +2722,9 @@ def list_workspace():
         backups.sort(key=lambda x: (x["mtime"], x["name"]), reverse=True)
 
     pol = bot_permissions.load_policy(force=True)
-    dm_local_ok = bot_permissions.is_allowed("admin_dm_local_tools", actor_role="admin", is_dm=True, policy=pol)
+    dm_local_ok = bot_permissions.is_allowed(
+        "admin_dm_local_tools", actor_role="admin", is_dm=True, policy=pol, is_global_admin=True
+    )
     grp_web_ok = bot_permissions.is_allowed("web_search", actor_role="member", is_dm=False, policy=pol)
 
     permissions = [
@@ -2634,7 +2737,13 @@ def list_workspace():
                 if dm_local_ok
                 else "已在权限管理中临时关闭（仅聊天）"
             ),
-            "web_search": "允许" if bot_permissions.is_allowed("web_search", actor_role="admin", is_dm=True, policy=pol) else "已关闭",
+            "web_search": (
+                "允许"
+                if bot_permissions.is_allowed(
+                    "web_search", actor_role="admin", is_dm=True, policy=pol, is_global_admin=True
+                )
+                else "已关闭"
+            ),
             "approval": (
                 ("Turbo 自动放行（ADMIN_DM_TURBO=1）" if turbo else "逐条发送确认（ADMIN_DM_TURBO=0）")
                 if dm_local_ok
@@ -2685,29 +2794,56 @@ def list_workspace():
     }
 
 
+_NON_SECRET_PREVIEW_EXTS = (".md", ".py", ".js", ".css", ".html", ".svg", ".patch", ".csv")
+
+
 def _redact_preview_secrets(filename, text):
-    low = str(filename or "").lower()
+    low = str(filename or "").lower().strip()
+    base_ext = os.path.splitext(low)[1]
     is_env = low.endswith(".env") or ".env." in low
-    is_toml = low.endswith(".toml")
-    is_json = low.endswith(".json")
-    is_yaml = low.endswith((".yml", ".yaml"))
+    is_toml = low.endswith(".toml") or ".toml." in low
+    is_json = low.endswith(".json") or ".json." in low
+    is_yaml = low.endswith((".yml", ".yaml")) or ".yml." in low or ".yaml." in low
     is_shell = low.endswith((".sh", ".command", ".bash", ".zsh", ".ps1", ".bat", ".cmd"))
     is_log = low.endswith((".log", ".ini", ".cfg", ".conf", ".txt"))
+    # Also run generic secret redaction on .bak / unknown / extensionless backup files (SYS-L2)
+    is_generic_backup = (
+        not (is_env or is_toml or is_json or is_yaml or is_shell or is_log)
+        and base_ext not in _NON_SECRET_PREVIEW_EXTS
+    )
 
-    if not (is_env or is_toml or is_json or is_yaml or is_shell or is_log):
+    if not (is_env or is_toml or is_json or is_yaml or is_shell or is_log or is_generic_backup):
         return text, False
 
     redacted = False
+    work_text = text
+
+    # Multi-line / single-line triple-quoted TOML secret strings must be scrubbed before line splitting.
+    if is_toml or is_generic_backup:
+        def _repl_toml_triple(m):
+            nonlocal redacted
+            inner = m.group(2)
+            stripped = inner.strip()
+            if not stripped or _is_masked_placeholder(stripped):
+                return m.group(0)
+            redacted = True
+            masked = "••••••••" if ("\n" in inner or "\r" in inner) else _mask_secret(stripped)
+            return f"{m.group(1)}{masked}{m.group(3)}"
+
+        work_text = _REDACT_TOML_TDQ_RE.sub(_repl_toml_triple, work_text)
+        work_text = _REDACT_TOML_TSQ_RE.sub(_repl_toml_triple, work_text)
+
     out = []
-    for line in text.splitlines(True):
+    for line in work_text.splitlines(True):
         orig = line
         nl = "\n" if line.endswith("\n") else ""
         body = line[:-1] if nl else line
         if body.endswith("\r"):
             body = body[:-1]
             nl = "\r\n"
+        orig_body = body
 
-        if is_env or is_shell or is_log:
+        if is_env or is_shell or is_log or is_generic_backup:
             m1 = _REDACT_ENV_RE.match(body)
             if m1 and m1.group(2).strip():
                 raw_v = m1.group(2).strip()
@@ -2718,26 +2854,36 @@ def _redact_preview_secrets(filename, text):
                     redacted = True
                     continue
 
-        if is_toml:
+        if is_toml or is_generic_backup:
             m2 = _REDACT_TOML_DQ_RE.match(body)
             if m2 and m2.group(2).strip() and not _is_masked_placeholder(m2.group(2)):
-                out.append(f"{m2.group(1)}{_mask_secret(m2.group(2).strip())}{m2.group(3)}{nl}")
+                body = f"{m2.group(1)}{_mask_secret(m2.group(2).strip())}{m2.group(3)}"
                 redacted = True
-                continue
-            m3 = _REDACT_TOML_SQ_RE.match(body)
-            if m3 and m3.group(2).strip() and not _is_masked_placeholder(m3.group(2)):
-                out.append(f"{m3.group(1)}{_mask_secret(m3.group(2).strip())}{m3.group(3)}{nl}")
-                redacted = True
-                continue
+            else:
+                m3 = _REDACT_TOML_SQ_RE.match(body)
+                if m3 and m3.group(2).strip() and not _is_masked_placeholder(m3.group(2)):
+                    body = f"{m3.group(1)}{_mask_secret(m3.group(2).strip())}{m3.group(3)}"
+                    redacted = True
 
-        if is_yaml:
+            def _repl_toml_inline(m):
+                nonlocal redacted
+                val = m.group(2).strip()
+                if not val or _is_masked_placeholder(val):
+                    return m.group(0)
+                redacted = True
+                return f"{m.group(1)}{_mask_secret(val)}{m.group(3)}"
+
+            body = _REDACT_TOML_INLINE_DQ_RE.sub(_repl_toml_inline, body)
+            body = _REDACT_TOML_INLINE_SQ_RE.sub(_repl_toml_inline, body)
+
+        if is_yaml or is_generic_backup:
             my = _REDACT_YAML_KV_RE.match(body)
             if my and my.group(3).strip() and not _is_masked_placeholder(my.group(3)):
-                out.append(f"{my.group(1)}{my.group(2)}{_mask_secret(my.group(3).strip())}{my.group(4)}{nl}")
-                redacted = True
-                continue
+                if my.group(2) or my.group(3).strip().lower() not in ("true", "false", "null", "~"):
+                    body = f"{my.group(1)}{my.group(2)}{_mask_secret(my.group(3).strip())}{my.group(4)}"
+                    redacted = True
 
-        if is_json:
+        if is_json or is_generic_backup:
             new_body = _REDACT_JSON_KV_RE.sub(
                 lambda m: m.group(0)
                 if _is_masked_placeholder(m.group(2))
@@ -2745,18 +2891,16 @@ def _redact_preview_secrets(filename, text):
                 body,
             )
             if new_body != body:
-                out.append(new_body + nl)
+                body = new_body
                 redacted = True
-                continue
 
-        if is_shell or is_log or is_yaml or is_json:
-            scrubbed = redact_log_secrets(body)
-            if scrubbed != body:
-                out.append(scrubbed + nl)
-                redacted = True
-                continue
+        # Always run generic log/URL-userinfo/Bearer/KV secret redaction as a fallback pass (including .env & .toml)
+        scrubbed = redact_log_secrets(body)
+        if scrubbed != body:
+            body = scrubbed
+            redacted = True
 
-        out.append(orig)
+        out.append((body + nl) if body != orig_body else orig)
     return "".join(out), redacted
 
 
@@ -2835,7 +2979,8 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
     pol = bot_permissions.load_policy(force=True)
     env = _env_with_defaults()
     roles_map = bot_roles if isinstance(bot_roles, dict) else {}
-    plugin_cfg = bot_plugins.load_config(force=True)
+    with bot_plugins.host_custom_plugins_disabled():
+        plugin_cfg = bot_plugins.load_config(force=True)
     wl_enabled = _bool_flag(env.get("GROUP_WHITELIST_ENABLED", "0"), False)
     wl_ids = _split_csv(env.get("GROUP_WHITELIST_IDS", ""))
     wl_set = set(wl_ids)
@@ -2938,15 +3083,16 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
     )
 
     plugin_status = {}
-    for c in bot_permissions.CAPABILITY_CATALOG:
-        cap_id = c["id"]
-        owner = bot_plugins.get_capability_plugin(cap_id)
-        if owner is not None:
-            plugin_status[cap_id] = {
-                "plugin_id": owner.id,
-                "plugin_name": owner.name,
-                "enabled": bot_plugins.is_enabled(owner.id, config=plugin_cfg),
-            }
+    with bot_plugins.host_custom_plugins_disabled():
+        for c in bot_permissions.CAPABILITY_CATALOG:
+            cap_id = c["id"]
+            owner = bot_plugins.get_capability_plugin(cap_id)
+            if owner is not None:
+                plugin_status[cap_id] = {
+                    "plugin_id": owner.id,
+                    "plugin_name": owner.name,
+                    "enabled": bot_plugins.is_enabled(owner.id, config=plugin_cfg),
+                }
 
     return {
         "policy": pol,
@@ -3153,11 +3299,26 @@ def evaluate_permission(payload):
     role = str(payload.get("actor_role") or "member").strip().lower()
     is_dm = bool(payload.get("is_dm", False))
     gid = str(payload.get("group_id") or "").strip() if not is_dm else ""
+    if "is_global_admin" in payload and payload.get("is_global_admin") is not None:
+        raw_iga = payload.get("is_global_admin")
+        if isinstance(raw_iga, bool):
+            is_global_admin = raw_iga
+        elif isinstance(raw_iga, str):
+            is_global_admin = raw_iga.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            is_global_admin = bool(raw_iga)
+    else:
+        is_global_admin = (role == "admin")
     if not cap:
         raise StoreError("请指定要试算的能力 ID")
     pol = bot_permissions.load_policy(force=True)
     res = bot_permissions.check_permission(
-        cap, actor_role=role, group_id=gid or None, is_dm=is_dm, policy=pol
+        cap,
+        actor_role=role,
+        group_id=gid or None,
+        is_dm=is_dm,
+        policy=pol,
+        is_global_admin=is_global_admin,
     )
     res["effective"] = bot_permissions.resolve_capability(cap, group_id=gid or None, policy=pol)
     return res
@@ -3179,22 +3340,48 @@ def _attach_sandbox_sync_result(
     return state
 
 
+def _finish_plugin_mutation() -> Dict[str, Any]:
+    synced, err = _sync_sandbox_with_plugins()
+    return _attach_sandbox_sync_result(get_plugins_state(force=True), synced, err)
+
+
 def get_plugins_state(force: bool = False) -> Dict[str, Any]:
     """Build complete plugin management state for WebUI「插件管理」."""
-    raw_env = _env_with_defaults(parse_bot_env())
+    disk_env = parse_bot_env()
+    raw_env = _env_with_defaults(disk_env)
     env_map = {k: str(v) for k, v in raw_env.items() if not _SECRET_KEY_RE.search(k)}
     gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
     sb_text, sb_exists = _read_text_optional(SANDBOX_GEMINI_PATH)
 
-    prompt_mode = _resolve_prompt_mode(raw_env)
-    state = bot_plugins.build_ui_state(
-        env_map=env_map,
-        workspace_gemini_text=gem_text,
-        force=bool(force),
-        prompt_mode=prompt_mode,
-    )
+    prompt_mode = _resolve_prompt_mode(disk_env)
+    with bot_plugins.host_custom_plugins_disabled():
+        ui_kwargs: Dict[str, Any] = {
+            "env_map": env_map,
+            "workspace_gemini_text": gem_text,
+            "force": bool(force),
+            "prompt_mode": prompt_mode,
+        }
+        try:
+            sig_params = inspect.signature(bot_plugins.build_ui_state).parameters
+            if "include_follow_repeat" in sig_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+            ):
+                ui_kwargs["include_follow_repeat"] = False
+        except (TypeError, ValueError):
+            pass
+        state = bot_plugins.build_ui_state(**ui_kwargs)
     compiled = (
-        bot_plugins.render_sandbox_gemini_md(gem_text, config=state.get("config"), prompt_mode=prompt_mode)
+        str(
+            _sandbox_sync.compile_sandbox_artifacts(
+                PROJECT_DIR,
+                gem_text,
+                prompt_mode=prompt_mode,
+                plugin_config=state.get("config"),
+                prefer_disk_env=True,
+                include_follow_repeat=False,
+                builtins_only=True,
+            )["compiled_text"]
+        )
         if gem_exists
         else ""
     )
@@ -3207,39 +3394,37 @@ def update_plugins(body: Dict[str, Any]) -> Dict[str, Any]:
     """Bulk-update plugin toggles/settings and re-compile chat-sandbox/GEMINI.md."""
     if not isinstance(body, dict) or not isinstance(body.get("plugins"), dict):
         raise StoreError("无效的插件批量更新请求：缺少 plugins 对象", status_code=400)
-    try:
-        bot_plugins.bulk_update(body["plugins"])
-    except ValueError as exc:
-        raise StoreError(str(exc), status_code=400)
-    synced, err = _sync_sandbox_with_plugins()
-    state = get_plugins_state(force=True)
-    return _attach_sandbox_sync_result(state, synced, err)
+    with bot_plugins.host_custom_plugins_disabled():
+        try:
+            bot_plugins.bulk_update(body["plugins"])
+        except ValueError as exc:
+            raise StoreError(str(exc), status_code=400)
+    return _finish_plugin_mutation()
 
 
 def update_single_plugin(plugin_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
     """Update a single plugin's enabled flag and/or settings, then sync sandbox."""
     pid = str(plugin_id or "").strip()
-    if not pid or bot_plugins.get_plugin(pid) is None:
-        raise NotFoundError(f"未知插件：{pid}")
-    if not isinstance(body, dict):
-        raise StoreError("无效的插件更新请求", status_code=400)
-    if (
-        "settings" in body
-        and body.get("settings") is not None
-        and not isinstance(body.get("settings"), dict)
-    ):
-        raise StoreError("settings 必须是对象", status_code=400)
-    try:
-        bot_plugins.update_plugin(
-            pid,
-            enabled=body.get("enabled") if "enabled" in body else None,
-            settings=body.get("settings") if isinstance(body.get("settings"), dict) else None,
-        )
-    except ValueError as exc:
-        raise StoreError(str(exc), status_code=400)
-    synced, err = _sync_sandbox_with_plugins()
-    state = get_plugins_state(force=True)
-    return _attach_sandbox_sync_result(state, synced, err)
+    with bot_plugins.host_custom_plugins_disabled():
+        if not pid or bot_plugins.get_plugin(pid) is None:
+            raise NotFoundError(f"未知插件：{pid}")
+        if not isinstance(body, dict):
+            raise StoreError("无效的插件更新请求", status_code=400)
+        if (
+            "settings" in body
+            and body.get("settings") is not None
+            and not isinstance(body.get("settings"), dict)
+        ):
+            raise StoreError("settings 必须是对象", status_code=400)
+        try:
+            bot_plugins.update_plugin(
+                pid,
+                enabled=body.get("enabled") if "enabled" in body else None,
+                settings=body.get("settings") if isinstance(body.get("settings"), dict) else None,
+            )
+        except ValueError as exc:
+            raise StoreError(str(exc), status_code=400)
+    return _finish_plugin_mutation()
 
 
 def apply_plugin_preset(preset_id: str) -> Dict[str, Any]:
@@ -3247,13 +3432,12 @@ def apply_plugin_preset(preset_id: str) -> Dict[str, Any]:
     pid = str(preset_id or "").strip()
     if not pid:
         raise StoreError("请指定要应用的插件预设 preset_id", status_code=400)
-    try:
-        bot_plugins.apply_preset(pid)
-    except ValueError as exc:
-        raise StoreError(str(exc), status_code=400)
-    synced, err = _sync_sandbox_with_plugins()
-    state = get_plugins_state(force=True)
-    return _attach_sandbox_sync_result(state, synced, err)
+    with bot_plugins.host_custom_plugins_disabled():
+        try:
+            bot_plugins.apply_preset(pid)
+        except ValueError as exc:
+            raise StoreError(str(exc), status_code=400)
+    return _finish_plugin_mutation()
 
 
 def reset_plugins() -> Dict[str, Any]:
@@ -3263,25 +3447,23 @@ def reset_plugins() -> Dict[str, Any]:
         nxt["registry_epoch"] = int(cur.get("registry_epoch") or 0)
         return nxt
 
-    try:
-        bot_plugins.mutate_config(_reset)
-    except ValueError as exc:
-        raise StoreError(str(exc), status_code=400)
-    synced, err = _sync_sandbox_with_plugins()
-    state = get_plugins_state(force=True)
-    return _attach_sandbox_sync_result(state, synced, err)
+    with bot_plugins.host_custom_plugins_disabled():
+        try:
+            bot_plugins.mutate_config(_reset)
+        except ValueError as exc:
+            raise StoreError(str(exc), status_code=400)
+    return _finish_plugin_mutation()
 
 
 def rescan_plugins() -> Dict[str, Any]:
     """Force re-discovery of plugins/*.py, bump registry_epoch for cross-process sync, and re-sync sandbox."""
-    if hasattr(bot_plugins, "rescan_plugins"):
-        bot_plugins.rescan_plugins()
-    else:
-        bot_plugins.discover_plugins(force=True)
-    bot_plugins.invalidate_cache()
-    synced, err = _sync_sandbox_with_plugins()
-    state = get_plugins_state(force=True)
-    return _attach_sandbox_sync_result(state, synced, err)
+    with bot_plugins.host_custom_plugins_disabled():
+        if hasattr(bot_plugins, "rescan_plugins"):
+            bot_plugins.rescan_plugins()
+        else:
+            bot_plugins.discover_plugins(force=True)
+        bot_plugins.invalidate_cache()
+    return _finish_plugin_mutation()
 
 
 # ---------------------------------------------------------------------------
@@ -3350,29 +3532,30 @@ def _validate_sticker_ids(ids) -> list:
 
 
 def _get_sticker_plugin_info() -> Dict[str, Any]:
-    inst = bot_plugins.get_plugin("sticker_library")
-    if inst is None:
-        return {
-            "enabled": False,
-            "effective_enabled": False,
-            "missing_requires": [],
-            "settings": {},
-            "installed": False,
-        }
-    cfg = bot_plugins.load_config(force=True)
-    plugins_cfg = cfg.get("plugins") if isinstance(cfg, dict) else {}
-    entry_cfg = plugins_cfg.get("sticker_library") if isinstance(plugins_cfg, dict) else None
-    if isinstance(entry_cfg, dict) and "enabled" in entry_cfg:
-        raw_enabled = bool(entry_cfg["enabled"])
-    else:
-        raw_enabled = bool(bot_plugins.is_enabled("sticker_library"))
-    effective_enabled = bool(bot_plugins.is_enabled("sticker_library"))
-    missing_requires = [
-        req_id
-        for req_id in (getattr(inst, "requires", None) or ())
-        if not bot_plugins.is_enabled(req_id)
-    ]
-    settings = bot_plugins.get_settings("sticker_library")
+    with bot_plugins.host_custom_plugins_disabled():
+        inst = bot_plugins.get_plugin("sticker_library")
+        if inst is None:
+            return {
+                "enabled": False,
+                "effective_enabled": False,
+                "missing_requires": [],
+                "settings": {},
+                "installed": False,
+            }
+        cfg = bot_plugins.load_config(force=True)
+        plugins_cfg = cfg.get("plugins") if isinstance(cfg, dict) else {}
+        entry_cfg = plugins_cfg.get("sticker_library") if isinstance(plugins_cfg, dict) else None
+        if isinstance(entry_cfg, dict) and "enabled" in entry_cfg:
+            raw_enabled = bool(entry_cfg["enabled"])
+        else:
+            raw_enabled = bool(bot_plugins.is_enabled("sticker_library"))
+        effective_enabled = bool(bot_plugins.is_enabled("sticker_library"))
+        missing_requires = [
+            req_id
+            for req_id in (getattr(inst, "requires", None) or ())
+            if not bot_plugins.is_enabled(req_id)
+        ]
+        settings = bot_plugins.get_settings("sticker_library")
     return {
         "enabled": raw_enabled,
         "effective_enabled": effective_enabled,

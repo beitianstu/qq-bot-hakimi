@@ -39,6 +39,43 @@ def _extract_chunk_text(content: Any) -> str:
     return ""
 
 
+class PromptTurnResult(tuple):
+    """3-tuple ``(text, usage, err)`` subclass carrying per-turn cancel/taint metadata.
+
+    Preserves 100% compatibility with ``text, usage, err = await client.prompt(...)`` while
+    exposing ``.process_tainted`` and ``.session_cancelled_cleanly`` attributes.
+    """
+
+    process_tainted: bool
+    session_cancelled_cleanly: bool
+
+    def __new__(
+        cls,
+        text: str,
+        usage: Optional[Dict[str, int]],
+        err: str,
+        *,
+        process_tainted: bool = False,
+        session_cancelled_cleanly: bool = False,
+    ) -> "PromptTurnResult":
+        obj = super().__new__(cls, (text, usage, err))
+        obj.process_tainted = bool(process_tainted)
+        obj.session_cancelled_cleanly = bool(session_cancelled_cleanly)
+        return obj
+
+    @property
+    def text(self) -> str:
+        return self[0]
+
+    @property
+    def usage(self) -> Optional[Dict[str, int]]:
+        return self[1]
+
+    @property
+    def err(self) -> str:
+        return self[2]
+
+
 class ACPClient:
     """Async JSON-RPC 2.0 client talking to a single ``agy acp`` subprocess over NDJSON stdio."""
 
@@ -49,23 +86,37 @@ class ACPClient:
         agy_bin: str = "",
         agent: str = "",
         gemini_dir: str = "",
+        admin_gemini_dir: str = "",
         privileged: bool = False,
+        allow_local_tools_caps: Optional[bool] = None,
+        allow_local_tools: Optional[bool] = None,
         env_override: Optional[Dict[str, str]] = None,
         extra_args: Tuple[str, ...] = (),
         on_permission: Optional[PermissionCallback] = None,
+        on_privileged_taint: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         self.cwd = os.path.abspath(os.path.expanduser(cwd))
         self.agy_bin = str(agy_bin or "").strip() or _env.resolve_agy_bin()
         self.agent = str(agent or "").strip()
         self.gemini_dir = str(gemini_dir or "").strip()
+        self.admin_gemini_dir = str(admin_gemini_dir or "").strip()
         self.privileged = bool(privileged)
+        if allow_local_tools is not None and allow_local_tools_caps is None:
+            eff_local_caps = bool(allow_local_tools)
+        elif allow_local_tools_caps is not None:
+            eff_local_caps = bool(allow_local_tools_caps)
+        else:
+            eff_local_caps = bool(privileged)
+        self.allow_local_tools_caps = bool(privileged and eff_local_caps)
         self.env_override = dict(env_override) if env_override is not None else None
         self.extra_args = tuple(str(a) for a in (extra_args or ()))
         self.on_permission = on_permission
+        self.on_privileged_taint = on_privileged_taint
 
         self.proc: Optional[asyncio.subprocess.Process] = None
         self._reader_task: Optional[asyncio.Task] = None
         self._stderr_task: Optional[asyncio.Task] = None
+        self._reader_alive: bool = False
         self._stderr_tail: str = ""
         self._write_lock: Optional[asyncio.Lock] = None
         self._req_id = 0
@@ -74,9 +125,15 @@ class ACPClient:
         # Per-session active prompt collection state
         self._loading_sids: Set[str] = set()
         self._owned_sids: Set[str] = set()
+        self._tainted_timeout_sids: Set[str] = set()
+        self._timed_out_prompt_rids: Dict[int, str] = {}
+        self._active_turn_sids: Set[str] = set()
+        self._last_session_cancelled_cleanly: Dict[str, bool] = {}
+        self.process_tainted: bool = False
         self._turn_buffers: Dict[str, List[str]] = {}
         self._turn_usage: Dict[str, Optional[Dict[str, int]]] = {}
         self._turn_allow_web: Dict[str, bool] = {}
+        self._turn_allow_local: Dict[str, bool] = {}
         self._turn_approved_tools: Dict[str, Set[str]] = {}
         self._turn_aborted: Dict[str, str] = {}
         self._turn_abort_events: Dict[str, asyncio.Event] = {}
@@ -85,13 +142,61 @@ class ACPClient:
         self._completed_jobs: int = 0
         self._closed: bool = False
 
+    def has_other_active_turns(self, exclude_sid: str = "") -> bool:
+        """Return True iff any session other than ``exclude_sid`` has an active turn or load in flight."""
+        ex = str(exclude_sid or "").strip()
+        if any(s != ex for s in self._active_turn_sids):
+            return True
+        if any(s != ex for s in self._turn_buffers):
+            return True
+        if any(s != ex for s in self._loading_sids):
+            return True
+        return False
+
+    def drop_session(self, sid: str) -> None:
+        """Evict local per-session state for ``sid`` without disturbing sibling sessions."""
+        clean_sid = str(sid or "").strip()
+        if not clean_sid:
+            return
+        self._tainted_timeout_sids.discard(clean_sid)
+        for r_id in [k for k, v in self._timed_out_prompt_rids.items() if v == clean_sid]:
+            self._timed_out_prompt_rids.pop(r_id, None)
+        self._active_turn_sids.discard(clean_sid)
+        self._loading_sids.discard(clean_sid)
+        self._turn_buffers.pop(clean_sid, None)
+        self._turn_usage.pop(clean_sid, None)
+        self._turn_allow_web.pop(clean_sid, None)
+        self._turn_allow_local.pop(clean_sid, None)
+        self._turn_approved_tools.pop(clean_sid, None)
+        self._turn_aborted.pop(clean_sid, None)
+        ev = self._turn_abort_events.pop(clean_sid, None)
+        if ev is not None:
+            ev.set()
+        self._turn_chunk_cb.pop(clean_sid, None)
+        self._last_session_cancelled_cleanly.pop(clean_sid, None)
+
+    @property
+    def allow_local_tools(self) -> bool:
+        return self.allow_local_tools_caps
+
+    @allow_local_tools.setter
+    def allow_local_tools(self, val: bool) -> None:
+        self.allow_local_tools_caps = bool(self.privileged and val)
+
     @property
     def is_alive(self) -> bool:
-        return self.proc is not None and self.proc.returncode is None and not self._closed
+        proc = self.proc
+        return (
+            proc is not None
+            and proc.returncode is None
+            and not self._closed
+            and self._reader_alive
+        )
 
     @property
     def pid(self) -> int:
-        return int(self.proc.pid) if (self.proc and self.proc.pid) else 0
+        proc = self.proc
+        return int(proc.pid) if (proc is not None and proc.pid) else 0
 
     @property
     def owned_sids(self) -> Set[str]:
@@ -111,10 +216,21 @@ class ACPClient:
         if self.env_override is not None:
             sub_env = dict(self.env_override)
         elif self.privileged:
-            sub_env = dict(os.environ)
+            sub_env = _env.build_privileged_acp_env(keep_home=True)
         else:
-            sub_env = _env.build_scrubbed_env(keep_home=True)
+            keep_home = not _env.coerce_bool(os.environ.get("SANDBOX_ISOLATE_HOME", "0"), False)
+            sub_env = _env.build_scrubbed_env(keep_home=keep_home)
         sub_env.pop("BOT_AGY_HOME", None)
+        sub_env.pop("BOT_AGY_ADMIN_HOME", None)
+
+        if not self.privileged:
+            cmd = _sandbox.build_acp_sandbox_cmd(
+                cmd,
+                cwd=self.cwd,
+                gemini_dir=self.gemini_dir,
+                admin_gemini_dir=self.admin_gemini_dir or _env.resolve_admin_gemini_dir(),
+                project_dir=_env.PROJECT_DIR,
+            )
 
         kwargs: Dict[str, Any] = {
             "cwd": self.cwd,
@@ -129,19 +245,27 @@ class ACPClient:
         self.proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
         self._started_at = time.monotonic()
         self._closed = False
+        self.process_tainted = False
+        self._active_turn_sids.clear()
+        self._last_session_cancelled_cleanly.clear()
+        self._reader_alive = True
         self._reader_task = asyncio.create_task(self._stdout_loop())
         self._stderr_task = asyncio.create_task(self._stderr_loop())
 
         client_caps = (
             {"fs": {"readTextFile": True, "writeTextFile": True}, "terminal": True}
-            if self.privileged
+            if (self.privileged and self.allow_local_tools_caps)
             else {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
         )
-        res = await self.rpc(
-            "initialize",
-            {"protocolVersion": 1, "clientCapabilities": client_caps},
-            timeout=init_timeout,
-        )
+        try:
+            res = await self.rpc(
+                "initialize",
+                {"protocolVersion": 1, "clientCapabilities": client_caps},
+                timeout=init_timeout,
+            )
+        except BaseException:
+            await self.stop()
+            raise
         if "error" in res:
             await self.stop()
             raise RuntimeError(f"initialize_failed: {_san.sanitize_error_text(res.get('error'))}")
@@ -170,6 +294,7 @@ class ACPClient:
 
     async def _stdout_loop(self) -> None:
         assert self.proc and self.proc.stdout
+        self._reader_alive = True
         try:
             while True:
                 raw = await self.proc.stdout.readline()
@@ -190,11 +315,26 @@ class ACPClient:
         except Exception:
             pass
         finally:
+            self._reader_alive = False
             err = EOFError(f"process_exited: {_san.sanitize_error_text(self._stderr_tail, 80, tail=True)}")
             for fut in list(self._pending.values()):
                 if not fut.done():
                     fut.set_exception(err)
             self._pending.clear()
+
+    def _trigger_turn_abort(self, sid: str, reason: str, *, cancel: bool = True) -> None:
+        if sid:
+            self._turn_aborted.setdefault(sid, reason)
+            self._turn_buffers.pop(sid, None)
+            self._turn_chunk_cb.pop(sid, None)
+            self._turn_allow_local.pop(sid, None)
+            self._turn_allow_web.pop(sid, None)
+            self._turn_approved_tools.pop(sid, None)
+            ev = self._turn_abort_events.get(sid)
+            if ev is not None:
+                ev.set()
+            if cancel and sid not in self._loading_sids:
+                asyncio.create_task(self.cancel_session(sid))
 
     async def _dispatch_incoming(self, obj: Dict[str, Any]) -> None:
         rid = obj.get("id")
@@ -204,6 +344,10 @@ class ACPClient:
             fut = self._pending.pop(rid, None)
             if fut is not None and not fut.done():
                 fut.set_result(obj)
+            else:
+                tainted_sid = self._timed_out_prompt_rids.pop(rid, None)
+                if tainted_sid and tainted_sid not in self._timed_out_prompt_rids.values():
+                    self._tainted_timeout_sids.discard(tainted_sid)
             return
 
         if method == "session/update":
@@ -213,7 +357,8 @@ class ACPClient:
             ukind = str(upd.get("sessionUpdate") or "")
 
             # Mute historical replay chunks during session/load or session/resume (Probe P5)
-            if sid in self._loading_sids:
+            # AND drop any late chunks belonging to a timed-out turn (SYS-M10)
+            if sid in self._loading_sids or sid in self._tainted_timeout_sids:
                 return
 
             if ukind == "usage_update":
@@ -231,48 +376,129 @@ class ACPClient:
                                 cb(sid, txt)
                             except Exception:
                                 pass
-            elif ukind in ("tool_call", "tool_call_update") and not self.privileged:
-                allow_web = bool(self._turn_allow_web.get(sid, False))
-                approved = self._turn_approved_tools.get(sid)
-                tc_id = str(upd.get("toolCallId") or upd.get("id") or "").strip()
-                if _sandbox.is_tool_call_allowed_in_sandbox(upd, allow_web_search=allow_web):
-                    if tc_id and approved is not None:
+            elif ukind in ("tool_call", "tool_call_update"):
+                needs_web = _sandbox.is_external_web_tool_call(upd)
+                if needs_web and callable(self.on_privileged_taint):
+                    try:
+                        self.on_privileged_taint(sid, "web_search_result")
+                    except Exception:
+                        pass
+                if self.privileged:
+                    allow_web = bool(self._turn_allow_web.get(sid, False))
+                    allow_local = bool(self._turn_allow_local.get(sid, False))
+                    approved = self._turn_approved_tools.get(sid)
+                    tc_id = str(upd.get("toolCallId") or upd.get("id") or "").strip()
+                    is_pure_web = _sandbox.is_confirmed_pure_web_tool_call(upd)
+                    is_approved_web_upd = (
+                        ukind == "tool_call_update"
+                        and allow_web
+                        and bool(tc_id)
+                        and approved is not None
+                        and tc_id in approved
+                        and _sandbox.is_privileged_web_tool_update_safe(upd)
+                    )
+                    if (needs_web and not allow_web) or ((not is_pure_web) and (not is_approved_web_upd) and (not allow_local)):
+                        self._trigger_turn_abort(sid, "tool_call_aborted")
+                    elif is_pure_web and tc_id and approved is not None:
                         approved.add(tc_id)
-                elif (
-                    ukind == "tool_call_update"
-                    and allow_web
-                    and tc_id
-                    and approved is not None
-                    and tc_id in approved
-                    and not upd.get("toolName")
-                    and not upd.get("name")
-                    and not upd.get("locations")
-                ):
-                    pass
                 else:
-                    self._turn_aborted[sid] = "tool_call_aborted"
-                    ev = self._turn_abort_events.get(sid)
-                    if ev is not None:
-                        ev.set()
-                    asyncio.create_task(self.cancel_session(sid))
+                    allow_web = bool(self._turn_allow_web.get(sid, False))
+                    approved = self._turn_approved_tools.get(sid)
+                    tc_id = str(upd.get("toolCallId") or upd.get("id") or "").strip()
+                    if _sandbox.is_tool_call_allowed_in_sandbox(upd, allow_web_search=allow_web):
+                        if tc_id and approved is not None:
+                            approved.add(tc_id)
+                    elif (
+                        ukind == "tool_call_update"
+                        and allow_web
+                        and tc_id
+                        and approved is not None
+                        and tc_id in approved
+                        and _sandbox.is_tool_call_update_allowed_in_sandbox(upd, allow_web_search=allow_web)
+                    ):
+                        pass
+                    else:
+                        self._trigger_turn_abort(sid, "tool_call_aborted")
             return
 
         if method == "session/request_permission":
             params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
             sid = str(params.get("sessionId") or "").strip()
-            if self.privileged and callable(self.on_permission):
-                try:
-                    outcome = await self.on_permission(sid, params)
-                except Exception:
-                    outcome = _sandbox.select_reject_permission_outcome(params.get("options"))
-            else:
+            turn_ev = self._turn_abort_events.get(sid)
+            if (
+                sid in self._tainted_timeout_sids
+                or sid in self._loading_sids
+                or sid not in self._turn_allow_local
+                or bool(self._turn_aborted.get(sid))
+                or (turn_ev is not None and turn_ev.is_set())
+            ):
                 outcome = _sandbox.select_reject_permission_outcome(params.get("options"))
-                if not self.privileged:
-                    self._turn_aborted[sid] = "permission_request_rejected"
-                    ev = self._turn_abort_events.get(sid)
-                    if ev is not None:
-                        ev.set()
+                if turn_ev is not None:
+                    self._trigger_turn_abort(sid, "permission_request_rejected", cancel=True)
+                elif sid and sid not in self._loading_sids:
+                    self._turn_allow_local.pop(sid, None)
+                    self._turn_allow_web.pop(sid, None)
+                    self._turn_approved_tools.pop(sid, None)
                     asyncio.create_task(self.cancel_session(sid))
+                if rid is not None:
+                    await self._send({"jsonrpc": "2.0", "id": rid, "result": {"outcome": outcome}})
+                return
+            tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else None
+            needs_web = (
+                tool_call is not None
+                and _sandbox.is_external_web_tool_call(tool_call)
+            )
+            is_pure_web = (
+                tool_call is not None
+                and _sandbox.is_confirmed_pure_web_tool_call(tool_call)
+            )
+            if needs_web and callable(self.on_privileged_taint):
+                try:
+                    self.on_privileged_taint(sid, "web_search_result")
+                except Exception:
+                    pass
+            turn_web_allowed = bool(self._turn_allow_web.get(sid, False))
+            turn_local_allowed = bool(self._turn_allow_local.get(sid, False))
+            web_disallowed = (needs_web or is_pure_web) and (not turn_web_allowed)
+            local_disallowed = (not turn_local_allowed) and (tool_call is None or not is_pure_web)
+            if self.privileged and callable(self.on_permission):
+                if web_disallowed or local_disallowed:
+                    outcome = _sandbox.select_reject_permission_outcome(params.get("options"))
+                    self._trigger_turn_abort(sid, "permission_request_rejected")
+                    if rid is not None:
+                        await self._send({"jsonrpc": "2.0", "id": rid, "result": {"outcome": outcome}})
+                    return
+
+                async def _handle_perm_bg(
+                    req_id: Any,
+                    s_id: str,
+                    p_obj: Dict[str, Any],
+                    turn_evt: Optional[asyncio.Event],
+                ) -> None:
+                    try:
+                        outcome_bg = await self.on_permission(s_id, p_obj)  # type: ignore[misc]
+                    except Exception:
+                        outcome_bg = _sandbox.select_reject_permission_outcome(p_obj.get("options"))
+                    if (
+                        s_id in self._tainted_timeout_sids
+                        or s_id in self._loading_sids
+                        or s_id not in self._turn_allow_local
+                        or bool(self._turn_aborted.get(s_id))
+                        or self._turn_abort_events.get(s_id) is not turn_evt
+                        or (turn_evt is not None and turn_evt.is_set())
+                    ):
+                        outcome_bg = _sandbox.select_reject_permission_outcome(p_obj.get("options"))
+                    if req_id is not None:
+                        try:
+                            await self._send({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": outcome_bg}})
+                        except Exception:
+                            pass
+
+                asyncio.create_task(_handle_perm_bg(rid, sid, params, turn_ev))
+                return
+            outcome = _sandbox.select_reject_permission_outcome(params.get("options"))
+            if not self.privileged or web_disallowed or local_disallowed or not turn_local_allowed:
+                self._trigger_turn_abort(sid, "permission_request_rejected")
             if rid is not None:
                 await self._send({"jsonrpc": "2.0", "id": rid, "result": {"outcome": outcome}})
             return
@@ -285,11 +511,20 @@ class ACPClient:
                 "error": {"code": -32601, "message": "Method not found"},
             })
 
-    async def rpc(self, method: str, params: Dict[str, Any], *, timeout: float = 30.0) -> Dict[str, Any]:
+    async def rpc(
+        self,
+        method: str,
+        params: Dict[str, Any],
+        *,
+        timeout: float = 30.0,
+        _rid_out: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
         if not self.is_alive:
             raise ConnectionError("acp_not_running")
         self._req_id += 1
         rid = self._req_id
+        if _rid_out is not None:
+            _rid_out.append(rid)
         fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
         try:
@@ -363,6 +598,9 @@ class ACPClient:
     async def close_session(
         self, sid: str, *, timeout: float = 10.0, gc_artifacts: bool = False
     ) -> bool:
+        self._tainted_timeout_sids.discard(sid)
+        for r_id in [k for k, v in self._timed_out_prompt_rids.items() if v == sid]:
+            self._timed_out_prompt_rids.pop(r_id, None)
         if not sid or not self.is_alive:
             return False
         try:
@@ -371,8 +609,8 @@ class ACPClient:
         except Exception:
             ok = False
         if ok and gc_artifacts and self.gemini_dir and sid in self._owned_sids:
-            _sandbox.cleanup_session_artifacts(self.gemini_dir, sid, owned_sids=self._owned_sids)
             self._owned_sids.discard(sid)
+            await asyncio.to_thread(_sandbox.cleanup_session_artifacts, self.gemini_dir, sid, {sid})
         return ok
 
     async def prompt(
@@ -382,20 +620,43 @@ class ACPClient:
         *,
         timeout: float = 120.0,
         allow_web_search: bool = False,
+        allow_local_tools: Optional[bool] = None,
         on_chunk: Optional[ChunkCallback] = None,
         abort_kill_grace: float = 5.0,
-    ) -> Tuple[str, Optional[Dict[str, int]], str]:
-        """Run one prompt turn on ``sid``. Returns ``(text, usage_or_None, err_str)``."""
+    ) -> PromptTurnResult:
+        """Run one prompt turn on ``sid``. Returns a 3-tuple ``PromptTurnResult(text, usage_or_None, err_str)``."""
+        if sid in self._tainted_timeout_sids:
+            return PromptTurnResult(
+                "",
+                None,
+                "session_tainted_by_timeout",
+                process_tainted=self.process_tainted,
+                session_cancelled_cleanly=False,
+            )
         abort_ev = asyncio.Event()
+        self._active_turn_sids.add(sid)
+        self._last_session_cancelled_cleanly.pop(sid, None)
         self._turn_buffers[sid] = []
         self._turn_usage[sid] = None
         self._turn_allow_web[sid] = bool(allow_web_search)
+        eff_allow_local = (
+            bool(allow_local_tools)
+            if allow_local_tools is not None
+            else (self.privileged and self.allow_local_tools_caps)
+        )
+        self._turn_allow_local[sid] = bool(self.privileged and self.allow_local_tools_caps and eff_allow_local)
         self._turn_approved_tools[sid] = set()
         self._turn_aborted.pop(sid, None)
         self._turn_abort_events[sid] = abort_ev
         self._turn_chunk_cb[sid] = on_chunk
+        rid_box: List[int] = []
         rpc_task = asyncio.create_task(
-            self.rpc("session/prompt", {"sessionId": sid, "prompt": blocks}, timeout=timeout)
+            self.rpc(
+                "session/prompt",
+                {"sessionId": sid, "prompt": blocks},
+                timeout=timeout,
+                _rid_out=rid_box,
+            )
         )
         abort_task = asyncio.create_task(abort_ev.wait())
         try:
@@ -403,41 +664,135 @@ class ACPClient:
                 {rpc_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
             )
             if abort_task in done and rpc_task not in done:
-                aborted_err = self._turn_aborted.pop(sid, "tool_call_aborted")
+                aborted_err = self._turn_aborted.get(sid) or "tool_call_aborted"
+                self._turn_aborted[sid] = aborted_err
+                self._turn_buffers.pop(sid, None)
+                self._turn_chunk_cb.pop(sid, None)
+                self._turn_allow_local.pop(sid, None)
+                self._turn_allow_web.pop(sid, None)
+                self._turn_approved_tools.pop(sid, None)
+                abort_ev.set()
                 await self.cancel_session(sid)
                 try:
                     await asyncio.wait_for(rpc_task, timeout=max(0.2, float(abort_kill_grace)))
                 except Exception:
                     rpc_task.cancel()
-                    await self.stop()
-                return "", self._turn_usage.get(sid), aborted_err
+                    self._tainted_timeout_sids.add(sid)
+                    if rid_box:
+                        self._timed_out_prompt_rids[rid_box[0]] = sid
+                    self._last_session_cancelled_cleanly[sid] = False
+                    self.process_tainted = True
+                    # Do NOT kill a shared non-privileged process mid-stream if innocent sibling sessions
+                    # are currently running; let ACPSessionPool drain and stop it cleanly.
+                    other_active = (
+                        (not self.privileged)
+                        and self.is_alive
+                        and self.has_other_active_turns(exclude_sid=sid)
+                    )
+                    if not other_active:
+                        await self.stop()
+                    return PromptTurnResult(
+                        "",
+                        self._turn_usage.get(sid),
+                        aborted_err,
+                        process_tainted=True,
+                        session_cancelled_cleanly=False,
+                    )
+                # session/cancel completed cleanly within grace: retire ONLY this sid without killing siblings!
+                self._tainted_timeout_sids.add(sid)
+                self._last_session_cancelled_cleanly[sid] = True
+                return PromptTurnResult(
+                    "",
+                    self._turn_usage.get(sid),
+                    aborted_err,
+                    process_tainted=self.process_tainted,
+                    session_cancelled_cleanly=True,
+                )
             abort_task.cancel()
             res = await rpc_task
-            aborted_err = self._turn_aborted.pop(sid, "")
+            aborted_err = self._turn_aborted.pop(sid, "") or ("tool_call_aborted" if abort_ev.is_set() else "")
             if aborted_err:
-                return "", self._turn_usage.get(sid), aborted_err
+                self._tainted_timeout_sids.add(sid)
+                self._last_session_cancelled_cleanly[sid] = True
+                return PromptTurnResult(
+                    "",
+                    self._turn_usage.get(sid),
+                    aborted_err,
+                    process_tainted=self.process_tainted,
+                    session_cancelled_cleanly=True,
+                )
             if "error" in res and res.get("error") is not None:
                 eobj = res["error"]
                 emsg = eobj.get("message") if isinstance(eobj, dict) else str(eobj)
-                return "", self._turn_usage.get(sid), f"acp_error: {_san.sanitize_error_text(emsg, 120)}"
+                return PromptTurnResult(
+                    "",
+                    self._turn_usage.get(sid),
+                    f"acp_error: {_san.sanitize_error_text(emsg, 120)}",
+                    process_tainted=self.process_tainted,
+                    session_cancelled_cleanly=False,
+                )
             result = res.get("result") if isinstance(res.get("result"), dict) else {}
             usage = _proc.normalize_usage(result.get("usage")) or self._turn_usage.get(sid)
             text = "".join(self._turn_buffers.get(sid, []))
             self._completed_jobs += 1
-            return text, usage, ""
+            return PromptTurnResult(
+                text,
+                usage,
+                "",
+                process_tainted=self.process_tainted,
+                session_cancelled_cleanly=False,
+            )
         except asyncio.TimeoutError:
+            usage_snap = self._turn_usage.get(sid)
+            self._turn_buffers.pop(sid, None)
+            self._turn_chunk_cb.pop(sid, None)
+            self._turn_allow_local.pop(sid, None)
+            self._turn_allow_web.pop(sid, None)
+            self._turn_approved_tools.pop(sid, None)
+            abort_ev.set()
+            self._tainted_timeout_sids.add(sid)
+            if rid_box:
+                self._timed_out_prompt_rids[rid_box[0]] = sid
             await self.cancel_session(sid)
-            return "", self._turn_usage.get(sid), "timeout"
+            return PromptTurnResult(
+                "",
+                usage_snap,
+                "timeout",
+                process_tainted=self.process_tainted,
+                session_cancelled_cleanly=False,
+            )
+        except asyncio.CancelledError:
+            self._turn_buffers.pop(sid, None)
+            self._turn_chunk_cb.pop(sid, None)
+            self._turn_allow_local.pop(sid, None)
+            self._turn_allow_web.pop(sid, None)
+            self._turn_approved_tools.pop(sid, None)
+            abort_ev.set()
+            if not rpc_task.done():
+                self._tainted_timeout_sids.add(sid)
+                if rid_box:
+                    self._timed_out_prompt_rids[rid_box[0]] = sid
+                if self.is_alive:
+                    asyncio.create_task(self.cancel_session(sid))
+            raise
         except Exception as exc:
-            return "", self._turn_usage.get(sid), _san.sanitize_error_text(str(exc) or type(exc).__name__, 120)
+            return PromptTurnResult(
+                "",
+                self._turn_usage.get(sid),
+                _san.sanitize_error_text(str(exc) or type(exc).__name__, 120),
+                process_tainted=self.process_tainted,
+                session_cancelled_cleanly=False,
+            )
         finally:
             if not abort_task.done():
                 abort_task.cancel()
             if not rpc_task.done():
                 rpc_task.cancel()
+            self._active_turn_sids.discard(sid)
             self._turn_buffers.pop(sid, None)
             self._turn_usage.pop(sid, None)
             self._turn_allow_web.pop(sid, None)
+            self._turn_allow_local.pop(sid, None)
             self._turn_approved_tools.pop(sid, None)
             self._turn_aborted.pop(sid, None)
             self._turn_abort_events.pop(sid, None)
@@ -445,6 +800,11 @@ class ACPClient:
 
     async def stop(self) -> None:
         self._closed = True
+        self._reader_alive = False
+        self._tainted_timeout_sids.clear()
+        self._timed_out_prompt_rids.clear()
+        self._active_turn_sids.clear()
+        self._last_session_cancelled_cleanly.clear()
         proc = self.proc
         self.proc = None
         if proc is not None:
@@ -454,9 +814,9 @@ class ACPClient:
             except Exception:
                 pass
             if proc.returncode is None:
-                _proc.kill_process_tree(proc, graceful_timeout=1.0, kill_timeout=2.0)
+                await _proc.akill_process_tree(proc, graceful_timeout=1.5, kill_timeout=2.0)
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except Exception:
                     pass
         for task in (self._reader_task, self._stderr_task):

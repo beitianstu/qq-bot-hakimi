@@ -38,6 +38,15 @@ def get_session(chat_key: str, *, db_path: Optional[str] = None) -> Optional[Dic
         return _row_to_dict(row) if row is not None else None
 
 
+def get_session_by_sid(sid: str, *, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    s = str(sid or "").strip()
+    if not s:
+        return None
+    with _rdb.read_conn(db_path) as conn:
+        row = conn.execute("SELECT * FROM sessions WHERE active_agy_sid = ? LIMIT 1", (s,)).fetchone()
+        return _row_to_dict(row) if row is not None else None
+
+
 def list_sessions(*, limit: int = 200, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     with _rdb.read_conn(db_path) as conn:
         rows = conn.execute(
@@ -147,20 +156,47 @@ def stage_pending_summary_cas(
         return cur.rowcount == 1
 
 
-def set_untrusted_taint(chat_key: str, reasons: List[str], *, db_path: Optional[str] = None) -> None:
-    clean = [str(x).strip() for x in (reasons or []) if str(x).strip()][:16]
+def set_untrusted_taint(
+    chat_key: str,
+    reasons: List[str],
+    *,
+    replace: bool = False,
+    db_path: Optional[str] = None,
+) -> None:
+    clean = [str(x).strip() for x in (reasons or []) if str(x).strip()]
     now = int(time.time())
     with _rdb.write_tx(db_path) as conn:
-        exists = conn.execute("SELECT 1 FROM sessions WHERE chat_key = ?", (chat_key,)).fetchone()
-        if exists:
+        row = conn.execute(
+            "SELECT untrusted_taint_json FROM sessions WHERE chat_key = ?", (chat_key,)
+        ).fetchone()
+        if row is not None:
+            merged: List[str] = []
+            if not replace:
+                try:
+                    prev = json.loads(row["untrusted_taint_json"] or "[]")
+                    if isinstance(prev, list):
+                        for item in prev:
+                            s = str(item).strip()
+                            if s and s not in merged:
+                                merged.append(s)
+                except Exception:
+                    pass
+            for item in clean:
+                if item not in merged:
+                    merged.append(item)
+            merged = merged[:16]
             conn.execute(
                 "UPDATE sessions SET untrusted_taint_json = ?, updated_at = ? WHERE chat_key = ?",
-                (json.dumps(clean, ensure_ascii=False), now, chat_key),
+                (json.dumps(merged, ensure_ascii=False), now, chat_key),
             )
         else:
+            dedup: List[str] = []
+            for item in clean:
+                if item not in dedup:
+                    dedup.append(item)
             conn.execute(
                 "INSERT INTO sessions(chat_key, untrusted_taint_json, last_active_ts, updated_at) VALUES (?, ?, ?, ?)",
-                (chat_key, json.dumps(clean, ensure_ascii=False), now, now),
+                (chat_key, json.dumps(dedup[:16], ensure_ascii=False), now, now),
             )
 
 

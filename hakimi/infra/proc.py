@@ -4,6 +4,8 @@ Python 3.9+ stdlib only. Handles Windows .cmd/.bat (agy.cmd) and UTF-8 PowerShel
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import math
 import os
 import signal
@@ -209,6 +211,185 @@ def kill_process_tree(
             proc.wait(timeout=max(0.1, float(kill_timeout)))
     except Exception:
         pass
+
+
+async def akill_process_tree(
+    proc: Any,
+    graceful_timeout: float = 1.5,
+    kill_timeout: float = 2.0,
+) -> None:
+    """Async non-blocking process-tree killer (ZERO synchronous ``time.sleep()``).
+
+    Supports ``asyncio.subprocess.Process``, sync ``subprocess.Popen``, and raw int PIDs
+    across both POSIX (process-group SIGTERM -> SIGKILL) and Windows (``taskkill /F /T``).
+    """
+    if proc is None:
+        return
+    is_raw_pid = isinstance(proc, int) and not isinstance(proc, bool)
+    pid = int(proc) if is_raw_pid else getattr(proc, "pid", None)
+    if not pid or pid <= 0:
+        return
+
+    if is_raw_pid:
+        if os.name != "nt":
+            own_pgid = False
+            try:
+                child_pgid = os.getpgid(pid)
+                own_pgid = child_pgid == pid and child_pgid != os.getpgrp()
+            except OSError:
+                own_pgid = False
+
+            def _send_raw(sig: int) -> None:
+                if own_pgid:
+                    try:
+                        os.killpg(pid, sig)
+                        return
+                    except (ProcessLookupError, OSError):
+                        pass
+                try:
+                    os.kill(pid, sig)
+                except (ProcessLookupError, OSError):
+                    pass
+
+            if _pid_exists_posix(pid):
+                _send_raw(signal.SIGTERM)
+                deadline = time.monotonic() + max(0.05, float(graceful_timeout))
+                while time.monotonic() < deadline and _pid_exists_posix(pid):
+                    await asyncio.sleep(0.05)
+            if _pid_exists_posix(pid):
+                _send_raw(getattr(signal, "SIGKILL", signal.SIGTERM))
+                deadline = time.monotonic() + max(0.1, float(kill_timeout))
+                while time.monotonic() < deadline and _pid_exists_posix(pid):
+                    await asyncio.sleep(0.05)
+            return
+
+        try:
+            tk = await asyncio.create_subprocess_exec(
+                "taskkill", "/F", "/T", "/PID", str(pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=_windows_no_window_flags(),
+            )
+            try:
+                await asyncio.wait_for(tk.wait(), timeout=max(1.0, float(kill_timeout) + 2.0))
+            except asyncio.TimeoutError:
+                try:
+                    tk.kill()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        return
+
+    poll_fn = getattr(proc, "poll", None)
+    is_async_proc = isinstance(proc, asyncio.subprocess.Process) or inspect.iscoroutinefunction(
+        getattr(proc, "wait", None)
+    )
+
+    def _is_running() -> bool:
+        if callable(poll_fn):
+            return poll_fn() is None
+        return getattr(proc, "returncode", None) is None
+
+    async def _await_exit(timeout_s: float) -> None:
+        wait_t = max(0.05, float(timeout_s))
+        if is_async_proc:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=wait_t)
+            except (asyncio.TimeoutError, Exception):
+                pass
+        elif callable(getattr(proc, "wait", None)):
+            try:
+                await asyncio.to_thread(proc.wait, timeout=wait_t)
+            except Exception:
+                pass
+
+    if os.name != "nt":
+        own_pgid = False
+        try:
+            child_pgid = os.getpgid(pid)
+            own_pgid = child_pgid == pid and child_pgid != os.getpgrp()
+        except OSError:
+            own_pgid = False
+
+        if _is_running():
+            if own_pgid:
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                except (ProcessLookupError, OSError):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+            else:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            await _await_exit(graceful_timeout)
+
+            if _is_running():
+                sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+                if own_pgid:
+                    try:
+                        os.killpg(pid, sigkill)
+                    except (ProcessLookupError, OSError):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                else:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                await _await_exit(kill_timeout)
+
+        if own_pgid:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, OSError):
+                return
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(pid, 0)
+                except (ProcessLookupError, OSError):
+                    return
+                await asyncio.sleep(0.03)
+            try:
+                os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except OSError:
+                pass
+        return
+
+    # Windows async tree kill
+    try:
+        tk = await asyncio.create_subprocess_exec(
+            "taskkill", "/F", "/T", "/PID", str(pid),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=_windows_no_window_flags(),
+        )
+        try:
+            await asyncio.wait_for(tk.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            try:
+                tk.kill()
+            except OSError:
+                pass
+    except Exception:
+        if _is_running():
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    if _is_running():
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    await _await_exit(kill_timeout)
 
 
 def safe_close_pipe(

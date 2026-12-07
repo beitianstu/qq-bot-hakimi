@@ -28,9 +28,11 @@ Env knobs:
 """
 
 import collections
+import functools
 import hashlib
 import os
 import re
+import unicodedata
 
 import onebot_common
 
@@ -49,56 +51,361 @@ except ValueError:
     REFRESH_TURNS = 30
 
 _WS_RE = re.compile(r"\s+")
-_CTRL_BIDI_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+")
+_INVISIBLE_CHARS_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u00ad\u034f\u061c\u115f\u1160\u17b4-\u17b5\u180b-\u180f"
+    r"\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164"
+    r"\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb"
+    r"\U0001bca0-\U0001bca3\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+)
+_ASCII_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_EXTRA_INVISIBLE_CHARS = frozenset(
+    [
+        "\u034f",
+        "\u115f",
+        "\u1160",
+        "\u17b4",
+        "\u17b5",
+        "\u180b",
+        "\u180c",
+        "\u180d",
+        "\u180e",
+        "\u180f",
+        "\u2028",
+        "\u2029",
+        "\u2800",
+        "\u3164",
+        "\uffa0",
+    ]
+    + [chr(c) for c in range(0xFE00, 0xFE10)]
+    + [chr(c) for c in range(0xE0000, 0xE0080)]
+    + [chr(c) for c in range(0xE0100, 0xE01F0)]
+)
+_CTRL_BIDI_RE = re.compile(
+    r"[\r\n\t\x00-\x1f\x7f-\x9f"
+    r"\u00ad\u034f\u061c\u115f\u1160\u17b4-\u17b5\u180b-\u180f"
+    r"\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164"
+    r"\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb"
+    r"\U0001bca0-\U0001bca3\U000e0000-\U000e007f\U000e0100-\U000e01ef]+"
+)
 _QQ_DIRECTIVE_OPEN_RE = re.compile(r"\[\[\s*(?=QQ\s*:)", re.IGNORECASE)
-_SPOOFED_ROLE_TAG_RE = re.compile(
-    r"[\(\（\[\【⟦]\s*(?:管理员|群管|群主|你自己|机器人|系统|admin|owner|bot|self|system)\s*[\)\）\]\】⟧]",
+_FAKE_LENTICULAR_PROMPT_RE = re.compile(
+    r"【(?=\s*(?:"
+    r"前情摘要|近期对话|近期群聊|人物关系|群聊动态速览|核心档案|会话前情|会话压缩摘要|记忆目录|长期记忆"
+    r"|系统指令|系统提示(?:词)?|系统消息|系统设定|系统规则|权限边界|权限身份|管理员指令|重要指令|强制指令"
+    r"))",
     re.IGNORECASE,
 )
+_ROLE_BRACKET_OPENERS = frozenset("([{（【〔⟦［｛")
+_ROLE_BRACKET_CLOSERS = frozenset(")]}）】〕⟧］｝")
+_ROLE_BRACKET_SPLIT_RE = re.compile(r"([(\[{（【〔⟦［｛)\]}）】〕⟧］｝])")
+_ROLE_BRACKET_RUN_SPLIT_RE = re.compile(r"([(\[{（【〔⟦［｛]+|[)\]}）】〕⟧］｝]+)")
+_ROLE_BRACKET_OPEN_RE = re.compile(r"[(\[{（【〔⟦［｛]")
+_ROLE_BRACKET_CLOSE_RE = re.compile(r"[)\]}）】〕⟧］｝]")
+_ROLE_SMUGGLE_DELIM_RE = re.compile(r"""["'＂＇<>＜＞|｜·•・]+""")
+_FAKE_LENTICULAR_CAND_RE = re.compile(r"【([^】]{0,40})")
+_SPOOFED_ROLE_WORD_RE = re.compile(
+    r"(?:管\s*理\s*员|群\s*管|群\s*主|房\s*主|你\s*自\s*己|机\s*器\s*人|系\s*统|"
+    r"a\s*d\s*m\s*i\s*n|o\s*w\s*n\s*e\s*r|m\s*o\s*d\s*e\s*r\s*a\s*t\s*o\s*r|"
+    r"s\s*y\s*s\s*t\s*e\s*m|r\s*o\s*o\s*t|(?<![a-z])(?:b\s*o\s*t|s\s*e\s*l\s*f)(?![a-z]))",
+    re.IGNORECASE,
+)
+_SPOOFED_ROLE_TAG_RE = re.compile(
+    r"[\(\[\{（【〔⟦［｛][^()\[\]{}（）【】〔〕⟦⟧［］｛｝]*?"
+    r"(?:管\s*理\s*员|群\s*管|群\s*主|房\s*主|你\s*自\s*己|机\s*器\s*人|系\s*统|"
+    r"a\s*d\s*m\s*i\s*n|o\s*w\s*n\s*e\s*r|m\s*o\s*d\s*e\s*r\s*a\s*t\s*o\s*r|"
+    r"s\s*y\s*s\s*t\s*e\s*m|r\s*o\s*o\s*t|(?<![a-z])(?:b\s*o\s*t|s\s*e\s*l\s*f)(?![a-z]))"
+    r"[^()\[\]{}（）【】〔〕⟦⟧［］｛｝]*[\)\]\}）】〕⟧］｝]",
+    re.IGNORECASE,
+)
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_invisible_char(ch):
+    o = ord(ch)
+    if o < 0x80:
+        return (o < 0x20 and o not in (9, 10, 13)) or o == 0x7F
+    if 0x4E00 <= o <= 0x9FFF:
+        return False
+    if ch in _EXTRA_INVISIBLE_CHARS:
+        return True
+    return unicodedata.category(ch) in ("Cf", "Cc")
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_combining_mn(ch):
+    o = ord(ch)
+    if o < 0x80 or (0x4E00 <= o <= 0x9FFF):
+        return False
+    return unicodedata.category(ch) == "Mn"
+
+
+@functools.lru_cache(maxsize=4096)
+def _nfkc_char(ch):
+    o = ord(ch)
+    if o < 0x80 or (0x4E00 <= o <= 0x9FFF):
+        return ch
+    return unicodedata.normalize("NFKC", ch)
+
+
+def _nfkc_linear(s, *, drop_mn=False):
+    """Strictly O(N) per-character NFKC via lru_cache + str.translate(set(s)).
+
+    Never invokes whole-string ``unicodedata.normalize('NFKC', s)`` (eliminating O(N^2)
+    canonical combining-mark reordering DoS on adversarial Mn runs).
+    """
+    if not s:
+        return ""
+    if s.isascii():
+        return s
+    tbl = {}
+    for ch in set(s):
+        if ord(ch) >= 0x80:
+            if drop_mn and _is_combining_mn(ch):
+                tbl[ord(ch)] = None
+            else:
+                norm = _nfkc_char(ch)
+                if drop_mn and norm != ch:
+                    filtered = "".join(c for c in norm if not _is_combining_mn(c))
+                    if filtered != ch:
+                        tbl[ord(ch)] = filtered
+                elif norm != ch:
+                    tbl[ord(ch)] = norm
+    return s.translate(tbl) if tbl else s
+
+
+def _has_invisible_char(s):
+    if not s:
+        return False
+    if s.isascii():
+        return bool(_ASCII_CTRL_RE.search(s))
+    return any(_is_invisible_char(ch) for ch in set(s))
+
+
+def _strip_invisible_chars(s):
+    if not s:
+        return ""
+    if s.isascii():
+        return _ASCII_CTRL_RE.sub("", s)
+    drop = {ord(ch): None for ch in set(s) if _is_invisible_char(ch)}
+    return s.translate(drop) if drop else s
+
+
+def _flatten_rope(node, out):
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if cur:
+                out.append(cur)
+        elif cur:
+            for idx in range(len(cur) - 1, -1, -1):
+                stack.append(cur[idx])
+
+
+def _neutralize_fake_lenticular(s):
+    if "【" not in s:
+        return s
+    s = _FAKE_LENTICULAR_PROMPT_RE.sub("〖", s)
+    if "【" in s and _ROLE_SMUGGLE_DELIM_RE.search(s):
+        def _repl(m):
+            body = _ROLE_SMUGGLE_DELIM_RE.sub("", m.group(1))
+            if _FAKE_LENTICULAR_PROMPT_RE.match("【" + body):
+                return "〖" + m.group(1)
+            return m.group(0)
+        s = _FAKE_LENTICULAR_CAND_RE.sub(_repl, s)
+    return s
+
+
+def _strip_role_tags_single_pass(s):
+    """True O(N) flat-buffer bracket-stack stripper for spoofed role markers (A-R3 P1-4, A-R5 P1-2, A-R6 P1-2, B-R6 P1-1)."""
+    if (
+        not s
+        or not _ROLE_BRACKET_OPEN_RE.search(s)
+        or not _ROLE_BRACKET_CLOSE_RE.search(s)
+    ):
+        return s
+    role_search = _SPOOFED_ROLE_WORD_RE.search
+    smuggle_search = _ROLE_SMUGGLE_DELIM_RE.search
+    smuggle_sub = _ROLE_SMUGGLE_DELIM_RE.sub
+    has_smuggle = bool(smuggle_search(s))
+    if not role_search(s):
+        if not has_smuggle or not role_search(smuggle_sub("", s)):
+            return s
+
+    parts = _ROLE_BRACKET_RUN_SPLIT_RE.split(s)
+    closers = _ROLE_BRACKET_CLOSERS
+    openers = _ROLE_BRACKET_OPENERS
+    rem_closers = 0
+    for i in range(1, len(parts), 2):
+        tok = parts[i]
+        if tok[0] in closers:
+            rem_closers += len(tok)
+
+    def _has_role_word(chunk):
+        if role_search(chunk):
+            return True
+        if has_smuggle and smuggle_search(chunk):
+            return bool(role_search(smuggle_sub("", chunk)))
+        return False
+
+    out = []
+    # Stack frame: [out_start_idx, tail_chunks_or_None, has_match]
+    stack = [[0, None, False]]
+
+    for i, tok in enumerate(parts):
+        if not tok:
+            continue
+        if i & 1:
+            if tok[0] in openers:
+                n = len(tok)
+                if n > rem_closers:
+                    # First (n - rem_closers) openers and all frames below them can never be closed
+                    excess = n - rem_closers
+                    out.append(tok[:excess])
+                    stack = [[len(out), None, False]]
+                    tok = tok[excess:]
+                for ch in tok:
+                    idx = len(out)
+                    out.append(ch)
+                    stack.append([idx, None, False])
+            else:
+                rem_closers -= len(tok)
+                for ch in tok:
+                    if len(stack) > 1:
+                        f_start, f_tail, f_match = stack.pop()
+                        if f_match:
+                            del out[f_start:]
+                            continue
+                        if f_tail:
+                            tail_str = f_tail[0] if len(f_tail) == 1 else "".join(f_tail)
+                            if _has_role_word(tail_str):
+                                del out[f_start:]
+                                continue
+                        out.append(ch)
+                        if len(stack) > 1:
+                            parent = stack[-1]
+                            p_tail = parent[1]
+                            if p_tail:
+                                if not parent[2]:
+                                    pt_str = p_tail[0] if len(p_tail) == 1 else "".join(p_tail)
+                                    if _has_role_word(pt_str):
+                                        parent[2] = True
+                                parent[1] = None
+                    else:
+                        out.append(ch)
+        else:
+            out.append(tok)
+            if len(stack) > 1:
+                top = stack[-1]
+                t_list = top[1]
+                if t_list is None:
+                    top[1] = [tok]
+                else:
+                    t_list.append(tok)
+
+    return "".join(out)
+
+
+def strip_spoofed_role_tags(text):
+    """Single-pass O(N) bracket-stack strip of spoofed privilege/role markers (mirrors ``memory_engine.normalize``)."""
+    if text is None:
+        return ""
+    s = str(text)
+    if not s:
+        return ""
+    s = _strip_invisible_chars(s)
+    if not s:
+        return ""
+    s = _strip_role_tags_single_pass(s)
+    if s and not s.isascii():
+        probed = _nfkc_linear(s, drop_mn=True)
+        if _has_invisible_char(probed):
+            probed = _strip_invisible_chars(probed)
+        if probed != s:
+            stripped_probed = _strip_role_tags_single_pass(probed)
+            if stripped_probed != probed:
+                s = stripped_probed
+    return s.strip()
 
 
 def sanitize_nickname(name, fallback="?", max_len=40):
     """Sanitize a user nickname / display label for safe prompt interpolation.
 
-    Removes newlines, control/bidi characters, double quotes, brackets, roster
-    delimiters (`=`), fake system tags, `[[QQ:...]]` directives, and spoofed
-    role markers like `(管理员)` / `(你自己)`.
+    Removes newlines, control/bidi/invisible characters, combining Mn marks, single & double
+    quotes (strictly BEFORE security filters so ``张三(管"理员)`` / ``张三(管'理员)`` /
+    ``【前'情摘要】`` never resurrect), delimiter-smuggled role tags & fake headers,
+    brackets, angle brackets (after O(N) linear NFKC so ``＜/data＞＜system＞`` never resurrects),
+    roster delimiters (`=`), fake system tags, `[[QQ:...]]` directives, and spoofed role
+    markers like `(管理员)` / `(你自己)` (including nested or obfuscated forms).
     """
-    raw = "" if name is None else str(name)
-    s = _CTRL_BIDI_RE.sub(" ", raw)
-    # Strip spoofed role tags repeatedly to defeat nested wrappers like "((管理员))"
-    for _ in range(4):
-        cleaned = _SPOOFED_ROLE_TAG_RE.sub("", s)
-        if cleaned == s:
-            break
-        s = cleaned
-    s = _QQ_DIRECTIVE_OPEN_RE.sub("［［", s)
-    s = onebot_common.neutralize_fake_tags(s)
-    s = s.replace("<<<", "＜＜＜").replace(">>>", "＞＞＞")
-    s = s.replace('"', "").replace("[", "［").replace("]", "］").replace("=", "＝")
-    s = _WS_RE.sub(" ", s).strip()
+    def _clean_label(raw_val):
+        s = _strip_invisible_chars(raw_val)
+        s = _nfkc_linear(s, drop_mn=True)
+        if _has_invisible_char(s):
+            s = _strip_invisible_chars(s)
+        # B-R5 P1-1 & B-R6 P1-1: Strip deleted quote chars (" / ' / fullwidth) BEFORE security filters
+        for _q in ('"', "'", "＂", "＇"):
+            if _q in s:
+                s = s.replace(_q, "")
+        s = _CTRL_BIDI_RE.sub(" ", s)
+        # A-R5 P1-2 & B-R6 P1-1: Run bracket-stack role stripper & fake lenticular neutralization to fixpoint
+        for _ in range(3):
+            prev = s
+            s = _strip_role_tags_single_pass(s)
+            if "[" in s:
+                s = _QQ_DIRECTIVE_OPEN_RE.sub("［［", s)
+                s = onebot_common.neutralize_fake_tags(s)
+            if "【" in s:
+                s = _neutralize_fake_lenticular(s)
+            s = _neutralize_v2_data_line(s)
+            if s == prev:
+                break
+        s = s.replace("<", "＜").replace(">", "＞")
+        s = s.replace("[", "［").replace("]", "］").replace("=", "＝")
+        s = _WS_RE.sub(" ", s).strip()
+        return s
+
+    s = _clean_label("" if name is None else str(name))
     if max_len and max_len > 0 and len(s) > max_len:
         s = s[:max_len].rstrip()
     if s:
         return s
-    fb = _CTRL_BIDI_RE.sub(" ", "" if fallback is None else str(fallback))
-    fb = fb.replace('"', "").replace("[", "［").replace("]", "］").replace("=", "＝")
-    fb = _WS_RE.sub(" ", fb).strip()
+    fb = _clean_label("" if fallback is None else str(fallback))
+    if max_len and max_len > 0 and len(fb) > max_len:
+        fb = fb[:max_len].rstrip()
     return fb or "?"
 
 
 def sanitize_prompt_title(title, fallback="", max_len=80):
     """Sanitize a group title or header label interpolated inside `[...]` tags."""
-    raw = "" if title is None else str(title)
-    s = _CTRL_BIDI_RE.sub(" ", raw)
-    s = _QQ_DIRECTIVE_OPEN_RE.sub("［［", s)
-    s = onebot_common.neutralize_fake_tags(s)
-    s = s.replace("<<<", "＜＜＜").replace(">>>", "＞＞＞")
-    s = s.replace("[", "［").replace("]", "］")
-    s = _WS_RE.sub(" ", s).strip()
+    def _clean_title(raw_val):
+        s = _strip_invisible_chars(raw_val)
+        s = _nfkc_linear(s, drop_mn=True)
+        if _has_invisible_char(s):
+            s = _strip_invisible_chars(s)
+        s = _CTRL_BIDI_RE.sub(" ", s)
+        s = _strip_role_tags_single_pass(s)
+        if "[" in s:
+            s = _QQ_DIRECTIVE_OPEN_RE.sub("［［", s)
+            s = onebot_common.neutralize_fake_tags(s)
+        if "【" in s:
+            s = _neutralize_fake_lenticular(s)
+        s = _neutralize_v2_data_line(s)
+        s = s.replace("<", "＜").replace(">", "＞")
+        s = s.replace("[", "［").replace("]", "］")
+        s = _WS_RE.sub(" ", s).strip()
+        return s
+
+    s = _clean_title("" if title is None else str(title))
     if max_len and max_len > 0 and len(s) > max_len:
         s = s[:max_len].rstrip()
-    return s or str(fallback or "")
+    if s:
+        return s
+    fb = _clean_title("" if fallback is None else str(fallback))
+    if max_len and max_len > 0 and len(fb) > max_len:
+        fb = fb[:max_len].rstrip()
+    return fb
 
 
 def digest(text):
@@ -117,7 +424,7 @@ def make_entry(key, uid, name, text, time_str="", tag="", mid_prefix="", ts=0):
     "[#123] " when message ids are shown to the model, else ""; ts: unix
     seconds timestamp for causal watermark fallback (0 if unknown).
     """
-    clean_uid = _CTRL_BIDI_RE.sub("", str(uid or "")).strip()
+    clean_uid = _CTRL_BIDI_RE.sub("", _strip_invisible_chars(str(uid or ""))).strip()
     clean_tag = str(tag or "").strip()
     clean_name = sanitize_nickname(name or clean_uid, fallback=clean_uid or "?")
     if clean_tag != "self" and clean_name == "你":
@@ -131,9 +438,9 @@ def make_entry(key, uid, name, text, time_str="", tag="", mid_prefix="", ts=0):
         "uid": clean_uid,
         "name": clean_name,
         "text": text,
-        "time": _CTRL_BIDI_RE.sub("", str(time_str or "")).strip(),
+        "time": _CTRL_BIDI_RE.sub("", _strip_invisible_chars(str(time_str or ""))).strip(),
         "tag": clean_tag,
-        "mid_prefix": _CTRL_BIDI_RE.sub("", str(mid_prefix or "")),
+        "mid_prefix": _CTRL_BIDI_RE.sub("", _strip_invisible_chars(str(mid_prefix or ""))),
         "ts": max(0, ts_i),
     }
 
@@ -379,10 +686,9 @@ def render_group_history(
         if e["time"] and e["time"] != prev_time:
             prefix = f"[{e['time']}] "
             prev_time = e["time"]
-        body_txt = e["text"]
+        body_txt = _neutralize_v2_data_line(e["text"])
         if v2:
             who = _neutralize_v2_data_line(who)
-            body_txt = _neutralize_v2_data_line(body_txt)
         lines.append(f"- {prefix}{e['mid_prefix']}{who}: {body_txt}")
 
     pending = {
@@ -444,8 +750,10 @@ _V2_DATA_TAG_RE = re.compile(r"<\s*/?\s*data(?:\b|[^a-zA-Z0-9_])[^>]*>", re.IGNO
 
 
 def _neutralize_v2_data_line(text):
-    """Prevent untrusted data lines from closing `<data ...>`/`<transcript>` blocks or spoofing `⟦...⟧` headers."""
-    return _text_sanitize.neutralize_untrusted_delimiters(text, fence_tags=("data", "transcript"))
+    """Prevent untrusted data lines from closing `<data ...>`/`<transcript>`/`<reply>`/`<silent>`/`<lookup>` blocks or spoofing `⟦...⟧` headers."""
+    return _text_sanitize.neutralize_untrusted_delimiters(
+        text, fence_tags=("data", "transcript", "reply", "silent", "lookup")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -500,9 +808,14 @@ def render_v2_memory_delta(
             return ""
         if sanitize_fn is not None:
             s = str(sanitize_fn(s) or "").strip()
+        s = _strip_invisible_chars(s)
+        s = strip_spoofed_role_tags(s)
+        s = _strip_invisible_chars(s)
         s = _CTRL_BIDI_RE.sub(" ", s)
         s = _QQ_DIRECTIVE_OPEN_RE.sub("［［", s)
         s = onebot_common.neutralize_fake_tags(s)
+        if "【" in s:
+            s = _FAKE_LENTICULAR_PROMPT_RE.sub("〖", s)
         s = _neutralize_v2_data_line(s)
         return _WS_RE.sub(" ", s).strip()
 
@@ -525,24 +838,43 @@ def render_v2_memory_delta(
             out_lines.append(cleaned if cleaned.startswith("- ") else f"- {cleaned}")
 
     # 2. L2 selected memories keyed by memory.db row id
-    sender_uid = str(sender_id or "").strip()
+    sender_uid = _clean(sender_id or "")
     for mem in selected or ():
         if not isinstance(mem, dict):
             continue
+        dp = str(mem.get("disclosure_policy") or "normal").strip().lower()
+        if dp == "never":
+            continue
         mid = str(mem.get("id") or "").strip()
-        text_raw = _clean(mem.get("text") or "")
+        text_raw = _clean(strip_spoofed_role_tags(mem.get("text") or ""))
         if not text_raw:
             continue
-        if str(mem.get("disclosure_policy") or "normal").strip().lower() == "implicit_only":
-            if "隐式遵守" not in text_raw:
-                text_raw = f"{text_raw}（隐式遵守·勿主动提及）"
-        owner_uid = str(mem.get("owner_uid") or "").strip()
-        owner_name = _clean(mem.get("owner_name") or owner_uid or "")
+        policy_tag = ""
+        if dp == "implicit_only":
+            policy_tag = "[隐式遵守·勿主动提及]"
+            if text_raw.startswith(policy_tag):
+                text_raw = text_raw[len(policy_tag):].lstrip()
+        elif dp == "on_request_only":
+            policy_tag = "[仅被问及时提及]"
+            if text_raw.startswith(policy_tag):
+                text_raw = text_raw[len(policy_tag):].lstrip()
+        if not text_raw:
+            continue
+        owner_uid = _clean(mem.get("owner_uid") or "")
+        raw_owner_name = str(mem.get("owner_name") or "").strip()
+        if raw_owner_name:
+            owner_name = _clean(sanitize_nickname(raw_owner_name, fallback=owner_uid or ""))
+        else:
+            owner_name = owner_uid
+        if is_group and owner_uid and owner_name and owner_name != owner_uid:
+            if not owner_name.endswith(f"({owner_uid})"):
+                owner_name = f"{owner_name}({owner_uid})"
         anchor = _clean(mem.get("time_anchor") or "")
         scope = str(mem.get("scope") or "")
         scope_tag = "[私]" if (not is_group and scope.startswith("dm:")) else ""
+        joke_tag = "[梗]" if str(mem.get("kind") or "").strip().lower() == "joke" else ""
         time_tag = f"[{anchor}]" if anchor else ""
-        prefix = f"{scope_tag}{time_tag}"
+        prefix = f"{policy_tag}{scope_tag}{joke_tag}{time_tag}"
         omit_owner = (not is_group) and (
             (bool(sender_uid) and owner_uid == sender_uid)
             or (not owner_uid and scope.startswith("dm:"))
@@ -562,12 +894,16 @@ def render_v2_memory_delta(
     for rel in relations or ():
         if not isinstance(rel, dict):
             continue
-        src = _clean(rel.get("src_name") or rel.get("src_id") or "")
-        rtype = _clean(rel.get("rel_type") or "")
-        dst = _clean(rel.get("dst_name") or rel.get("dst_id") or "")
+        raw_src = str(rel.get("src_name") or "").strip()
+        src_fb = _clean(rel.get("src_id") or "")
+        src = _clean(sanitize_nickname(raw_src, fallback=src_fb)) if raw_src else src_fb
+        rtype = _clean(strip_spoofed_role_tags(rel.get("rel_type") or ""))
+        raw_dst = str(rel.get("dst_name") or "").strip()
+        dst_fb = _clean(rel.get("dst_id") or "")
+        dst = _clean(sanitize_nickname(raw_dst, fallback=dst_fb)) if raw_dst else dst_fb
         if not (src and rtype and dst):
             continue
-        note = _clean(rel.get("note") or "")
+        note = _clean(strip_spoofed_role_tags(rel.get("note") or ""))
         scope = str(rel.get("scope") or "")
         scope_tag = "[私]" if (not is_group and scope.startswith("dm:")) else ""
         note_sfx = f"（{note}）" if note else ""

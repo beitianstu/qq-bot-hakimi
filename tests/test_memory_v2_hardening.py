@@ -131,7 +131,7 @@ class MemoryV2HardeningTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_schema_v4_lean_columns_and_secure_delete(self) -> None:
         with db.read_conn(self.db_path) as conn:
-            self.assertEqual(db.get_meta(conn, "schema_version"), "4")
+            self.assertEqual(db.get_meta(conn, "schema_version"), "5")
             self.assertEqual(int(conn.execute("PRAGMA secure_delete;").fetchone()[0]), 1)
             mcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
             for col in ("disclosure_policy", "evidence_origin", "distinct_sessions_json"):
@@ -581,6 +581,7 @@ class MemoryV2HardeningTests(unittest.TestCase):
                         "text": "每天早上喜欢喝冰美式咖啡",
                         "keywords": ["冰美式", "咖啡"],
                         "importance": 3,
+                        "evidence_spans": [{"msg_id": r3["msg_id"], "quote": "每天早上都喜欢喝冰美式咖啡"}],
                     }
                 ],
                 "relations": [],

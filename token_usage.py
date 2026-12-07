@@ -313,28 +313,69 @@ def _open_conn(db_path: str | None = None, readonly: bool = False) -> sqlite3.Co
         conn.execute("PRAGMA synchronous=NORMAL")
     except sqlite3.DatabaseError:
         pass
+    try:
+        conn.execute("PRAGMA secure_delete=ON")
+    except sqlite3.DatabaseError:
+        pass
     conn.execute("PRAGMA temp_store=MEMORY")
     return conn
+
+
+def _is_target_runtime_db(norm_path: str) -> bool:
+    if not norm_path:
+        return False
+    if os.path.basename(norm_path).lower() == "runtime.db":
+        return True
+    try:
+        from hakimi.store import runtime_db as _h_rdb
+        rt_default = os.path.abspath(_h_rdb.get_db_path())
+        if os.path.normcase(norm_path) == os.path.normcase(rt_default):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_runtime_db_conn(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+        ver = int(row[0]) if row else 0
+        if ver < 1:
+            return False
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='token_events' LIMIT 1"
+        ).fetchone()
+        return tbl is not None
+    except Exception:
+        return False
 
 
 def ensure_db(db_path: str | None = None) -> str:
     path = _resolve_db_path(db_path)
     norm = os.path.abspath(path)
-    if norm in _INITIALIZED_DBS and os.path.isfile(norm):
+    if norm in _INITIALIZED_DBS and os.path.isfile(norm) and os.path.getsize(norm) > 0:
         return path
     with _SCHEMA_INIT_LOCK:
-        if norm in _INITIALIZED_DBS and os.path.isfile(norm):
+        if norm in _INITIALIZED_DBS and os.path.isfile(norm) and os.path.getsize(norm) > 0:
             return path
         parent = os.path.dirname(norm)
         if parent:
             os.makedirs(parent, exist_ok=True)
+        if _is_target_runtime_db(norm):
+            try:
+                from hakimi.store import runtime_db as _h_rdb
+                _h_rdb.init_db(norm)
+            except Exception:
+                pass
         conn = sqlite3.connect(path, timeout=5.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.executescript(_SCHEMA_SQL)
-            conn.commit()
+            if not _is_runtime_db_conn(conn):
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA secure_delete=ON")
+                conn.executescript(_SCHEMA_SQL)
+                conn.commit()
         finally:
             conn.close()
         _INITIALIZED_DBS.add(norm)

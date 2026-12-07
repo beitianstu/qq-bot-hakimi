@@ -34,7 +34,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Sequence
 
 # ---------------------------------------------------------------------------
 # Project root & bot_env bootstrap (no hardcoded personal paths)
@@ -53,7 +53,7 @@ try:
 except Exception:
     _token_usage = None
 
-from . import anti_feedback, db, embedder, quality_gate, tokenizer  # noqa: E402
+from . import db, embedder, firewall, ledger, normalize, quality_gate, tokenizer  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Configuration & Concurrency State
@@ -79,6 +79,8 @@ MAX_PROMPT_SPEAKERS = 15
 MAX_EXISTING_REFS = 30
 CONSOLIDATE_LEASE_TTL_SECS = 240
 CONSOLIDATE_SLOT_TTL_SECS = 240
+DEFAULT_DLQ_TRANSIENT_MAX_FAILS = 12
+DEFAULT_MEMORY_DAILY_TOKEN_BUDGET = 2_000_000
 _BACKOFF_SCHEDULE_SECS: tuple[int, ...] = (60, 180, 600)
 
 _job_semaphore = threading.Semaphore(MEMORY_MAX_CONCURRENT_JOBS)
@@ -116,6 +118,31 @@ _MEMORY_AGENT_MD = (
 # ---------------------------------------------------------------------------
 # Consolidation JSON Schema
 # ---------------------------------------------------------------------------
+
+_PRAGMATIC_MODE_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "enum": [
+        "literal_assertion",
+        "explicit_correction",
+        "joke_sarcasm",
+        "hypothetical",
+        "roleplay",
+        "quote_of_other",
+        "emotional_vent",
+        "polite_ack",
+    ],
+}
+_EVIDENCE_SPANS_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "msg_id": {"type": "integer"},
+            "quote": {"type": "string"},
+        },
+        "required": ["msg_id", "quote"],
+    },
+}
 
 CONSOLIDATION_JSON_SCHEMA = json.dumps(
     {
@@ -157,34 +184,12 @@ CONSOLIDATION_JSON_SCHEMA = json.dumps(
                         },
                         "importance": {"type": "integer"},
                         "occurred_at": {"type": "string"},
-                        "pragmatic_mode": {
-                            "type": "string",
-                            "enum": [
-                                "literal_assertion",
-                                "explicit_correction",
-                                "joke_sarcasm",
-                                "hypothetical",
-                                "roleplay",
-                                "quote_of_other",
-                                "emotional_vent",
-                                "polite_ack",
-                            ],
-                        },
+                        "pragmatic_mode": _PRAGMATIC_MODE_SCHEMA,
                         "disclosure_policy": {
                             "type": "string",
                             "enum": ["normal", "implicit_only", "on_request_only"],
                         },
-                        "evidence_spans": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "msg_id": {"type": "integer"},
-                                    "quote": {"type": "string"},
-                                },
-                                "required": ["msg_id"],
-                            },
-                        },
+                        "evidence_spans": _EVIDENCE_SPANS_SCHEMA,
                         "retract_false_claim": {"type": "boolean"},
                     },
                     "required": ["op"],
@@ -199,6 +204,8 @@ CONSOLIDATION_JSON_SCHEMA = json.dumps(
                         "rel_type": {"type": "string"},
                         "dst_uid": {"type": "string"},
                         "note": {"type": "string"},
+                        "pragmatic_mode": _PRAGMATIC_MODE_SCHEMA,
+                        "evidence_spans": _EVIDENCE_SPANS_SCHEMA,
                     },
                     "required": ["src_uid", "rel_type", "dst_uid"],
                 },
@@ -215,6 +222,8 @@ CONSOLIDATION_JSON_SCHEMA = json.dumps(
                         },
                         "summary": {"type": "string"},
                         "relationship": {"type": "string"},
+                        "pragmatic_mode": _PRAGMATIC_MODE_SCHEMA,
+                        "evidence_spans": _EVIDENCE_SPANS_SCHEMA,
                     },
                     "required": ["entity_id", "scope_type"],
                 },
@@ -585,31 +594,64 @@ def _validate_against_schema_basic(parsed: Any, schema_obj: Any) -> bool:
     return True
 
 
+_TOKEN_RECORDER_LOCK = threading.Lock()
+_TOKEN_RECORDER: Callable[..., Any] | None = None
+
+
+def register_token_recorder(fn: Callable[..., Any] | None) -> Callable[..., Any] | None:
+    """Register (or clear with None) a zero-cycle token usage recorder callback (Carbon P1-1f).
+
+    Allows upper layers (e.g. ``hakimi-worker`` -> ``hakimi.store.tokens``) to capture
+    consolidation token usage without violating the Architecture B DAG
+    (``memory_engine`` MUST NEVER import ``hakimi.store``).
+    Returns the previous recorder for easy test teardown.
+    """
+    global _TOKEN_RECORDER
+    with _TOKEN_RECORDER_LOCK:
+        prev = _TOKEN_RECORDER
+        _TOKEN_RECORDER = fn
+        return prev
+
+
+def get_token_recorder() -> Callable[..., Any] | None:
+    with _TOKEN_RECORDER_LOCK:
+        return _TOKEN_RECORDER
+
+
 def _record_memory_token_usage(
     u_dict: dict[str, Any] | None,
     dur_ms: int,
     usage_meta: dict[str, Any] | None,
     resolved_model: str,
     thought_level: str,
+    *,
+    token_recorder: Callable[..., Any] | None = None,
 ) -> None:
-    if _token_usage is None or not u_dict:
+    if not u_dict:
+        return
+    recorder = token_recorder if callable(token_recorder) else get_token_recorder()
+    if recorder is None and _token_usage is None:
         return
     try:
         meta = usage_meta if isinstance(usage_meta, dict) else {}
-        _token_usage.record_usage(
-            usage=u_dict,
-            session_key=str(meta.get("session_key") or ""),
-            chat_key=str(meta.get("chat_key") or ""),
-            is_group=meta.get("is_group"),
-            group_id=str(meta.get("group_id") or ""),
-            dm_user_id=str(meta.get("dm_user_id") or ""),
-            sender_id=str(meta.get("sender_id") or ""),
-            sender_name=str(meta.get("sender_name") or ""),
-            source=str(meta.get("source") or "memory_extract"),
-            model=resolved_model,
-            thought_level=thought_level,
-            duration_ms=max(0, int(dur_ms or 0)),
-        )
+        kwargs = {
+            "usage": u_dict,
+            "session_key": str(meta.get("session_key") or ""),
+            "chat_key": str(meta.get("chat_key") or ""),
+            "is_group": meta.get("is_group"),
+            "group_id": str(meta.get("group_id") or ""),
+            "dm_user_id": str(meta.get("dm_user_id") or ""),
+            "sender_id": str(meta.get("sender_id") or ""),
+            "sender_name": str(meta.get("sender_name") or ""),
+            "source": str(meta.get("source") or "memory_extract"),
+            "model": resolved_model,
+            "thought_level": thought_level,
+            "duration_ms": max(0, int(dur_ms or 0)),
+        }
+        if recorder is not None:
+            recorder(**kwargs)
+        elif _token_usage is not None:
+            _token_usage.record_usage(**kwargs)
     except Exception:
         pass
 
@@ -651,6 +693,7 @@ def _call_agy_json_acp(
     cwd: str,
     timeout_val: float,
     usage_meta: dict[str, Any] | None,
+    token_recorder: Callable[..., Any] | None = None,
 ) -> dict[str, Any] | None:
     """Invoke one-shot ACP via ``agy_oneshot`` with ``hajimi-memory`` agent."""
     try:
@@ -720,11 +763,14 @@ def _call_agy_json_acp(
             usage_meta,
             resolved_model,
             thought_level or resolved_effort,
+            token_recorder=token_recorder,
         )
 
         if err_str:
             if err_str == "timeout":
                 err_code = "timeout"
+            elif err_str == "worker_stopping":
+                err_code = "worker_stopping"
             elif "tool_call" in err_str or "permission" in err_str:
                 err_code = "tool_call_aborted"
             elif err_str.startswith("spawn_failed"):
@@ -787,6 +833,7 @@ def call_agy_json(
     timeout: float = 90.0,
     usage_meta: dict[str, Any] | None = None,
     transport: str | None = None,
+    token_recorder: Callable[..., Any] | None = None,
 ) -> dict[str, Any] | None:
     """Invoke headless sandboxed `agy` with stream-json I/O and `--json-schema`.
 
@@ -849,6 +896,7 @@ def call_agy_json(
             cwd=cwd,
             timeout_val=timeout_val,
             usage_meta=usage_meta,
+            token_recorder=token_recorder,
         )
 
     if timeout_val >= 35.0:
@@ -953,10 +1001,21 @@ def call_agy_json(
             except OSError:
                 pass
 
-    if _token_usage is not None and stdout_text:
+    if (
+        callable(token_recorder)
+        or get_token_recorder() is not None
+        or _token_usage is not None
+    ) and stdout_text:
         try:
             u_dict, u_dur_ms = extract_agy_usage(stdout_text)
-            _record_memory_token_usage(u_dict, u_dur_ms, usage_meta, resolved_model, resolved_effort)
+            _record_memory_token_usage(
+                u_dict,
+                u_dur_ms,
+                usage_meta,
+                resolved_model,
+                resolved_effort,
+                token_recorder=token_recorder,
+            )
         except Exception:
             pass
 
@@ -1057,8 +1116,34 @@ def _effective_date(occurred_at: Any, fallback_ts: Any = 0) -> str:
     return db.ts_to_date(fallback_ts)
 
 
+def _clamped_effective_date(raw_occurred_at: Any, *, max_date: str, fallback_date: str) -> str:
+    """Normalize `occurred_at` and clamp strictly `<= max_date` (MEM-H2)."""
+    norm = _normalize_date_str(raw_occurred_at)
+    if norm:
+        clamped = normalize.clamp_occurred_at(norm, max_date=max_date)
+        if clamped:
+            return clamped
+    return normalize.clamp_occurred_at(fallback_date, max_date=max_date) or fallback_date
+
+
+def _authoritative_row_date(row: dict[str, Any]) -> str:
+    """Compute effective date of an existing memory row bounded by server-side monotonic created_at/updated_at (MEM-H2)."""
+    server_ts = max(int(row.get("updated_at") or 0), int(row.get("created_at") or 0))
+    server_date = db.ts_to_date(server_ts)
+    raw_occ = _normalize_date_str(row.get("occurred_at"))
+    if raw_occ:
+        clamped = (
+            normalize.clamp_occurred_at(raw_occ, max_date=server_date)
+            if server_date
+            else normalize.clamp_occurred_at(raw_occ)
+        )
+        if clamped:
+            return clamped
+    return server_date or db.ts_to_date(row.get("last_mentioned_ts"))
+
+
 def _format_messages_for_prompt(messages: list[dict[str, Any]]) -> str:
-    folded = anti_feedback.collapse_repeat_chain_messages(messages)
+    folded = firewall.collapse_repeat_chain_messages(messages)
     lines: list[str] = []
     for m in folded:
         if not isinstance(m, dict):
@@ -1074,7 +1159,9 @@ def _format_messages_for_prompt(messages: list[dict[str, Any]]) -> str:
             speaker = "哈基米(bot)"
         else:
             uid = db.sanitize_uid(m.get("sender_uid"))
-            name = quality_gate.sanitize_prompt_singleline(str(m.get("sender_name") or ""), max_len=32)
+            name = quality_gate.sanitize_prompt_singleline(
+                normalize.strip_spoofed_role_tags(m.get("sender_name")), max_len=32
+            )
             if not name:
                 name = "群友"
             speaker = f"{name}({uid})" if uid else name
@@ -1140,7 +1227,9 @@ def _format_existing_refs_for_prompt(
             )
             or "-"
         )
-        text = quality_gate.sanitize_prompt_singleline(str(item.get("text") or ""), max_len=120)
+        text = quality_gate.sanitize_prompt_singleline(
+            normalize.strip_spoofed_role_tags(item.get("text") or ""), max_len=120
+        )
         lines.append(f"[{ref}] {owner_label} | {kind} | {fact_key} | {date_str} | {text}")
     return "\n".join(lines)
 
@@ -1150,7 +1239,7 @@ def _format_profiles_for_prompt(profiles_summary: Any) -> str:
         return "(暂无已有画像)"
     if isinstance(profiles_summary, str):
         cleaned_lines = [
-            quality_gate.sanitize_prompt_singleline(ln)
+            quality_gate.sanitize_prompt_singleline(normalize.strip_spoofed_role_tags(ln))
             for ln in profiles_summary.splitlines()
         ]
         cleaned_lines = [ln for ln in cleaned_lines if ln]
@@ -1160,12 +1249,15 @@ def _format_profiles_for_prompt(profiles_summary: Any) -> str:
     elif isinstance(profiles_summary, list):
         profiles_list = profiles_summary
     else:
-        return quality_gate.sanitize_prompt_singleline(str(profiles_summary)) or "(暂无已有画像)"
+        return (
+            quality_gate.sanitize_prompt_singleline(normalize.strip_spoofed_role_tags(profiles_summary))
+            or "(暂无已有画像)"
+        )
 
     lines: list[str] = []
     for p in profiles_list:
         if isinstance(p, str):
-            s = quality_gate.sanitize_prompt_singleline(p)
+            s = quality_gate.sanitize_prompt_singleline(normalize.strip_spoofed_role_tags(p))
             if s:
                 lines.append(s)
             continue
@@ -1177,14 +1269,18 @@ def _format_profiles_for_prompt(profiles_summary: Any) -> str:
         if nicks is None and "nicknames_json" in p:
             nicks = db.json_loads_safe(p.get("nicknames_json"), [])
         clean_nicks = [
-            quality_gate.sanitize_prompt_singleline(str(n), max_len=40)
+            quality_gate.sanitize_prompt_singleline(normalize.strip_spoofed_role_tags(n), max_len=40)
             for n in (nicks or [])
         ]
         nick_str = quality_gate.sanitize_prompt_singleline(
             "/".join(n for n in clean_nicks if n), max_len=60
         )
-        rel = quality_gate.sanitize_prompt_singleline(str(p.get("relationship") or ""), max_len=40)
-        summ = quality_gate.sanitize_prompt_singleline(str(p.get("summary") or ""), max_len=160)
+        rel = quality_gate.sanitize_prompt_singleline(
+            normalize.strip_spoofed_role_tags(p.get("relationship") or ""), max_len=40
+        )
+        summ = quality_gate.sanitize_prompt_singleline(
+            normalize.strip_spoofed_role_tags(p.get("summary") or ""), max_len=160
+        )
         parts = [f"{scope}:{entity_id}" if scope else entity_id]
         if nick_str:
             parts.append(f"昵称={nick_str}")
@@ -1290,10 +1386,10 @@ def build_consolidation_prompt(
         "4. `fact_key` 仅用于严格单值可变属性（`对象.方面`，如 `居住.城市`、`职业.公司`、`职业.岗位`、`情感.状态`、`学历.学校`），禁用泛化尾词（内容/其他/情况/记录/信息/杂项/other/info/misc）；多值属性、一次性事件或梗留空 `\"\"`。\n"
         "5. 外号/别名/称呼记为该用户稳定事实：`kind=\"stable\"`、`category=\"称呼\"`、`importance>=3`、`fact_key=\"\"`，有由来写入 text。\n"
         "6. 用户亲自参与、与哈基米有记忆点的互动梗记为该用户 `kind=\"joke\"`（`importance` 2~3），写清用户行为与梗的由来。\n"
-        "7. 防回灌与披露规范：每条 op 尽量附带 `pragmatic_mode`（如实陈述=`literal_assertion`、明确更正=`explicit_correction`；玩笑/反讽/假设/敷衍请标 `joke_sarcasm`/`hypothetical`/`polite_ack`）与 `evidence_spans`（引用原文 `[#id]` 与短摘录 `quote`）；若用户明确辟谣“根本没这回事/记错了”，用 `end` 并设 `retract_false_claim=true`（仅生活变化如“戒奶茶了”用普通 `end` 勿设该项）。过敏/硬雷区标 `disclosure_policy=\"implicit_only\"`，私密脆弱往事标 `on_request_only`。\n"
+        "7. 防回灌与披露规范：每条 op（含 add/reinforce/supersede/end）、relations 与 profile_updates 都必须附带 `pragmatic_mode`（如实陈述=`literal_assertion`、明确更正=`explicit_correction`；玩笑/反讽/假设/敷衍请标 `joke_sarcasm`/`hypothetical`/`polite_ack`）与非空 `evidence_spans`（引用原文 `[#id]` 与逐字短摘录 `quote`）；若用户明确辟谣“根本没这回事/记错了”，用 `end` 并设 `retract_false_claim=true`（仅生活变化如“戒奶茶了”用普通 `end` 勿设该项）。过敏/硬雷区标 `disclosure_policy=\"implicit_only\"`，私密脆弱往事标 `on_request_only`。\n"
         f"{handoff_rule}\n"
-        "9. `relations` 仅记对话明确体现的两人关系（真实数字 QQ，`src_uid != dst_uid`，不含机器人），否则 `[]`。\n"
-        "10. `profile_updates` 仅在整体印象或熟悉度实质演变时输出，否则 `[]`；严禁将 `implicit_only` / `on_request_only` 隐私/雷区事实或未经证实的推测折入画像 `summary`。\n"
+        "9. `relations` 仅记对话明确体现的两人关系（真实数字 QQ，`src_uid != dst_uid`，不含机器人，必须附带 `evidence_spans`），否则 `[]`。\n"
+        "10. `profile_updates` 仅在整体印象或熟悉度实质演变且本人发言证实（必须附带 `evidence_spans`）时输出，否则 `[]`；严禁将 `implicit_only` / `on_request_only` 隐私/雷区事实或未经证实的推测折入画像 `summary`。\n"
         f"{profile_scope_rule}\n\n"
         "【已有画像参考】\n"
         f"{profiles_block}\n\n"
@@ -1351,22 +1447,46 @@ def _normalize_group_id(raw: Any) -> str:
     return gid
 
 
-def _append_history(history_json: Any, entry: dict[str, Any]) -> str:
-    return db.append_history(history_json, entry, max_entries=MAX_HISTORY_ENTRIES)
-
-
-_profiles_has_profile_updated_at = db.profiles_has_profile_updated_at
-
-
 def _has_meta_or_synthetic(text: str) -> bool:
     if not text:
         return False
-    if quality_gate.META_MEMORY_RE.search(text):
+    norm = normalize.strip_invisible_and_nfkc(text)
+    if quality_gate.META_MEMORY_RE.search(norm):
         return True
     synth_re = getattr(quality_gate, "_SYNTHETIC_BLOCK_DETECT_RE", None)
-    if synth_re is not None and synth_re.search(text):
-        return True
-    return False
+    return bool(synth_re is not None and synth_re.search(norm))
+
+
+def _is_dirty_memory_field(text: str) -> bool:
+    return bool(
+        quality_gate.is_sensitive(text)
+        or _has_meta_or_synthetic(text)
+        or quality_gate.is_polluted_memory_field(text)
+    )
+
+
+def _mark_raw_ids_distilled(
+    conn: sqlite3.Connection,
+    row_ids: Sequence[int],
+    distilled_val: int,
+    window_id: str,
+    *,
+    chunk_size: int = 400,
+) -> int:
+    """Batch-mark undistilled ``raw_messages`` IDs with ``(distilled_val, window_id)``."""
+    updated = 0
+    ids = list(row_ids)
+    for i in range(0, len(ids), chunk_size):
+        chunk = ids[i : i + chunk_size]
+        ph = ",".join("?" for _ in chunk)
+        cur = conn.execute(
+            f"UPDATE raw_messages SET distilled = ?, window_id = ? "
+            f"WHERE id IN ({ph}) AND distilled = 0",
+            [distilled_val, window_id, *chunk],
+        )
+        if cur.rowcount and cur.rowcount > 0:
+            updated += int(cur.rowcount)
+    return updated
 
 
 def _op_owner_matches_live(op: dict[str, Any], live: dict[str, Any]) -> bool:
@@ -1391,46 +1511,42 @@ def _clean_keywords(raw_keywords: Any, fallback_text: str = "", limit: int = 12)
 
     out: list[str] = []
     seen: set[str] = set()
-    for kw in items:
-        clean = re.sub(r"\s+", " ", kw).strip()[:24]
-        if not clean or quality_gate.is_sensitive(clean) or quality_gate.META_MEMORY_RE.search(clean):
-            continue
-        low = clean.lower()
-        if low in seen:
-            continue
-        seen.add(low)
-        out.append(clean)
-        if len(out) >= limit:
-            break
 
-    if not out and fallback_text:
-        for kw in tokenizer.auto_keywords(fallback_text, max_keywords=8):
-            clean = str(kw).strip()[:24]
-            if not clean or quality_gate.is_sensitive(clean) or quality_gate.META_MEMORY_RE.search(clean):
+    def _collect(seq: Iterable[Any], collapse_ws: bool) -> None:
+        for kw in seq:
+            raw_s = str(kw)
+            clean = (re.sub(r"\s+", " ", raw_s) if collapse_ws else raw_s).strip()[:24]
+            if not clean:
+                continue
+            clean_norm = normalize.strip_invisible_and_nfkc(clean)
+            if quality_gate.is_sensitive(clean) or quality_gate.META_MEMORY_RE.search(clean_norm):
                 continue
             low = clean.lower()
-            if low not in seen:
-                seen.add(low)
-                out.append(clean)
-                if len(out) >= limit:
-                    break
+            if low in seen:
+                continue
+            seen.add(low)
+            out.append(clean)
+            if len(out) >= limit:
+                break
+
+    _collect(items, collapse_ws=True)
+    if not out and fallback_text:
+        _collect(tokenizer.auto_keywords(fallback_text, max_keywords=8), collapse_ws=False)
     return out
 
 
-def _merge_keywords(old_kws: list[str], new_kws: Any, limit: int = 12) -> list[str]:
-    cleaned_old = _clean_keywords(old_kws, limit=limit)
-    cleaned_new = _clean_keywords(new_kws, limit=limit)
-    merged: list[str] = []
-    seen: set[str] = set()
-    for kw in cleaned_old + cleaned_new:
-        low = kw.lower()
-        if low in seen:
-            continue
-        seen.add(low)
-        merged.append(kw)
-        if len(merged) >= limit:
-            break
-    return merged
+_MEM_SELECT_COLS = (
+    "id, scope, owner_uid, group_id, kind, category, fact_key, text, "
+    "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, "
+    "status, history_json, created_at, updated_at, "
+    "source_event_ids_json, provenance, root_lineage_id, wiki_version, conflict_group_id, confidence, "
+    "disclosure_policy, evidence_origin, distinct_sessions_json"
+)
+_SNAP_MEM_SELECT_COLS = (
+    "id, scope, owner_uid, group_id, kind, category, fact_key, text, "
+    "keywords_json, root_lineage_id, importance, proof_count, occurred_at, last_mentioned_ts, "
+    "status, history_json, created_at, updated_at, disclosure_policy, evidence_origin"
+)
 
 
 def _clamp_importance(val: Any, default: int = 3) -> int:
@@ -1477,15 +1593,7 @@ def _fetch_memory_by_id(conn: sqlite3.Connection, mem_id: str) -> dict[str, Any]
     mid = str(mem_id or "").strip()
     if not mid:
         return None
-    row = conn.execute(
-        "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-        "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, "
-        "status, history_json, created_at, updated_at, "
-        "source_event_ids_json, provenance, root_lineage_id, wiki_version, conflict_group_id, confidence, "
-        "disclosure_policy, evidence_origin, distinct_sessions_json "
-        "FROM memories WHERE id = ?",
-        (mid,),
-    ).fetchone()
+    row = conn.execute(f"SELECT {_MEM_SELECT_COLS} FROM memories WHERE id = ?", (mid,)).fetchone()
     return _row_to_memory_dict(row) if row is not None else None
 
 
@@ -1500,13 +1608,8 @@ def _get_active_for(
     if cached is not None:
         return cached
     rows = conn.execute(
-        "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-        "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, "
-        "status, history_json, created_at, updated_at, "
-        "source_event_ids_json, provenance, root_lineage_id, wiki_version, conflict_group_id, confidence, "
-        "disclosure_policy, evidence_origin, distinct_sessions_json "
-        "FROM memories WHERE scope = ? AND owner_uid = ? AND status = 'active' "
-        "ORDER BY updated_at DESC",
+        f"SELECT {_MEM_SELECT_COLS} FROM memories "
+        "WHERE scope = ? AND owner_uid = ? AND status = 'active' ORDER BY updated_at DESC",
         (scope, owner_uid),
     ).fetchall()
     items = [_row_to_memory_dict(r) for r in rows]
@@ -1610,10 +1713,13 @@ def _reinforce_memory_row(
     incoming_lineage_id: str = "",
     session_token: str = "",
     independent_for_boost: bool = True,
-) -> dict[str, Any]:
+    evidence_origin: str = "",
+    disclosure_policy: str | None = None,
+    source_window_id: str = "",
+    deferred_never_out: list[Any] | None = None,
+) -> dict[str, Any] | None:
+    """Delegate reinforcement through ``ledger.reinforce_memory`` preserving anti-feedback invariants."""
     mem_id = live["id"]
-    old_kws = db.json_loads_safe(live.get("keywords_json"), [])
-    merged_kws = _merge_keywords(old_kws, new_keywords)
     old_events = _normalize_event_id_list(live.get("source_event_ids_json"))
     new_events = _normalize_event_id_list(source_event_ids)
     old_lineage = str(live.get("root_lineage_id") or "").strip()
@@ -1626,197 +1732,28 @@ def _reinforce_memory_row(
     same_lineage = bool(old_lineage and in_lineage and old_lineage == in_lineage)
     overlapping_events = bool(old_set and new_set and (old_set & new_set))
     can_boost = (not same_lineage) and (not overlapping_events) and bool(independent_for_boost)
-    if can_boost:
-        new_proof = int(live.get("proof_count") or 1) + 1
-    else:
-        new_proof = int(live.get("proof_count") or 1)
 
-    old_sessions = [
-        str(s).strip()
-        for s in db.json_loads_safe(live.get("distinct_sessions_json"), [])
-        if str(s).strip()
-    ]
-    if can_boost and session_token and session_token not in old_sessions:
-        old_sessions.append(session_token)
-        if len(old_sessions) > 20:
-            old_sessions = old_sessions[-20:]
-    sessions_json = db.json_dumps_compact(old_sessions)
-    new_conf = float(live.get("confidence") if live.get("confidence") is not None else 0.8)
-    if can_boost and old_sessions:
-        capped = anti_feedback.compute_capped_confidence(
-            str(live.get("evidence_origin") or "user_spontaneous"),
-            str(live.get("provenance") or "user_stated"),
-            old_sessions,
-        )
-        new_conf = max(new_conf, capped)
-
-    union_events = sorted(old_set | new_set)
-    src_json = db.json_dumps_compact(union_events)
-    new_last_mentioned = max(int(live.get("last_mentioned_ts") or 0), int(window_latest_ts or 0))
-    kw_json = db.json_dumps_compact(merged_kws)
-
-    conn.execute(
-        "UPDATE memories SET proof_count = ?, last_mentioned_ts = ?, keywords_json = ?, "
-        "source_event_ids_json = ?, distinct_sessions_json = ?, confidence = ?, updated_at = ? "
-        "WHERE id = ?",
-        (new_proof, new_last_mentioned, kw_json, src_json, sessions_json, new_conf, now, mem_id),
-    )
-    tokens_str = tokenizer.tokenize_for_fts(live["text"], merged_kws)
-    db.sync_memory_fts(
+    eff_ts = max(int(now or 0), int(window_latest_ts or 0))
+    rf_res = ledger.reinforce_memory(
         conn,
-        mem_id,
-        live["scope"],
-        live["owner_uid"],
-        live["group_id"],
-        live["text"],
-        merged_kws,
-        tokens_str=tokens_str,
+        mem_id=mem_id,
+        keywords=new_keywords,
+        disclosure_policy=disclosure_policy,
+        source_window_id=source_window_id,
+        source_event_ids=new_events,
+        evidence_origin=str(evidence_origin or ""),
+        session_token=session_token,
+        independent_for_boost=can_boost,
+        now_ts=eff_ts,
+        actor="",
+        deferred_never_out=deferred_never_out,
     )
-
-    updated = dict(live)
-    updated["proof_count"] = new_proof
-    updated["last_mentioned_ts"] = new_last_mentioned
-    updated["keywords_json"] = kw_json
-    updated["source_event_ids_json"] = src_json
-    updated["distinct_sessions_json"] = sessions_json
-    updated["confidence"] = new_conf
-    updated["updated_at"] = now
-    _cache_upsert(active_cache, updated)
+    if not rf_res.get("ok"):
+        return None
+    updated = _fetch_memory_by_id(conn, mem_id)
+    if updated is not None:
+        _cache_upsert(active_cache, updated)
     return updated
-
-
-def _insert_memory_row(
-    conn: sqlite3.Connection,
-    active_cache: dict[tuple[str, str], list[dict[str, Any]]],
-    *,
-    scope: str,
-    owner_uid: str,
-    group_id: str,
-    kind: str,
-    category: str,
-    fact_key: str,
-    text: str,
-    keywords: list[str],
-    importance: int,
-    occurred_at: str,
-    last_mentioned_ts: int,
-    source_window_id: str,
-    history: list[dict[str, Any]],
-    now: int,
-    source_event_ids: list[str] | None = None,
-    provenance: str = "user_stated",
-    root_lineage_id: str = "",
-    confidence: float | None = None,
-    disclosure_policy: str = "",
-    evidence_origin: str = "user_spontaneous",
-    session_token: str = "",
-) -> dict[str, Any]:
-    mem_id = db.new_memory_id()
-    kw_json = db.json_dumps_compact(keywords)
-    capped_history = history[-MAX_HISTORY_ENTRIES:] if len(history) > MAX_HISTORY_ENTRIES else history
-    hist_json = db.json_dumps_compact(capped_history)
-    norm_events = _normalize_event_id_list(source_event_ids)
-    src_json = db.json_dumps_compact(norm_events)
-    prov = str(provenance or "user_stated").strip()
-    if prov not in db.VALID_PROVENANCES:
-        prov = "user_stated"
-    lin_id = str(root_lineage_id or "").strip() or mem_id
-    disc = anti_feedback.normalize_disclosure_policy(disclosure_policy, text=text)
-    ev_origin = str(evidence_origin or "user_spontaneous").strip().lower() or "user_spontaneous"
-    sessions_list = [session_token] if session_token else ([source_window_id] if source_window_id else [])
-    sessions_json = db.json_dumps_compact(sessions_list)
-    if confidence is None:
-        if prov == "tool_verified":
-            conf_val = 0.85
-        elif prov == "model_inferred":
-            conf_val = anti_feedback.compute_capped_confidence("model_inferred", prov, sessions_list)
-        else:
-            conf_val = anti_feedback.compute_capped_confidence(ev_origin, prov, sessions_list)
-    else:
-        conf_val = max(0.0, min(1.0, float(confidence)))
-        tier_cap = anti_feedback.TIER_CAPS.get(
-            "model_inferred" if prov == "model_inferred" else ev_origin,
-            1.0,
-        )
-        conf_val = min(conf_val, tier_cap)
-    active_wiki_ver = db.get_active_wiki_version(conn)
-    conn.execute(
-        "INSERT INTO memories("
-        "id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-        "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, "
-        "last_recalled_ts, status, superseded_by, history_json, source_window_id, "
-        "embedding, created_at, updated_at, "
-        "source_event_ids_json, provenance, root_lineage_id, wiki_version, conflict_group_id, confidence, "
-        "disclosure_policy, evidence_origin, distinct_sessions_json"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, 'active', '', ?, ?, NULL, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)",
-        (
-            mem_id,
-            scope,
-            owner_uid,
-            group_id,
-            kind,
-            category,
-            fact_key,
-            text,
-            kw_json,
-            importance,
-            occurred_at,
-            last_mentioned_ts,
-            hist_json,
-            source_window_id,
-            now,
-            now,
-            src_json,
-            prov,
-            lin_id,
-            active_wiki_ver,
-            conf_val,
-            disc,
-            ev_origin,
-            sessions_json,
-        ),
-    )
-    tokens_str = tokenizer.tokenize_for_fts(text, keywords)
-    db.sync_memory_fts(
-        conn,
-        mem_id,
-        scope,
-        owner_uid,
-        group_id,
-        text,
-        keywords,
-        tokens_str=tokens_str,
-    )
-    new_row = {
-        "id": mem_id,
-        "scope": scope,
-        "owner_uid": owner_uid,
-        "group_id": group_id,
-        "kind": kind,
-        "category": category,
-        "fact_key": fact_key,
-        "text": text,
-        "keywords_json": kw_json,
-        "importance": importance,
-        "proof_count": 1,
-        "occurred_at": occurred_at,
-        "last_mentioned_ts": last_mentioned_ts,
-        "status": "active",
-        "history_json": hist_json,
-        "created_at": now,
-        "updated_at": now,
-        "source_event_ids_json": src_json,
-        "provenance": prov,
-        "root_lineage_id": lin_id,
-        "wiki_version": active_wiki_ver,
-        "conflict_group_id": "",
-        "confidence": conf_val,
-        "disclosure_policy": disc,
-        "evidence_origin": ev_origin,
-        "distinct_sessions_json": sessions_json,
-    }
-    _cache_upsert(active_cache, new_row)
-    return new_row
 
 
 def _mark_superseded_row(
@@ -1828,22 +1765,18 @@ def _mark_superseded_row(
     now: int,
 ) -> None:
     old_id = old_row["id"]
-    hist_json = _append_history(
-        old_row.get("history_json"),
-        {
-            "action": "superseded",
-            "superseded_by": superseded_by,
-            "window_id": window_id,
-            "ts": now,
-        },
+    ledger.mark_memory_superseded(
+        conn,
+        mem_id=old_id,
+        superseded_by=superseded_by,
+        window_id=window_id,
+        now_ts=now,
+        actor="consolidate",
     )
-    conn.execute(
-        "UPDATE memories SET status = 'superseded', superseded_by = ?, history_json = ?, updated_at = ? "
-        "WHERE id = ?",
-        (superseded_by, hist_json, now, old_id),
-    )
-    db.delete_memory_fts(conn, old_id)
     _cache_remove(active_cache, old_row["scope"], old_row["owner_uid"], old_id)
+    refreshed = _fetch_memory_by_id(conn, superseded_by)
+    if refreshed is not None and refreshed.get("status") == "active":
+        _cache_upsert(active_cache, refreshed)
 
 
 def _safe_gate_audit_detail(
@@ -1883,7 +1816,8 @@ def _resolve_kind(raw_kind: Any, target_scope: str, fallback: str = "stable") ->
 
 def _resolve_category(raw_category: Any, fallback: str = "其他") -> str:
     cat = str(raw_category or "").strip()[:16]
-    if not cat or quality_gate.is_sensitive(cat) or quality_gate.META_MEMORY_RE.search(cat):
+    cat_norm = normalize.strip_invisible_and_nfkc(cat)
+    if not cat or quality_gate.is_sensitive(cat) or quality_gate.META_MEMORY_RE.search(cat_norm):
         cat = str(fallback or "其他").strip()[:16] or "其他"
     return cat
 
@@ -1946,12 +1880,27 @@ def _collect_allowed_group_uids(
             if not _is_blocked_deleted(ouid, ref_ts):
                 allowed.add(ouid)
 
-    # 3: Verified active members of gid from DB (profiles.seen_groups_json + raw_messages)
+    # 3: Verified active members of gid from DB (group_members + profiles.seen_groups_json + raw_messages)
     if clean_gid:
+        try:
+            gm_rows = conn.execute(
+                "SELECT user_id, last_seen_ts FROM group_members WHERE group_id = ?",
+                (clean_gid,),
+            ).fetchall()
+            for r in gm_rows:
+                guid = _normalize_user_uid(r["user_id"])
+                if not guid:
+                    continue
+                if not _is_blocked_deleted(guid, int(r["last_seen_ts"] or 0)):
+                    allowed.add(guid)
+        except sqlite3.Error:
+            pass
+
+        escaped_gid = normalize.escape_like(clean_gid)
         prof_rows = conn.execute(
             "SELECT entity_id, seen_groups_json, last_seen_ts, updated_at FROM profiles "
-            "WHERE scope = 'user_public' AND seen_groups_json LIKE ?",
-            (f"%{clean_gid}%",),
+            "WHERE scope = 'user_public' AND seen_groups_json LIKE ? ESCAPE '\\'",
+            (f"%{escaped_gid}%",),
         ).fetchall()
         for r in prof_rows:
             groups = db.json_loads_safe(r["seen_groups_json"], [])
@@ -1987,8 +1936,28 @@ def _load_recent_causal_context(
     window_messages: list[dict[str, Any]],
     lookback_secs: int = 86400,
 ) -> tuple[list[tuple[int, str]], list[dict[str, Any]]]:
-    """Load strictly prior recalled memories `(trace_ts, text)` and prior chat utterances."""
+    """Load strictly prior recalled memories `(trace_ts, text)` and prior chat utterances,
+    filtering out any messages/traces at or before a user's ``deleted_user_ts`` watermark (B-P1-1).
+    """
     cutoff = max(0, int(window_latest_ts or db.now_ts()) - int(lookback_secs))
+    deleted_watermarks = db.get_user_deleted_watermarks(conn)
+    is_grp_ck, _, dm_owner_ck = normalize.parse_chat_key(chat_key)
+
+    def _is_deleted_msg(sender_uid_raw: Any, role_raw: Any, ts_val: int) -> bool:
+        if not deleted_watermarks:
+            return False
+        role_s = str(role_raw or "user").strip().lower()
+        if role_s == "user":
+            suid = db.sanitize_uid(sender_uid_raw)
+            del_cut = deleted_watermarks.get(suid, 0) if suid else 0
+            if del_cut > 0 and ts_val <= del_cut:
+                return True
+        if (not is_grp_ck) and dm_owner_ck:
+            dm_cut = deleted_watermarks.get(dm_owner_ck, 0)
+            if dm_cut > 0 and ts_val <= dm_cut:
+                return True
+        return False
+
     recalled_entries: list[tuple[int, str]] = []
     try:
         trace_rows = conn.execute(
@@ -1999,11 +1968,18 @@ def _load_recent_causal_context(
         ).fetchall()
         for tr in trace_rows:
             tr_ts = int(tr["created_at"] or 0)
+            if (not is_grp_ck) and dm_owner_ck and deleted_watermarks.get(dm_owner_ck, 0) >= tr_ts and deleted_watermarks.get(dm_owner_ck, 0) > 0:
+                continue
             items = db.json_loads_safe(tr["selected_json"], [])
             if not isinstance(items, list):
                 continue
             for it in items:
-                txt = str(it.get("text") or "").strip() if isinstance(it, dict) else ""
+                if not isinstance(it, dict):
+                    continue
+                it_uid = db.sanitize_uid(it.get("owner_uid"))
+                if it_uid and deleted_watermarks.get(it_uid, 0) > 0 and tr_ts <= deleted_watermarks[it_uid]:
+                    continue
+                txt = str(it.get("text") or "").strip()
                 if txt:
                     recalled_entries.append((tr_ts, txt))
     except sqlite3.Error:
@@ -2020,6 +1996,9 @@ def _load_recent_causal_context(
             seen_msg_ids.add(mid)
             if min_window_id == 0 or mid < min_window_id:
                 min_window_id = mid
+        mts = db.parse_ts(m.get("ts"), 0)
+        if _is_deleted_msg(m.get("sender_uid"), m.get("role"), mts):
+            continue
         ext_msgs.append(m)
     try:
         if min_window_id > 0:
@@ -2041,6 +2020,9 @@ def _load_recent_causal_context(
             if hid in seen_msg_ids:
                 continue
             seen_msg_ids.add(hid)
+            hts = db.parse_ts(hr["ts"], 0)
+            if _is_deleted_msg(hr["sender_uid"], hr["role"], hts):
+                continue
             ext_msgs.append(dict(hr))
     except sqlite3.Error:
         pass
@@ -2050,78 +2032,100 @@ def _load_recent_causal_context(
 def _evaluate_op_firewall(
     conn: sqlite3.Connection,
     *,
+    op_type: str = "add",
     op: dict[str, Any],
     target_scope: str,
     owner_uid: str,
     group_id: str,
-    kind: str,
-    fact_key: str,
-    text: str,
+    is_group: bool = False,
+    kind: str = "stable",
+    fact_key: str = "",
+    text: str = "",
     messages_by_id: dict[int, dict[str, Any]],
     window_messages: list[dict[str, Any]],
     recent_recalled: list[tuple[int, str]],
     recent_external_msgs: list[dict[str, Any]],
     window_latest_ts: int,
     bot_qq: str,
+    existing_origin: str = "",
+    retract_false_claim: bool = False,
+    target_text: str = "",
 ) -> dict[str, Any]:
-    """Run deterministic anti-feedback firewall (pragmatic + spans + causal taint + tombstone)."""
-    pm = anti_feedback.normalize_pragmatic_mode(op.get("pragmatic_mode"))
-    if anti_feedback.is_pragmatic_blocked(pm, kind):
-        return {"blocked": True, "reason": f"pragmatic_{pm}"}
-
-    span_info = anti_feedback.verify_evidence_spans(
-        op.get("evidence_spans"),
-        messages_by_id,
-        owner_uid,
-        bot_qq=bot_qq,
-    )
-    if span_info["provided"] and not span_info["verified"]:
-        return {"blocked": True, "reason": "unverified_evidence_spans"}
-
-    if span_info["has_sarcasm_cue"] and str(kind or "").lower() != "joke" and pm != "explicit_correction":
-        return {"blocked": True, "reason": "sarcasm_cue_detected"}
-
-    causal = anti_feedback.classify_causal_origin(
-        candidate_text=text,
+    """Run unified V3 deterministic write firewall via ``firewall.evaluate_write_firewall``."""
+    return firewall.evaluate_write_firewall(
+        conn,
+        op_type=op_type,
+        op=op,
+        target_scope=target_scope,
         owner_uid=owner_uid,
-        pragmatic_mode=pm,
-        cited_msgs=span_info["cited_msgs"],
+        group_id=group_id,
+        is_group=is_group,
+        kind=kind,
+        fact_key=fact_key,
+        text=text,
+        messages_by_id=messages_by_id,
         window_messages=window_messages,
         recent_recalled=recent_recalled,
         recent_external_msgs=recent_external_msgs,
-        kind=kind,
+        window_latest_ts=window_latest_ts,
         bot_qq=bot_qq,
+        existing_origin=existing_origin,
+        retract_false_claim=retract_false_claim,
+        target_text=target_text,
     )
-    if causal["tainted_echo"]:
-        return {"blocked": True, "reason": f"causal_taint_{causal['reason']}"}
 
-    ev_ts = int(span_info["max_ts"] or window_latest_ts or 0)
-    tomb = anti_feedback.check_tombstone_block(
-        conn,
-        scope=target_scope,
-        owner_uid=owner_uid,
-        group_id=group_id,
-        fact_key=fact_key,
-        text=text,
-        event_ts=ev_ts,
-        evidence_origin=causal["origin"],
-        pragmatic_mode=pm,
-    )
-    if tomb is not None:
-        return {"blocked": True, "reason": str(tomb["reason"]), "tombstone_id": tomb["tombstone_id"]}
 
-    return {
-        "blocked": False,
-        "reason": causal["reason"],
-        "origin": causal["origin"],
-        "independent_for_boost": bool(causal["independent_for_boost"]),
-        "span_event_ids": span_info["event_ids"],
-        "event_ts": ev_ts,
-    }
+def _cited_user_text_for_spans(
+    spans: Any,
+    messages_by_id: dict[int, dict[str, Any]],
+    *,
+    owner_uid: str = "",
+) -> str:
+    if not isinstance(spans, list) or not messages_by_id:
+        return ""
+    norm_owner = db.sanitize_uid(owner_uid)
+    parts: list[str] = []
+    seen: set[int] = set()
+    for entry in spans[:5]:
+        if not isinstance(entry, dict):
+            continue
+        raw_mid = entry.get("msg_id")
+        if isinstance(raw_mid, str):
+            raw_mid = raw_mid.strip().lstrip("#")
+        try:
+            mid = int(raw_mid)
+        except (TypeError, ValueError):
+            continue
+        if mid in seen:
+            continue
+        seen.add(mid)
+        m = messages_by_id.get(mid)
+        if isinstance(m, dict) and str(m.get("role") or "user").strip().lower() == "user":
+            if norm_owner and db.sanitize_uid(m.get("sender_uid")) != norm_owner:
+                continue
+            txt = str(m.get("text") or "").strip()
+            if txt:
+                parts.append(txt)
+    return " ".join(parts).strip()
+
+
+def _heal_legacy_future_occurred_at(
+    conn: sqlite3.Connection,
+    row: dict[str, Any],
+    authoritative_date: str,
+) -> None:
+    """If a legacy DB row has an un-clamped future occurred_at > authoritative_date, clamp it in-tx (MEM-H2)."""
+    raw_occ = _normalize_date_str(row.get("occurred_at"))
+    if raw_occ and authoritative_date and raw_occ > authoritative_date:
+        conn.execute(
+            "UPDATE memories SET occurred_at = ? WHERE id = ?",
+            (authoritative_date, str(row["id"])),
+        )
+        row["occurred_at"] = authoritative_date
 
 
 def apply_consolidation_result(
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection | None,
     chat_key: str,
     is_group: bool,
     group_id: str,
@@ -2133,13 +2137,48 @@ def apply_consolidation_result(
     now_ts: int | None = None,
     allowed_group_uids: set[str] | None = None,
     preloaded_causal_context: tuple[list[tuple[int, str]], list[dict[str, Any]]] | None = None,
+    *,
+    db_path: str | None = None,
+    deferred_retract_out: list[dict[str, Any]] | None = None,
+    deferred_never_out: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Apply an adjudicator result atomically inside an active SQLite write transaction.
 
-    Enforces all 4 hard guardrails, scope isolation, code-computed temporal ordering,
-    FTS5 sync, handoff recording, relations/profiles upsert, audit logging, and
-    exact snapshotted `raw_messages` consumption.
+    Enforces V3 Firewall (MEM-C1, MEM-C2), Single Write Gate via ``ledger.py``,
+    retraction FTS5 purge + tombstones (MEM-C4), clamped dates + server clock (MEM-H2),
+    scope isolation, handoff participant tracking, audit logging, and exact
+    snapshotted ``raw_messages`` consumption.
+
+    When called with ``conn=None`` (using ``db_path``), opens its own ``db.write_tx`` and runs
+    retraction/``'never'`` Read-Plan-Apply scrubbing strictly OUTSIDE the write lock (R17 P2-1).
     """
+    if conn is None:
+        eff_now = db.now_ts() if now_ts is None else db.parse_ts(now_ts, db.now_ts())
+        local_retracts: list[dict[str, Any]] = []
+        local_nevers: list[Any] = []
+        with db.write_tx(db_path) as tx_conn:
+            tx_stats = apply_consolidation_result(
+                tx_conn,
+                chat_key,
+                is_group,
+                group_id,
+                dm_uid,
+                window_id,
+                messages,
+                ref_map,
+                result,
+                now_ts=eff_now,
+                allowed_group_uids=allowed_group_uids,
+                preloaded_causal_context=preloaded_causal_context,
+                deferred_retract_out=local_retracts,
+                deferred_never_out=local_nevers,
+            )
+        for r_spec in local_retracts:
+            ledger._run_deferred_retract_scrub(db_path, r_spec, eff_now)
+        if local_nevers:
+            ledger._run_deferred_never_scrub(db_path, local_nevers, now_ts=eff_now)
+        return tx_stats
+
     now = db.now_ts() if now_ts is None else db.parse_ts(now_ts, db.now_ts())
     gid = db.sanitize_uid(group_id) if is_group else ""
     duid = db.sanitize_uid(dm_uid) if not is_group else ""
@@ -2148,6 +2187,7 @@ def apply_consolidation_result(
     msg_ids: list[int] = []
     msg_ts_vals: list[int] = []
     user_event_ids: list[str] = []
+    participant_uids_set: set[str] = set()
     has_any_messages = bool(messages)
     has_user_messages = False
     bot_qq = _get_bot_qq_id()
@@ -2160,14 +2200,17 @@ def apply_consolidation_result(
             except (TypeError, ValueError):
                 pass
         m_role = str(m.get("role") or "user").strip().lower()
-        m_uid = db.sanitize_uid(m.get("sender_uid"))
-        if m_role == "user" and m_uid.lower() != "bot" and (not bot_qq or m_uid != bot_qq):
+        m_uid = normalize.sanitize_uid(m.get("sender_uid"))
+        if m_role == "user" and m_uid and m_uid.lower() != "bot" and (not bot_qq or m_uid != bot_qq):
             has_user_messages = True
+            participant_uids_set.add(m_uid)
             ev_ref = str(m.get("event_uid") or "").strip()
             if not ev_ref and m.get("id") is not None:
                 ev_ref = f"raw:{m['id']}"
             if ev_ref and ev_ref not in user_event_ids:
                 user_event_ids.append(ev_ref)
+        elif m_role == "user" and (not m_uid) and (not bot_qq):
+            has_user_messages = True
         mts = db.parse_ts(m.get("ts"), 0)
         if mts > 0:
             msg_ts_vals.append(mts)
@@ -2176,7 +2219,9 @@ def apply_consolidation_result(
     msg_start_id = min(msg_ids) if msg_ids else 0
     msg_end_id = max(msg_ids) if msg_ids else 0
     window_latest_ts = max(msg_ts_vals) if msg_ts_vals else now
-    window_latest_date = db.ts_to_date(window_latest_ts) or db.today_str(now)
+    raw_win_date = db.ts_to_date(window_latest_ts) or db.today_str(now)
+    window_latest_date = normalize.clamp_occurred_at(raw_win_date) or raw_win_date
+    participant_uids_json = db.json_dumps_compact(sorted(participant_uids_set))
 
     stats: dict[str, Any] = {
         "window_id": window_id,
@@ -2194,84 +2239,13 @@ def apply_consolidation_result(
     payload = result if isinstance(result, dict) else {}
 
     # ------------------------------------------------------------------
-    # Step A: Window Handoff (sensitive / meta / synthetic content sanitized/dropped)
+    # Step A (Window Handoff) runs AFTER Steps B-D (below, before Step E) so same-window
+    # retractions/tombstones, active 'never' writes, and profile nicknames are already
+    # visible in `conn` when validating `session_handoffs` (B-R11 P1-3).
     # ------------------------------------------------------------------
-    handoff = payload.get("window_handoff")
-    if not isinstance(handoff, dict):
-        handoff = {}
-
-    raw_summary = quality_gate.strip_synthetic_blocks(str(handoff.get("summary") or "")).strip()[:500]
-    raw_threads = quality_gate.strip_synthetic_blocks(str(handoff.get("open_threads") or "")).strip()[:300]
-
-    if quality_gate.is_sensitive(raw_summary):
-        db.log_audit(
-            conn,
-            "quality_gate",
-            chat_key,
-            "drop_sensitive_handoff_summary",
-            window_id,
-            {"match_count": len(quality_gate.find_sensitive_matches(raw_summary))},
-            created_at=now,
-        )
-        summary_clean = ""
-    elif _has_meta_or_synthetic(raw_summary):
-        db.log_audit(
-            conn,
-            "quality_gate",
-            chat_key,
-            "drop_meta_handoff_summary",
-            window_id,
-            {"reason": "meta_or_synthetic"},
-            created_at=now,
-        )
-        summary_clean = ""
-    else:
-        summary_clean = raw_summary
-
-    if quality_gate.is_sensitive(raw_threads):
-        db.log_audit(
-            conn,
-            "quality_gate",
-            chat_key,
-            "drop_sensitive_handoff_threads",
-            window_id,
-            {"match_count": len(quality_gate.find_sensitive_matches(raw_threads))},
-            created_at=now,
-        )
-        threads_clean = ""
-    elif _has_meta_or_synthetic(raw_threads):
-        db.log_audit(
-            conn,
-            "quality_gate",
-            chat_key,
-            "drop_meta_handoff_threads",
-            window_id,
-            {"reason": "meta_or_synthetic"},
-            created_at=now,
-        )
-        threads_clean = ""
-    else:
-        threads_clean = raw_threads
-
-    if summary_clean or threads_clean:
-        conn.execute(
-            "INSERT OR REPLACE INTO session_handoffs("
-            "window_id, chat_key, scope, msg_start_id, msg_end_id, summary, open_threads, created_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                window_id,
-                chat_key,
-                chat_scope,
-                msg_start_id,
-                msg_end_id,
-                summary_clean,
-                threads_clean,
-                now,
-            ),
-        )
 
     # ------------------------------------------------------------------
-    # Step B: Apply ops[] with live active_cache & temporal/scope/firewall guards
+    # Step B: Apply ops[] with V3 firewall + ledger Single Write Gate
     # ------------------------------------------------------------------
     messages_by_id: dict[int, dict[str, Any]] = {}
     for _m in messages or ():
@@ -2288,10 +2262,24 @@ def apply_consolidation_result(
         )
     session_day_token = f"{chat_key}:{window_latest_date}"
 
+    def _reject(
+        action: str,
+        target_id: str = "",
+        detail: dict[str, Any] | None = None,
+        *,
+        count: int = 1,
+    ) -> None:
+        db.log_audit(conn, "quality_gate", chat_key, action, target_id, detail or {}, created_at=now)
+        stats["rejected"] += count
+
+    def _audit_ok(action: str, target_id: str, detail: dict[str, Any]) -> None:
+        db.log_audit(conn, "consolidate", chat_key, action, target_id, detail, created_at=now)
+
     def _check_firewall_or_reject(
         op_dict: dict[str, Any],
         op_label: str,
         *,
+        op_type: str = "add",
         scope_val: str,
         owner_val: str,
         group_val: str,
@@ -2299,14 +2287,19 @@ def apply_consolidation_result(
         fk_val: str,
         text_val: str,
         target_id: str = "",
+        existing_origin: str = "",
+        retract_false_claim: bool = False,
+        target_text: str = "",
         extra_audit: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         fw_res = _evaluate_op_firewall(
             conn,
+            op_type=op_type,
             op=op_dict,
             target_scope=scope_val,
             owner_uid=owner_val,
             group_id=group_val,
+            is_group=is_group,
             kind=kind_val,
             fact_key=fk_val,
             text=text_val,
@@ -2316,21 +2309,15 @@ def apply_consolidation_result(
             recent_external_msgs=recent_external_msgs,
             window_latest_ts=window_latest_ts,
             bot_qq=bot_qq,
+            existing_origin=existing_origin,
+            retract_false_claim=retract_false_claim,
+            target_text=target_text,
         )
         if fw_res["blocked"]:
             detail = {"op": op_label, "window_id": window_id}
             if extra_audit:
                 detail.update(extra_audit)
-            db.log_audit(
-                conn,
-                "quality_gate",
-                chat_key,
-                "reject_" + str(fw_res["reason"]),
-                target_id,
-                detail,
-                created_at=now,
-            )
-            stats["rejected"] += 1
+            _reject("reject_" + str(fw_res["reason"]), target_id, detail)
             return None
         return fw_res
 
@@ -2347,125 +2334,149 @@ def apply_consolidation_result(
             eff_allowed_group_uids = _collect_allowed_group_uids(
                 conn, chat_key, gid, messages or [], safe_ref_map
             )
+
+    def _resolve_live_target(
+        op_dict: dict[str, Any],
+        op_label: str,
+        *,
+        skip_ids: set[str] | None = None,
+        include_scope_owner_on_asst: bool = False,
+    ) -> tuple[str, dict[str, Any]] | None:
+        t_ref = str(op_dict.get("target_ref") or "").strip()
+        ref_entry = safe_ref_map.get(t_ref)
+        if not isinstance(ref_entry, dict) or not ref_entry.get("id"):
+            _reject("reject_invalid_ref", "", {"op": op_label, "target_ref": t_ref, "window_id": window_id})
+            return None
+        if str(op_dict.get("scope_type") or "").strip():
+            _, sc_err = _resolve_op_scope(op_dict, is_group, gid, duid)
+            if sc_err:
+                _reject(
+                    "reject_" + sc_err,
+                    str(ref_entry.get("id") or ""),
+                    {"op": op_label, "scope_type": op_dict.get("scope_type"), "window_id": window_id},
+                )
+                return None
+        live_row = _fetch_memory_by_id(conn, str(ref_entry["id"]))
+        if live_row is None or live_row["status"] != "active":
+            _reject(
+                "reject_target_not_active",
+                str(ref_entry.get("id") or ""),
+                {"op": op_label, "target_ref": t_ref, "window_id": window_id},
+            )
+            return None
+        if not db.is_write_scope_allowed(is_group, gid, duid, live_row["scope"]):
+            _reject(
+                "reject_scope_violation",
+                live_row["id"],
+                {"op": op_label, "target_scope": live_row["scope"], "window_id": window_id},
+            )
+            return None
+        if not _op_owner_matches_live(op_dict, live_row):
+            _reject(
+                "reject_owner_mismatch",
+                live_row["id"],
+                {
+                    "op": op_label,
+                    "op_owner_uid": str(op_dict.get("owner_uid") or "")[:40],
+                    "live_owner_uid": live_row["owner_uid"],
+                    "window_id": window_id,
+                },
+            )
+            return None
+        if skip_ids and live_row["id"] in skip_ids:
+            return None
+        if assistant_only_window:
+            asst_detail: dict[str, Any] = {"op": op_label, "window_id": window_id}
+            if include_scope_owner_on_asst:
+                asst_detail["scope"] = live_row["scope"]
+                asst_detail["owner_uid"] = live_row["owner_uid"]
+            _reject("reject_assistant_only_evidence", live_row["id"], asst_detail)
+            return None
+        return t_ref, live_row
+
+    def _exec_supersede(
+        old_row: dict[str, Any],
+        *,
+        text_v: str,
+        fk_v: str,
+        kind_v: str,
+        cat_v: str,
+        kws_v: list[str],
+        imp_v: int,
+        date_v: str,
+        dp_v: str,
+        fw_res: dict[str, Any],
+        op_dict: dict[str, Any],
+        extra_olds: list[dict[str, Any]],
+        fail_fallback: str,
+        fail_detail: dict[str, Any],
+    ) -> str | None:
+        sup_res = ledger.supersede_memory(
+            conn,
+            old_mem_id=old_row["id"],
+            text=text_v,
+            fact_key=fk_v,
+            kind=kind_v,
+            category=cat_v,
+            keywords=kws_v,
+            importance=imp_v,
+            occurred_at=date_v,
+            source_window_id=window_id,
+            source_event_ids=fw_res["span_event_ids"],
+            provenance="user_stated",
+            confidence=None,
+            disclosure_policy=dp_v,
+            evidence_origin=str(fw_res["origin"]),
+            session_token=session_day_token,
+            pragmatic_mode=str(op_dict.get("pragmatic_mode") or ""),
+            event_ts=int(fw_res["event_ts"] or window_latest_ts),
+            now_ts=now,
+            actor="",
+            check_tombstone=True,
+            check_quality=True,
+            bot_qq_id=bot_qq,
+            deferred_never_out=deferred_never_out,
+        )
+        if not sup_res.get("ok"):
+            _reject("reject_" + str(sup_res.get("reason") or fail_fallback), old_row["id"], fail_detail)
+            return None
+        new_id = str(sup_res["id"])
+        _cache_remove(active_cache, old_row["scope"], old_row["owner_uid"], old_row["id"])
+        for eo in extra_olds:
+            _mark_superseded_row(conn, active_cache, eo, new_id, window_id, now)
+        new_row = _fetch_memory_by_id(conn, new_id)
+        if new_row is not None:
+            _cache_upsert(active_cache, new_row)
+        stats["new_memory_ids"].append(new_id)
+        return new_id
+
     raw_ops = payload.get("ops")
     ops_list = raw_ops if isinstance(raw_ops, list) else []
 
-    for op in ops_list:
-        if not isinstance(op, dict):
+    for raw_op in ops_list:
+        if not isinstance(raw_op, dict):
             stats["rejected"] += 1
             continue
 
+        # MEM-C2: Strip LLM provenance/lineage/confidence/status spoofing BEFORE any processing.
+        op = firewall.sanitize_llm_provenance(raw_op)
+
         op_name = str(op.get("op") or "").strip().lower()
         if op_name not in _ALLOWED_OPS:
-            db.log_audit(
-                conn,
-                "quality_gate",
-                chat_key,
-                "reject_unsupported_op",
-                "",
-                {"op": op_name, "window_id": window_id},
-                created_at=now,
-            )
-            stats["rejected"] += 1
+            _reject("reject_unsupported_op", "", {"op": op_name, "window_id": window_id})
             continue
 
         # ---- reinforce ----
         if op_name == "reinforce":
-            target_ref = str(op.get("target_ref") or "").strip()
-            ref_entry = safe_ref_map.get(target_ref)
-            if not isinstance(ref_entry, dict) or not ref_entry.get("id"):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_invalid_ref",
-                    "",
-                    {"op": "reinforce", "target_ref": target_ref, "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
+            resolved = _resolve_live_target(op, "reinforce", skip_ids=reinforced_ids)
+            if resolved is None:
                 continue
-
-            # If scope_type was explicitly specified, verify it doesn't violate window boundary
-            if str(op.get("scope_type") or "").strip():
-                _, scope_err = _resolve_op_scope(op, is_group, gid, duid)
-                if scope_err:
-                    db.log_audit(
-                        conn,
-                        "quality_gate",
-                        chat_key,
-                        "reject_" + scope_err,
-                        str(ref_entry.get("id") or ""),
-                        {"op": "reinforce", "scope_type": op.get("scope_type"), "window_id": window_id},
-                        created_at=now,
-                    )
-                    stats["rejected"] += 1
-                    continue
-
-            live = _fetch_memory_by_id(conn, str(ref_entry["id"]))
-            if live is None or live["status"] != "active":
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_target_not_active",
-                    str(ref_entry.get("id") or ""),
-                    {"op": "reinforce", "target_ref": target_ref, "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
-
-            if not db.is_write_scope_allowed(is_group, gid, duid, live["scope"]):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_scope_violation",
-                    live["id"],
-                    {"op": "reinforce", "target_scope": live["scope"], "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
-
-            if not _op_owner_matches_live(op, live):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_owner_mismatch",
-                    live["id"],
-                    {
-                        "op": "reinforce",
-                        "op_owner_uid": str(op.get("owner_uid") or "")[:40],
-                        "live_owner_uid": live["owner_uid"],
-                        "window_id": window_id,
-                    },
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
-
-            if live["id"] in reinforced_ids:
-                continue
-
-            if assistant_only_window:
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_assistant_only_evidence",
-                    live["id"],
-                    {"op": "reinforce", "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
+            target_ref, live = resolved
 
             fw = _check_firewall_or_reject(
                 op,
                 "reinforce",
+                op_type="reinforce",
                 scope_val=live["scope"],
                 owner_val=live["owner_uid"],
                 group_val=live["group_id"],
@@ -2473,15 +2484,22 @@ def apply_consolidation_result(
                 fk_val=live["fact_key"],
                 text_val=live["text"],
                 target_id=live["id"],
+                existing_origin=ledger._effective_trust_origin(live),
                 extra_audit={"target_ref": target_ref},
             )
             if fw is None:
                 continue
 
-            op_evts = (
-                fw["span_event_ids"]
-                or _normalize_event_id_list(op.get("source_event_ids"))
-                or user_event_ids
+            req_rf_dp = (
+                firewall.normalize_memory_disclosure_policy(
+                    op.get("disclosure_policy"),
+                    text=str(live.get("text") or ""),
+                    category=str(live.get("category") or ""),
+                    keywords=op.get("keywords"),
+                    allow_never=False,
+                )
+                if op.get("disclosure_policy") is not None
+                else None
             )
             updated = _reinforce_memory_row(
                 conn,
@@ -2490,260 +2508,131 @@ def apply_consolidation_result(
                 op.get("keywords"),
                 window_latest_ts,
                 now,
-                source_event_ids=op_evts,
-                incoming_lineage_id=str(op.get("root_lineage_id") or ""),
+                source_event_ids=fw["span_event_ids"],
+                incoming_lineage_id="",
                 session_token=session_day_token,
                 independent_for_boost=fw["independent_for_boost"],
+                evidence_origin=str(fw["origin"]),
+                disclosure_policy=req_rf_dp,
+                source_window_id=window_id,
+                deferred_never_out=deferred_never_out,
             )
+            if updated is None:
+                _reject(
+                    "reject_reinforce_ledger_failed",
+                    live["id"],
+                    {"op": "reinforce", "target_ref": target_ref, "window_id": window_id},
+                )
+                continue
             reinforced_ids.add(live["id"])
-            db.log_audit(
-                conn,
-                "consolidate",
-                chat_key,
+            _audit_ok(
                 "reinforce",
                 live["id"],
-                {
-                    "window_id": window_id,
-                    "target_ref": target_ref,
-                    "proof_count": updated["proof_count"],
-                },
-                created_at=now,
+                {"window_id": window_id, "target_ref": target_ref, "proof_count": updated["proof_count"]},
             )
             stats["reinforced"] += 1
             continue
 
-        # ---- end ----
+        # ---- end (MEM-C1, MEM-C4) ----
         if op_name == "end":
-            target_ref = str(op.get("target_ref") or "").strip()
-            ref_entry = safe_ref_map.get(target_ref)
-            if not isinstance(ref_entry, dict) or not ref_entry.get("id"):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_invalid_ref",
-                    "",
-                    {"op": "end", "target_ref": target_ref, "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
+            resolved = _resolve_live_target(op, "end", include_scope_owner_on_asst=True)
+            if resolved is None:
                 continue
+            target_ref, live = resolved
 
-            if str(op.get("scope_type") or "").strip():
-                _, scope_err = _resolve_op_scope(op, is_group, gid, duid)
-                if scope_err:
-                    db.log_audit(
-                        conn,
-                        "quality_gate",
-                        chat_key,
-                        "reject_" + scope_err,
-                        str(ref_entry.get("id") or ""),
-                        {"op": "end", "scope_type": op.get("scope_type"), "window_id": window_id},
-                        created_at=now,
-                    )
-                    stats["rejected"] += 1
-                    continue
-
-            live = _fetch_memory_by_id(conn, str(ref_entry["id"]))
-            if live is None or live["status"] != "active":
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_target_not_active",
-                    str(ref_entry.get("id") or ""),
-                    {"op": "end", "target_ref": target_ref, "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
-
-            if not db.is_write_scope_allowed(is_group, gid, duid, live["scope"]):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_scope_violation",
-                    live["id"],
-                    {"op": "end", "target_scope": live["scope"], "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
-
-            if not _op_owner_matches_live(op, live):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_owner_mismatch",
-                    live["id"],
-                    {
-                        "op": "end",
-                        "op_owner_uid": str(op.get("owner_uid") or "")[:40],
-                        "live_owner_uid": live["owner_uid"],
-                        "window_id": window_id,
-                    },
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
-
-            if assistant_only_window:
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_assistant_only_evidence",
-                    live["id"],
-                    {
-                        "op": "end",
-                        "scope": live["scope"],
-                        "owner_uid": live["owner_uid"],
-                        "window_id": window_id,
-                    },
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
-
-            hist_json = _append_history(
-                live.get("history_json"),
-                {
-                    "action": "end",
-                    "retract_false_claim": bool(op.get("retract_false_claim")),
-                    "window_id": window_id,
-                    "ts": now,
-                },
+            is_retract = op.get("retract_false_claim") is True
+            # MEM-C1: Enforce full V3 Write Firewall on `end` (requires verified evidence_spans,
+            # self-authorship for user-owned memories, and blocks sarcasm / polite acks).
+            fw_end = _check_firewall_or_reject(
+                op,
+                "end",
+                op_type="end",
+                scope_val=live["scope"],
+                owner_val=live["owner_uid"],
+                group_val=live["group_id"],
+                kind_val=live["kind"],
+                fk_val=live["fact_key"],
+                text_val="",
+                target_id=live["id"],
+                retract_false_claim=is_retract,
+                target_text=str(live.get("text") or ""),
+                extra_audit={"target_ref": target_ref, "retract_false_claim": is_retract},
             )
-            conn.execute(
-                "UPDATE memories SET status = 'ended', ended_at = ?, "
-                "history_json = ?, updated_at = ? "
-                "WHERE id = ?",
-                (window_latest_ts, hist_json, now, live["id"]),
+            if fw_end is None:
+                continue
+
+            cited_end_text = _cited_user_text_for_spans(
+                op.get("evidence_spans"),
+                messages_by_id,
+                owner_uid=str(live.get("owner_uid") or ""),
+            )
+            if firewall.is_polite_ack(cited_end_text):
+                _reject(
+                    "reject_end_polite_ack",
+                    live["id"],
+                    {"op": "end", "target_ref": target_ref, "window_id": window_id},
+                )
+                continue
+
+            end_ev_ts = int(fw_end["event_ts"] or window_latest_ts)
+            cause_ev = (
+                fw_end["span_event_ids"][-1]
+                if fw_end.get("span_event_ids")
+                else (user_event_ids[-1] if user_event_ids else "")
             )
             tombstone_id = 0
-            if op.get("retract_false_claim") is True:
-                tombstone_id = anti_feedback.record_false_claim_tombstone(
+            if is_retract:
+                # MEM-C4: False-claim retraction transitions to status='retracted',
+                # immediately deletes FTS5, and records an indexed epoch tombstone.
+                ret_res = ledger.retract_memory(
                     conn,
-                    scope=live["scope"],
-                    owner_uid=live["owner_uid"],
-                    group_id=live["group_id"],
-                    fact_key=live["fact_key"],
-                    text=live["text"],
-                    retracted_at_ts=window_latest_ts,
-                    cause_event_uid=(user_event_ids[-1] if user_event_ids else ""),
+                    mem_id=live["id"],
+                    now_ts=now,
+                    actor="consolidate",
                     reason="user_denied_false_claim",
-                    now=now,
+                    retracted_at_ts=end_ev_ts,
+                    cause_event_uid=cause_ev,
+                    deferred_retract_out=deferred_retract_out,
                 )
-            # Retain the index entry for explicit historical queries.
+                if not ret_res.get("ok"):
+                    stats["rejected"] += 1
+                    continue
+                tombstone_id = int(ret_res.get("tombstone_id") or 0)
+            else:
+                end_res = ledger.end_memory(
+                    conn,
+                    mem_id=live["id"],
+                    ended_at=end_ev_ts,
+                    now_ts=now,
+                    source_window_id=window_id,
+                    actor="",
+                    reason="ended_in_consolidation",
+                    retract_false_claim=False,
+                )
+                if not end_res.get("ok"):
+                    stats["rejected"] += 1
+                    continue
             _cache_remove(active_cache, live["scope"], live["owner_uid"], live["id"])
-            db.log_audit(
-                conn,
-                "consolidate",
-                chat_key,
-                "end",
+            _audit_ok(
+                "retract" if is_retract else "end",
                 live["id"],
                 {
                     "window_id": window_id,
                     "target_ref": target_ref,
+                    "retract_false_claim": is_retract,
                     "tombstone_id": tombstone_id,
                 },
-                created_at=now,
             )
             stats["ended"] += 1
             continue
 
         # ---- supersede ----
         if op_name == "supersede":
-            target_ref = str(op.get("target_ref") or "").strip()
-            ref_entry = safe_ref_map.get(target_ref)
-            if not isinstance(ref_entry, dict) or not ref_entry.get("id"):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_invalid_ref",
-                    "",
-                    {"op": "supersede", "target_ref": target_ref, "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
+            resolved = _resolve_live_target(op, "supersede", include_scope_owner_on_asst=True)
+            if resolved is None:
                 continue
-
-            if str(op.get("scope_type") or "").strip():
-                _, scope_err = _resolve_op_scope(op, is_group, gid, duid)
-                if scope_err:
-                    db.log_audit(
-                        conn,
-                        "quality_gate",
-                        chat_key,
-                        "reject_" + scope_err,
-                        str(ref_entry.get("id") or ""),
-                        {"op": "supersede", "scope_type": op.get("scope_type"), "window_id": window_id},
-                        created_at=now,
-                    )
-                    stats["rejected"] += 1
-                    continue
-
-            live = _fetch_memory_by_id(conn, str(ref_entry["id"]))
-            if live is None or live["status"] != "active":
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_target_not_active",
-                    str(ref_entry.get("id") or ""),
-                    {"op": "supersede", "target_ref": target_ref, "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
-
+            target_ref, live = resolved
             target_scope = live["scope"]
-            if not db.is_write_scope_allowed(is_group, gid, duid, target_scope):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_scope_violation",
-                    live["id"],
-                    {"op": "supersede", "target_scope": target_scope, "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
-
-            if not _op_owner_matches_live(op, live):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_owner_mismatch",
-                    live["id"],
-                    {
-                        "op": "supersede",
-                        "op_owner_uid": str(op.get("owner_uid") or "")[:40],
-                        "live_owner_uid": live["owner_uid"],
-                        "window_id": window_id,
-                    },
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
-
-            if assistant_only_window:
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_assistant_only_evidence",
-                    live["id"],
-                    {"op": "supersede", "scope": target_scope, "owner_uid": live["owner_uid"], "window_id": window_id},
-                    created_at=now,
-                )
-                stats["rejected"] += 1
-                continue
 
             new_text = str(op.get("text") or "").strip()
             raw_fk = str(op.get("fact_key") or "").strip()
@@ -2762,16 +2651,11 @@ def apply_consolidation_result(
                 existing_active=other_active,
             )
             if gate["action"] == "reject":
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
+                _reject(
                     "reject_" + str(gate["reason"]),
                     live["id"],
                     _safe_gate_audit_detail("supersede", window_id, gate, new_text),
-                    created_at=now,
                 )
-                stats["rejected"] += 1
                 continue
 
             # If new_text is identical (or practically identical without factual/numeric change) -> treat as reinforce
@@ -2782,12 +2666,10 @@ def apply_consolidation_result(
             ):
                 if live["id"] in reinforced_ids:
                     continue
-                if assistant_only_window:
-                    stats["rejected"] += 1
-                    continue
                 fw_eq = _check_firewall_or_reject(
                     op,
                     "supersede",
+                    op_type="reinforce",
                     scope_val=live["scope"],
                     owner_val=live["owner_uid"],
                     group_val=live["group_id"],
@@ -2795,15 +2677,11 @@ def apply_consolidation_result(
                     fk_val=live["fact_key"],
                     text_val=live["text"],
                     target_id=live["id"],
+                    existing_origin=ledger._effective_trust_origin(live),
                     extra_audit={"target_ref": target_ref},
                 )
                 if fw_eq is None:
                     continue
-                op_evts = (
-                    fw_eq["span_event_ids"]
-                    or _normalize_event_id_list(op.get("source_event_ids"))
-                    or user_event_ids
-                )
                 updated = _reinforce_memory_row(
                     conn,
                     active_cache,
@@ -2811,39 +2689,34 @@ def apply_consolidation_result(
                     op.get("keywords"),
                     window_latest_ts,
                     now,
-                    source_event_ids=op_evts,
-                    incoming_lineage_id=str(op.get("root_lineage_id") or ""),
+                    source_event_ids=fw_eq["span_event_ids"],
+                    incoming_lineage_id="",
                     session_token=session_day_token,
                     independent_for_boost=fw_eq["independent_for_boost"],
+                    evidence_origin=str(fw_eq["origin"]),
+                    source_window_id=window_id,
                 )
+                if updated is None:
+                    stats["rejected"] += 1
+                    continue
                 reinforced_ids.add(live["id"])
-                db.log_audit(
-                    conn,
-                    "consolidate",
-                    chat_key,
+                _audit_ok(
                     "reinforce_identical_supersede",
                     live["id"],
-                    {
-                        "window_id": window_id,
-                        "target_ref": target_ref,
-                        "proof_count": updated["proof_count"],
-                    },
-                    created_at=now,
+                    {"window_id": window_id, "target_ref": target_ref, "proof_count": updated["proof_count"]},
                 )
                 stats["reinforced"] += 1
                 continue
 
-            # CODE-COMPUTED TEMPORAL GUARD: strictly older message CANNOT supersede newer fact
-            new_date = _effective_date(op.get("occurred_at"), window_latest_ts) or window_latest_date
-            old_date = _effective_date(
-                live.get("occurred_at"),
-                live.get("last_mentioned_ts") or live.get("created_at"),
+            # MEM-H2: Clamp occurred_at <= window_latest_date & compare against server-bounded row date.
+            new_date = _clamped_effective_date(
+                op.get("occurred_at"),
+                max_date=window_latest_date,
+                fallback_date=window_latest_date,
             )
+            old_date = _authoritative_row_date(live)
             if old_date and new_date and new_date < old_date:
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
+                _reject(
                     "reject_out_of_order_supersede",
                     live["id"],
                     {
@@ -2853,9 +2726,7 @@ def apply_consolidation_result(
                         "old_date": old_date,
                         "text": new_text[:80],
                     },
-                    created_at=now,
                 )
-                stats["rejected"] += 1
                 continue
 
             # If new_text near-duplicates a DIFFERENT active memory, reinforce that one & supersede old target
@@ -2865,45 +2736,61 @@ def apply_consolidation_result(
                     fw_merge = _check_firewall_or_reject(
                         op,
                         "supersede_into_existing",
-                        scope_val=matched["scope"],
-                        owner_val=matched["owner_uid"],
-                        group_val=matched["group_id"],
+                        op_type="supersede",
+                        scope_val=live["scope"],
+                        owner_val=live["owner_uid"],
+                        group_val=live["group_id"],
                         kind_val=matched["kind"],
                         fk_val=matched["fact_key"],
                         text_val=new_text,
                         target_id=matched["id"],
+                        existing_origin=firewall.highest_trust_origin(
+                            ledger._effective_trust_origin(live),
+                            ledger._effective_trust_origin(matched),
+                        ),
                         extra_audit={"old_id": live["id"], "target_ref": target_ref},
                     )
                     if fw_merge is None:
                         continue
+                    llm_dp_merge = firewall.normalize_memory_disclosure_policy(
+                        op.get("disclosure_policy"),
+                        text=new_text,
+                        category=str(matched.get("category") or ""),
+                        keywords=op.get("keywords"),
+                        allow_never=False,
+                    )
+                    eff_dp_merge = ledger.strictest_disclosure_policy(
+                        matched.get("disclosure_policy") or "normal",
+                        ledger.strictest_disclosure_policy(
+                            live.get("disclosure_policy") or "normal", llm_dp_merge
+                        ),
+                    )
                     if matched["id"] not in reinforced_ids:
-                        op_evts = (
-                            fw_merge["span_event_ids"]
-                            or _normalize_event_id_list(op.get("source_event_ids"))
-                            or user_event_ids
-                        )
-                        _reinforce_memory_row(
+                        rf_m = _reinforce_memory_row(
                             conn,
                             active_cache,
                             matched,
                             op.get("keywords"),
                             window_latest_ts,
                             now,
-                            source_event_ids=op_evts,
-                            incoming_lineage_id=str(op.get("root_lineage_id") or ""),
+                            source_event_ids=fw_merge["span_event_ids"],
+                            incoming_lineage_id="",
                             session_token=session_day_token,
                             independent_for_boost=fw_merge["independent_for_boost"],
+                            evidence_origin=str(fw_merge["origin"]),
+                            disclosure_policy=eff_dp_merge,
+                            source_window_id=window_id,
+                            deferred_never_out=deferred_never_out,
                         )
+                        if rf_m is None:
+                            stats["rejected"] += 1
+                            continue
                         reinforced_ids.add(matched["id"])
                     _mark_superseded_row(conn, active_cache, live, matched["id"], window_id, now)
-                    db.log_audit(
-                        conn,
-                        "consolidate",
-                        chat_key,
+                    _audit_ok(
                         "supersede_into_existing",
                         matched["id"],
                         {"window_id": window_id, "old_id": live["id"], "target_ref": target_ref},
-                        created_at=now,
                     )
                     stats["superseded"] += 1
                     continue
@@ -2915,26 +2802,15 @@ def apply_consolidation_result(
 
             # Mirror add's same-fact_key temporal/dedup guard against OTHER active memories of this owner
             extra_to_supersede: list[dict[str, Any]] = []
+            same_key_others: list[dict[str, Any]] = []
             if norm_fk:
                 same_key_others = [m for m in other_active if m.get("fact_key") == norm_fk]
                 if same_key_others:
-                    other_dates = [
-                        (
-                            m,
-                            _effective_date(
-                                m.get("occurred_at"),
-                                m.get("last_mentioned_ts") or m.get("created_at"),
-                            ),
-                        )
-                        for m in same_key_others
-                    ]
+                    other_dates = [(m, _authoritative_row_date(m)) for m in same_key_others]
                     valid_other_dates = [d for _, d in other_dates if d]
                     max_other_date = max(valid_other_dates) if valid_other_dates else ""
                     if max_other_date and new_date and new_date < max_other_date:
-                        db.log_audit(
-                            conn,
-                            "quality_gate",
-                            chat_key,
+                        _reject(
                             "reject_out_of_order_supersede",
                             same_key_others[0]["id"],
                             {
@@ -2945,15 +2821,17 @@ def apply_consolidation_result(
                                 "old_date": max_other_date,
                                 "text": new_text[:80],
                             },
-                            created_at=now,
                         )
-                        stats["rejected"] += 1
                         continue
                     extra_to_supersede = [
                         m for m, od in other_dates if od and new_date and new_date > od
                     ]
 
-            new_kind = _resolve_kind(op.get("kind"), target_scope, fallback=live["kind"])
+            new_kind = (
+                "group_event"
+                if (target_scope.startswith("group:") and not live["owner_uid"])
+                else _resolve_kind(op.get("kind"), "user_public", fallback=live["kind"])
+            )
             new_cat = _resolve_category(op.get("category"), fallback=live["category"])
             new_imp = _clamp_importance(op.get("importance"), default=int(live.get("importance") or 3))
             new_kws = _clean_keywords(op.get("keywords"), fallback_text=new_text)
@@ -2961,6 +2839,7 @@ def apply_consolidation_result(
             fw = _check_firewall_or_reject(
                 op,
                 "supersede",
+                op_type="supersede",
                 scope_val=target_scope,
                 owner_val=live["owner_uid"],
                 group_val=live["group_id"],
@@ -2968,57 +2847,58 @@ def apply_consolidation_result(
                 fk_val=norm_fk,
                 text_val=new_text,
                 target_id=live["id"],
+                existing_origin=ledger._effective_trust_origin(live),
                 extra_audit={"target_ref": target_ref},
             )
             if fw is None:
                 continue
 
-            op_evts = (
-                fw["span_event_ids"]
-                or _normalize_event_id_list(op.get("source_event_ids"))
-                or user_event_ids
-            )
-            new_row = _insert_memory_row(
-                conn,
-                active_cache,
-                scope=target_scope,
-                owner_uid=live["owner_uid"],
-                group_id=live["group_id"],
-                kind=new_kind,
-                category=new_cat,
-                fact_key=norm_fk,
+            # MEM-C1: Enforce trust-tier supremacy across all same-fact_key active rows
+            if any(
+                not ledger.can_overwrite_trust(fw["origin"], ledger._effective_trust_origin(m))
+                for m in same_key_others
+            ):
+                _reject(
+                    "reject_trust_tier_supremacy_blocked",
+                    live["id"],
+                    {"op": "supersede", "fact_key": norm_fk, "origin": fw["origin"], "window_id": window_id},
+                )
+                continue
+
+            _heal_legacy_future_occurred_at(conn, live, old_date)
+            llm_dp = firewall.normalize_memory_disclosure_policy(
+                op.get("disclosure_policy"),
                 text=new_text,
+                category=new_cat,
                 keywords=new_kws,
-                importance=new_imp,
-                occurred_at=new_date,
-                last_mentioned_ts=window_latest_ts,
-                source_window_id=window_id,
-                history=[
-                    {
-                        "action": "supersede_from",
-                        "prev_id": live["id"],
-                        "window_id": window_id,
-                        "ts": now,
-                    }
-                ],
-                now=now,
-                source_event_ids=op_evts,
-                provenance=str(op.get("provenance") or "user_stated"),
-                root_lineage_id=str(op.get("root_lineage_id") or live.get("root_lineage_id") or live["id"]),
-                disclosure_policy=str(op.get("disclosure_policy") or ""),
-                evidence_origin=str(fw["origin"]),
-                session_token=session_day_token,
+                allow_never=False,
             )
-            _mark_superseded_row(conn, active_cache, live, new_row["id"], window_id, now)
+            eff_dp = ledger.strictest_disclosure_policy(live.get("disclosure_policy") or "normal", llm_dp)
             for extra_old in extra_to_supersede:
-                _mark_superseded_row(conn, active_cache, extra_old, new_row["id"], window_id, now)
-            stats["new_memory_ids"].append(new_row["id"])
-            db.log_audit(
-                conn,
-                "consolidate",
-                chat_key,
+                eff_dp = ledger.strictest_disclosure_policy(
+                    eff_dp, extra_old.get("disclosure_policy") or "normal"
+                )
+            new_id = _exec_supersede(
+                live,
+                text_v=new_text,
+                fk_v=norm_fk,
+                kind_v=new_kind,
+                cat_v=new_cat,
+                kws_v=new_kws,
+                imp_v=new_imp,
+                date_v=new_date,
+                dp_v=eff_dp,
+                fw_res=fw,
+                op_dict=op,
+                extra_olds=extra_to_supersede,
+                fail_fallback="supersede_rejected",
+                fail_detail={"op": "supersede", "target_ref": target_ref, "window_id": window_id},
+            )
+            if new_id is None:
+                continue
+            _audit_ok(
                 "supersede",
-                new_row["id"],
+                new_id,
                 {
                     "window_id": window_id,
                     "old_id": live["id"],
@@ -3027,7 +2907,6 @@ def apply_consolidation_result(
                     "old_date": old_date,
                     "fact_key": norm_fk,
                 },
-                created_at=now,
             )
             stats["superseded"] += 1
             continue
@@ -3035,16 +2914,7 @@ def apply_consolidation_result(
         # ---- add ----
         target_scope, scope_err = _resolve_op_scope(op, is_group, gid, duid)
         if scope_err:
-            db.log_audit(
-                conn,
-                "quality_gate",
-                chat_key,
-                "reject_" + scope_err,
-                "",
-                {"op": "add", "scope_type": op.get("scope_type"), "window_id": window_id},
-                created_at=now,
-            )
-            stats["rejected"] += 1
+            _reject("reject_" + scope_err, "", {"op": "add", "scope_type": op.get("scope_type"), "window_id": window_id})
             continue
 
         if target_scope.startswith("group:"):
@@ -3055,28 +2925,18 @@ def apply_consolidation_result(
             if raw_owner_str:
                 raw_owner = _normalize_user_uid(raw_owner_str)
                 if not raw_owner:
-                    db.log_audit(
-                        conn,
-                        "quality_gate",
-                        chat_key,
+                    _reject(
                         "reject_invalid_owner_uid",
                         "",
                         {"op": "add", "owner_uid": raw_owner_str[:40], "expected_dm_uid": duid, "window_id": window_id},
-                        created_at=now,
                     )
-                    stats["rejected"] += 1
                     continue
                 if raw_owner != duid:
-                    db.log_audit(
-                        conn,
-                        "quality_gate",
-                        chat_key,
+                    _reject(
                         "reject_scope_violation",
                         "",
                         {"op": "add", "owner_uid": raw_owner, "expected_dm_uid": duid, "window_id": window_id},
-                        created_at=now,
                     )
-                    stats["rejected"] += 1
                     continue
             owner_uid = duid
             row_group_id = ""
@@ -3085,54 +2945,108 @@ def apply_consolidation_result(
             raw_owner_str = str(op.get("owner_uid") or "").strip()
             owner_uid = _normalize_user_uid(raw_owner_str)
             if not owner_uid:
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
+                _reject(
                     "reject_invalid_owner_uid" if raw_owner_str else "reject_missing_owner_uid",
                     "",
                     {"op": "add", "scope": target_scope, "owner_uid": raw_owner_str[:40], "window_id": window_id},
-                    created_at=now,
                 )
-                stats["rejected"] += 1
                 continue
             if eff_allowed_group_uids is not None and owner_uid not in eff_allowed_group_uids:
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
+                _reject(
                     "reject_unknown_group_uid",
                     "",
-                    {
-                        "op": "add",
-                        "scope": target_scope,
-                        "owner_uid": owner_uid,
-                        "group_id": gid,
-                        "window_id": window_id,
-                    },
-                    created_at=now,
+                    {"op": "add", "scope": target_scope, "owner_uid": owner_uid, "group_id": gid, "window_id": window_id},
                 )
-                stats["rejected"] += 1
                 continue
             row_group_id = ""
 
         if assistant_only_window:
-            db.log_audit(
-                conn,
-                "quality_gate",
-                chat_key,
+            _reject(
                 "reject_assistant_only_evidence",
                 "",
                 {"op": "add", "scope": target_scope, "owner_uid": owner_uid, "window_id": window_id},
-                created_at=now,
             )
-            stats["rejected"] += 1
             continue
 
         new_text = str(op.get("text") or "").strip()
         raw_fk = str(op.get("fact_key") or "").strip()
-        active_for_owner = _get_active_for(conn, active_cache, target_scope, owner_uid)
 
+        # Stateless quality/sensitivity/pollution guard FIRST (before DB/scope work)
+        pre_gate = quality_gate.check_write_candidate(
+            text=new_text,
+            scope=target_scope,
+            fact_key=raw_fk,
+            chat_is_group=is_group,
+            chat_group_id=gid,
+            chat_user_id=duid,
+            existing_active=None,
+        )
+        if pre_gate["action"] == "reject":
+            _reject(
+                "reject_" + str(pre_gate["reason"]),
+                "",
+                _safe_gate_audit_detail("add", window_id, pre_gate, new_text, {"scope": target_scope, "owner_uid": owner_uid}),
+            )
+            continue
+
+        norm_fk = pre_gate["fact_key"]
+        new_kind = (
+            "group_event"
+            if (target_scope.startswith("group:") and not owner_uid)
+            else _resolve_kind(op.get("kind"), "user_public", fallback="stable")
+        )
+        new_cat = _resolve_category(op.get("category"), fallback="其他")
+        new_imp = _clamp_importance(op.get("importance"), default=3)
+        new_kws = _clean_keywords(op.get("keywords"), fallback_text=new_text)
+
+        # MEM-C1 & MEM-C2: Run V3 Write Firewall BEFORE touching user_public active_cache.
+        # Third-party observations targeting user_public are isolated to group:<gid> (or rejected),
+        # and re-evaluated with ZERO short-circuit (still blocking bot/peer echoes, sarcasm, tombstones).
+        def _eval_add_fw(sc_v: str, grp_v: str, is_grp_v: bool) -> dict[str, Any]:
+            return _evaluate_op_firewall(
+                conn,
+                op_type="add",
+                op=op,
+                target_scope=sc_v,
+                owner_uid=owner_uid,
+                group_id=grp_v,
+                is_group=is_grp_v,
+                kind=new_kind,
+                fact_key=norm_fk,
+                text=new_text,
+                messages_by_id=messages_by_id,
+                window_messages=messages or [],
+                recent_recalled=recent_recalled,
+                recent_external_msgs=recent_external_msgs,
+                window_latest_ts=window_latest_ts,
+                bot_qq=bot_qq,
+            )
+
+        isolated_from_user_public = False
+        fw = _eval_add_fw(target_scope, (row_group_id or gid if is_group else ""), is_group)
+        if (
+            fw["blocked"]
+            and fw["reason"] == "third_party_user_public_forbidden"
+            and is_group
+            and gid
+            and db.is_group_memory_enabled()
+            and db.is_write_scope_allowed(True, gid, "", f"group:{gid}")
+        ):
+            target_scope = f"group:{gid}"
+            row_group_id = gid
+            isolated_from_user_public = True
+            fw = _eval_add_fw(target_scope, gid, True)
+
+        if fw["blocked"]:
+            _reject(
+                "reject_" + str(fw["reason"]),
+                "",
+                {"op": "add", "scope": target_scope, "owner_uid": owner_uid, "text": new_text[:80], "window_id": window_id},
+            )
+            continue
+
+        # Run near-duplicate detection strictly within the finalized target_scope
+        active_for_owner = _get_active_for(conn, active_cache, target_scope, owner_uid)
         gate = quality_gate.check_write_candidate(
             text=new_text,
             scope=target_scope,
@@ -3142,24 +3056,12 @@ def apply_consolidation_result(
             chat_user_id=duid,
             existing_active=active_for_owner,
         )
-
         if gate["action"] == "reject":
-            db.log_audit(
-                conn,
-                "quality_gate",
-                chat_key,
+            _reject(
                 "reject_" + str(gate["reason"]),
                 "",
-                _safe_gate_audit_detail(
-                    "add",
-                    window_id,
-                    gate,
-                    new_text,
-                    {"scope": target_scope, "owner_uid": owner_uid},
-                ),
-                created_at=now,
+                _safe_gate_audit_detail("add", window_id, gate, new_text, {"scope": target_scope, "owner_uid": owner_uid}),
             )
-            stats["rejected"] += 1
             continue
 
         if gate["action"] == "reinforce":
@@ -3168,23 +3070,12 @@ def apply_consolidation_result(
             if matched is not None and matched["status"] == "active":
                 if matched["id"] in reinforced_ids:
                     continue
-                fw_dup = _check_firewall_or_reject(
-                    op,
-                    "add_auto_reinforce",
-                    scope_val=matched["scope"],
-                    owner_val=matched["owner_uid"],
-                    group_val=matched["group_id"],
-                    kind_val=matched["kind"],
-                    fk_val=matched["fact_key"],
-                    text_val=matched["text"],
-                    target_id=matched["id"],
-                )
-                if fw_dup is None:
-                    continue
-                op_evts = (
-                    fw_dup["span_event_ids"]
-                    or _normalize_event_id_list(op.get("source_event_ids"))
-                    or user_event_ids
+                req_dup_dp = firewall.normalize_memory_disclosure_policy(
+                    op.get("disclosure_policy"),
+                    text=new_text,
+                    category=str(matched.get("category") or ""),
+                    keywords=op.get("keywords"),
+                    allow_never=False,
                 )
                 updated = _reinforce_memory_row(
                     conn,
@@ -3193,11 +3084,18 @@ def apply_consolidation_result(
                     op.get("keywords"),
                     window_latest_ts,
                     now,
-                    source_event_ids=op_evts,
-                    incoming_lineage_id=str(op.get("root_lineage_id") or ""),
+                    source_event_ids=fw["span_event_ids"],
+                    incoming_lineage_id="",
                     session_token=session_day_token,
-                    independent_for_boost=fw_dup["independent_for_boost"],
+                    independent_for_boost=fw["independent_for_boost"],
+                    evidence_origin=str(fw["origin"]),
+                    disclosure_policy=req_dup_dp,
+                    source_window_id=window_id,
+                    deferred_never_out=deferred_never_out,
                 )
+                if updated is None:
+                    stats["rejected"] += 1
+                    continue
                 reinforced_ids.add(matched["id"])
                 db.log_audit(
                     conn,
@@ -3205,44 +3103,31 @@ def apply_consolidation_result(
                     chat_key,
                     "auto_reinforce_dup",
                     matched["id"],
-                    {
-                        "window_id": window_id,
-                        "proof_count": updated["proof_count"],
-                        "text": new_text[:80],
-                    },
+                    {"window_id": window_id, "proof_count": updated["proof_count"], "text": new_text[:80]},
                     created_at=now,
                 )
                 stats["reinforced"] += 1
                 continue
             # Matched row disappeared; fall through to add
 
-        norm_fk = gate["fact_key"]
-        new_date = _effective_date(op.get("occurred_at"), window_latest_ts) or window_latest_date
+        # MEM-H2: Clamp occurred_at <= window_latest_date & compare against server-bounded row dates.
+        new_date = _clamped_effective_date(
+            op.get("occurred_at"),
+            max_date=window_latest_date,
+            fallback_date=window_latest_date,
+        )
 
-        # Same non-empty fact_key temporal comparison (Guardrail #3)
+        # Same non-empty fact_key temporal & trust-supremacy guard (Guardrail #3 + MEM-C1)
         to_supersede: list[dict[str, Any]] = []
         if norm_fk:
             same_key_rows = [m for m in active_for_owner if m.get("fact_key") == norm_fk]
             if same_key_rows:
-                row_dates = [
-                    (
-                        m,
-                        _effective_date(
-                            m.get("occurred_at"),
-                            m.get("last_mentioned_ts") or m.get("created_at"),
-                        ),
-                    )
-                    for m in same_key_rows
-                ]
+                row_dates = [(m, _authoritative_row_date(m)) for m in same_key_rows]
                 valid_old_dates = [d for _, d in row_dates if d]
                 max_old_date = max(valid_old_dates) if valid_old_dates else ""
 
                 if max_old_date and new_date and new_date < max_old_date:
-                    # Strictly older fact cannot overwrite newer same-fact_key memory
-                    db.log_audit(
-                        conn,
-                        "quality_gate",
-                        chat_key,
+                    _reject(
                         "reject_out_of_order_fact_key",
                         same_key_rows[0]["id"],
                         {
@@ -3252,9 +3137,18 @@ def apply_consolidation_result(
                             "old_date": max_old_date,
                             "text": new_text[:80],
                         },
-                        created_at=now,
                     )
-                    stats["rejected"] += 1
+                    continue
+
+                if any(
+                    not ledger.can_overwrite_trust(fw["origin"], ledger._effective_trust_origin(m))
+                    for m in same_key_rows
+                ):
+                    _reject(
+                        "reject_trust_tier_supremacy_blocked",
+                        same_key_rows[0]["id"],
+                        {"op": "add", "fact_key": norm_fk, "origin": fw["origin"], "window_id": window_id},
+                    )
                     continue
 
                 # Only supersede rows strictly older than new_date; equal-date rows coexist!
@@ -3262,124 +3156,123 @@ def apply_consolidation_result(
                     m for m, od in row_dates if od and new_date and new_date > od
                 ]
 
-        new_kind = _resolve_kind(op.get("kind"), target_scope, fallback="stable")
-        new_cat = _resolve_category(op.get("category"), fallback="其他")
-        new_imp = _clamp_importance(op.get("importance"), default=3)
-        new_kws = _clean_keywords(op.get("keywords"), fallback_text=new_text)
-
-        fw = _check_firewall_or_reject(
-            op,
-            "add",
-            scope_val=target_scope,
-            owner_val=owner_uid,
-            group_val=row_group_id,
-            kind_val=new_kind,
-            fk_val=norm_fk,
-            text_val=new_text,
-            extra_audit={"scope": target_scope, "owner_uid": owner_uid, "text": new_text[:80]},
-        )
-        if fw is None:
-            continue
-
-        init_history = (
-            [
-                {
-                    "action": "supersede_fact_key",
-                    "prev_ids": [m["id"] for m in to_supersede],
-                    "window_id": window_id,
-                    "ts": now,
-                }
-            ]
-            if to_supersede
-            else []
-        )
-
-        op_evts = (
-            fw["span_event_ids"]
-            or _normalize_event_id_list(op.get("source_event_ids"))
-            or user_event_ids
-        )
-        new_row = _insert_memory_row(
-            conn,
-            active_cache,
-            scope=target_scope,
-            owner_uid=owner_uid,
-            group_id=row_group_id,
-            kind=new_kind,
-            category=new_cat,
-            fact_key=norm_fk,
+        eff_dp = firewall.normalize_memory_disclosure_policy(
+            op.get("disclosure_policy"),
             text=new_text,
+            category=new_cat,
             keywords=new_kws,
-            importance=new_imp,
-            occurred_at=new_date,
-            last_mentioned_ts=window_latest_ts,
-            source_window_id=window_id,
-            history=init_history,
-            now=now,
-            source_event_ids=op_evts,
-            provenance=str(op.get("provenance") or "user_stated"),
-            root_lineage_id=str(op.get("root_lineage_id") or ""),
-            disclosure_policy=str(op.get("disclosure_policy") or ""),
-            evidence_origin=str(fw["origin"]),
-            session_token=session_day_token,
+            allow_never=False,
         )
-        stats["new_memory_ids"].append(new_row["id"])
 
         if to_supersede:
+            primary_old = to_supersede[0]
+            _heal_legacy_future_occurred_at(conn, primary_old, _authoritative_row_date(primary_old))
             for old_row in to_supersede:
-                _mark_superseded_row(conn, active_cache, old_row, new_row["id"], window_id, now)
-            db.log_audit(
-                conn,
-                "consolidate",
-                chat_key,
+                eff_dp = ledger.strictest_disclosure_policy(
+                    old_row.get("disclosure_policy") or "normal", eff_dp
+                )
+            new_id = _exec_supersede(
+                primary_old,
+                text_v=new_text,
+                fk_v=norm_fk,
+                kind_v=new_kind,
+                cat_v=new_cat,
+                kws_v=new_kws,
+                imp_v=new_imp,
+                date_v=new_date,
+                dp_v=eff_dp,
+                fw_res=fw,
+                op_dict=op,
+                extra_olds=to_supersede[1:],
+                fail_fallback="supersede_fact_key_rejected",
+                fail_detail={"op": "add", "fact_key": norm_fk, "window_id": window_id},
+            )
+            if new_id is None:
+                continue
+            _audit_ok(
                 "supersede_fact_key",
-                new_row["id"],
+                new_id,
                 {
                     "window_id": window_id,
                     "fact_key": norm_fk,
                     "old_ids": [m["id"] for m in to_supersede],
                     "new_date": new_date,
+                    "isolated_third_party": isolated_from_user_public,
                 },
-                created_at=now,
             )
             stats["superseded"] += 1
         else:
-            db.log_audit(
+            add_res = ledger.add_memory(
                 conn,
-                "consolidate",
-                chat_key,
+                scope=target_scope,
+                owner_uid=owner_uid,
+                group_id=row_group_id,
+                kind=new_kind,
+                category=new_cat,
+                fact_key=norm_fk,
+                text=new_text,
+                keywords=new_kws,
+                importance=new_imp,
+                occurred_at=new_date,
+                source_window_id=window_id,
+                source_event_ids=fw["span_event_ids"],
+                provenance="user_stated",
+                root_lineage_id="",
+                confidence=None,
+                disclosure_policy=eff_dp,
+                evidence_origin=str(fw["origin"]),
+                session_token=session_day_token,
+                pragmatic_mode=str(op.get("pragmatic_mode") or ""),
+                event_ts=int(fw["event_ts"] or window_latest_ts),
+                now_ts=now,
+                actor="",
+                check_tombstone=True,
+                check_quality=True,
+                bot_qq_id=bot_qq,
+                deferred_never_out=deferred_never_out,
+            )
+            if not add_res.get("ok"):
+                _reject(
+                    "reject_" + str(add_res.get("reason") or "add_rejected"),
+                    "",
+                    {"op": "add", "scope": target_scope, "owner_uid": owner_uid, "window_id": window_id},
+                )
+                continue
+            new_id = str(add_res["id"])
+            new_row = _fetch_memory_by_id(conn, new_id)
+            if new_row is not None:
+                _cache_upsert(active_cache, new_row)
+            stats["new_memory_ids"].append(new_id)
+            _audit_ok(
                 "add",
-                new_row["id"],
+                new_id,
                 {
                     "window_id": window_id,
                     "scope": target_scope,
                     "owner_uid": owner_uid,
                     "fact_key": norm_fk,
                     "occurred_at": new_date,
+                    "isolated_third_party": isolated_from_user_public,
                 },
-                created_at=now,
             )
             stats["added"] += 1
 
     # ------------------------------------------------------------------
-    # Step C: Apply relations[]
+    # Step C: Apply relations[] (MEM-C1 + Red P0-3: Firewall + forced group:<gid> + ledger)
     # ------------------------------------------------------------------
     raw_relations = payload.get("relations")
     if isinstance(raw_relations, list) and raw_relations and assistant_only_window:
-        db.log_audit(
-            conn,
-            "quality_gate",
-            chat_key,
+        _reject(
             "reject_assistant_only_evidence",
             "",
             {"op": "relations", "count": len(raw_relations), "window_id": window_id},
-            created_at=now,
+            count=len(raw_relations),
         )
-        stats["rejected"] += len(raw_relations)
     elif isinstance(raw_relations, list):
-        for rel in raw_relations:
-            if not isinstance(rel, dict):
+        for raw_rel in raw_relations:
+            if not isinstance(raw_rel, dict):
                 continue
+            rel = firewall.sanitize_llm_provenance(raw_rel)
             src_uid = _normalize_user_uid(rel.get("src_uid"))
             dst_uid = _normalize_user_uid(rel.get("dst_uid"))
             rel_type = str(rel.get("rel_type") or "").strip()[:32]
@@ -3387,158 +3280,130 @@ def apply_consolidation_result(
 
             if not src_uid or not dst_uid or not rel_type or src_uid == dst_uid:
                 continue
-            if (
-                quality_gate.is_sensitive(rel_type)
-                or quality_gate.is_sensitive(note)
-                or _has_meta_or_synthetic(rel_type)
-                or _has_meta_or_synthetic(note)
-            ):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_sensitive_relation",
-                    "",
-                    {"window_id": window_id, "src_uid": src_uid, "dst_uid": dst_uid},
-                    created_at=now,
-                )
+            if _is_dirty_memory_field(rel_type) or _is_dirty_memory_field(note):
+                _reject("reject_sensitive_relation", "", {"window_id": window_id, "src_uid": src_uid, "dst_uid": dst_uid})
                 continue
 
             req_scope_type = str(rel.get("scope_type") or "").strip().lower()
             if is_group:
-                if req_scope_type in ("group", "group_event"):
-                    if not gid or not db.is_group_memory_enabled():
-                        continue
-                    rel_scope, rel_gid = f"group:{gid}", gid
-                elif req_scope_type in ("user_public", ""):
-                    rel_scope, rel_gid = "user_public", ""
-                else:
-                    db.log_audit(
-                        conn,
-                        "quality_gate",
-                        chat_key,
-                        "reject_scope_violation",
+                if req_scope_type and req_scope_type not in ("group", "group_event", "user_public"):
+                    _reject("reject_scope_violation", "", {"op": "relation", "scope_type": req_scope_type, "window_id": window_id})
+                    continue
+                if not gid or not db.is_group_memory_enabled():
+                    _reject(
+                        "reject_group_memory_disabled",
                         "",
-                        {"op": "relation", "scope_type": req_scope_type, "window_id": window_id},
-                        created_at=now,
+                        {"op": "relation", "src_uid": src_uid, "dst_uid": dst_uid, "window_id": window_id},
                     )
                     continue
+                # MEM-C1 + Red P0-3: Group-extracted relations are ALWAYS forced to group:<gid> (NEVER user_public!)
+                rel_scope, rel_gid = f"group:{gid}", gid
             else:
                 if req_scope_type and req_scope_type not in ("dm", f"dm:{duid}"):
-                    db.log_audit(
-                        conn,
-                        "quality_gate",
-                        chat_key,
-                        "reject_scope_violation",
-                        "",
-                        {"op": "relation", "scope_type": req_scope_type, "window_id": window_id},
-                        created_at=now,
-                    )
+                    _reject("reject_scope_violation", "", {"op": "relation", "scope_type": req_scope_type, "window_id": window_id})
                     continue
                 rel_scope, rel_gid = (f"dm:{duid}" if duid else ""), ""
 
             if not db.is_write_scope_allowed(is_group, gid, duid, rel_scope):
+                stats["rejected"] += 1
                 continue
 
             if eff_allowed_group_uids is not None and (
                 src_uid not in eff_allowed_group_uids or dst_uid not in eff_allowed_group_uids
             ):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
+                _reject(
                     "reject_unknown_group_uid",
                     "",
-                    {
-                        "op": "relation",
-                        "src_uid": src_uid,
-                        "dst_uid": dst_uid,
-                        "group_id": gid,
-                        "window_id": window_id,
-                    },
-                    created_at=now,
+                    {"op": "relation", "src_uid": src_uid, "dst_uid": dst_uid, "group_id": gid, "window_id": window_id},
                 )
-                stats["rejected"] += 1
                 continue
 
-            existing_rels = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, rel_type, note, proof_count FROM relations "
-                    "WHERE scope = ? AND group_id = ? AND src_type = 'user' AND src_id = ? "
-                    "AND dst_type = 'user' AND dst_id = ?",
-                    (rel_scope, rel_gid, src_uid, dst_uid),
-                ).fetchall()
-            ]
-            rel_merge = quality_gate.classify_relation_merge(rel_type, note, existing_rels)
-            merge_action = rel_merge.get("action")
-            matched_rel_id = rel_merge.get("matched_id")
-            if merge_action == "noop" and matched_rel_id is not None:
-                conn.execute(
-                    "UPDATE relations SET proof_count = proof_count + 1, "
-                    "source_window_id = ?, updated_at = ? WHERE id = ?",
-                    (window_id, now, matched_rel_id),
+            cited_rel_speakers: set[str] = set()
+            for _sp in (rel.get("evidence_spans") or [])[:5]:
+                if isinstance(_sp, dict):
+                    _raw_mid = _sp.get("msg_id")
+                    if isinstance(_raw_mid, str):
+                        _raw_mid = _raw_mid.strip().lstrip("#")
+                    try:
+                        _m = messages_by_id.get(int(_raw_mid))
+                    except (TypeError, ValueError):
+                        _m = None
+                    if isinstance(_m, dict) and str(_m.get("role") or "user").strip().lower() == "user":
+                        _su = normalize.sanitize_uid(_m.get("sender_uid"))
+                        if _su:
+                            cited_rel_speakers.add(_su)
+            rel_owner_uid = dst_uid if (src_uid not in cited_rel_speakers and dst_uid in cited_rel_speakers) else src_uid
+
+            rel_cand_text = f"{rel_type} {note}".strip()
+            fw_rel = _check_firewall_or_reject(
+                rel,
+                "relation",
+                op_type="relation",
+                scope_val=rel_scope,
+                owner_val=rel_owner_uid,
+                group_val=rel_gid,
+                kind_val="stable",
+                fk_val="",
+                text_val=rel_cand_text,
+                extra_audit={"src_uid": src_uid, "dst_uid": dst_uid, "rel_type": rel_type},
+            )
+            if fw_rel is None:
+                continue
+
+            rel_res = ledger.upsert_relation(
+                conn,
+                scope=str(fw_rel["effective_scope"] or rel_scope),
+                group_id=rel_gid,
+                src_type="user",
+                src_id=src_uid,
+                rel_type=rel_type,
+                dst_type="user",
+                dst_id=dst_uid,
+                note=note,
+                evidence_origin=str(fw_rel["origin"]),
+                source_window_id=window_id,
+                event_ts=int(fw_rel.get("event_ts") or 0),
+                now_ts=now,
+                is_group=is_group,
+                bot_qq_id=bot_qq,
+            )
+            if not rel_res.get("ok"):
+                _reject(
+                    "reject_" + str(rel_res.get("reason") or "relation_rejected"),
+                    "",
+                    {"window_id": window_id, "src_uid": src_uid, "dst_uid": dst_uid, "rel_type": rel_type},
                 )
-                stats["relations_upserted"] += 1
-            elif merge_action == "update" and matched_rel_id is not None:
-                conn.execute(
-                    "UPDATE relations SET proof_count = proof_count + 1, "
-                    "note = ?, source_window_id = ?, updated_at = ? WHERE id = ?",
-                    (str(rel_merge.get("merged_note") or ""), window_id, now, matched_rel_id),
-                )
-                db.log_audit(
-                    conn,
-                    "consolidate",
-                    chat_key,
+                continue
+            if rel_res.get("action") == "update":
+                _audit_ok(
                     "merge_relation_update",
-                    str(matched_rel_id),
+                    str(rel_res.get("id") or ""),
                     {
                         "window_id": window_id,
                         "src_uid": src_uid,
                         "dst_uid": dst_uid,
                         "incoming_rel_type": rel_type,
-                        "merged_into": rel_merge.get("matched_rel_type", ""),
-                        "reason": rel_merge.get("reason", ""),
+                        "scope": rel_res.get("scope", rel_scope),
                     },
-                    created_at=now,
                 )
-                stats["relations_upserted"] += 1
-            else:
-                conn.execute(
-                    "INSERT INTO relations("
-                    "scope, group_id, src_type, src_id, rel_type, dst_type, dst_id, "
-                    "note, proof_count, source_window_id, updated_at"
-                    ") VALUES (?, ?, 'user', ?, ?, 'user', ?, ?, 1, ?, ?) "
-                    "ON CONFLICT(scope, group_id, src_type, src_id, rel_type, dst_type, dst_id) "
-                    "DO UPDATE SET "
-                    "proof_count = relations.proof_count + 1, "
-                    "note = CASE WHEN excluded.note != '' THEN excluded.note ELSE relations.note END, "
-                    "source_window_id = excluded.source_window_id, "
-                    "updated_at = excluded.updated_at",
-                    (rel_scope, rel_gid, src_uid, rel_type, dst_uid, note, window_id, now),
-                )
-                stats["relations_upserted"] += 1
+            stats["relations_upserted"] += 1
 
     # ------------------------------------------------------------------
-    # Step D: Apply profile_updates[]
+    # Step D: Apply profile_updates[] (MEM-C1: Firewall self-authorship + ledger)
     # ------------------------------------------------------------------
     raw_profiles = payload.get("profile_updates")
     if isinstance(raw_profiles, list) and raw_profiles and assistant_only_window:
-        db.log_audit(
-            conn,
-            "quality_gate",
-            chat_key,
+        _reject(
             "reject_assistant_only_evidence",
             "",
             {"op": "profile_updates", "count": len(raw_profiles), "window_id": window_id},
-            created_at=now,
+            count=len(raw_profiles),
         )
-        stats["rejected"] += len(raw_profiles)
     elif isinstance(raw_profiles, list) and raw_profiles:
-        has_prof_upd_col = _profiles_has_profile_updated_at(conn)
-        for pu in raw_profiles:
-            if not isinstance(pu, dict):
+        for raw_pu in raw_profiles:
+            if not isinstance(raw_pu, dict):
                 continue
+            pu = firewall.sanitize_llm_provenance(raw_pu)
             scope_type = str(pu.get("scope_type") or "").strip().lower()
             raw_entity_str = str(pu.get("entity_id") or "").strip()
             summary = str(pu.get("summary") or "").strip()[:160]
@@ -3552,74 +3417,43 @@ def apply_consolidation_result(
                     entity_id = _normalize_user_uid(raw_entity_str)
                     if not entity_id:
                         continue
-                    p_scope = "user_public"
-                    p_entity = entity_id
+                    p_scope, p_entity = "user_public", entity_id
                 elif scope_type == "group":
                     if not gid or not db.is_group_memory_enabled():
                         continue
                     entity_id = _normalize_group_id(raw_entity_str)
                     if raw_entity_str and entity_id != gid:
-                        db.log_audit(
-                            conn,
-                            "quality_gate",
-                            chat_key,
+                        _reject(
                             "reject_scope_violation",
                             "",
                             {"op": "profile_update", "entity_id": raw_entity_str[:40], "expected_group": gid, "window_id": window_id},
-                            created_at=now,
                         )
                         continue
-                    p_scope = f"group:{gid}"
-                    p_entity = gid
+                    p_scope, p_entity = f"group:{gid}", gid
                 else:
-                    db.log_audit(
-                        conn,
-                        "quality_gate",
-                        chat_key,
-                        "reject_scope_violation",
-                        "",
-                        {"op": "profile_update", "scope_type": scope_type, "window_id": window_id},
-                        created_at=now,
-                    )
+                    _reject("reject_scope_violation", "", {"op": "profile_update", "scope_type": scope_type, "window_id": window_id})
                     continue
             else:
                 if scope_type != "dm":
-                    db.log_audit(
-                        conn,
-                        "quality_gate",
-                        chat_key,
-                        "reject_scope_violation",
-                        "",
-                        {"op": "profile_update", "scope_type": scope_type, "window_id": window_id},
-                        created_at=now,
-                    )
+                    _reject("reject_scope_violation", "", {"op": "profile_update", "scope_type": scope_type, "window_id": window_id})
                     continue
                 if raw_entity_str:
                     entity_id = _normalize_user_uid(raw_entity_str)
                     if not entity_id:
-                        db.log_audit(
-                            conn,
-                            "quality_gate",
-                            chat_key,
+                        _reject(
                             "reject_invalid_entity_id",
                             "",
                             {"op": "profile_update", "entity_id": raw_entity_str[:40], "expected_dm_uid": duid, "window_id": window_id},
-                            created_at=now,
                         )
                         continue
                     if entity_id != duid:
-                        db.log_audit(
-                            conn,
-                            "quality_gate",
-                            chat_key,
+                        _reject(
                             "reject_scope_violation",
                             "",
                             {"op": "profile_update", "entity_id": entity_id, "expected_dm_uid": duid, "window_id": window_id},
-                            created_at=now,
                         )
                         continue
-                p_scope = f"dm:{duid}" if duid else ""
-                p_entity = duid
+                p_scope, p_entity = (f"dm:{duid}" if duid else ""), duid
 
             if not p_entity or not db.is_write_scope_allowed(is_group, gid, duid, p_scope):
                 continue
@@ -3629,137 +3463,569 @@ def apply_consolidation_result(
                 and p_scope == "user_public"
                 and p_entity not in eff_allowed_group_uids
             ):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
+                _reject(
                     "reject_unknown_group_uid",
                     f"{p_scope}:{p_entity}",
-                    {
-                        "op": "profile_update",
-                        "entity_id": p_entity,
-                        "group_id": gid,
-                        "window_id": window_id,
-                    },
-                    created_at=now,
+                    {"op": "profile_update", "entity_id": p_entity, "group_id": gid, "window_id": window_id},
                 )
-                stats["rejected"] += 1
                 continue
 
-            if (
-                quality_gate.is_sensitive(summary)
-                or quality_gate.is_sensitive(relationship)
-                or _has_meta_or_synthetic(summary)
-                or _has_meta_or_synthetic(relationship)
-            ):
-                db.log_audit(
-                    conn,
-                    "quality_gate",
-                    chat_key,
-                    "reject_sensitive_profile_update",
-                    f"{p_scope}:{p_entity}",
-                    {"window_id": window_id},
-                    created_at=now,
+            if _is_dirty_memory_field(summary) or _is_dirty_memory_field(relationship):
+                _reject("reject_sensitive_profile_update", f"{p_scope}:{p_entity}", {"window_id": window_id})
+                continue
+
+            # B-R5 P1-5, B-R13 P2-3 & B-R14 P2-3: Block restricted-disclosure facts (e.g. allergies,
+            # including punctuation-separated splits across relationship + summary) from L0 profiles.
+            if any(
+                _pf and firewall.normalize_disclosure_policy("normal", text=_pf) != "normal"
+                for _pf in (
+                    summary,
+                    relationship,
+                    f"{relationship} {summary}".strip(),
+                    f"{relationship}{summary}".strip(),
+                    f"{summary}{relationship}".strip(),
+                    f"{summary} {relationship}".strip(),
+                    firewall.normalize_for_span(summary),
+                    firewall.normalize_for_span(relationship),
+                    firewall.normalize_for_span(f"{relationship}{summary}"),
+                    firewall.normalize_for_span(f"{summary}{relationship}"),
                 )
+            ):
+                _reject("reject_restricted_disclosure_profile", f"{p_scope}:{p_entity}", {"window_id": window_id})
+                continue
+
+            # MEM-C1: Enforce V3 Write Firewall on profile_updates (for user_public/dm, requires
+            # self-authorship sender_uid == entity_id + verified evidence_spans + no sarcasm/taint).
+            pu_owner_uid = p_entity if (p_scope == "user_public" or p_scope.startswith("dm:")) else ""
+            pu_cand_text = f"{summary} {relationship}".strip()
+            fw_pu = _check_firewall_or_reject(
+                pu,
+                "profile_update",
+                op_type="profile_update",
+                scope_val=p_scope,
+                owner_val=pu_owner_uid,
+                group_val=(gid if is_group else ""),
+                kind_val="stable",
+                fk_val="",
+                text_val=pu_cand_text,
+                target_id=f"{p_scope}:{p_entity}",
+                extra_audit={"scope": p_scope, "entity_id": p_entity},
+            )
+            if fw_pu is None:
                 continue
 
             existing_prof = conn.execute(
-                "SELECT profile_key, summary, relationship FROM profiles "
-                "WHERE scope = ? AND entity_id = ? LIMIT 1",
+                "SELECT profile_key FROM profiles WHERE scope = ? AND entity_id = ? LIMIT 1",
                 (p_scope, p_entity),
             ).fetchone()
+            pkey = (
+                str(existing_prof["profile_key"])
+                if existing_prof is not None
+                else _canonical_profile_key(p_scope, p_entity)
+            )
+            prof_res = ledger.upsert_profile(
+                conn,
+                profile_key=pkey,
+                scope=p_scope,
+                entity_id=p_entity,
+                summary=summary if summary else None,
+                relationship=relationship if relationship else None,
+                group_id=gid if (is_group and gid) else "",
+                now_ts=now,
+                actor="",
+                bot_qq_id=bot_qq,
+                event_ts=int(fw_pu.get("event_ts") or 0),
+                evidence_origin=str(fw_pu.get("origin") or "user_spontaneous"),
+            )
+            if not prof_res.get("ok"):
+                _reject(
+                    "reject_" + str(prof_res.get("reason") or "profile_update_rejected"),
+                    pkey,
+                    {"window_id": window_id, "scope": p_scope, "entity_id": p_entity},
+                )
+                continue
 
-            if existing_prof is not None:
-                pkey = str(existing_prof["profile_key"])
-                new_summary = summary if summary else str(existing_prof["summary"] or "")
-                new_rel = relationship if relationship else str(existing_prof["relationship"] or "")
-                if has_prof_upd_col:
-                    conn.execute(
-                        "UPDATE profiles SET summary = ?, relationship = ?, "
-                        "updated_at = ?, profile_updated_at = ? WHERE profile_key = ?",
-                        (new_summary, new_rel, now, now, pkey),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE profiles SET summary = ?, relationship = ?, updated_at = ? "
-                        "WHERE profile_key = ?",
-                        (new_summary, new_rel, now, pkey),
-                    )
-            else:
-                pkey = _canonical_profile_key(p_scope, p_entity)
-                if has_prof_upd_col:
-                    conn.execute(
-                        "INSERT INTO profiles("
-                        "profile_key, scope, entity_id, nicknames_json, seen_groups_json, "
-                        "relationship, summary, msg_count, first_seen_ts, last_seen_ts, "
-                        "updated_at, profile_updated_at"
-                        ") VALUES (?, ?, ?, '[]', ?, ?, ?, 0, ?, ?, ?, ?)",
-                        (
-                            pkey,
-                            p_scope,
-                            p_entity,
-                            db.json_dumps_compact([gid] if (is_group and gid) else []),
-                            relationship,
-                            summary,
-                            now,
-                            now,
-                            now,
-                            now,
-                        ),
-                    )
-                else:
-                    conn.execute(
-                        "INSERT INTO profiles("
-                        "profile_key, scope, entity_id, nicknames_json, seen_groups_json, "
-                        "relationship, summary, msg_count, first_seen_ts, last_seen_ts, updated_at"
-                        ") VALUES (?, ?, ?, '[]', ?, ?, ?, 0, ?, ?, ?)",
-                        (
-                            pkey,
-                            p_scope,
-                            p_entity,
-                            db.json_dumps_compact([gid] if (is_group and gid) else []),
-                            relationship,
-                            summary,
-                            now,
-                            now,
-                            now,
-                        ),
-                    )
+            _audit_ok("profile_update", pkey, {"window_id": window_id, "scope": p_scope, "entity_id": p_entity})
+            stats["profiles_updated"] += 1
 
+    # ------------------------------------------------------------------
+    # Step D2: Window Handoff (runs AFTER Steps B-D so same-window retractions,
+    # active 'never' writes, and profile nicknames are already in `conn` — B-R11 P1-3)
+    # ------------------------------------------------------------------
+    handoff = payload.get("window_handoff")
+    if not isinstance(handoff, dict):
+        handoff = {}
+
+    raw_summary = quality_gate.strip_synthetic_blocks(str(handoff.get("summary") or "")).strip()[:500]
+    raw_threads = quality_gate.strip_synthetic_blocks(str(handoff.get("open_threads") or "")).strip()[:300]
+
+    def _clean_handoff_field(raw_val: str, field_suffix: str) -> str:
+        if quality_gate.is_sensitive(raw_val):
             db.log_audit(
                 conn,
-                "consolidate",
+                "quality_gate",
                 chat_key,
-                "profile_update",
-                pkey,
-                {"window_id": window_id, "scope": p_scope, "entity_id": p_entity},
+                f"drop_sensitive_handoff_{field_suffix}",
+                window_id,
+                {"match_count": len(quality_gate.find_sensitive_matches(raw_val))},
                 created_at=now,
             )
-            stats["profiles_updated"] += 1
+            return ""
+        if _has_meta_or_synthetic(raw_val) or quality_gate.is_polluted_memory_field(raw_val):
+            db.log_audit(
+                conn,
+                "quality_gate",
+                chat_key,
+                f"drop_meta_handoff_{field_suffix}",
+                window_id,
+                {"reason": "meta_synthetic_or_control"},
+                created_at=now,
+            )
+            return ""
+        return normalize.neutralize_prompt_text(normalize.redact_sensitive_text(raw_val)).strip()
+
+    summary_clean = _clean_handoff_field(raw_summary, "summary")
+    threads_clean = _clean_handoff_field(raw_threads, "threads")
+
+    def _filter_non_sarcastic_user_msgs(raw_msgs: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """Exclude sarcastic utterances (and adjacent multi-bubble sarcasm follow-ups) so post-tombstone jokes never lift ev_ts (B-R11 P1-3, R16 P1-4).
+
+        Directional correction messages ('不对/你记错了/搞错了/说错了/弄错了/我才不是..., 我住在北京')
+        retain ONLY their surviving positive correction clauses strictly AFTER the denial opener so
+        legitimate explicit_correction handoffs succeed while denied/echoed claims remain excluded.
+        """
+        user_msgs = [
+            m
+            for m in (raw_msgs or ())
+            if isinstance(m, dict)
+            and str(m.get("role") or "user").strip().lower() == "user"
+        ]
+        if not user_msgs:
+            return []
+        by_speaker: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for idx, m in enumerate(user_msgs):
+            su = db.sanitize_uid(m.get("sender_uid"))
+            by_speaker.setdefault(su, []).append((idx, m))
+        excluded_idxs: set[int] = set()
+        sanitized_text_by_idx: dict[int, str] = {}
+        for _su, seq in by_speaker.items():
+            # Entries: (global_idx, ts, txt, is_hard_disqualifier)
+            sarc_positions: list[tuple[int, int, str, bool]] = []
+            for pos, (orig_idx, m) in enumerate(seq):
+                txt = str(m.get("text") or "")
+                if firewall.detect_sarcasm_cue(txt) or firewall.has_whole_message_disqualifier(txt):
+                    # B-R12 P2-1 & B-R13 P1-1: Immediately self-exclude sarcasm, disclaimer, and
+                    # whole-message fabrication/retraction messages regardless of clause order.
+                    excluded_idxs.add(orig_idx)
+                    sarc_positions.append((orig_idx, db.parse_ts(m.get("ts"), 0), txt, True))
+                elif firewall.has_message_disclaimer_or_meta_denial(txt):
+                    # R16 P1-4: Directional correction openers preserve surviving positive clauses strictly AFTER
+                    # the denial opener; if none survive, exclude and mark as trailing denial.
+                    surviving = firewall._extract_post_correction_clauses(txt)
+                    if not surviving:
+                        excluded_idxs.add(orig_idx)
+                        sarc_positions.append((orig_idx, db.parse_ts(m.get("ts"), 0), txt, False))
+                    else:
+                        sanitized_text_by_idx[orig_idx] = "，".join(surviving)
+            for pos, (orig_idx, m) in enumerate(seq):
+                if orig_idx in excluded_idxs:
+                    continue
+                m_txt = sanitized_text_by_idx.get(orig_idx, str(m.get("text") or ""))
+                m_fu = [
+                    str(seq[j][1].get("text") or "").strip()
+                    for j in range(pos + 1, min(len(seq), pos + 3))
+                    if str(seq[j][1].get("text") or "").strip()
+                ]
+                sp_names: set[str] = set()
+                sn_raw = normalize.strip_spoofed_role_tags(m.get("sender_name") or "").strip()
+                if len(sn_raw) >= 2:
+                    sp_names.add(sn_raw)
+                if firewall._is_echo_and_deny_message(m_txt, sp_names or None, m_fu):
+                    excluded_idxs.add(orig_idx)
+                    continue
+                if not sarc_positions:
+                    continue
+                m_ts = db.parse_ts(m.get("ts"), 0)
+                for s_orig_idx, s_ts, s_txt, s_is_hard in sarc_positions:
+                    if s_orig_idx == orig_idx:
+                        continue
+                    # Pure directional correction opener strictly BEFORE this bubble does not taint it
+                    if (not s_is_hard) and s_orig_idx < orig_idx:
+                        continue
+                    if firewall._is_short_sarcasm_bubble(s_txt):
+                        if firewall._short_sarcasm_bubble_is_adjacent(
+                            s_orig_idx,
+                            s_ts,
+                            orig_idx,
+                            m_ts,
+                            directional_only=(not s_is_hard),
+                        ):
+                            excluded_idxs.add(orig_idx)
+                            break
+                    elif firewall._has_substantive_overlap(m_txt, s_txt):
+                        excluded_idxs.add(orig_idx)
+                        break
+        return [
+            ({**m, "text": sanitized_text_by_idx[idx]} if idx in sanitized_text_by_idx else m)
+            for idx, m in enumerate(user_msgs)
+            if idx not in excluded_idxs
+        ]
+
+    clean_user_msgs = _filter_non_sarcastic_user_msgs(messages) if (summary_clean or threads_clean) else []
+
+    dm_user_msgs: list[dict[str, Any]] | None = None
+    dm_owner_names: set[str] | None = None
+    group_non_sarc_by_uid: dict[str, list[dict[str, Any]]] = {}
+    group_window_speaker_uids: set[str] = set()
+    group_db_tomb_uids: set[str] = set()
+    group_owner_names_cache: dict[str, set[str]] = {}
+    group_tomb_entries: dict[str, list[tuple[str, str]]] = {}
+    handoff_never_specs: list[dict[str, Any]] = []
+
+    if summary_clean or threads_clean:
+        handoff_never_specs = ledger.load_active_never_match_specs(conn)
+        if (not is_group) and duid and chat_scope.startswith("dm:"):
+            dm_user_msgs = [
+                m
+                for m in clean_user_msgs
+                if (not db.sanitize_uid(m.get("sender_uid")) or db.sanitize_uid(m.get("sender_uid")) == duid)
+            ]
+            dm_owner_names = firewall._collect_owner_names(duid, messages, conn=conn) or None
+        elif is_group and gid and chat_scope.startswith("group:"):
+            for m in clean_user_msgs:
+                su = db.sanitize_uid(m.get("sender_uid"))
+                if su:
+                    group_non_sarc_by_uid.setdefault(su, []).append(m)
+            for m in messages or ():
+                if isinstance(m, dict) and str(m.get("role") or "user").strip().lower() == "user":
+                    su = db.sanitize_uid(m.get("sender_uid"))
+                    if su:
+                        group_window_speaker_uids.add(su)
+            group_window_speaker_uids.update(u for u in participant_uids_set if u)
+            # B-R12 P1-3 & R19 P1-2: Load ALL active owner tombstones across ALL scopes
+            # (dm:*, user_public, group:*) plus group-shared tombstones unconditionally.
+            try:
+                for _tr in conn.execute(
+                    "SELECT owner_uid, fact_key, normalized_text FROM memory_tombstones "
+                    "WHERE owner_uid != '' OR scope = 'user_public' OR (scope = ? AND group_id = ?) "
+                    "ORDER BY retracted_at_ts DESC LIMIT ?",
+                    (chat_scope, gid, firewall.TOMBSTONE_RECENT_SCAN_LIMIT),
+                ).fetchall():
+                    _tu = db.sanitize_uid(_tr[0])
+                    if _tu:
+                        group_db_tomb_uids.add(_tu)
+                        _tfk = str(_tr[1] or "").strip()
+                        _tn = str(_tr[2] or "").strip()
+                        if _tfk or _tn:
+                            group_tomb_entries.setdefault(_tu, []).append((_tfk, _tn))
+            except sqlite3.Error:
+                pass
+            for _uid in sorted(group_window_speaker_uids | group_db_tomb_uids):
+                onames = firewall._collect_owner_names(_uid, messages, conn=conn)
+                if not onames and _uid in group_db_tomb_uids:
+                    try:
+                        for _nr in conn.execute(
+                            "SELECT DISTINCT sender_name FROM raw_messages "
+                            "WHERE sender_uid = ? AND sender_name != '' LIMIT 5",
+                            (_uid,),
+                        ).fetchall():
+                            sn = normalize.strip_spoofed_role_tags(str(_nr[0] or "")).strip()
+                            if len(sn) >= 2:
+                                onames.add(sn)
+                    except sqlite3.Error:
+                        pass
+                group_owner_names_cache[_uid] = onames
+
+    def _msg_owner_names(msg: dict[str, Any]) -> set[str] | None:
+        suid = db.sanitize_uid(msg.get("sender_uid"))
+        onames: set[str] = set()
+        if suid:
+            if (not is_group) and dm_owner_names and suid == duid:
+                onames.update(dm_owner_names)
+            elif is_group and suid in group_owner_names_cache:
+                onames.update(group_owner_names_cache[suid])
+        sn = normalize.strip_spoofed_role_tags(msg.get("sender_name") or "").strip()
+        if len(sn) >= 2:
+            onames.add(sn)
+        return onames or None
+
+    raw_user_msgs_win = (
+        [
+            m
+            for m in (messages or ())
+            if isinstance(m, dict) and str(m.get("role") or "user").strip().lower() == "user"
+        ]
+        if (summary_clean or threads_clean)
+        else []
+    )
+
+    def _handoff_policy_violation(raw_val: str, clean_val: str) -> str:
+        """Guard window_handoff fields against active 'never', restricted disclosure, and DM/group tombstones (B-R10 P1-1, B-R11 P1-3)."""
+        candidates: list[str] = []
+        for v in (clean_val, raw_val):
+            vs = str(v or "").strip()
+            if vs and vs not in candidates:
+                candidates.append(vs)
+        if not candidates:
+            return ""
+        # Collect full text, sentence splits, and clause splits (punctuation + conjunctions)
+        all_pieces: list[str] = []
+        check_blocks: list[str] = []
+        for cand in candidates:
+            norm_c = normalize.strip_invisible_and_nfkc(cand)
+            for item in (cand, norm_c):
+                if item and item not in all_pieces:
+                    all_pieces.append(item)
+                if item and item not in check_blocks:
+                    check_blocks.append(item)
+            for sent in firewall._SENTENCE_SPLIT_RE.split(norm_c or cand):
+                ss = sent.strip()
+                if len(ss) >= 2:
+                    if ss not in all_pieces:
+                        all_pieces.append(ss)
+                    if ss not in check_blocks:
+                        check_blocks.append(ss)
+            for cl in firewall._TOMBSTONE_CLAUSE_SPLIT_RE.split(norm_c or cand):
+                cs = cl.strip()
+                if len(cs) >= 2 and cs not in all_pieces:
+                    all_pieces.append(cs)
+
+        if has_user_messages and not clean_user_msgs:
+            return "sarcasm_or_meta_denial_only_window"
+        # R15 P1-2: Reject handoff claims echoed-and-denied in the window (single-bubble or 2-bubble)
+        # when no other clean same-polarity user message supports them (even without tombstones!).
+        if raw_user_msgs_win:
+            for blk in check_blocks:
+                denied_msg_ids: set[int] = set()
+                blk_denied = False
+                for rm in raw_user_msgs_win:
+                    rm_txt = str(rm.get("text") or "")
+                    if not rm_txt:
+                        continue
+                    rm_fu = firewall._collect_same_speaker_follow_ups(rm, raw_user_msgs_win, max_follow_ups=2)
+                    if firewall._has_echo_and_deny(blk, rm_txt, _msg_owner_names(rm), rm_fu):
+                        blk_denied = True
+                        denied_msg_ids.add(int(rm.get("id") or 0))
+                if blk_denied:
+                    has_other_support = any(
+                        not (int(cm.get("id") or 0) and int(cm.get("id") or 0) in denied_msg_ids)
+                        and firewall._msg_substantively_supports_tombstone(
+                            cm,
+                            blk,
+                            owner_names=_msg_owner_names(cm),
+                            follow_up_texts=firewall._collect_same_speaker_follow_ups(
+                                cm, raw_user_msgs_win, max_follow_ups=2
+                            ),
+                        )
+                        for cm in clean_user_msgs
+                    )
+                    if not has_other_support:
+                        return "echo_and_deny_handoff_blocked"
+        for piece in all_pieces:
+            if (
+                firewall.normalize_disclosure_policy("normal", text=piece) != "normal"
+                or firewall.normalize_disclosure_policy("normal", text=firewall.normalize_for_span(piece)) != "normal"
+            ):
+                return "restricted_disclosure"
+
+        if handoff_never_specs:
+            for blk in check_blocks:
+                if ledger.text_matches_active_never_specs(blk, handoff_never_specs):
+                    return "active_never_policy_protected"
+
+        if (not is_group) and duid and chat_scope.startswith("dm:"):
+            for blk in check_blocks:
+                tomb = firewall.check_tombstone_block(
+                    conn,
+                    scope=chat_scope,
+                    owner_uid=duid,
+                    group_id="",
+                    fact_key="",
+                    text=blk,
+                    event_ts=window_latest_ts,
+                    evidence_origin="user_spontaneous",
+                    pragmatic_mode="literal_assertion",
+                    evidence_msgs=dm_user_msgs,
+                    owner_names=dm_owner_names,
+                    window_messages=messages,
+                )
+                if tomb is not None:
+                    return str(tomb["reason"])
+        elif is_group and gid and chat_scope.startswith("group:"):
+            # B-R11 P1-3 & B-R12 P1-3: Check group-shared tombstones + every window speaker + EVERY
+            # tombstoned user whose uid/nickname OR tombstone claim matches any handoff clause.
+            handoff_span = firewall.normalize_for_span(f"{raw_val} {clean_val}")
+            target_tomb_uids: set[str] = set(group_window_speaker_uids)
+            piece_norms = [(p, firewall.normalize_for_span(p)) for p in all_pieces if p]
+            for t_uid in group_db_tomb_uids:
+                if t_uid in target_tomb_uids:
+                    continue
+                if t_uid in handoff_span:
+                    target_tomb_uids.add(t_uid)
+                    continue
+                onames = group_owner_names_cache.get(t_uid) or set()
+                if any(
+                    len(firewall.normalize_for_span(nm)) >= 2
+                    and firewall.normalize_for_span(nm) in handoff_span
+                    for nm in onames
+                ):
+                    target_tomb_uids.add(t_uid)
+                    continue
+                u_onames_opt = onames or None
+                if any(
+                    firewall._tombstone_matches_candidate(p_txt, p_norm, "", t_fk, t_norm, owner_names=u_onames_opt)
+                    for t_fk, t_norm in group_tomb_entries.get(t_uid, ())
+                    for p_txt, p_norm in piece_norms
+                ):
+                    target_tomb_uids.add(t_uid)
+
+            for blk in check_blocks:
+                tomb = firewall.check_tombstone_block(
+                    conn,
+                    scope=chat_scope,
+                    owner_uid="",
+                    group_id=gid,
+                    fact_key="",
+                    text=blk,
+                    event_ts=window_latest_ts,
+                    evidence_origin="user_spontaneous",
+                    pragmatic_mode="literal_assertion",
+                    evidence_msgs=clean_user_msgs,
+                    window_messages=messages,
+                    include_all_owner_scopes=False,
+                )
+                if tomb is not None:
+                    return str(tomb["reason"])
+                for t_uid in sorted(target_tomb_uids):
+                    tomb = firewall.check_tombstone_block(
+                        conn,
+                        scope=chat_scope,
+                        owner_uid=t_uid,
+                        group_id=gid,
+                        fact_key="",
+                        text=blk,
+                        event_ts=window_latest_ts,
+                        evidence_origin="user_spontaneous",
+                        pragmatic_mode="literal_assertion",
+                        evidence_msgs=group_non_sarc_by_uid.get(t_uid, []),
+                        owner_names=group_owner_names_cache.get(t_uid) or None,
+                        window_messages=messages,
+                    )
+                    if tomb is not None:
+                        return str(tomb["reason"])
+        return ""
+
+    # R15 P1-1: Combined-FIRST two-field scrubbing on ORIGINAL un-blanked (summary, open_threads)
+    orig_raw_sum, orig_raw_thr = raw_summary, raw_threads
+    orig_clean_sum, orig_clean_thr = summary_clean, threads_clean
+    sum_viol = _handoff_policy_violation(orig_raw_sum, orig_clean_sum) if orig_clean_sum else ""
+    thr_viol = _handoff_policy_violation(orig_raw_thr, orig_clean_thr) if orig_clean_thr else ""
+
+    drop_both_reason = ""
+    if orig_clean_sum and orig_clean_thr:
+        if has_user_messages and not clean_user_msgs:
+            drop_both_reason = "sarcasm_or_meta_denial_only_window"
+        elif (not sum_viol) and (not thr_viol):
+            # Neither violated individually -> any combined violation proves both halves split the secret
+            for _cr, _cc in (
+                (f"{orig_raw_sum}\n{orig_raw_thr}", f"{orig_clean_sum}\n{orig_clean_thr}"),
+                (f"{orig_raw_sum}{orig_raw_thr}", f"{orig_clean_sum}{orig_clean_thr}"),
+                (f"{orig_raw_thr}{orig_raw_sum}", f"{orig_clean_thr}{orig_clean_sum}"),
+            ):
+                _cv = _handoff_policy_violation(_cr, _cc)
+                if _cv:
+                    drop_both_reason = _cv
+                    break
+        elif bool(sum_viol) != bool(thr_viol):
+            # One half matched individually — check the ORIGINAL un-blanked pair BEFORE blanking
+            _rd_s1, _rd_t1 = ledger.scrub_two_fields_for_restricted_disclosure(orig_clean_sum, orig_clean_thr)
+            _rd_s2, _rd_t2 = ledger.scrub_two_fields_for_restricted_disclosure(orig_raw_sum, orig_raw_thr)
+            if (not _rd_s1 and not _rd_t1) or (not _rd_s2 and not _rd_t2):
+                drop_both_reason = "restricted_disclosure"
+            if not drop_both_reason and handoff_never_specs and (
+                ledger.two_fields_both_participate_in_never_specs(
+                    orig_clean_sum, orig_clean_thr, handoff_never_specs, sep="\n"
+                )
+                or ledger.two_fields_both_participate_in_never_specs(
+                    orig_raw_sum, orig_raw_thr, handoff_never_specs, sep="\n"
+                )
+            ):
+                drop_both_reason = "active_never_policy_protected"
+            if not drop_both_reason:
+                _t_scopes = [chat_scope, "user_public"] if chat_scope else ["user_public"]
+                _h_tombs = ledger.load_active_tombstones_for_handoff(
+                    conn,
+                    _t_scopes,
+                    owner_uid=(duid if not is_group else ""),
+                    include_owner_all_scopes=True,
+                )
+                for _t in _h_tombs:
+                    _t_fk = str(_t.get("fact_key") or "")
+                    _t_norm = str(_t.get("normalized_text") or "")
+                    _t_ouid = str(_t.get("owner_uid") or "")
+                    _t_onames = set(_t.get("owner_names") or ())
+                    if (not is_group) and dm_owner_names and ((not _t_ouid) or _t_ouid == duid):
+                        _t_onames.update(dm_owner_names)
+                    elif is_group and _t_ouid and _t_ouid in group_owner_names_cache:
+                        _t_onames.update(group_owner_names_cache[_t_ouid])
+                    if (
+                        ledger._two_fields_both_participate_in_tombstone(
+                            orig_clean_sum, orig_clean_thr, t_fk=_t_fk, t_norm=_t_norm, owner_names=_t_onames or None, sep="\n"
+                        )
+                        or ledger._two_fields_both_participate_in_tombstone(
+                            orig_raw_sum, orig_raw_thr, t_fk=_t_fk, t_norm=_t_norm, owner_names=_t_onames or None, sep="\n"
+                        )
+                    ):
+                        # Confirm this combined pair is actually blocked by tombstone (not post-tombstone re-stated)
+                        _comb_v = _handoff_policy_violation(
+                            f"{orig_raw_sum}\n{orig_raw_thr}", f"{orig_clean_sum}\n{orig_clean_thr}"
+                        ) or _handoff_policy_violation(
+                            f"{orig_raw_sum}{orig_raw_thr}", f"{orig_clean_sum}{orig_clean_thr}"
+                        )
+                        if _comb_v:
+                            drop_both_reason = _comb_v
+                            break
+
+    def _log_drop_handoff(suffix: str, reason: str) -> None:
+        db.log_audit(conn, "quality_gate", chat_key, f"drop_protected_handoff_{suffix}", window_id, {"reason": reason}, created_at=now)
+
+    if drop_both_reason:
+        _log_drop_handoff("combined", drop_both_reason)
+        summary_clean = ""
+        threads_clean = ""
+    else:
+        if summary_clean and sum_viol:
+            _log_drop_handoff("summary", sum_viol)
+            summary_clean = ""
+        if threads_clean and thr_viol:
+            _log_drop_handoff("threads", thr_viol)
+            threads_clean = ""
+
+    if summary_clean or threads_clean:
+        conn.execute(
+            "INSERT OR REPLACE INTO session_handoffs("
+            "window_id, chat_key, scope, msg_start_id, msg_end_id, summary, open_threads, created_at, participant_uids_json"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                window_id,
+                chat_key,
+                chat_scope,
+                msg_start_id,
+                msg_end_id,
+                summary_clean,
+                threads_clean,
+                now,
+                participant_uids_json,
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Step E: Mark ONLY snapshotted raw_messages as distilled = 1
     # ------------------------------------------------------------------
-    consumed = 0
-    if msg_ids:
-        chunk_size = 400
-        for i in range(0, len(msg_ids), chunk_size):
-            chunk = msg_ids[i : i + chunk_size]
-            placeholders = ",".join("?" for _ in chunk)
-            cur = conn.execute(
-                f"UPDATE raw_messages SET distilled = 1, window_id = ? "
-                f"WHERE id IN ({placeholders}) AND distilled = 0",
-                [window_id] + chunk,
-            )
-            if cur.rowcount and cur.rowcount > 0:
-                consumed += int(cur.rowcount)
-    stats["consumed_messages"] = consumed
+    stats["consumed_messages"] = _mark_raw_ids_distilled(conn, msg_ids, 1, window_id) if msg_ids else 0
 
     db.set_meta(conn, f"last_consolidated:{chat_key}", str(now), updated_at=now)
-    db.log_audit(
-        conn,
-        "consolidate",
-        chat_key,
+    _audit_ok(
         "window_committed",
         window_id,
         {
@@ -3772,7 +4038,6 @@ def apply_consolidation_result(
             "profiles_updated": stats["profiles_updated"],
             "consumed_messages": stats["consumed_messages"],
         },
-        created_at=now,
     )
     return stats
 
@@ -3900,31 +4165,104 @@ def _snapshot_window_context(
     now: int,
 ) -> dict[str, Any] | None:
     chat_scope = db.chat_scope_for(is_group, group_id, dm_uid)
-    msg_rows = conn.execute(
-        "SELECT id, chat_key, scope, group_id, sender_uid, sender_name, role, text, ts, event_uid "
-        "FROM raw_messages "
-        "WHERE chat_key = ? AND scope = ? AND distilled = 0 "
-        "ORDER BY ts ASC, id ASC LIMIT ?",
-        (chat_key, chat_scope, max(1, int(max_messages))),
-    ).fetchall()
-    if not msg_rows:
-        return None
+    need_clean = max(1, int(max_messages))
+    _admin_ids = {s.strip() for s in os.environ.get("ADMIN_QQ_IDS", "").split(",") if s.strip()}
+    is_admin_dm_win = (not is_group) and bool(dm_uid) and (str(dm_uid) in _admin_ids)
 
-    messages: list[dict[str, Any]] = [
-        {
-            "id": int(r["id"]),
-            "chat_key": str(r["chat_key"]),
-            "scope": str(r["scope"]),
-            "group_id": str(r["group_id"]),
-            "sender_uid": str(r["sender_uid"]),
-            "sender_name": str(r["sender_name"]),
-            "role": str(r["role"]),
-            "text": str(r["text"]),
-            "ts": int(r["ts"]),
-            "event_uid": str(r["event_uid"] or ""),
+    def _is_polluted_assistant(role_val: Any, text_val: Any) -> bool:
+        if str(role_val or "").strip().lower() != "assistant":
+            return False
+        s_txt = str(text_val or "")
+        return bool(
+            quality_gate.is_control_storage_text(s_txt, role="assistant", privileged=is_admin_dm_win)
+            or ((not is_admin_dm_win) and quality_gate.is_upstream_storage_error(s_txt, role="assistant"))
+        )
+
+    # Bounded batch over-fetch so polluted legacy assistant rows OR pre-deletion rows ahead of
+    # clean messages never block consolidation, never distill into memories/handoffs, and never
+    # stay stranded at distilled=0 (B-R2 P1-2)!
+    deleted_at = db.get_user_deleted_watermarks(conn)
+    clean_dm_uid_win = db.sanitize_uid(dm_uid) if not is_group else ""
+    dm_del_ts_win = deleted_at.get(clean_dm_uid_win, 0) if clean_dm_uid_win else 0
+
+    all_raw_ids: list[int] = []
+    skipped_polluted_ids: list[int] = []
+    skipped_deleted_ids: list[int] = []
+    messages: list[dict[str, Any]] = []
+    win_batch_sz = max(need_clean * 2, 60)
+    win_off = 0
+    win_max_scan = 2000
+    while len(messages) < need_clean and win_off < win_max_scan:
+        batch_rows = conn.execute(
+            "SELECT id, chat_key, scope, group_id, sender_uid, sender_name, role, text, ts, event_uid "
+            "FROM raw_messages "
+            "WHERE chat_key = ? AND scope = ? AND distilled = 0 "
+            "ORDER BY ts ASC, id ASC LIMIT ? OFFSET ?",
+            (chat_key, chat_scope, win_batch_sz, win_off),
+        ).fetchall()
+        if not batch_rows:
+            break
+        win_off += len(batch_rows)
+        for r in batch_rows:
+            rid = int(r["id"])
+            all_raw_ids.append(rid)
+            r_role = str(r["role"] or "").strip().lower()
+            r_ts = int(r["ts"] or 0)
+            r_suid = db.sanitize_uid(r["sender_uid"])
+            # B-R2 P1-2: Discard pre-deletion undistilled raw_messages (user or DM or group reply)
+            if deleted_at:
+                if dm_del_ts_win > 0 and r_ts <= dm_del_ts_win:
+                    skipped_deleted_ids.append(rid)
+                    continue
+                if r_role == "user" and r_suid:
+                    u_del_ts = deleted_at.get(r_suid, 0)
+                    if u_del_ts > 0 and r_ts <= u_del_ts:
+                        skipped_deleted_ids.append(rid)
+                        continue
+                elif r_role == "assistant":
+                    r_txt = str(r["text"] or "")
+                    if r_txt and any(
+                        r_ts <= del_ts and (f"({d_uid})" in r_txt or f"qq={d_uid}" in r_txt)
+                        for d_uid, del_ts in deleted_at.items()
+                    ):
+                        skipped_deleted_ids.append(rid)
+                        continue
+            if _is_polluted_assistant(r["role"], r["text"]):
+                skipped_polluted_ids.append(rid)
+                continue
+            messages.append(
+                {
+                    "id": rid,
+                    "chat_key": str(r["chat_key"]),
+                    "scope": str(r["scope"]),
+                    "group_id": str(r["group_id"]),
+                    "sender_uid": str(r["sender_uid"]),
+                    "sender_name": str(r["sender_name"]),
+                    "role": str(r["role"]),
+                    "text": str(r["text"]),
+                    "ts": r_ts,
+                    "event_uid": str(r["event_uid"] or ""),
+                }
+            )
+            if len(messages) >= need_clean:
+                break
+        if len(batch_rows) < win_batch_sz:
+            break
+
+    if not all_raw_ids:
+        return None
+    if not messages:
+        return {
+            "messages": [],
+            "all_raw_ids": all_raw_ids,
+            "skipped_polluted_ids": skipped_polluted_ids,
+            "skipped_deleted_ids": skipped_deleted_ids,
+            "context_messages": [],
+            "ref_map": {},
+            "existing_refs": [],
+            "profiles_summary": [],
+            "window_date_range": db.today_str(now),
         }
-        for r in msg_rows
-    ]
 
     # Read-only trailing context from prior distilled messages of the SAME (chat_key, scope)
     context_messages: list[dict[str, Any]] = []
@@ -3933,20 +4271,35 @@ def _snapshot_window_context(
     )
     if overlap_limit > 0:
         first_msg_id = messages[0]["id"]
-        # Only the conversation right before this window counts as its context
+        # Only the conversation right before this window counts as its context.
+        # Bounded batch over-fetch so polluted legacy assistant tail rows NEVER truncate clean overlap context!
         min_ctx_ts = int(messages[0]["ts"]) - CONTEXT_OVERLAP_MAX_GAP_SECS
-        ctx_rows = conn.execute(
-            "SELECT id, chat_key, scope, group_id, sender_uid, sender_name, role, text, ts "
-            "FROM raw_messages "
-            "WHERE chat_key = ? AND scope = ? AND distilled = 1 AND id < ? AND ts >= ? "
-            "ORDER BY id DESC LIMIT ?",
-            (chat_key, chat_scope, first_msg_id, min_ctx_ts, overlap_limit),
-        ).fetchall()
+        ctx_rows: list[sqlite3.Row] = []
+        ctx_batch_sz = max(overlap_limit * 2, 40)
+        ctx_off = 0
+        ctx_max_scan = 2000
+        while len(ctx_rows) < overlap_limit and ctx_off < ctx_max_scan:
+            batch_ctx = conn.execute(
+                "SELECT id, chat_key, scope, group_id, sender_uid, sender_name, role, text, ts "
+                "FROM raw_messages "
+                "WHERE chat_key = ? AND scope = ? AND distilled = 1 AND id < ? AND ts >= ? "
+                "ORDER BY id DESC LIMIT ? OFFSET ?",
+                (chat_key, chat_scope, first_msg_id, min_ctx_ts, ctx_batch_sz, ctx_off),
+            ).fetchall()
+            if not batch_ctx:
+                break
+            ctx_off += len(batch_ctx)
+            for r in batch_ctx:
+                if _is_polluted_assistant(r["role"], r["text"]):
+                    continue
+                ctx_rows.append(r)
+                if len(ctx_rows) >= overlap_limit:
+                    break
+            if len(batch_ctx) < ctx_batch_sz:
+                break
         # Sort chronologically before applying deleted-user + associated-assistant filtering.
         ordered_ctx = sorted(ctx_rows, key=lambda r: (int(r["ts"]), int(r["id"])))
-        # Deleted-user watermarks come from persisted meta_kv merged with audit_logs,
-        # so restarts and audit_logs rotation never forget deleted users.
-        deleted_at = db.get_user_deleted_watermarks(conn)
+        # Deleted-user watermarks (loaded above from persisted meta_kv merged with audit_logs)
         if deleted_at and ordered_ctx:
             last_user_deleted_ts = 0
             first_ctx = ordered_ctx[0]
@@ -3963,8 +4316,6 @@ def _snapshot_window_context(
                     if p_del_ts > 0 and int(prev_u["ts"] or 0) <= p_del_ts:
                         last_user_deleted_ts = p_del_ts
 
-            clean_dm_uid = db.sanitize_uid(dm_uid) if not is_group else ""
-            dm_del_ts = deleted_at.get(clean_dm_uid, 0) if clean_dm_uid else 0
             filtered_ctx: list[sqlite3.Row] = []
             for r in ordered_ctx:
                 r_role = str(r["role"] or "").strip().lower()
@@ -3979,7 +4330,7 @@ def _snapshot_window_context(
                     filtered_ctx.append(r)
                 elif r_role == "assistant":
                     # Drop pre-deletion DM assistant turns or group assistant replies tied to a deleted user
-                    if dm_del_ts > 0 and r_ts <= dm_del_ts:
+                    if dm_del_ts_win > 0 and r_ts <= dm_del_ts_win:
                         continue
                     if last_user_deleted_ts > 0 and r_ts <= last_user_deleted_ts:
                         continue
@@ -4022,9 +4373,7 @@ def _snapshot_window_context(
             if str(m.get("role") or "").lower() == "assistant":
                 continue
             uid = _normalize_user_uid(m.get("sender_uid"))
-            if not uid:
-                continue
-            if tokenizer.is_trivial_message(str(m.get("text") or "")):
+            if not uid or tokenizer.is_trivial_message(str(m.get("text") or "")):
                 continue
             mts = int(m.get("ts") or 0)
             entry = speaker_stats.get(uid)
@@ -4044,11 +4393,10 @@ def _snapshot_window_context(
         if speaker_uids:
             placeholders = ",".join("?" for _ in speaker_uids)
             mem_rows = conn.execute(
-                f"SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-                f"keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, "
-                f"status, history_json, created_at, updated_at "
-                f"FROM memories "
-                f"WHERE scope = 'user_public' AND status = 'active' AND owner_uid IN ({placeholders}) "
+                f"SELECT {_SNAP_MEM_SELECT_COLS} FROM memories "
+                f"WHERE scope = 'user_public' AND status = 'active' "
+                f"  AND COALESCE(disclosure_policy, 'normal') != 'never' "
+                f"  AND owner_uid IN ({placeholders}) "
                 f"ORDER BY importance DESC, proof_count DESC, updated_at DESC LIMIT 120",
                 speaker_uids,
             ).fetchall()
@@ -4060,17 +4408,14 @@ def _snapshot_window_context(
                 speaker_uids,
             ).fetchall()
             prof_by_eid = {str(r["entity_id"]): dict(r) for r in prof_rows}
-            for uid in speaker_uids:
-                if uid in prof_by_eid:
-                    profiles_rows.append(prof_by_eid[uid])
+            profiles_rows.extend(prof_by_eid[uid] for uid in speaker_uids if uid in prof_by_eid)
 
         if group_id and db.is_group_memory_enabled():
             g_scope = f"group:{group_id}"
             g_mems = conn.execute(
-                "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-                "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, "
-                "status, history_json, created_at, updated_at "
-                "FROM memories WHERE scope = ? AND status = 'active' "
+                f"SELECT {_SNAP_MEM_SELECT_COLS} FROM memories "
+                "WHERE scope = ? AND status = 'active' "
+                "  AND COALESCE(disclosure_policy, 'normal') != 'never' "
                 "ORDER BY importance DESC, proof_count DESC, updated_at DESC LIMIT 40",
                 (g_scope,),
             ).fetchall()
@@ -4086,10 +4431,9 @@ def _snapshot_window_context(
         # DM window: strictly dm:<dm_uid> ONLY (never leak or mutate user_public)
         dm_scope = f"dm:{dm_uid}"
         dm_mems = conn.execute(
-            "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-            "keywords_json, importance, proof_count, occurred_at, last_mentioned_ts, "
-            "status, history_json, created_at, updated_at "
-            "FROM memories WHERE scope = ? AND status = 'active' "
+            f"SELECT {_SNAP_MEM_SELECT_COLS} FROM memories "
+            "WHERE scope = ? AND status = 'active' "
+            "  AND COALESCE(disclosure_policy, 'normal') != 'never' "
             "ORDER BY importance DESC, proof_count DESC, updated_at DESC LIMIT 120",
             (dm_scope,),
         ).fetchall()
@@ -4101,6 +4445,50 @@ def _snapshot_window_context(
             (dm_scope, dm_uid),
         ).fetchall()
         profiles_rows.extend(dict(r) for r in dm_prof)
+
+    # B-R14 P2-1: Filter active-'never' matches out of consolidation context (existing_refs & profiles)
+    active_never_specs = ledger.load_active_never_match_specs(conn)
+    if active_never_specs:
+        def _keep_non_never_mem(m: dict[str, Any]) -> bool:
+            return not ledger.memory_row_matches_active_never_specs(
+                mem_id=str(m.get("id") or ""),
+                owner_uid=str(m.get("owner_uid") or ""),
+                fact_key=str(m.get("fact_key") or ""),
+                text=str(m.get("text") or ""),
+                category=str(m.get("category") or ""),
+                keywords=m.get("keywords_json"),
+                root_lineage_id=str(m.get("root_lineage_id") or ""),
+                specs=active_never_specs,
+            )
+
+        user_mem_pool = [m for m in user_mem_pool if _keep_non_never_mem(m)]
+        group_mem_pool = [m for m in group_mem_pool if _keep_non_never_mem(m)]
+        cleaned_profiles: list[dict[str, Any]] = []
+        for pr in profiles_rows:
+            p_sc = str(pr.get("scope") or "")
+            p_eid = db.sanitize_uid(pr.get("entity_id"))
+            eff_prof_ouid = p_eid if (p_sc == "user_public" or p_sc.startswith("dm:")) else ""
+            p_sum = str(pr.get("summary") or "").strip()
+            p_rel = str(pr.get("relationship") or "").strip()
+            p_rel, p_sum, _, _ = ledger.scrub_two_fields_for_never_specs(
+                p_rel, p_sum, active_never_specs, owner_uid=eff_prof_ouid, sep=" "
+            )
+            p_nicks = db.json_loads_safe(pr.get("nicknames_json"), [])
+            if isinstance(p_nicks, list) and (p_sum or p_rel):
+                for nk_raw in p_nicks:
+                    nk_s = str(nk_raw or "").strip()
+                    if not nk_s:
+                        continue
+                    if p_sum and ledger.nick_and_field_violates_never_specs(
+                        nk_s, p_sum, active_never_specs, owner_uid=eff_prof_ouid
+                    ):
+                        p_sum = ""
+                    if p_rel and ledger.nick_and_field_violates_never_specs(
+                        nk_s, p_rel, active_never_specs, owner_uid=eff_prof_ouid
+                    ):
+                        p_rel = ""
+            cleaned_profiles.append({**pr, "summary": p_sum, "relationship": p_rel})
+        profiles_rows = cleaned_profiles
 
     existing_rows = _select_trimmed_existing_refs(
         messages=messages,
@@ -4126,6 +4514,9 @@ def _snapshot_window_context(
 
     return {
         "messages": messages,
+        "all_raw_ids": all_raw_ids,
+        "skipped_polluted_ids": skipped_polluted_ids,
+        "skipped_deleted_ids": skipped_deleted_ids,
         "context_messages": context_messages,
         "ref_map": ref_map,
         "existing_refs": existing_refs,
@@ -4147,7 +4538,9 @@ def _best_effort_embed_memories(mem_ids: list[str], db_path: str | None = None) 
             placeholders = ",".join("?" for _ in mem_ids)
             rows = conn.execute(
                 f"SELECT id, text FROM memories "
-                f"WHERE id IN ({placeholders}) AND status = 'active' AND embedding IS NULL",
+                f"WHERE id IN ({placeholders}) AND status = 'active' "
+                f"  AND COALESCE(disclosure_policy, 'normal') != 'never' "
+                f"  AND embedding IS NULL",
                 mem_ids,
             ).fetchall()
         if not rows:
@@ -4174,7 +4567,9 @@ def _best_effort_embed_memories(mem_ids: list[str], db_path: str | None = None) 
             for blob, mid, text in updates:
                 cur = conn.execute(
                     "UPDATE memories SET embedding = ? "
-                    "WHERE id = ? AND text = ? AND status = 'active' AND embedding IS NULL",
+                    "WHERE id = ? AND text = ? AND status = 'active' "
+                    "  AND COALESCE(disclosure_policy, 'normal') != 'never' "
+                    "  AND embedding IS NULL",
                     (blob, mid, text),
                 )
                 if cur.rowcount and cur.rowcount > 0:
@@ -4261,6 +4656,43 @@ def _acquire_consolidate_lease(
     )
 
 
+def _renew_consolidate_lease(
+    chat_key: str,
+    token: str,
+    db_path: str | None = None,
+    now_ts: int | None = None,
+) -> bool:
+    if not token:
+        return True
+    try:
+        return bool(
+            db.renew_lease(
+                f"consolidate:{chat_key}",
+                token,
+                ttl_secs=CONSOLIDATE_LEASE_TTL_SECS,
+                db_path=db_path,
+                now_ts=now_ts,
+            )
+        )
+    except Exception:
+        return False
+
+
+def _verify_consolidate_lease_tx(
+    conn: sqlite3.Connection,
+    chat_key: str,
+    token: str,
+) -> bool:
+    """Verify inside commit write_tx that ``lease:consolidate:{chat_key}`` is still owned by ``token`` (C-P2-3)."""
+    if not token:
+        return True
+    raw = db.get_meta(conn, f"lease:consolidate:{chat_key}", "")
+    if not raw:
+        return False
+    stored = db.json_loads_safe(raw, {})
+    return isinstance(stored, dict) and str(stored.get("owner") or "") == str(token)
+
+
 def _release_consolidate_lease(
     chat_key: str,
     token: str,
@@ -4286,6 +4718,8 @@ def _get_failure_backoff(conn: sqlite3.Connection, chat_key: str) -> dict[str, i
         "next_retry_ts": 0,
         "single_fail_count": 0,
         "content_fail_count": 0,
+        "single_transient_fail_count": 0,
+        "transient_fail_count": 0,
     }
     raw = db.get_meta(conn, f"consolidate_fail:{chat_key}", "")
     data = db.json_loads_safe(raw, {})
@@ -4298,6 +4732,8 @@ def _get_failure_backoff(conn: sqlite3.Connection, chat_key: str) -> dict[str, i
             "next_retry_ts": max(0, int(data.get("next_retry_ts") or 0)),
             "single_fail_count": max(0, int(data.get("single_fail_count") or 0)),
             "content_fail_count": max(0, int(data.get("content_fail_count") or 0)),
+            "single_transient_fail_count": max(0, int(data.get("single_transient_fail_count") or 0)),
+            "transient_fail_count": max(0, int(data.get("transient_fail_count") or 0)),
         }
     except (TypeError, ValueError):
         return empty
@@ -4316,10 +4752,10 @@ _DLQ_POLICY_HINT_RE = re.compile(
 
 
 def _is_content_poison_error(err_detail: dict[str, Any]) -> bool:
-    """Return True ONLY for deterministic content/schema failures eligible for DLQ bisection.
+    """Return True ONLY for deterministic content/schema failures eligible for fast DLQ bisection.
 
     Transient infra/outage errors (timeout, 429, 5xx, quota, acp_error, subprocess_exception,
-    agent_setup_failed) MUST return False so innocent messages are never quarantined during outages.
+    agent_setup_failed) MUST return False so innocent messages are never quarantined on low retries.
     """
     code = str(err_detail.get("error") or "").strip().lower()
     raw_msg = " ".join(
@@ -4342,6 +4778,7 @@ def _record_failure_backoff(
     *,
     is_content_error: bool = False,
     was_single_msg: bool = False,
+    lease_token: str = "",
 ) -> dict[str, int]:
     state: dict[str, int] = {
         "count": 1,
@@ -4349,9 +4786,14 @@ def _record_failure_backoff(
         "next_retry_ts": fail_now + 60,
         "single_fail_count": 1 if (is_content_error and was_single_msg) else 0,
         "content_fail_count": 1 if is_content_error else 0,
+        "single_transient_fail_count": 1 if ((not is_content_error) and was_single_msg) else 0,
+        "transient_fail_count": 1 if (not is_content_error) else 0,
     }
     try:
         with db.write_tx(db_path) as conn:
+            # C-R2 P1-2: Verify lease ownership inside failure/backoff write_tx before mutating meta_kv!
+            if lease_token and not _verify_consolidate_lease_tx(conn, chat_key, lease_token):
+                return {"lease_lost": 1, "count": 0, "last_ts": 0, "next_retry_ts": 0}
             prev = _get_failure_backoff(conn, chat_key)
             new_count = prev["count"] + 1
             backoff = _backoff_secs_for_count(new_count)
@@ -4361,12 +4803,20 @@ def _record_failure_backoff(
                 if (is_content_error and was_single_msg)
                 else 0
             )
+            new_transient = (prev.get("transient_fail_count", 0) + 1) if (not is_content_error) else 0
+            new_single_transient = (
+                (prev.get("single_transient_fail_count", 0) + 1)
+                if ((not is_content_error) and was_single_msg)
+                else 0
+            )
             state = {
                 "count": new_count,
                 "last_ts": fail_now,
                 "next_retry_ts": fail_now + backoff,
                 "single_fail_count": new_single,
                 "content_fail_count": new_content,
+                "single_transient_fail_count": new_single_transient,
+                "transient_fail_count": new_transient,
             }
             db.set_meta(
                 conn,
@@ -4414,12 +4864,30 @@ def consolidate_window(
     now_ts: int | None = None,
     force: bool = False,
     respect_backoff: bool | None = None,
+    interrupt_check: Callable[[], bool] | None = None,
+    token_recorder: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Snapshot pending messages for `chat_key`, adjudicate via LLM, and commit atomically."""
-    ck = str(chat_key or "").strip()
-    is_group, group_id, dm_uid = db.parse_chat_key(ck)
+    raw_ck = str(chat_key or "").strip()
+    is_group, group_id, dm_uid = normalize.parse_chat_key(raw_ck)
     if (is_group and not group_id) or (not is_group and not dm_uid):
-        return {"consolidated": False, "reason": "invalid_chat_key", "chat_key": ck}
+        return {"consolidated": False, "reason": "invalid_chat_key", "chat_key": raw_ck}
+    ck = (
+        db.make_chat_key(is_group, group_id, dm_uid)
+        if raw_ck.lower().startswith(("g:", "group:", "dm:", "private:"))
+        else raw_ck
+    )
+
+    def _is_interrupted() -> bool:
+        if not callable(interrupt_check):
+            return False
+        try:
+            return bool(interrupt_check())
+        except Exception:
+            return False
+
+    if _is_interrupted():
+        return {"consolidated": False, "reason": "interrupted", "chat_key": ck}
 
     acquired, lease_token = _acquire_consolidate_lease(ck, db_path=db_path, now_ts=now_ts)
     if not acquired:
@@ -4454,11 +4922,19 @@ def consolidate_window(
                     "next_retry_ts": fail_state["next_retry_ts"],
                 }
 
-            # Bisect down to 1 ONLY on repeated deterministic content/parse errors;
-            # on transient infra failures, cap halving at 15 (never eat innocent msgs!).
+            # MEM-H7 + Blueprint §1.1 #6: Unbounded binary bisect (no 2^5=32 cap!) so any
+            # max_messages bisects all the way down to 1 message on repeated content errors.
+            # On brief transient infra blips (1..3 fails), keep batch >= 15; only bisect down
+            # on sustained transient failures (>= 4) so a timeout-inducing poison message can
+            # eventually be isolated cleanly at 1 message.
             content_fails = int(fail_state.get("content_fail_count") or 0)
+            transient_fails = int(fail_state.get("transient_fail_count") or 0)
             if content_fails >= 1 and eff_max_messages > 1:
-                eff_max_messages = max(1, eff_max_messages // (2 ** min(5, content_fails)))
+                shift = min(content_fails, eff_max_messages.bit_length())
+                eff_max_messages = max(1, eff_max_messages >> shift)
+            elif transient_fails >= 4 and eff_max_messages > 1:
+                shift = min(transient_fails - 2, eff_max_messages.bit_length())
+                eff_max_messages = max(1, eff_max_messages >> shift)
             elif fail_state["count"] >= 1 and eff_max_messages > 15:
                 eff_max_messages = max(15, eff_max_messages // 2)
 
@@ -4474,9 +4950,25 @@ def consolidate_window(
 
         if snap is None:
             return {"consolidated": False, "reason": "no_pending", "chat_key": ck}
+        if not snap.get("messages"):
+            skip_del_ids = list(snap.get("skipped_deleted_ids") or [])
+            skip_pol_ids = list(snap.get("skipped_polluted_ids") or [])
+            skip_seen = set(skip_del_ids) | set(skip_pol_ids)
+            ctrl_ids = skip_pol_ids + [
+                rid for rid in (snap.get("all_raw_ids") or []) if rid not in skip_seen
+            ]
+            if skip_del_ids or ctrl_ids:
+                with db.write_tx(db_path) as dconn:
+                    if not _verify_consolidate_lease_tx(dconn, ck, lease_token):
+                        return {"consolidated": False, "reason": "lease_lost", "chat_key": ck}
+                    if skip_del_ids:
+                        _mark_raw_ids_distilled(dconn, skip_del_ids, db.RAW_DISTILLED_WEBUI_CLEARED, "skip_deleted")
+                    if ctrl_ids:
+                        _mark_raw_ids_distilled(dconn, ctrl_ids, 1, "skip_control")
+            return {"consolidated": False, "reason": "no_pending", "chat_key": ck}
 
-        # Optional daily token budget circuit breaker for background LLM calls
-        daily_budget = db.get_env_int("MEMORY_DAILY_TOKEN_BUDGET", 0)
+        # MEM-H7: Safe default daily token budget (2M tokens/day; set 0 to explicitly disable).
+        daily_budget = db.get_env_int("MEMORY_DAILY_TOKEN_BUDGET", DEFAULT_MEMORY_DAILY_TOKEN_BUDGET)
         if llm_fn is None and daily_budget > 0 and _token_usage is not None:
             used_today = _token_usage.get_daily_source_tokens(
                 ("memory_extract", "memory_sleep")
@@ -4502,6 +4994,10 @@ def consolidate_window(
             context_messages=snap.get("context_messages"),
         )
 
+        # SYS-C4: Check interrupt_check right BEFORE calling the LLM.
+        if _is_interrupted():
+            return {"consolidated": False, "reason": "interrupted", "chat_key": ck}
+
         llm_exc_msg = ""
         if llm_fn is not None:
             _set_last_agy_error(None)
@@ -4521,11 +5017,20 @@ def consolidate_window(
                     "dm_user_id": dm_uid,
                     "source": "memory_extract",
                 },
+                token_recorder=token_recorder,
             )
+
+        # C-R2 P1-2: Check interrupt / worker_stopping BEFORE treating None/invalid payload as LLM failure
+        # so graceful SIGTERM shutdown NEVER writes consolidate_fail:<ck> backoff or DLQ-quarantines rows!
+        post_err_detail = _get_last_agy_error() or {}
+        post_err_code = str(post_err_detail.get("error") or "").strip().lower()
+        post_err_sub = str(post_err_detail.get("detail") or "").strip().lower()
+        if _is_interrupted() or post_err_code == "worker_stopping" or post_err_sub == "worker_stopping":
+            return {"consolidated": False, "reason": "interrupted", "chat_key": ck}
 
         if not _is_valid_consolidation_payload(result):
             fail_now = db.now_ts() if now_ts is None else snap_now
-            err_detail = _get_last_agy_error() or {}
+            err_detail = post_err_detail or {}
             if llm_exc_msg:
                 err_detail["error"] = "llm_fn_exception"
                 err_detail["exception"] = llm_exc_msg[:200]
@@ -4534,22 +5039,44 @@ def consolidate_window(
             err_detail["snap_messages"] = len(snap["messages"])
             is_content_err = _is_content_poison_error(err_detail)
             was_single = len(snap["messages"]) == 1
-            # Poison-pill DLQ: quarantine ONLY when a deterministic content/parse error
-            # fails at least twice at 1-message batch size (prev_single_fail_count >= 1).
-            # Transient API outages (timeout/429/5xx/acp_error) NEVER enter DLQ.
-            if (
+            err_kind = str(err_detail.get("error") or "invalid_payload").strip() or "invalid_payload"
+
+            # Poison-pill DLQ:
+            # 1) Deterministic content/parse errors quarantine at >= 2 single-msg failures.
+            # 2) Transient infra errors NEVER quarantine on low retries; ONLY if a single
+            #    message hits >= MEMORY_DLQ_TRANSIENT_MAX_FAILS (default 12) quarantine with
+            #    dlq_error = f"transient_exhausted:{err_kind}".
+            content_dlq = (
                 is_content_err
                 and was_single
                 and int(fail_state.get("single_fail_count") or 0) >= 1
-            ):
+            )
+            max_transient_fails = db.get_env_int(
+                "MEMORY_DLQ_TRANSIENT_MAX_FAILS", DEFAULT_DLQ_TRANSIENT_MAX_FAILS
+            )
+            transient_dlq = (
+                (not is_content_err)
+                and was_single
+                and max_transient_fails > 0
+                and (int(fail_state.get("single_transient_fail_count") or 0) + 1) >= max_transient_fails
+            )
+            if content_dlq or transient_dlq:
                 poison_id = int(snap["messages"][0]["id"])
                 dlq_win = f"dlq_{fail_now}"
+                dlq_err_str = (
+                    f"transient_exhausted:{err_kind}"[:200]
+                    if transient_dlq
+                    else err_kind[:200]
+                )
                 try:
                     with db.write_tx(db_path) as dconn:
+                        # C-R2 P1-2: Never DLQ-quarantine after losing consolidate lease
+                        if not _verify_consolidate_lease_tx(dconn, ck, lease_token):
+                            return {"consolidated": False, "reason": "lease_lost", "chat_key": ck}
                         dconn.execute(
-                            "UPDATE raw_messages SET distilled = ?, window_id = ? "
+                            "UPDATE raw_messages SET distilled = ?, window_id = ?, dlq_error = ? "
                             "WHERE id = ? AND distilled = 0",
-                            (db.RAW_DISTILLED_DLQ, dlq_win, poison_id),
+                            (db.RAW_DISTILLED_DLQ, dlq_win, dlq_err_str, poison_id),
                         )
                         _clear_failure_backoff(dconn, ck)
                         db.log_audit(
@@ -4561,7 +5088,8 @@ def consolidate_window(
                             {
                                 "window_id": dlq_win,
                                 "fail_count": fail_state["count"] + 1,
-                                "error": str(err_detail.get("error") or "invalid_payload"),
+                                "error": dlq_err_str,
+                                "transient_exhausted": bool(transient_dlq),
                             },
                             created_at=fail_now,
                         )
@@ -4570,23 +5098,27 @@ def consolidate_window(
                         "reason": "dlq_quarantined",
                         "chat_key": ck,
                         "quarantined_msg_id": poison_id,
+                        "dlq_error": dlq_err_str,
                     }
                 except Exception:
                     pass
-            _record_failure_backoff(
+            backoff_state = _record_failure_backoff(
                 db_path,
                 ck,
                 fail_now,
                 err_detail,
                 is_content_error=is_content_err,
                 was_single_msg=was_single,
+                lease_token=lease_token,
             )
+            if backoff_state.get("lease_lost"):
+                return {"consolidated": False, "reason": "lease_lost", "chat_key": ck}
             return {"consolidated": False, "reason": "llm_failed", "chat_key": ck}
 
         # Compute completion timestamp AFTER the LLM call finishes so cooldowns work accurately
         commit_now = db.now_ts() if now_ts is None else snap_now
         window_id = db.new_window_id()
-        snap_msg_ids = [int(m["id"]) for m in snap["messages"]]
+        snap_msg_ids = list(snap.get("all_raw_ids") or [int(m["id"]) for m in snap["messages"]])
         min_required_pending = max(1, int(len(snap_msg_ids) * 0.8))
 
         # Offload read-heavy queries (_collect_allowed_group_uids & _load_recent_causal_context)
@@ -4604,19 +5136,42 @@ def consolidate_window(
                 rconn, ck, snap_latest_ts, snap["messages"]
             )
 
+        # SYS-C4: Check interrupt_check right BEFORE opening the commit write_tx.
+        if _is_interrupted():
+            return {"consolidated": False, "reason": "interrupted", "chat_key": ck}
+
+        # C-P2-3: Renew consolidate:{ck} lease before commit so long LLM calls cannot commit
+        # after another worker has stolen an expired lease.
+        if not _renew_consolidate_lease(ck, lease_token, db_path=db_path, now_ts=commit_now):
+            return {"consolidated": False, "reason": "lease_lost", "chat_key": ck}
+        if slot_ok and slot_key and slot_token:
+            try:
+                db.renew_lease(slot_key, slot_token, ttl_secs=CONSOLIDATE_LEASE_TTL_SECS, db_path=db_path, now_ts=commit_now)
+            except Exception:
+                pass
+
+        deferred_retracts: list[dict[str, Any]] = []
+        deferred_nevers: list[Any] = []
         with db.write_tx(db_path) as conn:
+            # C-P2-3: Re-verify lease ownership atomically inside commit write_tx
+            if not _verify_consolidate_lease_tx(conn, ck, lease_token):
+                return {"consolidated": False, "reason": "lease_lost", "chat_key": ck}
+
             # A deleted user may have appeared in a message, profile, or reference
             # anywhere in the prompt, including a third-party mention in a group.
             if db.get_meta(conn, db.USER_MEMORY_DELETE_GENERATION) != delete_generation:
                 return {"consolidated": False, "reason": "memory_deleted", "chat_key": ck}
 
-            # Guard against concurrent process having already distilled >= 20% of this snapshot
-            placeholders = ",".join("?" for _ in snap_msg_ids)
-            still_pending_rows = conn.execute(
-                f"SELECT id FROM raw_messages WHERE id IN ({placeholders}) AND distilled = 0",
-                snap_msg_ids,
-            ).fetchall()
-            still_pending_ids = {int(r[0]) for r in still_pending_rows}
+            # Guard against concurrent process having already distilled >= 20% of this snapshot (chunked <= 400)
+            still_pending_ids: set[int] = set()
+            for i in range(0, len(snap_msg_ids), 400):
+                chunk = snap_msg_ids[i : i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows_p = conn.execute(
+                    f"SELECT id FROM raw_messages WHERE id IN ({placeholders}) AND distilled = 0",
+                    chunk,
+                ).fetchall()
+                still_pending_ids.update(int(r[0]) for r in rows_p)
             if len(still_pending_ids) < min_required_pending:
                 return {"consolidated": False, "reason": "already_consolidated", "chat_key": ck}
 
@@ -4634,8 +5189,22 @@ def consolidate_window(
                 now_ts=commit_now,
                 allowed_group_uids=preloaded_group_uids,
                 preloaded_causal_context=preloaded_causal,
+                deferred_retract_out=deferred_retracts,
+                deferred_never_out=deferred_nevers,
             )
+            skip_del_ids = list(snap.get("skipped_deleted_ids") or [])
+            if skip_del_ids:
+                _mark_raw_ids_distilled(conn, skip_del_ids, db.RAW_DISTILLED_WEBUI_CLEARED, "skip_deleted")
+            skip_pol_ids = list(snap.get("skipped_polluted_ids") or [])
+            if skip_pol_ids:
+                _mark_raw_ids_distilled(conn, skip_pol_ids, 1, "skip_control")
             _clear_failure_backoff(conn, ck)
+
+        # R17 P2-1: Run deferred Read-Plan-Apply retraction / 'never' scrubs strictly OUTSIDE write_tx
+        for r_spec in deferred_retracts:
+            ledger._run_deferred_retract_scrub(db_path, r_spec, commit_now)
+        if deferred_nevers:
+            ledger._run_deferred_never_scrub(db_path, deferred_nevers, now_ts=commit_now)
 
         # Best-effort post-commit embedding backfill (never raises, never holds write lock during HTTP)
         if stats.get("new_memory_ids") and embedder.is_enabled():
@@ -4709,6 +5278,7 @@ def _run_guarded_consolidation(
     llm_fn: Callable[[str], dict[str, Any] | None] | None = None,
     force: bool = False,
     sem_timeout: float = 15.0,
+    interrupt_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run `consolidate_window` while respecting intra-process and cross-process concurrency caps."""
     ck = str(chat_key or "").strip()
@@ -4729,7 +5299,13 @@ def _run_guarded_consolidation(
             )
             if not slot_ok:
                 return {"consolidated": False, "reason": "concurrency_busy", "chat_key": ck}
-            return consolidate_window(ck, db_path=db_path, llm_fn=llm_fn, force=force)
+            return consolidate_window(
+                ck,
+                db_path=db_path,
+                llm_fn=llm_fn,
+                force=force,
+                interrupt_check=interrupt_check,
+            )
         finally:
             if slot_ok:
                 _release_concurrency_slot(slot_key, slot_token, db_path=db_path)
@@ -4798,19 +5374,25 @@ def _skip_stale_trivial_windows(
     if not to_skip:
         return 0
 
+    # C-R2 P2-1: Use a separate short write_tx per 200-row batch instead of one long transaction across all chats
     skipped_msgs = 0
-    with db.write_tx(db_path) as conn:
-        for ck, sc, row_ids in to_skip:
-            latest = conn.execute(
-                "SELECT MAX(ts) FROM raw_messages "
-                "WHERE chat_key = ? AND scope = ? AND distilled = 0",
-                (ck, sc),
-            ).fetchone()
-            if latest is None or latest[0] is None or int(latest[0]) > cutoff_ts:
-                continue
-            chunk_size = 400
-            for i in range(0, len(row_ids), chunk_size):
-                chunk = row_ids[i : i + chunk_size]
+    chunk_size = 200
+    for ck, sc, row_ids in to_skip:
+        chat_stale = True
+        for i in range(0, len(row_ids), chunk_size):
+            if not chat_stale:
+                break
+            chunk = row_ids[i : i + chunk_size]
+            with db.write_tx(db_path) as conn:
+                if i == 0:
+                    latest = conn.execute(
+                        "SELECT MAX(ts) FROM raw_messages "
+                        "WHERE chat_key = ? AND scope = ? AND distilled = 0",
+                        (ck, sc),
+                    ).fetchone()
+                    if latest is None or latest[0] is None or int(latest[0]) > cutoff_ts:
+                        chat_stale = False
+                        continue
                 placeholders = ",".join("?" for _ in chunk)
                 cur = conn.execute(
                     f"UPDATE raw_messages SET distilled = 1, window_id = 'skip_trivial' "
@@ -4820,6 +5402,21 @@ def _skip_stale_trivial_windows(
                 if cur.rowcount and cur.rowcount > 0:
                     skipped_msgs += int(cur.rowcount)
     return skipped_msgs
+
+
+def skip_stale_trivial_windows(
+    db_path: str | None = None,
+    idle_mins: float | None = None,
+    min_chars: int = 12,
+    now_ts: int | None = None,
+) -> int:
+    """Public wrapper for auto-skipping stale trivial / < min_chars windows with zero LLM calls (MEM-H6)."""
+    return _skip_stale_trivial_windows(
+        db_path=db_path,
+        idle_mins=idle_mins,
+        min_chars=min_chars,
+        now_ts=now_ts,
+    )
 
 
 def _find_idle_chat_keys(
@@ -4865,7 +5462,7 @@ def run_idle_flush(
     # First auto-skip stale trivial / < min_chars windows with zero LLM calls
     skipped_trivial = 0
     try:
-        skipped_trivial = _skip_stale_trivial_windows(
+        skipped_trivial = skip_stale_trivial_windows(
             db_path=db_path,
             idle_mins=idle_mins,
         )
@@ -4986,6 +5583,8 @@ __all__ = [
     "AGY_BIN",
     "CONSOLIDATION_JSON_SCHEMA",
     "CONTEXT_OVERLAP_MESSAGES",
+    "DEFAULT_DLQ_TRANSIENT_MAX_FAILS",
+    "DEFAULT_MEMORY_DAILY_TOKEN_BUDGET",
     "EXTRACTOR_CWD",
     "MEMORY_EFFORT",
     "MEMORY_MAX_CONCURRENT_JOBS",
@@ -4996,7 +5595,12 @@ __all__ = [
     "consolidate_user_pending",
     "consolidate_window",
     "extract_json_object",
+    "get_acp_oneshot_runner",
+    "get_token_recorder",
     "parse_agy_output",
+    "register_token_recorder",
     "run_idle_flush",
     "schedule_window_consolidation",
+    "set_acp_oneshot_runner",
+    "skip_stale_trivial_windows",
 ]

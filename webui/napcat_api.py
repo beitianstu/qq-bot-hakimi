@@ -8,13 +8,17 @@ NapCat core config, plugins, real-time logs, log files, and API debugger so
 the user never needs to manually log into NapCat WebUI.
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 import concurrent.futures
 import copy
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -104,6 +108,305 @@ _OB11_NETWORK_SECTIONS = (
     "websocketServers",
     "websocketClients",
 )
+_OB11_SERVER_SECTIONS = frozenset({"httpServers", "httpSseServers", "websocketServers"})
+_OB11_CLIENT_SECTIONS = frozenset({"httpClients", "websocketClients"})
+_OB11_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_OB11_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.tencentyun.com",
+    "metadata",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "fd00:ec2::254",
+})
+_OB11_CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
+_ASCII_PORT_RE = re.compile(r"^[0-9]+$")
+_IPV4_LINK_LOCAL_NET = ipaddress.ip_network("169.254.0.0/16")
+_IPV4_ALIBABA_META_IP = ipaddress.ip_address("100.100.100.200")
+_IPV4_THIS_NET = ipaddress.ip_network("0.0.0.0/8")
+_IPV6_AWS_META_IP = ipaddress.ip_address("fd00:ec2::254")
+_IPV6_AWS_META_NET = ipaddress.ip_network("fd00:ec2::254/128")
+_IPV6_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+_IPV6_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV6_V4_COMPAT_NET = ipaddress.ip_network("::/96")
+_IPV6_V4_TRANSLATED_NET = ipaddress.ip_network("::ffff:0:0:0/96")
+
+
+def _parse_strict_netloc(netloc: str) -> Tuple[Optional[str], Optional[int]]:
+    """Parse URL authority into `(raw_host, port_or_None)` rejecting non-ASCII/invalid ports."""
+    nl = str(netloc or "").strip()
+    if not nl or any(ch in nl for ch in ("@", " ", "\t", "\r", "\n", "\\", "/", "?", "#")):
+        return None, None
+    if nl.startswith("["):
+        end = nl.find("]")
+        if end == -1:
+            return None, None
+        host = nl[1:end].strip()
+        rest = nl[end + 1:]
+        if not host:
+            return None, None
+        if not rest:
+            return host, None
+        if not rest.startswith(":"):
+            return None, None
+        port_s = rest[1:]
+        if not (port_s.isascii() and _ASCII_PORT_RE.match(port_s)):
+            return None, None
+        port = int(port_s)
+        return (host, port) if 1 <= port <= 65535 else (None, None)
+    if ":" in nl:
+        host, port_s = nl.rsplit(":", 1)
+        if not host or ":" in host or not (port_s.isascii() and _ASCII_PORT_RE.match(port_s)):
+            return None, None
+        port = int(port_s)
+        return (host, port) if 1 <= port <= 65535 else (None, None)
+    return nl, None
+
+
+def _validate_target_host_no_metadata(host: str, *, field_label: str) -> None:
+    """Reject empty hosts, IPv6 zone IDs, invalid non-ASCII hosts, non-canonical IPv4 literals, and cloud metadata/link-local targets."""
+    raw = str(host or "").strip()
+    if not raw or _OB11_CTRL_WS_RE.search(raw):
+        raise stores.StoreError(f"{field_label} 主机地址包含非法空白或控制字符", status_code=400)
+    if "%" in raw:
+        raise stores.StoreError(f"{field_label} 禁止包含 IPv6 区域标识 ({raw})", status_code=400)
+    clean = stores._normalize_ascii_host(raw)
+    if not clean:
+        raise stores.StoreError(f"{field_label} 主机地址无效或包含非法非 ASCII 字符 ({raw})", status_code=400)
+    if clean in _OB11_METADATA_HOSTS or clean.endswith(".internal") or clean.endswith(".local"):
+        raise stores.StoreError(f"{field_label} 禁止指向云元数据或内部保留地址 ({clean})", status_code=400)
+
+    # Reject non-canonical IPv4 literals (octal 0177.0.0.1, decimal 2130706433, hex, short 127.1)
+    if ":" not in clean:
+        try:
+            packed = socket.inet_aton(clean)
+        except OSError:
+            packed = None
+        if packed is not None:
+            canon_v4 = ipaddress.IPv4Address(packed)
+            if str(canon_v4) != clean:
+                raise stores.StoreError(
+                    f"{field_label} 禁止使用非标准 IPv4 字面量 ({clean})",
+                    status_code=400,
+                )
+
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+    except ValueError:
+        if ":" in clean:
+            raise stores.StoreError(
+                f"{field_label} 包含无效的 IPv6 地址字面量 ({clean})",
+                status_code=400,
+            )
+        return
+
+    candidates = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj in _IPV6_NAT64_LOCAL_NET:
+            raise stores.StoreError(
+                f"{field_label} 禁止指向本地 NAT64 保留网段 ({ip_obj})",
+                status_code=400,
+            )
+        if ip_obj.ipv4_mapped is not None:
+            candidates.append(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None:
+            candidates.append(ip_obj.sixtofour)
+        if ip_obj.teredo is not None:
+            candidates.extend(ip_obj.teredo)
+        if ip_obj in _IPV6_NAT64_NET or ip_obj in _IPV6_V4_TRANSLATED_NET:
+            candidates.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
+        if ip_obj in _IPV6_V4_COMPAT_NET and not ip_obj.is_loopback and not ip_obj.is_unspecified:
+            candidates.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
+
+    for cand in candidates:
+        if cand.is_link_local or cand.is_multicast or cand.is_unspecified:
+            raise stores.StoreError(
+                f"{field_label} 禁止指向链路本地、多播或未指定地址 ({cand})",
+                status_code=400,
+            )
+        if isinstance(cand, ipaddress.IPv4Address):
+            if cand in _IPV4_LINK_LOCAL_NET or cand == _IPV4_ALIBABA_META_IP or cand in _IPV4_THIS_NET:
+                raise stores.StoreError(
+                    f"{field_label} 禁止指向云元数据或保留地址 ({cand})",
+                    status_code=400,
+                )
+        elif isinstance(cand, ipaddress.IPv6Address) and cand in _IPV6_AWS_META_NET:
+            raise stores.StoreError(
+                f"{field_label} 禁止指向云元数据地址 ({cand})",
+                status_code=400,
+            )
+
+
+def _adapter_canonical_origin(item: Dict[str, Any], section: str = "") -> Optional[Tuple[Any, ...]]:
+    """Parse canonical target origin for an OB11 adapter: (scheme, host, port) or (host, port)."""
+    if not isinstance(item, dict):
+        return None
+    sec = str(section or "").strip()
+    is_client = sec in _OB11_CLIENT_SECTIONS or (not sec and "url" in item and str(item.get("url") or "").strip())
+    if is_client:
+        raw_url = str(item.get("url") or "").strip()
+        if not raw_url or _OB11_CTRL_WS_RE.search(raw_url):
+            return None
+        try:
+            parsed = urllib.parse.urlsplit(raw_url)
+        except ValueError:
+            return None
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+            return None
+        raw_host, port = _parse_strict_netloc(parsed.netloc)
+        scheme = (parsed.scheme or "").strip().lower()
+        host = stores._normalize_ascii_host(raw_host) if raw_host else None
+        if not scheme or not host:
+            return None
+        if port is None:
+            if scheme in ("http", "ws"):
+                port = 80
+            elif scheme in ("https", "wss"):
+                port = 443
+            else:
+                return None
+        elif not (1 <= port <= 65535):
+            return None
+        return ("client", scheme, host, int(port))
+
+    host = stores._normalize_ascii_host(item.get("host") or "")
+    if not host:
+        return None
+    raw_port = item.get("port")
+    if raw_port is None or raw_port == "" or isinstance(raw_port, bool):
+        return None
+    if isinstance(raw_port, str) and not _is_ascii_digits(raw_port.strip()):
+        return None
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError):
+        return None
+    if port < 1 or port > 65535:
+        return None
+    return ("server", host, port)
+
+
+def _allow_non_loopback_bind(env: Optional[Dict[str, Any]] = None) -> bool:
+    for src in (env if isinstance(env, dict) else {}, os.environ):
+        raw = str(src.get("NAPCAT_ALLOW_NON_LOOPBACK_BIND") or "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def _validate_ob11_network(network: Dict[str, Any], *, env: Optional[Dict[str, Any]] = None) -> None:
+    """Validate OB11 server bind addresses & client URLs against SSRF and unintended exposure (SYS-H2)."""
+    allow_non_loopback = _allow_non_loopback_bind(env)
+
+    for sec in _OB11_SERVER_SECTIONS:
+        items = network.get(sec)
+        if not isinstance(items, list):
+            continue
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise stores.StoreError(f"network.{sec}[{idx}] 必须是 JSON 对象", status_code=400)
+            raw_host = str(item.get("host") or "").strip()
+            if not raw_host or _OB11_CTRL_WS_RE.search(raw_host):
+                raise stores.StoreError(f"network.{sec}[{idx}] 缺少有效的监听 host", status_code=400)
+            norm_host = stores._normalize_ascii_host(raw_host)
+            if not norm_host:
+                raise stores.StoreError(f"network.{sec}[{idx}] 监听 host 无效或包含非法非 ASCII 字符", status_code=400)
+            if not allow_non_loopback and norm_host not in _OB11_LOOPBACK_HOSTS:
+                raise stores.StoreError(
+                    f"network.{sec}[{idx}] 监听地址 {raw_host!r} 不在回环白名单（127.0.0.1 / ::1 / localhost），"
+                    "如需绑定非回环地址请显式设置 NAPCAT_ALLOW_NON_LOOPBACK_BIND=1",
+                    status_code=400,
+                )
+            raw_port = item.get("port")
+            if raw_port is None or isinstance(raw_port, bool):
+                raise stores.StoreError(f"network.{sec}[{idx}] 缺少有效的 port", status_code=400)
+            if isinstance(raw_port, str) and not _is_ascii_digits(raw_port.strip()):
+                raise stores.StoreError(f"network.{sec}[{idx}] port 必须是纯 ASCII 数字", status_code=400)
+            try:
+                port = int(raw_port)
+            except (TypeError, ValueError):
+                raise stores.StoreError(f"network.{sec}[{idx}] port 必须是整数", status_code=400)
+            if port < 1 or port > 65535:
+                raise stores.StoreError(f"network.{sec}[{idx}] port 必须在 1-65535 之间", status_code=400)
+
+    client_schemes = {
+        "httpClients": ("http", "https"),
+        "websocketClients": ("ws", "wss"),
+    }
+    for sec, allowed_schemes in client_schemes.items():
+        items = network.get(sec)
+        if not isinstance(items, list):
+            continue
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise stores.StoreError(f"network.{sec}[{idx}] 必须是 JSON 对象", status_code=400)
+            raw_url = str(item.get("url") or "").strip()
+            if not raw_url:
+                raise stores.StoreError(f"network.{sec}[{idx}] 缺少有效的 url", status_code=400)
+            if _OB11_CTRL_WS_RE.search(raw_url):
+                raise stores.StoreError(
+                    f"network.{sec}[{idx}] url 包含非法控制字符或空白",
+                    status_code=400,
+                )
+            try:
+                parsed = urllib.parse.urlsplit(raw_url)
+            except ValueError:
+                raise stores.StoreError(f"network.{sec}[{idx}] url 格式无效", status_code=400)
+            scheme = (parsed.scheme or "").strip().lower()
+            if scheme not in allowed_schemes:
+                raise stores.StoreError(
+                    f"network.{sec}[{idx}] url 仅允许 {'/'.join(allowed_schemes)} 协议",
+                    status_code=400,
+                )
+            if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+                raise stores.StoreError(
+                    f"network.{sec}[{idx}] url 禁止内嵌认证凭据（userinfo）",
+                    status_code=400,
+                )
+            raw_host, _port = _parse_strict_netloc(parsed.netloc)
+            if not raw_host:
+                raise stores.StoreError(f"network.{sec}[{idx}] url 缺少有效主机名或端口格式无效", status_code=400)
+            _validate_target_host_no_metadata(raw_host, field_label=f"network.{sec}[{idx}].url")
+
+
+def _validate_packet_server(raw_val: str) -> str:
+    """Validate NapCat core `packetServer` value against control chars, userinfo, and metadata hosts (SYS-H2)."""
+    val = str(raw_val or "").strip()
+    if not val:
+        return ""
+    if _OB11_CTRL_WS_RE.search(val):
+        raise stores.StoreError("packetServer 包含非法控制字符或空白", status_code=400)
+    if "@" in val:
+        raise stores.StoreError("packetServer 禁止包含认证凭据（userinfo）", status_code=400)
+
+    if "://" in val:
+        try:
+            parsed = urllib.parse.urlsplit(val)
+        except ValueError:
+            raise stores.StoreError("packetServer URL 格式无效", status_code=400)
+        scheme = (parsed.scheme or "").strip().lower()
+        if scheme not in ("http", "https", "ws", "wss", "tcp"):
+            raise stores.StoreError("packetServer 协议仅允许 http/https/ws/wss/tcp", status_code=400)
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+            raise stores.StoreError("packetServer 禁止包含认证凭据（userinfo）", status_code=400)
+        host, _port = _parse_strict_netloc(parsed.netloc)
+    else:
+        try:
+            parsed = urllib.parse.urlsplit(f"http://{val}")
+        except ValueError:
+            raise stores.StoreError("packetServer 主机或端口格式无效", status_code=400)
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+            raise stores.StoreError("packetServer 禁止包含认证凭据（userinfo）", status_code=400)
+        host, _port = _parse_strict_netloc(parsed.netloc)
+
+    if not host:
+        raise stores.StoreError("packetServer 缺少有效主机名或端口格式无效", status_code=400)
+    _validate_target_host_no_metadata(host, field_label="packetServer")
+    return val
 
 
 def invalidate_caches() -> None:
@@ -696,6 +999,7 @@ def set_auto_login_qq(uin: str) -> Dict[str, Any]:
 
 
 _OB11_SECRET_FIELDS = ("token", "secret")
+_OB11_SECRET_KEY_SUFFIXES = ("token", "secret", "password", "apikey", "api_key")
 _OB11_MASK_META_KEYS = (
     "token_masked",
     "token_redacted",
@@ -706,14 +1010,20 @@ _OB11_MASK_META_KEYS = (
 )
 
 
+def _is_ob11_secret_key(key: Any) -> bool:
+    kl = str(key or "").strip().lower()
+    if not kl or kl in _OB11_MASK_META_KEYS:
+        return False
+    return kl in _OB11_SECRET_FIELDS or kl.endswith(_OB11_SECRET_KEY_SUFFIXES)
+
+
 def _mask_ob11_config(cfg: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Deep-copy OB11 config and mask every network adapter's token/secret fields."""
     if not isinstance(cfg, dict):
         return cfg
     masked_cfg = copy.deepcopy(cfg)
     for k in list(masked_cfg.keys()):
-        kl = str(k).lower()
-        if (kl in _OB11_SECRET_FIELDS or kl.endswith(("_token", "_secret", "_password", "_api_key"))) and isinstance(masked_cfg[k], str) and masked_cfg[k].strip():
+        if _is_ob11_secret_key(k) and isinstance(masked_cfg[k], str) and masked_cfg[k].strip():
             masked_cfg[k] = stores._mask_secret(masked_cfg[k])
 
     network = masked_cfg.get("network")
@@ -735,8 +1045,7 @@ def _mask_ob11_config(cfg: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]
                 for k in list(item.keys()):
                     if k in _OB11_SECRET_FIELDS or k in _OB11_MASK_META_KEYS:
                         continue
-                    kl = str(k).lower()
-                    if kl.endswith(("_token", "_secret", "_password", "_api_key")) and isinstance(item[k], str) and item[k].strip():
+                    if _is_ob11_secret_key(k) and isinstance(item[k], str) and item[k].strip():
                         item[k] = stores._mask_secret(item[k])
     return masked_cfg
 
@@ -772,49 +1081,39 @@ def _match_existing_adapter(
     idx: int,
     existing_items: List[Dict[str, Any]],
     used_indices: set,
+    section: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Find the corresponding existing OB11 adapter to preserve masked/blank secrets."""
+    """Find the corresponding existing OB11 adapter strictly by canonical origin.
+
+    Security invariant (SYS-H2): NEVER fall back to matching by ``name`` alone when the
+    target canonical origin (``(scheme, host, port)`` for clients or ``(host, port)`` for
+    servers) has changed, so an attacker or mistargeted edit cannot exfiltrate an existing
+    adapter's token/secret to a different host or port.
+    """
+    origin = _adapter_canonical_origin(item, section=section)
+    if origin is None:
+        return None
     name = str(item.get("name") or "").strip()
-    endpoint = str(item.get("url") or "").strip() or (
-        f"{item.get('host', '')}:{item.get('port', '')}" if item.get("port") is not None else ""
-    )
 
-    # 1. Exact (name, endpoint) match
-    if name and endpoint:
-        for j, ex in enumerate(existing_items):
-            if j in used_indices or not isinstance(ex, dict):
-                continue
-            ex_name = str(ex.get("name") or "").strip()
-            ex_ep = str(ex.get("url") or "").strip() or (
-                f"{ex.get('host', '')}:{ex.get('port', '')}" if ex.get("port") is not None else ""
-            )
-            if ex_name == name and ex_ep == endpoint:
-                used_indices.add(j)
-                return ex
-
-    # 2. Match by name
+    # 1. Exact (name, canonical origin) match
     if name:
         for j, ex in enumerate(existing_items):
             if j in used_indices or not isinstance(ex, dict):
                 continue
-            if str(ex.get("name") or "").strip() == name:
+            ex_name = str(ex.get("name") or "").strip()
+            ex_origin = _adapter_canonical_origin(ex, section=section)
+            if ex_name == name and ex_origin == origin:
                 used_indices.add(j)
                 return ex
 
-    # 3. Match by port/url endpoint
-    if endpoint:
-        for j, ex in enumerate(existing_items):
-            if j in used_indices or not isinstance(ex, dict):
-                continue
-            ex_ep = str(ex.get("url") or "").strip() or (
-                f"{ex.get('host', '')}:{ex.get('port', '')}" if ex.get("port") is not None else ""
-            )
-            if ex_ep == endpoint:
-                used_indices.add(j)
-                return ex
+    # 2. Match by identical canonical origin (allows renaming an adapter on the same target)
+    for j, ex in enumerate(existing_items):
+        if j in used_indices or not isinstance(ex, dict):
+            continue
+        if _adapter_canonical_origin(ex, section=section) == origin:
+            used_indices.add(j)
+            return ex
 
-    # Never fall back to positional index matching: deleting/reordering adapters must
-    # never transplant one adapter's secret token onto a different adapter.
     return None
 
 
@@ -824,8 +1123,7 @@ def _restore_ob11_secrets(submitted_cfg: Dict[str, Any], existing_cfg: Optional[
     ex_cfg = existing_cfg if isinstance(existing_cfg, dict) else {}
 
     for k in list(out.keys()):
-        kl = str(k).lower()
-        if (kl in _OB11_SECRET_FIELDS or kl.endswith(("_token", "_secret", "_password", "_api_key"))) and isinstance(out[k], str):
+        if _is_ob11_secret_key(k) and isinstance(out[k], str):
             ex_val = str(ex_cfg.get(k) or "")
             val = out[k].strip()
             if ex_val and (val == "" or _is_masked_secret_value(val) or val == stores._mask_secret(ex_val)):
@@ -845,7 +1143,7 @@ def _restore_ob11_secrets(submitted_cfg: Dict[str, Any], existing_cfg: Optional[
             for idx, item in enumerate(items):
                 if not isinstance(item, dict):
                     continue
-                ex_item = _match_existing_adapter(item, idx, ex_items, used_indices) or {}
+                ex_item = _match_existing_adapter(item, idx, ex_items, used_indices, section=sec) or {}
                 for mk in _OB11_MASK_META_KEYS:
                     item.pop(mk, None)
                 for sf in _OB11_SECRET_FIELDS:
@@ -870,8 +1168,7 @@ def _restore_ob11_secrets(submitted_cfg: Dict[str, Any], existing_cfg: Optional[
                 for k in list(item.keys()):
                     if k in _OB11_SECRET_FIELDS:
                         continue
-                    kl = str(k).lower()
-                    if kl.endswith(("_token", "_secret", "_password", "_api_key")) and isinstance(item[k], str):
+                    if _is_ob11_secret_key(k) and isinstance(item[k], str):
                         ex_secret = str(ex_item.get(k) or "") if isinstance(ex_item.get(k), str) else ""
                         sub_s = item[k].strip()
                         if ex_secret and (
@@ -902,6 +1199,34 @@ def get_ob11_config(bot_qq: str = "") -> Dict[str, Any]:
     return out
 
 
+def _validate_ob11_top_level_url(raw_val: Any, *, field_name: str) -> None:
+    """Validate optional top-level OB11 HTTP(S) URLs (`musicSignUrl`, `imageDownloadProxy`)."""
+    if raw_val is None:
+        return
+    if not isinstance(raw_val, str):
+        raise stores.StoreError(f"{field_name} 必须是字符串", status_code=400)
+    if any(ch in raw_val for ch in ("\r", "\n", "\x00")):
+        raise stores.StoreError(f"{field_name} 包含非法控制字符", status_code=400)
+    val = raw_val.strip()
+    if not val:
+        return
+    if _OB11_CTRL_WS_RE.search(val):
+        raise stores.StoreError(f"{field_name} 包含非法控制字符或空白", status_code=400)
+    try:
+        parsed = urllib.parse.urlsplit(val)
+    except ValueError:
+        raise stores.StoreError(f"{field_name} URL 格式无效", status_code=400)
+    scheme = (parsed.scheme or "").strip().lower()
+    if scheme not in ("http", "https"):
+        raise stores.StoreError(f"{field_name} 仅允许 http/https 协议", status_code=400)
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise stores.StoreError(f"{field_name} 禁止内嵌认证凭据（userinfo）", status_code=400)
+    raw_host, _port = _parse_strict_netloc(parsed.netloc)
+    if not raw_host:
+        raise stores.StoreError(f"{field_name} 缺少有效主机名或端口格式无效", status_code=400)
+    _validate_target_host_no_metadata(raw_host, field_label=field_name)
+
+
 def set_ob11_config(config_obj: Dict[str, Any]) -> Dict[str, Any]:
     """Save OneBot 11 config via NapCat API (`OB11Config/SetConfig`), preserving masked/blank secrets."""
     if not isinstance(config_obj, dict):
@@ -913,7 +1238,12 @@ def set_ob11_config(config_obj: Dict[str, Any]) -> Dict[str, Any]:
         if sec in network and not isinstance(network[sec], list):
             raise stores.StoreError(f"network.{sec} 必须是列表", status_code=400)
 
+    for k, v in config_obj.items():
+        if str(k).lower() in ("musicsignurl", "imagedownloadproxy"):
+            _validate_ob11_top_level_url(v, field_name=str(k))
+
     env = stores.parse_bot_env()
+    _validate_ob11_network(network, env=env)
     existing_cfg, _, _, _ = _fetch_raw_ob11_config(bot_qq=str(env.get("BOT_QQ_ID") or ""))
     merged_cfg = _restore_ob11_secrets(config_obj, existing_cfg)
 
@@ -975,6 +1305,8 @@ def set_core_config(updates: Dict[str, Any]) -> Dict[str, Any]:
                 clean[k] = int(v)
             except (TypeError, ValueError):
                 raise stores.StoreError("o3HookMode 必须是整数", status_code=400)
+        elif k == "packetServer":
+            clean[k] = _validate_packet_server(str(v or "").strip())
         else:
             clean[k] = str(v or "").strip()
 

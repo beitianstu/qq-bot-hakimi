@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime
 import functools
+import itertools
 import math
 import os
 import re
@@ -20,7 +21,7 @@ import sqlite3
 import threading
 from typing import Any, Callable, Iterable, Optional
 
-from . import db, embedder, quality_gate, tokenizer
+from . import db, embedder, firewall, ledger, normalize, quality_gate, tokenizer
 
 # ---------------------------------------------------------------------------
 # Constants & Defaults
@@ -54,6 +55,23 @@ _MAX_SESSIONS = 512
 _MAX_L0_PEERS = 4
 _MAX_FTS_LIMIT = 40
 _MAX_RELATIONS_RETURN = 3
+_MAX_VECTOR_SCAN_LIMIT = 1500
+_VECTOR_RECENT_SCAN_LIMIT = 1000
+_VECTOR_STABLE_SCAN_LIMIT = 500
+_POOL1_RECENT_SCAN_LIMIT = 400
+_POOL1_STABLE_SCAN_LIMIT = 200
+_MAX_GROUP_PROFILE_SCAN_LIMIT = 300
+_MAX_TEMPORAL_SCAN_LIMIT = 500
+_OPEN_THREADS_TTL_SECS = 14 * 86400
+
+_EXCLUDED_MEMORY_STATUSES: frozenset[str] = frozenset({
+    "deleted",
+    "retracted",
+    "superseded",
+    "conflict_pending",
+    "wiki_candidate",
+    "wiki_archived",
+})
 _HISTORICAL_CUE_RE = re.compile(r"以前|曾经|从前|过去|那时候|那时|当时|之前|原先|以往")
 _RECALL_QUESTION_RE = re.compile(r"记得|回顾|回忆|回溯|说说|讲讲|怎么|怎样|什么|哪|有没有|是否|吗|[?？]")
 
@@ -206,6 +224,8 @@ def _normalize_peer_users(
         if not uid or uid in seen:
             continue
         seen.add(uid)
+        if name:
+            name = _format_owner_label(name, "", append_uid=False, max_len=64)
         out.append((uid, name))
     return out
 
@@ -284,29 +304,281 @@ def _row_to_memory_dict(row: sqlite3.Row) -> dict:
         "created_at": int(row["created_at"] or 0),
         "updated_at": int(row["updated_at"] or 0),
         "provenance": str(row["provenance"] or "user_stated") if "provenance" in keys else "user_stated",
-        "confidence": float(row["confidence"] if ("confidence" in keys and row["confidence"] is not None) else 0.8),
+        "confidence": normalize.clamp_confidence(
+            row["confidence"] if "confidence" in keys else None,
+            default=0.8,
+        ),
         "disclosure_policy": str(row["disclosure_policy"] or "normal") if "disclosure_policy" in keys else "normal",
         "evidence_origin": str(row["evidence_origin"] or "legacy_v3") if "evidence_origin" in keys else "legacy_v3",
+        "root_lineage_id": str(row["root_lineage_id"] or "") if "root_lineage_id" in keys else "",
     }
 
 
-def _last_nickname(nicknames_json: str) -> str:
-    nicks = db.json_loads_safe(nicknames_json, [])
-    for item in reversed(nicks):
-        s = str(item or "").strip()
-        if s:
-            return s
+def _is_status_and_policy_allowed(
+    status: Any,
+    disclosure_policy: Any,
+    *,
+    allow_archived: bool = False,
+    allow_ended: bool = False,
+) -> bool:
+    """Strict Single-Read-Gate defense-in-depth check for status & disclosure_policy."""
+    st = str(status or "").strip().lower()
+    if not st or st in _EXCLUDED_MEMORY_STATUSES:
+        return False
+    if st == "active":
+        pass
+    elif st == "archived":
+        if not allow_archived:
+            return False
+    elif st == "ended":
+        if not allow_ended:
+            return False
+    else:
+        return False
+    dp = str(disclosure_policy or "normal").strip().lower()
+    if dp == "never":
+        return False
+    return True
+
+
+def _policy_prefix_tag(disclosure_policy: Any) -> str:
+    """Return anti-truncation prefix safety tag for a memory's disclosure_policy."""
+    dp = str(disclosure_policy or "normal").strip().lower()
+    if dp == "implicit_only":
+        return "[隐式遵守·勿主动提及]"
+    if dp == "on_request_only":
+        return "[仅被问及时提及]"
     return ""
+
+
+def _strip_spoofed_role_tags(raw_name: Any) -> str:
+    """Remove spoofed role markers such as ``(管理员)`` via single fixed-point sanitizer."""
+    return normalize.strip_spoofed_role_tags(raw_name)
+
+
+def _format_owner_label(
+    raw_name: Any,
+    owner_uid: str = "",
+    *,
+    append_uid: bool = False,
+    max_len: int = 64,
+) -> str:
+    """Sanitize owner display name against ``(管理员)`` spoofing and optionally format ``name(uid)``."""
+    clean_uid = db.sanitize_uid(owner_uid)
+    raw_s = str(raw_name or "").strip()
+    if raw_s:
+        stripped = _strip_spoofed_role_tags(raw_s)
+        safe_name = _sanitize_prompt_singleline(stripped, max_len=max_len) or clean_uid
+    else:
+        safe_name = clean_uid
+    if append_uid and clean_uid:
+        if safe_name and safe_name != clean_uid and not safe_name.endswith(f"({clean_uid})"):
+            return f"{safe_name}({clean_uid})"
+        return safe_name or clean_uid
+    return safe_name
+
+
+_RECALL_MEM_COLS = (
+    "id, scope, owner_uid, group_id, kind, category, fact_key, text, "
+    "keywords_json, importance, proof_count, occurred_at, ended_at, "
+    "last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
+    "provenance, confidence, disclosure_policy, evidence_origin, root_lineage_id"
+)
+_RECALL_MEM_COLS_M = ", ".join(f"m.{c.strip()}" for c in _RECALL_MEM_COLS.split(","))
+
+
+def _query_profiles_compat(
+    conn: sqlite3.Connection,
+    base_cols: str,
+    where_sql: str,
+    params: tuple[Any, ...] = (),
+) -> list[sqlite3.Row]:
+    """Query ``profiles`` including ``profile_updated_at`` with graceful legacy-schema fallback."""
+    try:
+        return conn.execute(
+            f"SELECT {base_cols}, COALESCE(profile_updated_at, 0) AS profile_updated_at "
+            f"FROM profiles {where_sql}",
+            params,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return conn.execute(
+            f"SELECT {base_cols}, 0 AS profile_updated_at FROM profiles {where_sql}",
+            params,
+        ).fetchall()
+
+
+def _memory_row_blocked_by_policy(
+    row: Any,
+    active_never_specs: list[dict[str, Any]] | None,
+    active_tombstones: list[dict[str, Any]] | None,
+    *,
+    text_override: str | None = None,
+) -> bool:
+    """Return True if a memory row/dict matches any active ``'never'`` spec or active tombstone."""
+    if not active_never_specs and not active_tombstones:
+        return False
+    txt = str(row["text"] or "") if text_override is None else text_override
+    ouid = str(row["owner_uid"] or "")
+    fk = str(row["fact_key"] or "")
+    if active_never_specs and ledger.memory_row_matches_active_never_specs(
+        mem_id=str(row["id"] or ""),
+        owner_uid=ouid,
+        fact_key=fk,
+        text=txt,
+        category=str(row["category"] or ""),
+        keywords=row["keywords_json"],
+        root_lineage_id=str(row["root_lineage_id"] or ""),
+        specs=active_never_specs,
+    ):
+        return True
+    if active_tombstones and ledger.memory_row_matches_active_tombstones(
+        scope=str(row["scope"] or ""),
+        owner_uid=ouid,
+        fact_key=fk,
+        text=txt,
+        created_at=int(row["created_at"] or 0),
+        tombstones=active_tombstones,
+    ):
+        return True
+    return False
+
+
+def _scrub_handoff_pair(
+    raw_sum: str,
+    raw_ot: str,
+    *,
+    handoff_scope: str,
+    handoff_ts: int,
+    tombstones: list[dict[str, Any]] | None,
+    never_specs: list[dict[str, Any]] | None,
+    check_restricted: bool = False,
+    sum_max_len: int = 160,
+    ot_max_len: int = 100,
+    rescrub_with_raw_sum: bool = False,
+) -> tuple[str, str]:
+    """Combined-FIRST read-time scrubber for ``(summary, open_threads)`` (B-R12 P1-5, R15 P1-1)."""
+    orig_sum = str(raw_sum or "").strip()
+    orig_ot = str(raw_ot or "").strip()
+    if check_restricted:
+        cur_sum, cur_ot = ledger.scrub_two_fields_for_restricted_disclosure(orig_sum, orig_ot)
+    else:
+        cur_sum, cur_ot = orig_sum, orig_ot
+    if tombstones and (orig_sum or orig_ot):
+        tb_sum, tb_ot = ledger.scrub_two_handoff_fields_for_tombstones(
+            orig_sum, orig_ot, handoff_scope=handoff_scope, handoff_ts=handoff_ts, tombstones=tombstones
+        )
+        if orig_sum and orig_ot and (not tb_sum) and (not tb_ot):
+            return "", ""
+        if cur_sum != orig_sum or cur_ot != orig_ot:
+            cur_sum, cur_ot = ledger.scrub_two_handoff_fields_for_tombstones(
+                cur_sum, cur_ot, handoff_scope=handoff_scope, handoff_ts=handoff_ts, tombstones=tombstones
+            )
+        else:
+            cur_sum, cur_ot = tb_sum, tb_ot
+    if never_specs and (orig_sum or orig_ot):
+        if orig_sum and orig_ot and ledger.two_fields_both_participate_in_never_specs(
+            orig_sum, orig_ot, never_specs, sep="\n"
+        ):
+            return "", ""
+        cur_sum, cur_ot, _, _ = ledger.scrub_two_fields_for_never_specs(
+            cur_sum, cur_ot, never_specs, sep="\n"
+        )
+    s_clean = _compact_line(_strip_spoofed_role_tags(cur_sum), sum_max_len) if cur_sum else ""
+    ot_clean = _compact_line(_strip_spoofed_role_tags(cur_ot), ot_max_len) if cur_ot else ""
+    rescrub_s = (
+        _compact_line(_strip_spoofed_role_tags(orig_sum), sum_max_len)
+        if (rescrub_with_raw_sum and orig_sum)
+        else s_clean
+    )
+    if (rescrub_s or ot_clean) and tombstones:
+        rescrub_s, ot_clean = ledger.scrub_two_handoff_fields_for_tombstones(
+            rescrub_s, ot_clean, handoff_scope=handoff_scope, handoff_ts=handoff_ts, tombstones=tombstones
+        )
+        if not rescrub_with_raw_sum:
+            s_clean = rescrub_s
+    if (rescrub_s or ot_clean) and never_specs:
+        rescrub_s, ot_clean, _, _ = ledger.scrub_two_fields_for_never_specs(
+            rescrub_s, ot_clean, never_specs, sep="\n"
+        )
+        if not rescrub_with_raw_sum:
+            s_clean = rescrub_s
+    return s_clean, ot_clean
+
+
+def _safe_nickname_from_json(
+    nick_json: Any,
+    never_specs: list[dict[str, Any]] | None,
+    tombstones: list[dict[str, Any]] | None,
+    *,
+    scope: str = "",
+    owner_uid: str = "",
+    prof_updated_at: int = 0,
+    relationship: Any = "",
+    summary: Any = "",
+) -> str:
+    """Return the latest non-violating nickname from ``nick_json``, or ``""`` if all violate
+    restricted disclosure, active ``'never'`` specs, or active tombstones across single, multi-nick,
+    2-way, and 3-way ``(nicknames, relationship, summary)`` checks (R16 P1-1/P2-1, R17 P1-1/P1-2)."""
+    sc_val = str(scope or "").strip() or "user_public"
+    clean_nick, _r, _s = _scrub_profile_fields_for_display(
+        nick_json,
+        relationship,
+        summary,
+        scope_val=sc_val,
+        entity_id=str(owner_uid or ""),
+        prof_eff_ts=int(prof_updated_at or 0),
+        active_tombstones=tombstones,
+        active_never_specs=never_specs,
+    )
+    return clean_nick
+
+
+def _load_active_tombstones_for_recall(
+    conn: sqlite3.Connection,
+    scopes: Iterable[str],
+    *,
+    owner_uid: str = "",
+    include_owner_all_scopes: bool = False,
+) -> list[dict[str, Any]]:
+    """Load active tombstones via ``ledger.load_active_tombstones_for_handoff``.
+
+    When ``include_owner_all_scopes=True`` and no single ``owner_uid`` filter is supplied
+    (group chats, peer recalls, wiki index/page queries, admin cross-group briefings),
+    also expand ``scopes`` with all distinct scopes present in ``memory_tombstones`` so
+    cross-scope retractions (e.g. ``dm:<uid>`` or ``group:<other>``) scrub ``user_public``
+    profiles, memories, and ``fresh_raws`` across all surfaces (R18 P1-2).
+    """
+    eff_scopes: list[str] = [str(s).strip() for s in (scopes or ()) if str(s).strip()]
+    ouid = db.sanitize_uid(owner_uid)
+    if include_owner_all_scopes and not ouid:
+        try:
+            extra_rows = conn.execute(
+                "SELECT DISTINCT scope FROM memory_tombstones WHERE scope != ''"
+            ).fetchall()
+            seen_sc = set(eff_scopes)
+            for er in extra_rows:
+                sc_val = str(er[0] or "").strip()
+                if sc_val and sc_val not in seen_sc:
+                    seen_sc.add(sc_val)
+                    eff_scopes.append(sc_val)
+        except sqlite3.Error:
+            pass
+    return ledger.load_active_tombstones_for_handoff(
+        conn,
+        eff_scopes,
+        owner_uid=ouid,
+        include_owner_all_scopes=include_owner_all_scopes,
+    )
 
 
 def _neutralize_prompt_text(text: str) -> str:
     """Neutralize fake system tags, `[[QQ:...]]` directives, and untrusted-log fences."""
-    return quality_gate.neutralize_prompt_text(text)
+    return normalize.neutralize_prompt_text(text)
 
 
 def _sanitize_prompt_singleline(text: str, max_len: int = 0) -> str:
     """Sanitize untrusted text into a single neutralized line with optional max_len cap."""
-    return quality_gate.sanitize_prompt_singleline(text, max_len=max_len)
+    return normalize.sanitize_prompt_singleline(text, max_len=max_len)
 
 
 def _compact_line(text: str, max_len: int = 0) -> str:
@@ -430,6 +702,9 @@ def _detect_admin_recap_intent(
 def _load_known_groups(
     conn: sqlite3.Connection,
     group_names: dict[str, str] | None = None,
+    *,
+    active_never_specs: list[dict[str, Any]] | None = None,
+    active_tombstones: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Discover all known groups and merge names & group profile summaries.
 
@@ -445,20 +720,78 @@ def _load_known_groups(
             if g:
                 known_groups[g] = str(raw_name or "").strip()
 
-    for row in conn.execute(
-        "SELECT entity_id, scope, nicknames_json, summary "
-        "FROM profiles WHERE scope GLOB 'group:*'"
-    ).fetchall():
+    grp_rows = _query_profiles_compat(
+        conn,
+        "entity_id, scope, nicknames_json, COALESCE(relationship, '') AS relationship, "
+        "COALESCE(summary, '') AS summary, COALESCE(updated_at, 0) AS updated_at",
+        "WHERE scope GLOB 'group:*'",
+    )
+
+    seen_db_gids: set[str] = set()
+    for row in grp_rows:
         sc = str(row["scope"] or "")
         g = db.sanitize_uid(row["entity_id"] or (sc[6:] if sc.startswith("group:") else ""))
         if not g:
             continue
-        nick = _last_nickname(row["nicknames_json"])
-        if g not in known_groups or not known_groups[g]:
+        seen_db_gids.add(g)
+        prof_eff_ts = int(row["profile_updated_at"] or 0)
+        parsed_gn = db.json_loads_safe(row["nicknames_json"], [])
+        g_nicks_all: list[str] = [
+            str(x or "").strip()
+            for x in (parsed_gn if isinstance(parsed_gn, list) else [])
+            if str(x or "").strip()
+        ]
+        caller_gname = str(known_groups.get(g) or "").strip()
+        safe_caller_gname = caller_gname
+        if caller_gname:
+            # R19 P2-1: Caller-supplied group_names are undated (prof_eff_ts=0) and MUST be scrubbed
+            # against active tombstones even if the DB group profile row has a newer profile_updated_at.
+            safe_caller_gname, _, _ = _scrub_profile_fields_for_display(
+                [caller_gname],
+                "",
+                "",
+                scope_val=sc,
+                entity_id=g,
+                prof_eff_ts=0,
+                active_tombstones=active_tombstones,
+                active_never_specs=active_never_specs,
+            )
+            if safe_caller_gname:
+                if safe_caller_gname in g_nicks_all:
+                    g_nicks_all.remove(safe_caller_gname)
+                g_nicks_all.append(safe_caller_gname)
+        nick, _grel, summ = _scrub_profile_fields_for_display(
+            g_nicks_all,
+            row["relationship"],
+            row["summary"],
+            scope_val=sc,
+            entity_id=g,
+            prof_eff_ts=prof_eff_ts,
+            active_tombstones=active_tombstones,
+            active_never_specs=active_never_specs,
+        )
+        if caller_gname:
+            known_groups[g] = nick or f"群{g}"
+        elif g not in known_groups or not known_groups[g]:
             known_groups[g] = nick
-        summ = str(row["summary"] or "").strip()
         if summ:
             group_summaries[g] = summ
+
+    # R18 P2-1: Also scrub caller-supplied group_names that had NO DB profile row
+    for g, gname in list(known_groups.items()):
+        if g in seen_db_gids or not gname:
+            continue
+        clean_gname, _grel, _gsumm = _scrub_profile_fields_for_display(
+            [gname],
+            "",
+            "",
+            scope_val=f"group:{g}",
+            entity_id=g,
+            prof_eff_ts=0,
+            active_tombstones=active_tombstones,
+            active_never_specs=active_never_specs,
+        )
+        known_groups[g] = clean_gname or f"群{g}"
 
     for row in conn.execute(
         "SELECT DISTINCT chat_key FROM session_handoffs WHERE chat_key GLOB 'g:*'"
@@ -470,28 +803,53 @@ def _load_known_groups(
 
     for row in conn.execute(
         "SELECT DISTINCT scope, group_id FROM memories "
-        "WHERE scope GLOB 'group:*' OR (scope = 'user_public' AND group_id != '')"
+        "WHERE (scope GLOB 'group:*' OR (scope = 'user_public' AND group_id != '')) "
+        "  AND status IN ('active', 'archived', 'ended') "
+        "  AND COALESCE(disclosure_policy, 'normal') != 'never'"
     ).fetchall():
         sc = str(row[0] or "")
         g = db.sanitize_uid(row[1] or (sc[6:] if sc.startswith("group:") else ""))
         if g and g not in known_groups:
             known_groups[g] = ""
 
-    for row in conn.execute(
-        "SELECT DISTINCT chat_key, group_id FROM raw_messages WHERE chat_key GLOB 'g:*'"
-    ).fetchall():
-        ck = str(row[0] or "")
-        g = db.sanitize_uid(row[1] or (ck[2:] if ck.startswith("g:") else ""))
-        if g and g not in known_groups:
-            known_groups[g] = ""
+    # Carbon P1-1f: Query lightweight indexed group_members table instead of full-scanning raw_messages.
+    try:
+        for row in conn.execute(
+            "SELECT DISTINCT group_id FROM group_members WHERE group_id != ''"
+        ).fetchall():
+            g = db.sanitize_uid(row[0])
+            if g and g not in known_groups:
+                known_groups[g] = ""
+    except sqlite3.OperationalError:
+        pass
+
+    # Bounded fallback ONLY if all lightweight tables (profiles, session_handoffs, memories, group_members)
+    # yielded zero known groups (scans at most 200 most recent rows by PK id DESC).
+    if not known_groups:
+        for row in conn.execute(
+            "SELECT chat_key, group_id FROM raw_messages ORDER BY id DESC LIMIT 200"
+        ).fetchall():
+            ck = str(row[0] or "")
+            if not ck.startswith("g:"):
+                continue
+            g = db.sanitize_uid(row[1] or ck[2:])
+            if g and g not in known_groups:
+                known_groups[g] = ""
 
     return known_groups, group_summaries
 
 
 def _load_public_user_group_index(
     conn: sqlite3.Connection,
+    *,
+    group_id: str = "",
+    target_group_ids: Iterable[str] | None = None,
+    extra_uids: Iterable[str] | None = None,
+    profile_limit: int = _MAX_GROUP_PROFILE_SCAN_LIMIT,
+    active_never_specs: list[dict[str, Any]] | None = None,
+    active_tombstones: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, str]]:
-    """Scan `profiles` (`scope = 'user_public'`) once to build membership & nickname maps.
+    """Build group-membership & nickname maps via SQL ``group_members`` pushdown + bounded ``profiles`` scan (MEM-H7).
 
     Returns:
       - `members_by_group`: `{gid: set[uid]}`
@@ -502,25 +860,136 @@ def _load_public_user_group_index(
     groups_by_uid: dict[str, set[str]] = {}
     public_nicks: dict[str, str] = {}
 
-    rows = conn.execute(
-        "SELECT entity_id, nicknames_json, seen_groups_json "
-        "FROM profiles WHERE scope = 'user_public'"
-    ).fetchall()
-    for row in rows:
+    lim = max(1, int(profile_limit or _MAX_GROUP_PROFILE_SCAN_LIMIT))
+    gid = db.sanitize_uid(group_id)
+    target_gids: list[str] = []
+    if gid:
+        target_gids = [gid]
+    elif target_group_ids:
+        seen_tg: set[str] = set()
+        for raw_g in target_group_ids:
+            cg = db.sanitize_uid(raw_g)
+            if cg and cg not in seen_tg:
+                seen_tg.add(cg)
+                target_gids.append(cg)
+
+    def _ingest_profile_row(row: sqlite3.Row, *, require_gids: set[str] | None = None) -> None:
         uid = db.sanitize_uid(row["entity_id"])
         if not uid:
-            continue
-        nick = _last_nickname(row["nicknames_json"])
-        if nick:
-            public_nicks[uid] = nick
+            return
         gset: set[str] = set()
         for raw_g in db.json_loads_safe(row["seen_groups_json"], []):
             cg = db.sanitize_uid(raw_g)
             if cg:
                 gset.add(cg)
-                members_by_group.setdefault(cg, set()).add(uid)
+        if require_gids is not None and not (gset & require_gids):
+            return
+        nick = _safe_nickname_from_json(
+            row["nicknames_json"],
+            active_never_specs,
+            active_tombstones,
+            scope="user_public",
+            owner_uid=uid,
+            prof_updated_at=int(row["profile_updated_at"] or 0),
+            relationship=row["relationship"],
+            summary=row["summary"],
+        )
+        if nick and uid not in public_nicks:
+            public_nicks[uid] = nick
+        for cg in gset:
+            members_by_group.setdefault(cg, set()).add(uid)
         if gset:
-            groups_by_uid[uid] = gset
+            groups_by_uid.setdefault(uid, set()).update(gset)
+
+    def _query_public_profiles(where_sql: str, params: tuple[Any, ...]) -> list[sqlite3.Row]:
+        return _query_profiles_compat(
+            conn,
+            "entity_id, nicknames_json, COALESCE(relationship, '') AS relationship, "
+            "COALESCE(summary, '') AS summary, seen_groups_json, COALESCE(updated_at, 0) AS updated_at",
+            where_sql,
+            params,
+        )
+
+    if target_gids:
+        target_gid_set = set(target_gids)
+        lookup_uids: list[str] = []
+        lookup_set: set[str] = set()
+
+        # 1. Indexed group_members pushdown (O(members_of_group), bounded by LIMIT)
+        try:
+            for tg_chunk in _iter_chunks(target_gids):
+                ph = _sql_in_placeholders(tg_chunk)
+                gm_rows = conn.execute(
+                    f"SELECT group_id, user_id FROM group_members "
+                    f"WHERE group_id IN ({ph}) "
+                    f"ORDER BY last_seen_ts DESC "
+                    f"LIMIT ?",
+                    (*tg_chunk, lim),
+                ).fetchall()
+                for gm_row in gm_rows:
+                    g_val = db.sanitize_uid(gm_row[0])
+                    u_val = db.sanitize_uid(gm_row[1])
+                    if g_val and u_val:
+                        members_by_group.setdefault(g_val, set()).add(u_val)
+                        groups_by_uid.setdefault(u_val, set()).add(g_val)
+                        if u_val not in lookup_set:
+                            lookup_set.add(u_val)
+                            lookup_uids.append(u_val)
+        except sqlite3.OperationalError:
+            pass
+
+        # Include explicit sender/peer UIDs so nicknames & groups are always resolved
+        for raw_u in extra_uids or ():
+            u_val = db.sanitize_uid(raw_u)
+            if u_val and u_val not in lookup_set:
+                lookup_set.add(u_val)
+                lookup_uids.append(u_val)
+
+        # 2. Indexed profiles lookup for known group_members + explicit participants
+        if lookup_uids:
+            for uid_chunk in _iter_chunks(lookup_uids[: lim + 64]):
+                ph = _sql_in_placeholders(uid_chunk)
+                for row in _query_public_profiles(
+                    f"WHERE scope = 'user_public' AND entity_id IN ({ph})",
+                    tuple(uid_chunk),
+                ):
+                    _ingest_profile_row(row, require_gids=None)
+
+        # 3. Bounded fallback for direct-seeded profiles with seen_groups_json not yet in group_members
+        for tg in target_gids:
+            like_pat = f'%"{normalize.escape_like(tg)}"%'
+            for row in _query_public_profiles(
+                "WHERE scope = 'user_public' AND seen_groups_json LIKE ? ESCAPE '\\' "
+                "ORDER BY last_seen_ts DESC LIMIT ?",
+                (like_pat, lim),
+            ):
+                _ingest_profile_row(row, require_gids=target_gid_set)
+
+        return members_by_group, groups_by_uid, public_nicks
+
+    # All-groups mode (e.g. Admin DM cross-group recap across all known groups): bounded scan
+    all_lim = max(lim, 2000)
+    try:
+        for gm_row in conn.execute(
+            "SELECT group_id, user_id FROM group_members "
+            "ORDER BY last_seen_ts DESC "
+            "LIMIT ?",
+            (all_lim,),
+        ).fetchall():
+            g_val = db.sanitize_uid(gm_row[0])
+            u_val = db.sanitize_uid(gm_row[1])
+            if g_val and u_val:
+                members_by_group.setdefault(g_val, set()).add(u_val)
+                groups_by_uid.setdefault(u_val, set()).add(g_val)
+    except sqlite3.OperationalError:
+        pass
+
+    rows = _query_public_profiles(
+        "WHERE scope = 'user_public' ORDER BY last_seen_ts DESC LIMIT ?",
+        (all_lim,),
+    )
+    for row in rows:
+        _ingest_profile_row(row, require_gids=None)
 
     return members_by_group, groups_by_uid, public_nicks
 
@@ -605,15 +1074,219 @@ def _format_l0_line(
     *,
     include_uid: bool = True,
 ) -> str:
-    rel = _sanitize_prompt_singleline(relationship)
-    summ = _sanitize_prompt_singleline(summary)
+    rel = _sanitize_prompt_singleline(_strip_spoofed_role_tags(relationship))
+    summ = _sanitize_prompt_singleline(_strip_spoofed_role_tags(summary))
     parts = [p for p in (rel, summ) if p]
     if not parts:
         return ""
     safe_uid = db.sanitize_uid(uid) or _sanitize_prompt_singleline(uid, max_len=32)
-    name = _sanitize_prompt_singleline(display_name, max_len=64) or safe_uid
-    uid_part = f"({safe_uid})" if (include_uid and safe_uid) else ""
+    name = _format_owner_label(display_name, safe_uid, append_uid=False, max_len=64) or safe_uid
+    uid_part = f"({safe_uid})" if (include_uid and safe_uid and name != safe_uid and not name.endswith(f"({safe_uid})")) else ""
     return f"- {name}{uid_part}{role_tag}{scope_label}: " + " | ".join(parts)
+
+
+def _scrub_profile_fields_for_display(
+    raw_nicks_json: Any,
+    raw_rel: Any,
+    raw_summ: Any,
+    *,
+    scope_val: str,
+    entity_id: str,
+    prof_eff_ts: int,
+    active_tombstones: list[dict[str, Any]] | None = None,
+    active_never_specs: list[dict[str, Any]] | None = None,
+) -> tuple[str, str, str]:
+    """Combined-FIRST read-time scrubber for L0 profile ``(nick, relationship, summary)`` (R15 P1-1, P2-4).
+
+    Checks the ORIGINAL un-blanked pairs ``(relationship, summary)``, ``(nick, summary)``, and
+    ``(nick, relationship)`` against restricted disclosure, active tombstones, and active ``'never'``
+    specs BEFORE blanking individual halves so split exfiltration can never leak a surviving half.
+    """
+    orig_rel = str(raw_rel or "").strip()
+    orig_summ = str(raw_summ or "").strip()
+    if orig_rel and quality_gate.is_polluted_memory_field(orig_rel):
+        orig_rel = ""
+    if orig_summ and quality_gate.is_polluted_memory_field(orig_summ):
+        orig_summ = ""
+
+    raw_nicks_parsed = (
+        list(raw_nicks_json)
+        if isinstance(raw_nicks_json, (list, tuple))
+        else db.json_loads_safe(raw_nicks_json, [])
+    )
+    orig_nicks: list[str] = []
+    if isinstance(raw_nicks_parsed, (list, tuple)):
+        for nk_raw in raw_nicks_parsed:
+            nk_s = str(nk_raw or "").strip()
+            if nk_s and not quality_gate.is_polluted_memory_field(nk_s):
+                orig_nicks.append(nk_s)
+
+    prof_ouid = (
+        db.sanitize_uid(entity_id)
+        if (scope_val == "user_public" or scope_val.startswith("dm:") or (not scope_val and entity_id))
+        else ""
+    )
+
+    # 1. Combined-FIRST restricted disclosure (allergies) on (orig_rel, orig_summ)
+    cur_rel, cur_summ = ledger.scrub_two_fields_for_restricted_disclosure(orig_rel, orig_summ)
+
+    tainted_nicks: set[str] = set()
+
+    # 2. Combined-FIRST active tombstones on (orig_nicks, orig_rel, orig_summ) — 1-way, 2-way, 3-way (R16 P1-1 & P2-1)
+    if active_tombstones and (orig_nicks or orig_rel or orig_summ):
+        if orig_rel or orig_summ:
+            tb_r, tb_s = ledger.scrub_two_profile_fields_for_tombstones(
+                orig_rel,
+                orig_summ,
+                profile_scope=scope_val,
+                profile_entity_id=entity_id,
+                profile_updated_at=prof_eff_ts,
+                tombstones=active_tombstones,
+            )
+            if orig_rel and orig_summ and (not tb_r) and (not tb_s):
+                cur_rel, cur_summ = "", ""
+            else:
+                cur_rel, cur_summ = ledger.scrub_two_profile_fields_for_tombstones(
+                    cur_rel,
+                    cur_summ,
+                    profile_scope=scope_val,
+                    profile_entity_id=entity_id,
+                    profile_updated_at=prof_eff_ts,
+                    tombstones=active_tombstones,
+                )
+        if orig_nicks:
+            elig_tombs = ledger._eligible_profile_tombstones(
+                profile_scope=scope_val,
+                profile_entity_id=entity_id,
+                profile_updated_at=prof_eff_ts,
+                tombstones=active_tombstones,
+            )
+            for t in elig_tombs:
+                kept_tb, tb_r2, tb_s2, chg_tn, chg_tr, chg_ts = ledger.scrub_profile_row_for_tombstone(
+                    orig_nicks,
+                    orig_rel,
+                    orig_summ,
+                    t_fk=str(t.get("fact_key") or ""),
+                    t_norm=str(t.get("normalized_text") or ""),
+                    owner_names=t.get("owner_names"),
+                )
+                if chg_tn:
+                    kept_set = set(kept_tb)
+                    for nk in orig_nicks:
+                        if nk not in kept_set:
+                            tainted_nicks.add(nk)
+                if chg_tr and not tb_r2:
+                    cur_rel = ""
+                if chg_ts and not tb_s2:
+                    cur_summ = ""
+
+    # 3. Combined-FIRST active 'never' on (orig_nicks, orig_rel, orig_summ) — 1-way, 2-way, 3-way (R16 P1-1 & P2-1)
+    if active_never_specs and (orig_nicks or orig_rel or orig_summ):
+        if orig_rel and orig_summ and ledger.two_fields_both_participate_in_never_specs(
+            orig_rel,
+            orig_summ,
+            active_never_specs,
+            owner_uid=prof_ouid,
+            sep=" ",
+        ):
+            cur_rel, cur_summ = "", ""
+        elif orig_rel or orig_summ:
+            cur_rel, cur_summ, _, _ = ledger.scrub_two_fields_for_never_specs(
+                cur_rel,
+                cur_summ,
+                active_never_specs,
+                owner_uid=prof_ouid,
+                sep=" ",
+            )
+        if orig_nicks:
+            kept_nv, nv_r, nv_s, chg_nn, chg_nr, chg_ns = ledger.scrub_profile_row_for_never_specs(
+                orig_nicks,
+                orig_rel,
+                orig_summ,
+                active_never_specs,
+                owner_uid=prof_ouid,
+            )
+            if chg_nn:
+                kept_set = set(kept_nv)
+                for nk in orig_nicks:
+                    if nk not in kept_set:
+                        tainted_nicks.add(nk)
+            if chg_nr and not nv_r:
+                cur_rel = ""
+            if chg_ns and not nv_s:
+                cur_summ = ""
+
+    # 4. R15 P2-4, R16 P2-1, R17 P1-1/P1-5 & Final Audit P1-3:
+    # Align standalone nickname handling with ingest.py: only strip a standalone nickname under
+    # restricted disclosure when explicit 'never' (NOT benign standalone funny 'implicit_only'
+    # cards like "芒果过敏患者" or "对上班过敏"). Only run cross-field 2-way/3-way/multi-nick
+    # restricted-disclosure split checks on nicknames that are themselves 'normal'.
+    rd_normal_idxs: list[int] = []
+    for idx_nk, nk in enumerate(orig_nicks):
+        nk_span = firewall.normalize_for_span(nk)
+        if (
+            firewall.normalize_disclosure_policy("normal", text=nk, allow_never=True) == "never"
+            or (
+                nk_span
+                and firewall.normalize_disclosure_policy("normal", text=nk_span, allow_never=True) == "never"
+            )
+        ):
+            tainted_nicks.add(nk)
+            continue
+        nk_self_normal = (
+            firewall.normalize_disclosure_policy("normal", text=nk) == "normal"
+            and (
+                not nk_span
+                or firewall.normalize_disclosure_policy("normal", text=nk_span) == "normal"
+            )
+        )
+        if not nk_self_normal:
+            continue
+        rd_normal_idxs.append(idx_nk)
+        if orig_summ:
+            r_nk, r_s = ledger.scrub_two_fields_for_restricted_disclosure(nk, orig_summ)
+            if (not r_nk) and (not r_s):
+                tainted_nicks.add(nk)
+                cur_summ = ""
+        if orig_rel:
+            r_nk, r_r = ledger.scrub_two_fields_for_restricted_disclosure(nk, orig_rel)
+            if (not r_nk) and (not r_r):
+                tainted_nicks.add(nk)
+                cur_rel = ""
+        if orig_rel and orig_summ:
+            rs_normal = all(
+                firewall.normalize_disclosure_policy("normal", text=rv) == "normal"
+                for rv in (orig_rel, orig_summ, f"{orig_rel} {orig_summ}", f"{orig_rel}{orig_summ}", f"{orig_summ}{orig_rel}")
+            )
+            if rs_normal and any(
+                firewall.normalize_disclosure_policy("normal", text=tv) != "normal"
+                for tv in (
+                    f"{nk}{orig_rel}{orig_summ}",
+                    f"{nk} {orig_rel} {orig_summ}",
+                    f"{nk}{orig_summ}{orig_rel}",
+                    f"{orig_rel}{nk}{orig_summ}",
+                    f"{orig_rel}{orig_summ}{nk}",
+                    f"{orig_summ}{orig_rel}{nk}",
+                    f"{orig_summ}{nk}{orig_rel}",
+                )
+            ):
+                tainted_nicks.add(nk)
+                cur_rel = ""
+                cur_summ = ""
+
+    if len(rd_normal_idxs) >= 2:
+        tainted_nicks.update(
+            ledger.find_restricted_disclosure_tainted_nicks(
+                [orig_nicks[i] for i in rd_normal_idxs]
+            )
+        )
+
+    clean_nick = ""
+    for nk in reversed(orig_nicks):
+        if nk not in tainted_nicks:
+            clean_nick = nk
+            break
+    return clean_nick, cur_rel, cur_summ
 
 
 def _fetch_and_render_l0(
@@ -629,6 +1302,8 @@ def _fetch_and_render_l0(
     l0_seen_snapshot: dict[str, tuple],
     l0_refresh_turns: int,
     l0_max_chars: int = DEFAULT_L0_MAX_CHARS,
+    active_never_specs: list[dict[str, Any]] | None = None,
+    active_tombstones: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[tuple[str, int, tuple[str, str, str]]], dict[str, str], list[str]]:
     """Fetch allowed L0 profiles and render compact 1-line entries within char budget.
 
@@ -667,33 +1342,16 @@ def _fetch_and_render_l0(
     # Deduplicate keys preserving order; read `profile_updated_at` gracefully if present
     unique_keys = list(dict.fromkeys(profile_keys))
     rows: list[sqlite3.Row] = []
-    has_prof_upd_col = True
     for sc_chunk in _iter_chunks(allowed_profile_scopes):
         for key_chunk in _iter_chunks(unique_keys):
-            if has_prof_upd_col:
-                try:
-                    rows.extend(
-                        conn.execute(
-                            f"SELECT profile_key, scope, entity_id, nicknames_json, relationship, summary, "
-                            f"       updated_at, profile_updated_at "
-                            f"FROM profiles "
-                            f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
-                            f"  AND profile_key IN ({_sql_in_placeholders(key_chunk)})",
-                            (*sc_chunk, *key_chunk),
-                        ).fetchall()
-                    )
-                    continue
-                except sqlite3.OperationalError:
-                    has_prof_upd_col = False
             rows.extend(
-                conn.execute(
-                    f"SELECT profile_key, scope, entity_id, nicknames_json, relationship, summary, "
-                    f"       updated_at, 0 AS profile_updated_at "
-                    f"FROM profiles "
+                _query_profiles_compat(
+                    conn,
+                    "profile_key, scope, entity_id, nicknames_json, relationship, summary, updated_at",
                     f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
                     f"  AND profile_key IN ({_sql_in_placeholders(key_chunk)})",
                     (*sc_chunk, *key_chunk),
-                ).fetchall()
+                )
             )
 
     allowed_scope_set = set(allowed_profile_scopes)
@@ -704,12 +1362,22 @@ def _fetch_and_render_l0(
             continue
         pkey = str(row["profile_key"] or "")
         entity_id = str(row["entity_id"] or "")
-        nick = _last_nickname(row["nicknames_json"])
-        if entity_id and nick and entity_id not in resolved_names:
-            resolved_names[entity_id] = nick
-        rel = str(row["relationship"] or "").strip()
-        summ = str(row["summary"] or "").strip()
         prof_upd = int(row["profile_updated_at"] or 0)
+        prof_eff_ts = prof_upd
+        nick, rel, summ = _scrub_profile_fields_for_display(
+            row["nicknames_json"],
+            row["relationship"],
+            row["summary"],
+            scope_val=scope_val,
+            entity_id=entity_id,
+            prof_eff_ts=prof_eff_ts,
+            active_tombstones=active_tombstones,
+            active_never_specs=active_never_specs,
+        )
+        if entity_id and nick and entity_id not in resolved_names:
+            clean_nick = _format_owner_label(nick, "", append_uid=False, max_len=64)
+            if clean_nick:
+                resolved_names[entity_id] = clean_nick
         profiles_by_key[pkey] = {
             "profile_key": pkey,
             "scope": scope_val,
@@ -1091,6 +1759,9 @@ def _resolve_user_names(
     uids: set[str],
     allowed_scopes: list[str],
     known_names: dict[str, str],
+    *,
+    active_never_specs: list[dict[str, Any]] | None = None,
+    active_tombstones: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Resolve display names for missing user IDs from `profiles` strictly within allowed_scopes."""
     missing = [u for u in uids if u and u not in known_names]
@@ -1100,13 +1771,15 @@ def _resolve_user_names(
     for sc_chunk in _iter_chunks(allowed_scopes):
         for uid_chunk in _iter_chunks(missing):
             rows.extend(
-                conn.execute(
-                    f"SELECT entity_id, scope, nicknames_json, updated_at FROM profiles "
+                _query_profiles_compat(
+                    conn,
+                    "entity_id, scope, nicknames_json, COALESCE(relationship, '') AS relationship, "
+                    "COALESCE(summary, '') AS summary, COALESCE(updated_at, 0) AS updated_at",
                     f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
                     f"  AND entity_id IN ({_sql_in_placeholders(uid_chunk)}) "
-                    f"ORDER BY CASE WHEN scope = 'user_public' THEN 0 ELSE 1 END, updated_at DESC",
+                    "ORDER BY CASE WHEN scope = 'user_public' THEN 0 ELSE 1 END, updated_at DESC",
                     (*sc_chunk, *uid_chunk),
-                ).fetchall()
+                )
             )
     rows.sort(
         key=lambda r: (
@@ -1116,11 +1789,21 @@ def _resolve_user_names(
     )
     allowed_set = set(allowed_scopes)
     for row in rows:
-        if str(row["scope"] or "") not in allowed_set:
+        row_sc = str(row["scope"] or "")
+        if row_sc not in allowed_set:
             continue
         eid = str(row["entity_id"] or "")
         if eid and eid not in known_names:
-            nick = _last_nickname(row["nicknames_json"])
+            nick = _safe_nickname_from_json(
+                row["nicknames_json"],
+                active_never_specs,
+                active_tombstones,
+                scope=row_sc,
+                owner_uid=eid,
+                prof_updated_at=int(row["profile_updated_at"] or 0),
+                relationship=row["relationship"],
+                summary=row["summary"],
+            )
             if nick:
                 known_names[eid] = nick
     return known_names
@@ -1144,25 +1827,45 @@ def _query_relevant_relations(
     groups_by_uid: dict[str, set[str]] | None = None,
     allowed_group_ids: set[str] | None = None,
     allow_dm_scope: str = "",
+    active_never_specs: list[dict[str, Any]] | None = None,
+    active_tombstones: list[dict[str, Any]] | None = None,
 ) -> list[dict]:
     """Query up to 3 relevant relations strictly within `allowed_scopes` and M1 membership isolation."""
     if not allowed_scopes:
         return []
     rows_by_id: dict[int, sqlite3.Row] = {}
     for sc_chunk in _iter_chunks(allowed_scopes):
-        fetched = conn.execute(
-            f"SELECT id, scope, group_id, src_type, src_id, rel_type, dst_type, dst_id, "
-            f"       note, proof_count, updated_at "
-            f"FROM relations "
-            f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
-            f"ORDER BY proof_count DESC, updated_at DESC "
-            f"LIMIT 60",
-            tuple(sc_chunk),
-        ).fetchall()
-        for r in fetched:
-            rid = int(r["id"] or 0)
-            if rid not in rows_by_id:
-                rows_by_id[rid] = r
+        # Bounded batch over-fetch so polluted legacy relation notes never truncate clean relations
+        rel_off = 0
+        rel_batch = 60
+        rel_kept = 0
+        while rel_kept < 60 and rel_off < 2000:
+            fetched = conn.execute(
+                f"SELECT id, scope, group_id, src_type, src_id, rel_type, dst_type, dst_id, "
+                f"       note, proof_count, updated_at "
+                f"FROM relations "
+                f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                f"ORDER BY proof_count DESC, updated_at DESC, id ASC "
+                f"LIMIT ? OFFSET ?",
+                (*sc_chunk, rel_batch, rel_off),
+            ).fetchall()
+            if not fetched:
+                break
+            rel_off += len(fetched)
+            for r in fetched:
+                note_s = str(r["note"] or "").strip()
+                if note_s and quality_gate.is_polluted_memory_field(note_s):
+                    continue
+                if quality_gate.is_polluted_memory_field(str(r["rel_type"] or "")):
+                    continue
+                rid = int(r["id"] or 0)
+                if rid not in rows_by_id:
+                    rows_by_id[rid] = r
+                    rel_kept += 1
+                    if rel_kept >= 60:
+                        break
+            if len(fetched) < rel_batch:
+                break
     rows = sorted(
         rows_by_id.values(),
         key=lambda r: (-int(r["proof_count"] or 0), -int(r["updated_at"] or 0), int(r["id"] or 0)),
@@ -1205,25 +1908,18 @@ def _query_relevant_relations(
                 if not (src_in or dst_in):
                     return False
                 # Fail-Closed: in group chat (or group-scoped admin query), BOTH user endpoints
-                # must have verified membership in the target group(s). If either user endpoint
-                # lacks a verified group membership record, reject the relation.
-                if is_group and group_id:
+                # must have verified membership in the target group(s).
+                req_gids = {group_id} if (is_group and group_id) else (
+                    allowed_group_ids if ((not is_group) and allowed_group_ids) else None
+                )
+                if req_gids:
                     for u_type, u_id in ((src_type, src_id), (dst_type, dst_id)):
                         if u_type == "user":
                             if not u_id:
                                 return False
                             if u_id not in user_public_allowed_uids:
                                 u_groups = (groups_by_uid or {}).get(u_id)
-                                if not u_groups or group_id not in u_groups:
-                                    return False
-                elif (not is_group) and allowed_group_ids:
-                    for u_type, u_id in ((src_type, src_id), (dst_type, dst_id)):
-                        if u_type == "user":
-                            if not u_id:
-                                return False
-                            if u_id not in user_public_allowed_uids:
-                                u_groups = (groups_by_uid or {}).get(u_id)
-                                if not u_groups or not (u_groups & allowed_group_ids):
+                                if not u_groups or not (u_groups & req_gids):
                                     return False
         return True
 
@@ -1238,7 +1934,14 @@ def _query_relevant_relations(
             rel_user_ids.add(str(row["src_id"] or ""))
         if str(row["dst_type"] or "user") == "user":
             rel_user_ids.add(str(row["dst_id"] or ""))
-    _resolve_user_names(conn, rel_user_ids, allowed_scopes, known_names)
+    _resolve_user_names(
+        conn,
+        rel_user_ids,
+        allowed_scopes,
+        known_names,
+        active_never_specs=active_never_specs,
+        active_tombstones=active_tombstones,
+    )
 
     scored: list[tuple[tuple, dict]] = []
     for row in eligible_rows:
@@ -1254,8 +1957,92 @@ def _query_relevant_relations(
         proof_count = int(row["proof_count"] or 1)
         updated_at = int(row["updated_at"] or 0)
 
-        src_name = known_names.get(src_id, src_id) if src_type == "user" else src_id
-        dst_name = known_names.get(dst_id, dst_id) if dst_type == "user" else dst_id
+        raw_src_name = known_names.get(src_id, src_id) if src_type == "user" else src_id
+        raw_dst_name = known_names.get(dst_id, dst_id) if dst_type == "user" else dst_id
+        src_name = (
+            _format_owner_label(
+                raw_src_name, src_id if src_type == "user" else "", append_uid=False, max_len=64
+            )
+            or src_id
+        )
+        dst_name = (
+            _format_owner_label(
+                raw_dst_name, dst_id if dst_type == "user" else "", append_uid=False, max_len=64
+            )
+            or dst_id
+        )
+        # B-R12 P1-4, P2-5, B-R14 P2-3 & R15 P2-2: Read-time active 'never' and restricted-disclosure
+        # filtering on relations (including reversed merged-note segment splits like '敏不能吃；对花生过').
+        _rel_disc_cands: list[str] = [
+            f"{rel_type} {note}".strip(),
+            f"{rel_type}{note}".strip(),
+            f"{note} {rel_type}".strip(),
+            f"{note}{rel_type}".strip(),
+            firewall.normalize_for_span(f"{rel_type}{note}"),
+            firewall.normalize_for_span(f"{note}{rel_type}"),
+            firewall.normalize_for_span(note),
+            firewall.normalize_for_span(rel_type),
+        ]
+        if note:
+            _n_segs = [seg.strip() for seg in re.split(r"[；;，,\n\r]+", note) if seg.strip()]
+            if len(_n_segs) >= 2:
+                rev_joined = "".join(reversed(_n_segs))
+                _rel_disc_cands.append(rev_joined)
+                _rel_disc_cands.append(firewall.normalize_for_span(rev_joined))
+                for _ia, _sa in enumerate(_n_segs[:8]):
+                    for _ib, _sb in enumerate(_n_segs[:8]):
+                        if _ia != _ib:
+                            _rel_disc_cands.append(firewall.normalize_for_span(f"{_sa}{_sb}"))
+        if any(
+            _rj and firewall.normalize_disclosure_policy("normal", text=_rj) != "normal"
+            for _rj in _rel_disc_cands
+        ):
+            continue
+        if active_never_specs and ledger.relation_matches_active_never_specs(
+            rel_type,
+            note,
+            active_never_specs,
+            src_type=src_type,
+            src_id=src_id,
+            src_name=src_name,
+            dst_type=dst_type,
+            dst_id=dst_id,
+            dst_name=dst_name,
+        ):
+            continue
+        # B-R13 P1-4: Read-time active tombstone filtering on relations
+        if active_tombstones:
+            def _rel_matches_tombs(rt_v: str, nt_v: str) -> bool:
+                return ledger.relation_matches_active_tombstones(
+                    rt_v,
+                    nt_v,
+                    rel_scope=scope_val,
+                    rel_updated_at=updated_at,
+                    src_type=src_type,
+                    src_id=src_id,
+                    src_name=src_name,
+                    dst_type=dst_type,
+                    dst_id=dst_id,
+                    dst_name=dst_name,
+                    tombstones=active_tombstones,
+                )
+
+            if _rel_matches_tombs(rel_type, note):
+                if _rel_matches_tombs(rel_type, ""):
+                    continue
+                # Combined-FIRST check on (rel_type, note) so a split tombstone drops the whole relation
+                _t_rt, scrubbed_note = ledger.scrub_two_handoff_fields_for_tombstones(
+                    rel_type,
+                    note,
+                    handoff_scope=scope_val,
+                    handoff_ts=updated_at,
+                    tombstones=active_tombstones,
+                )
+                if (rel_type and note and (not scrubbed_note) and (not _t_rt)) or _rel_matches_tombs(
+                    rel_type, scrubbed_note
+                ):
+                    continue
+                note = scrubbed_note
 
         src_in_part = src_type == "user" and src_id in participant_uids
         dst_in_part = dst_type == "user" and dst_id in participant_uids
@@ -1333,11 +2120,30 @@ def _format_briefing_ts(ts: int, multiday: bool) -> str:
     val = db.parse_ts(ts, 0)
     if val <= 0:
         return ""
-    try:
-        dt = datetime.datetime.fromtimestamp(val, db.TZ_CN)
-        return dt.strftime("%m-%d %H:%M") if multiday else dt.strftime("%H:%M")
-    except (OSError, OverflowError, ValueError):
+    dt = normalize.safe_fromtimestamp(val, db.TZ_CN)
+    if dt is None:
         return ""
+    return dt.strftime("%m-%d %H:%M") if multiday else dt.strftime("%H:%M")
+
+
+def _handoff_has_deleted_participant(
+    participant_uids_raw: Any,
+    created_at: int,
+    deleted_watermarks: dict[str, int],
+) -> bool:
+    if not deleted_watermarks:
+        return False
+    p_uids = db.json_loads_safe(participant_uids_raw, [])
+    if not isinstance(p_uids, list):
+        return False
+    for raw_u in p_uids:
+        uid = db.sanitize_uid(raw_u)
+        if not uid:
+            continue
+        del_cut = deleted_watermarks.get(uid, 0)
+        if del_cut > 0 and del_cut >= created_at:
+            return True
+    return False
 
 
 _BRIEFING_STOP_BIGRAMS = frozenset({
@@ -1381,6 +2187,8 @@ def _build_admin_group_briefing(
     q_proper: frozenset[str],
     max_chars: int | None = None,
     group_memory_enabled: bool | None = None,
+    active_never_specs: list[dict[str, Any]] | None = None,
+    active_tombstones: list[dict[str, Any]] | None = None,
 ) -> dict:
     """Build an Admin-DM-only cross-group briefing from handoffs, group/public memories,
     and fresh undistilled group raw messages. Strictly NEVER reads any `dm:*` data.
@@ -1451,6 +2259,54 @@ def _build_admin_group_briefing(
         range_label = f"近14天({d_from.strftime('%m-%d')}~{today_date.strftime('%m-%d')})"
         multiday = True
 
+    deleted_watermarks = db.get_user_deleted_watermarks(conn)
+    # B-R11 P1-6 & B-R12 P1-4/P1-5: Load active 'never' specs and active tombstones ONCE per briefing
+    eff_never_specs = (
+        active_never_specs
+        if active_never_specs is not None
+        else ledger.load_active_never_match_specs(conn)
+    )
+    handoff_tombstones = (
+        active_tombstones
+        if active_tombstones is not None
+        else _load_active_tombstones_for_recall(
+            conn,
+            ["user_public"] + [f"group:{g}" for g in target_gids if g],
+            owner_uid="",
+            include_owner_all_scopes=True,
+        )
+    )
+    group_summary_ts: dict[str, int] = {}
+    group_raw_nicks: dict[str, list[str]] = {}
+    group_raw_rels: dict[str, str] = {}
+    group_raw_sums: dict[str, str] = {}
+    if target_gids:
+        try:
+            gpr_rows = _query_profiles_compat(
+                conn,
+                "entity_id, scope, nicknames_json, COALESCE(relationship, '') AS relationship, "
+                "COALESCE(summary, '') AS summary",
+                "WHERE scope GLOB 'group:*'",
+            )
+        except sqlite3.Error:
+            gpr_rows = []
+        for gpr in gpr_rows:
+            g_eid = db.sanitize_uid(
+                gpr["entity_id"] or (str(gpr["scope"] or "")[6:] if str(gpr["scope"] or "").startswith("group:") else "")
+            )
+            if not g_eid:
+                continue
+            group_summary_ts[g_eid] = int(gpr["profile_updated_at"] or 0)
+            parsed_gn = db.json_loads_safe(gpr["nicknames_json"], [])
+            if isinstance(parsed_gn, list):
+                group_raw_nicks[g_eid] = [str(x or "").strip() for x in parsed_gn if str(x or "").strip()]
+            grel_s = str(gpr["relationship"] or "").strip()
+            if grel_s:
+                group_raw_rels[g_eid] = grel_s
+            gsum_s = str(gpr["summary"] or "").strip()
+            if gsum_s:
+                group_raw_sums[g_eid] = gsum_s
+
     def _collect_group_data(
         w_start_ts: int,
         w_end_ts: int,
@@ -1458,20 +2314,31 @@ def _build_admin_group_briefing(
         w_date_to: str,
     ) -> list[dict]:
         collected: list[dict] = []
+        active_never_specs = eff_never_specs
+
         for gid in target_gids:
             if not gid:
                 continue
             chat_key = f"g:{gid}"
             grp_scope = f"group:{gid}"
 
-            # 1. Window handoffs strictly scoped to this group (NEVER dm:*)
-            h_rows = conn.execute(
-                "SELECT msg_start_id, msg_end_id, summary, open_threads, created_at "
-                "FROM session_handoffs "
-                "WHERE chat_key = ? AND scope = ? AND created_at BETWEEN ? AND ? "
-                "ORDER BY created_at ASC, rowid ASC",
-                (chat_key, grp_scope, w_start_ts, w_end_ts),
-            ).fetchall()
+            # 1. Window handoffs strictly scoped to this group (NEVER dm:*; exclude deleted-user handoffs)
+            try:
+                h_rows = conn.execute(
+                    "SELECT msg_start_id, msg_end_id, summary, open_threads, created_at, participant_uids_json "
+                    "FROM session_handoffs "
+                    "WHERE chat_key = ? AND scope = ? AND created_at BETWEEN ? AND ? "
+                    "ORDER BY created_at ASC, rowid ASC",
+                    (chat_key, grp_scope, w_start_ts, w_end_ts),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                h_rows = conn.execute(
+                    "SELECT msg_start_id, msg_end_id, summary, open_threads, created_at, '[]' AS participant_uids_json "
+                    "FROM session_handoffs "
+                    "WHERE chat_key = ? AND scope = ? AND created_at BETWEEN ? AND ? "
+                    "ORDER BY created_at ASC, rowid ASC",
+                    (chat_key, grp_scope, w_start_ts, w_end_ts),
+                ).fetchall()
 
             dedup_handoffs: list[dict] = []
             prev_sum = ""
@@ -1479,9 +2346,25 @@ def _build_admin_group_briefing(
             prev_end_id = 0
             open_threads_list: list[str] = []
             for row in h_rows:
-                s_clean = _compact_line(str(row["summary"] or ""), 160)
-                ot_clean = _compact_line(str(row["open_threads"] or ""), 100)
                 c_ts = int(row["created_at"] or 0)
+                if _handoff_has_deleted_participant(row["participant_uids_json"], c_ts, deleted_watermarks):
+                    continue
+                raw_sum = str(row["summary"] or "").strip()
+                raw_ot = str(row["open_threads"] or "").strip()
+                if raw_sum and quality_gate.is_polluted_memory_field(raw_sum):
+                    raw_sum = ""
+                if raw_ot and quality_gate.is_polluted_memory_field(raw_ot):
+                    raw_ot = ""
+                s_clean, ot_clean = _scrub_handoff_pair(
+                    raw_sum,
+                    raw_ot,
+                    handoff_scope=grp_scope,
+                    handoff_ts=c_ts,
+                    tombstones=handoff_tombstones,
+                    never_specs=active_never_specs,
+                    sum_max_len=160,
+                    ot_max_len=100,
+                )
                 m_start = int(row["msg_start_id"] or 0)
                 m_end = int(row["msg_end_id"] or 0)
                 if not s_clean and not ot_clean:
@@ -1538,119 +2421,87 @@ def _build_admin_group_briefing(
             kept_open_threads = open_threads_list[-2:]
 
             # 2. Group & public memories attributed strictly to this group via group_id / source_window_id
-            # (NEVER via historical seen_groups_json; pushed into SQL BEFORE LIMIT 60; strictly excludes dm:*).
-            if eff_group_mem:
-                mem_rows = conn.execute(
-                    "SELECT m.id, m.scope, m.owner_uid, m.group_id, m.kind, m.category, m.text, "
-                    "       m.importance, m.occurred_at, m.last_mentioned_ts, m.created_at "
-                    "FROM memories m "
-                    "WHERE m.status = 'active' "
-                    "  AND ( "
-                    "        m.scope = ? "
-                    "     OR ( "
-                    "          m.scope = 'user_public' "
-                    "          AND ( "
-                    "                m.group_id = ? "
-                    "             OR ( "
-                    "                  m.source_window_id != '' "
-                    "                  AND ( "
-                    "                        EXISTS ( "
-                    "                            SELECT 1 FROM session_handoffs sh "
-                    "                            WHERE sh.window_id = m.source_window_id "
-                    "                              AND sh.chat_key = ? AND sh.scope = ? "
-                    "                        ) "
-                    "                     OR EXISTS ( "
-                    "                            SELECT 1 FROM raw_messages rm "
-                    "                            WHERE rm.window_id = m.source_window_id "
-                    "                              AND rm.chat_key = ? AND rm.scope = ? "
-                    "                        ) "
-                    "                  ) "
-                    "             ) "
-                    "          ) "
-                    "     ) "
-                    "  ) "
-                    "  AND ( "
-                    "        (m.occurred_at != '' AND m.occurred_at >= ? AND m.occurred_at <= ?) "
-                    "     OR (m.created_at BETWEEN ? AND ?) "
-                    "     OR (m.last_mentioned_ts BETWEEN ? AND ?) "
-                    "  ) "
-                    "ORDER BY m.importance DESC, m.created_at DESC "
-                    "LIMIT 60",
-                    (
-                        grp_scope,
-                        gid,
-                        chat_key,
-                        grp_scope,
-                        chat_key,
-                        grp_scope,
-                        w_date_from,
-                        w_date_to,
-                        w_start_ts,
-                        w_end_ts,
-                        w_start_ts,
-                        w_end_ts,
-                    ),
+            # (NEVER via historical seen_groups_json; strictly excludes dm:* and disclosure_policy='never';
+            # bounded batch over-fetch past polluted rows).
+            _pub_attr_clause = (
+                "m.scope = 'user_public' AND ( "
+                "  m.group_id = ? "
+                "  OR (m.source_window_id != '' AND ( "
+                "    EXISTS (SELECT 1 FROM session_handoffs sh WHERE sh.window_id = m.source_window_id AND sh.chat_key = ? AND sh.scope = ?) "
+                "    OR EXISTS (SELECT 1 FROM raw_messages rm WHERE rm.window_id = m.source_window_id AND rm.chat_key = ? AND rm.scope = ?) "
+                "  )) "
+                ")"
+            )
+            _mem_scope_clause = f"(m.scope = ? OR ({_pub_attr_clause}))" if eff_group_mem else _pub_attr_clause
+            _mem_scope_params = (
+                (grp_scope, gid, chat_key, grp_scope, chat_key, grp_scope)
+                if eff_group_mem
+                else (gid, chat_key, grp_scope, chat_key, grp_scope)
+            )
+            _brief_mem_sql = (
+                "SELECT m.id, m.scope, m.owner_uid, m.group_id, m.kind, m.category, m.fact_key, "
+                "       m.text, m.keywords_json, m.root_lineage_id, "
+                "       m.importance, m.occurred_at, m.last_mentioned_ts, m.created_at, "
+                "       m.status, COALESCE(m.disclosure_policy, 'normal') AS disclosure_policy "
+                "FROM memories m "
+                "WHERE m.status = 'active' "
+                "  AND COALESCE(m.disclosure_policy, 'normal') != 'never' "
+                f"  AND {_mem_scope_clause} "
+                "  AND ( "
+                "        (m.occurred_at != '' AND m.occurred_at >= ? AND m.occurred_at <= ?) "
+                "     OR (m.created_at BETWEEN ? AND ?) "
+                "     OR (m.last_mentioned_ts BETWEEN ? AND ?) "
+                "  ) "
+                "ORDER BY m.importance DESC, m.created_at DESC, m.id ASC "
+                "LIMIT ? OFFSET ?"
+            )
+            mem_rows: list[sqlite3.Row] = []
+            m_off = 0
+            m_batch = 60
+            while len(mem_rows) < 60 and m_off < 2000:
+                m_fetched = conn.execute(
+                    _brief_mem_sql,
+                    (*_mem_scope_params, w_date_from, w_date_to, w_start_ts, w_end_ts, w_start_ts, w_end_ts, m_batch, m_off),
                 ).fetchall()
-            else:
-                mem_rows = conn.execute(
-                    "SELECT m.id, m.scope, m.owner_uid, m.group_id, m.kind, m.category, m.text, "
-                    "       m.importance, m.occurred_at, m.last_mentioned_ts, m.created_at "
-                    "FROM memories m "
-                    "WHERE m.status = 'active' "
-                    "  AND m.scope = 'user_public' "
-                    "  AND ( "
-                    "        m.group_id = ? "
-                    "     OR ( "
-                    "          m.source_window_id != '' "
-                    "          AND ( "
-                    "                EXISTS ( "
-                    "                    SELECT 1 FROM session_handoffs sh "
-                    "                    WHERE sh.window_id = m.source_window_id "
-                    "                      AND sh.chat_key = ? AND sh.scope = ? "
-                    "                ) "
-                    "             OR EXISTS ( "
-                    "                    SELECT 1 FROM raw_messages rm "
-                    "                    WHERE rm.window_id = m.source_window_id "
-                    "                      AND rm.chat_key = ? AND rm.scope = ? "
-                    "                ) "
-                    "          ) "
-                    "     ) "
-                    "  ) "
-                    "  AND ( "
-                    "        (m.occurred_at != '' AND m.occurred_at >= ? AND m.occurred_at <= ?) "
-                    "     OR (m.created_at BETWEEN ? AND ?) "
-                    "     OR (m.last_mentioned_ts BETWEEN ? AND ?) "
-                    "  ) "
-                    "ORDER BY m.importance DESC, m.created_at DESC "
-                    "LIMIT 60",
-                    (
-                        gid,
-                        chat_key,
-                        grp_scope,
-                        chat_key,
-                        grp_scope,
-                        w_date_from,
-                        w_date_to,
-                        w_start_ts,
-                        w_end_ts,
-                        w_start_ts,
-                        w_end_ts,
-                    ),
-                ).fetchall()
+                if not m_fetched:
+                    break
+                m_off += len(m_fetched)
+                for row in m_fetched:
+                    if not _is_status_and_policy_allowed(row["status"], row["disclosure_policy"]):
+                        continue
+                    if quality_gate.is_polluted_memory_field(str(row["text"] or "")):
+                        continue
+                    if _memory_row_blocked_by_policy(row, active_never_specs, handoff_tombstones):
+                        continue
+                    mem_rows.append(row)
+                    if len(mem_rows) >= 60:
+                        break
+                if len(m_fetched) < m_batch:
+                    break
 
             group_mems: list[dict] = []
             seen_mem_texts: list[str] = []
             for row in mem_rows:
                 sc = str(row["scope"] or "")
-                if sc.startswith("dm:"):
+                if sc.startswith("dm:") or (sc == grp_scope and not eff_group_mem) or (sc != "user_public" and sc != grp_scope):
                     continue
-                if sc == grp_scope and not eff_group_mem:
-                    continue
-                if sc != "user_public" and sc != grp_scope:
-                    continue
+                dp = str(row["disclosure_policy"] or "normal").strip().lower()
                 o_uid = db.sanitize_uid(row["owner_uid"])
-                m_text = _compact_line(str(row["text"] or ""), 130)
+                m_text = _compact_line(_strip_spoofed_role_tags(str(row["text"] or "").strip()), 130)
                 if not m_text:
+                    continue
+                if o_uid:
+                    speaker_tag = _format_owner_label(
+                        public_nicks.get(o_uid) or o_uid, o_uid, append_uid=True, max_len=64
+                    ) or o_uid
+                else:
+                    speaker_tag = "群事件" if str(row["kind"] or "") == "group_event" else "群共享"
+                overlap = (
+                    _lexical_overlap_count(f"{speaker_tag} {m_text}", q_ascii, q_cjk_bigrams, q_proper)
+                    if not is_recap
+                    else 0
+                )
+                if dp == "on_request_only" and (is_recap or overlap < 2):
                     continue
                 if any(tokenizer.text_similarity(prev_t, m_text) >= 0.62 for prev_t in seen_mem_texts):
                     continue
@@ -1658,22 +2509,13 @@ def _build_admin_group_briefing(
                 imp = int(row["importance"] or 3)
                 c_ts = int(row["created_at"] or 0)
                 l_ts = int(row["last_mentioned_ts"] or 0)
-                raw_speaker = (
-                    (public_nicks.get(o_uid) or o_uid)
-                    if o_uid
-                    else ("群事件" if str(row["kind"] or "") == "group_event" else "群共享")
-                )
-                speaker_tag = _sanitize_prompt_singleline(raw_speaker, max_len=64) or (o_uid or "群共享")
-                overlap = (
-                    _lexical_overlap_count(f"{speaker_tag} {m_text}", q_ascii, q_cjk_bigrams, q_proper)
-                    if not is_recap
-                    else 0
-                )
                 group_mems.append(
                     {
                         "id": str(row["id"] or ""),
+                        "kind": str(row["kind"] or "stable").strip().lower() or "stable",
                         "text": m_text,
                         "speaker": speaker_tag,
+                        "disclosure_policy": dp,
                         "importance": imp,
                         "created_at": c_ts,
                         "activity_ts": max(l_ts, c_ts),
@@ -1687,62 +2529,192 @@ def _build_admin_group_briefing(
             group_mems = group_mems[:8]
 
             # 3. Fresh undistilled raw messages strictly scoped to this group (quality_gate filtered)
-            raw_rows = conn.execute(
-                "SELECT sender_uid, sender_name, role, text, ts "
-                "FROM raw_messages "
-                "WHERE chat_key = ? AND scope = ? AND distilled = 0 AND ts BETWEEN ? AND ? "
-                "ORDER BY ts DESC, id DESC "
-                "LIMIT 24",
-                (chat_key, grp_scope, w_start_ts, w_end_ts),
-            ).fetchall()
-
+            # Bounded batch over-fetch so polluted legacy assistant tail rows NEVER truncate fresh messages!
             fresh_raws: list[dict] = []
+            fresh_raw_meta: list[tuple[str, str, str, str]] = []
             raw_overlap_total = 0
             synth_re = getattr(quality_gate, "_SYNTHETIC_BLOCK_DETECT_RE", None)
-            for row in raw_rows:
-                raw_orig = str(row["text"] or "").strip()
-                if not raw_orig:
-                    continue
-                if (
-                    quality_gate.is_sensitive(raw_orig)
-                    or quality_gate.META_MEMORY_RE.search(raw_orig)
-                    or (synth_re is not None and synth_re.search(raw_orig))
-                ):
-                    continue
-                raw_text = quality_gate.strip_synthetic_blocks(raw_orig).strip()
-                if not raw_text or tokenizer.is_trivial_message(raw_text):
-                    continue
-                if quality_gate.is_sensitive(raw_text) or quality_gate.META_MEMORY_RE.search(raw_text):
-                    continue
-                compact_raw = _compact_line(raw_text, 100)
-                if (
-                    not compact_raw
-                    or quality_gate.is_sensitive(compact_raw)
-                    or quality_gate.META_MEMORY_RE.search(compact_raw)
-                ):
-                    continue
-                role = str(row["role"] or "user").strip().lower()
-                s_uid = db.sanitize_uid(row["sender_uid"])
-                s_name = _sanitize_prompt_singleline(row["sender_name"] or "", max_len=64)
-                if role == "assistant":
-                    speaker = s_name or "Bot"
-                else:
-                    fallback_nick = _sanitize_prompt_singleline(public_nicks.get(s_uid) or "", max_len=64)
-                    speaker = s_name or fallback_nick or s_uid or "群友"
-                if not is_recap:
-                    raw_overlap_total += _lexical_overlap_count(
-                        f"{speaker} {compact_raw}", q_ascii, q_cjk_bigrams, q_proper
-                    )
-                fresh_raws.append(
-                    {
-                        "speaker": speaker,
-                        "text": compact_raw,
-                        "ts": int(row["ts"] or 0),
+            raw_off = 0
+            raw_batch_sz = 48
+            raw_max_scan = 2000
+            while len(fresh_raws) < 12 and raw_off < raw_max_scan:
+                raw_rows = conn.execute(
+                    "SELECT sender_uid, sender_name, role, text, ts "
+                    "FROM raw_messages "
+                    "WHERE chat_key = ? AND scope = ? AND distilled = 0 AND ts BETWEEN ? AND ? "
+                    "ORDER BY ts DESC, id DESC "
+                    "LIMIT ? OFFSET ?",
+                    (chat_key, grp_scope, w_start_ts, w_end_ts, raw_batch_sz, raw_off),
+                ).fetchall()
+                if not raw_rows:
+                    break
+                raw_off += len(raw_rows)
+                for row in raw_rows:
+                    s_uid = db.sanitize_uid(row["sender_uid"])
+                    row_ts = int(row["ts"] or 0)
+                    if s_uid:
+                        del_cut = deleted_watermarks.get(s_uid, 0)
+                        if del_cut > 0 and row_ts <= del_cut:
+                            continue
+                    raw_orig = str(row["text"] or "").strip()
+                    if not raw_orig:
+                        continue
+                    row_role = str(row["role"] or "user").strip().lower()
+                    if row_role == "assistant" and quality_gate.is_polluted_memory_field(raw_orig):
+                        continue
+                    raw_orig_norm = normalize.strip_invisible_and_nfkc(raw_orig)
+                    if (
+                        quality_gate.is_sensitive(raw_orig)
+                        or quality_gate.META_MEMORY_RE.search(raw_orig_norm)
+                        or (synth_re is not None and synth_re.search(raw_orig_norm))
+                    ):
+                        continue
+                    raw_text = quality_gate.strip_synthetic_blocks(raw_orig).strip()
+                    if not raw_text or tokenizer.is_trivial_message(raw_text):
+                        continue
+                    raw_text_norm = normalize.strip_invisible_and_nfkc(raw_text)
+                    if quality_gate.is_sensitive(raw_text) or quality_gate.META_MEMORY_RE.search(raw_text_norm):
+                        continue
+                    compact_raw = _compact_line(_strip_spoofed_role_tags(raw_text), 100)
+                    compact_raw_norm = normalize.strip_invisible_and_nfkc(compact_raw)
+                    if (
+                        not compact_raw
+                        or quality_gate.is_sensitive(compact_raw)
+                        or quality_gate.META_MEMORY_RE.search(compact_raw_norm)
+                    ):
+                        continue
+                    # B-R11 P1-6 & B-R14 P1-3: Read-time active 'never' + active tombstone filter on fresh_raws
+                    raw_forms = tuple(dict.fromkeys((raw_orig, raw_text, compact_raw)))
+                    if active_never_specs and any(
+                        ledger.text_matches_active_never_specs(rf, active_never_specs) for rf in raw_forms
+                    ):
+                        continue
+                    raw_sender_name = str(row["sender_name"] or "").strip()
+                    extra_s_names = {
+                        nm
+                        for nm in (raw_sender_name, str(public_nicks.get(s_uid) or "").strip())
+                        if len(nm) >= 2
                     }
-                )
-                if len(fresh_raws) >= 12:
+                    if handoff_tombstones and any(
+                        ledger.raw_message_matches_active_tombstones(
+                            rf,
+                            raw_scope=grp_scope,
+                            sender_uid=s_uid,
+                            sender_name=raw_sender_name,
+                            extra_owner_names=extra_s_names or None,
+                            raw_ts=row_ts,
+                            tombstones=handoff_tombstones,
+                        )
+                        for rf in raw_forms
+                    ):
+                        continue
+                    role = row_role
+                    safe_raw_sname = (
+                        _safe_nickname_from_json(
+                            [raw_sender_name],
+                            active_never_specs,
+                            handoff_tombstones,
+                            scope="user_public",
+                            owner_uid=s_uid,
+                            prof_updated_at=0,
+                            summary=compact_raw,
+                        )
+                        if (role != "assistant" and raw_sender_name)
+                        else raw_sender_name
+                    )
+                    s_name = _format_owner_label(safe_raw_sname or "", "", append_uid=False, max_len=64)
+                    if role == "assistant":
+                        speaker = s_name or "Bot"
+                    else:
+                        fallback_nick = _format_owner_label(public_nicks.get(s_uid) or "", "", append_uid=False, max_len=64)
+                        speaker = s_name or fallback_nick or s_uid or "群友"
+                    fresh_raws.append(
+                        {
+                            "speaker": speaker,
+                            "text": compact_raw,
+                            "ts": row_ts,
+                        }
+                    )
+                    fresh_raw_meta.append((s_uid, role, raw_sender_name, safe_raw_sname or ""))
+                    if len(fresh_raws) >= 12:
+                        break
+                if len(raw_rows) < raw_batch_sz:
                     break
             fresh_raws.reverse()
+            fresh_raw_meta.reverse()
+
+            # R18 P2-2: Belt-and-suspenders multi-message split nickname scrubber per sender_uid
+            # across the group's fresh_raws (guards against split nicknames across sequential raw rows).
+            if fresh_raws:
+                names_by_uid: dict[str, list[str]] = {}
+                for fr_item, (m_uid, m_role, m_raw_sn, m_safe_sn) in zip(fresh_raws, fresh_raw_meta):
+                    if m_role == "assistant" or not m_uid:
+                        continue
+                    bucket = names_by_uid.setdefault(m_uid, [])
+                    for cand_nm in (m_raw_sn, m_safe_sn, str(fr_item.get("speaker") or "").strip()):
+                        if cand_nm and cand_nm != m_uid and cand_nm != "群友" and cand_nm not in bucket:
+                            bucket.append(cand_nm)
+                tainted_speakers_by_uid: dict[str, set[str]] = {}
+                for uid_k, nicks_list in names_by_uid.items():
+                    if not nicks_list:
+                        continue
+                    tainted_u: set[str] = set()
+                    if active_never_specs:
+                        kept_nv, _, _, chg_nn, _, _ = ledger.scrub_profile_row_for_never_specs(
+                            nicks_list,
+                            "",
+                            "",
+                            active_never_specs,
+                            owner_uid=uid_k,
+                        )
+                        if chg_nn:
+                            kept_nv_set = set(kept_nv)
+                            for nm in nicks_list:
+                                if nm not in kept_nv_set:
+                                    tainted_u.add(nm)
+                    if handoff_tombstones:
+                        elig_raw_tombs = ledger._eligible_profile_tombstones(
+                            profile_scope="user_public",
+                            profile_entity_id=uid_k,
+                            profile_updated_at=0,
+                            tombstones=handoff_tombstones,
+                        )
+                        for t in elig_raw_tombs:
+                            kept_tb, _, _, chg_tn, _, _ = ledger.scrub_profile_row_for_tombstone(
+                                nicks_list,
+                                "",
+                                "",
+                                t_fk=str(t.get("fact_key") or ""),
+                                t_norm=str(t.get("normalized_text") or ""),
+                                owner_names=t.get("owner_names"),
+                            )
+                            if chg_tn:
+                                kept_tb_set = set(kept_tb)
+                                for nm in nicks_list:
+                                    if nm not in kept_tb_set:
+                                        tainted_u.add(nm)
+                    if len(nicks_list) >= 2:
+                        tainted_u.update(ledger.find_restricted_disclosure_tainted_nicks(nicks_list))
+                    if tainted_u:
+                        tainted_speakers_by_uid[uid_k] = tainted_u
+                if tainted_speakers_by_uid:
+                    for fr_item, (m_uid, m_role, m_raw_sn, m_safe_sn) in zip(fresh_raws, fresh_raw_meta):
+                        if m_role == "assistant" or not m_uid:
+                            continue
+                        tset = tainted_speakers_by_uid.get(m_uid)
+                        if not tset:
+                            continue
+                        if (
+                            (m_raw_sn and m_raw_sn in tset)
+                            or (m_safe_sn and m_safe_sn in tset)
+                            or (str(fr_item.get("speaker") or "").strip() in tset)
+                        ):
+                            fr_item["speaker"] = m_uid
+                if not is_recap:
+                    for fr_item in fresh_raws:
+                        raw_overlap_total += _lexical_overlap_count(
+                            f"{fr_item['speaker']} {fr_item['text']}", q_ascii, q_cjk_bigrams, q_proper
+                        )
 
             has_activity = bool(dedup_handoffs or kept_open_threads or group_mems or fresh_raws)
             if not has_activity:
@@ -1762,13 +2734,44 @@ def _build_admin_group_briefing(
                 + raw_overlap_total
             )
 
+            raw_gsum_display = group_summaries.get(gid, "") if eff_group_mem else ""
+            raw_gsum_for_scrub = raw_gsum_display or group_raw_sums.get(gid, "")
+            raw_gname = str(known_groups.get(gid) or "").strip()
+            gsum_ts = group_summary_ts.get(gid, 0)
+            g_nicks_in: list[str] = list(group_raw_nicks.get(gid, ()))
+            if raw_gname and raw_gname not in g_nicks_in:
+                g_nicks_in.append(raw_gname)
+            g_rel_in = group_raw_rels.get(gid, "")
+            safe_gname, _safe_grel, safe_gsum = _scrub_profile_fields_for_display(
+                g_nicks_in,
+                g_rel_in,
+                raw_gsum_for_scrub,
+                scope_val=grp_scope,
+                entity_id=gid,
+                prof_eff_ts=gsum_ts,
+                active_tombstones=handoff_tombstones,
+                active_never_specs=active_never_specs,
+            )
+            if not eff_group_mem or not raw_gsum_display:
+                safe_gsum = ""
+            clean_gname = _sanitize_prompt_singleline(_strip_spoofed_role_tags(safe_gname), max_len=64) if safe_gname else ""
+            clean_gsum = _compact_line(_strip_spoofed_role_tags(safe_gsum), 100) if safe_gsum else ""
+            if (clean_gname != safe_gname) or (clean_gsum != safe_gsum):
+                clean_gname, _r3, clean_gsum = _scrub_profile_fields_for_display(
+                    [clean_gname] if clean_gname else [],
+                    "",
+                    clean_gsum,
+                    scope_val=grp_scope,
+                    entity_id=gid,
+                    prof_eff_ts=gsum_ts,
+                    active_tombstones=handoff_tombstones,
+                    active_never_specs=active_never_specs,
+                )
             collected.append(
                 {
                     "gid": gid,
-                    "group_name": _sanitize_prompt_singleline(known_groups.get(gid) or "", max_len=64),
-                    "group_summary": (
-                        _compact_line(group_summaries.get(gid, ""), 100) if eff_group_mem else ""
-                    ),
+                    "group_name": clean_gname,
+                    "group_summary": clean_gsum,
                     "handoffs": dedup_handoffs,
                     "open_threads": kept_open_threads,
                     "memories": group_mems,
@@ -1795,7 +2798,8 @@ def _build_admin_group_briefing(
     if not active_groups and used_default_today:
         fb_start_ts = max(0, now - 48 * 3600)
         fb_end_ts = max(now, end_ts)
-        fb_from = datetime.datetime.fromtimestamp(fb_start_ts, db.TZ_CN).date()
+        fb_dt = normalize.safe_fromtimestamp(fb_start_ts, db.TZ_CN)
+        fb_from = fb_dt.date() if fb_dt is not None else (today_date - datetime.timedelta(days=2))
         fb_from_str = fb_from.strftime("%Y-%m-%d")
         fb_to_str = today_date.strftime("%Y-%m-%d")
         fb_groups = _collect_group_data(fb_start_ts, fb_end_ts, fb_from_str, fb_to_str)
@@ -1886,12 +2890,9 @@ def _build_admin_group_briefing(
                 temp_used = g_used + 1 + len(h_sub)
                 # Keep chronological order after selecting what fits from newest
                 h_candidates = [
-                    (
-                        f"  · [{_format_briefing_ts(h['created_at'], multiday)}] {h['summary']}"
-                        if _format_briefing_ts(h["created_at"], multiday)
-                        else f"  · {h['summary']}"
-                    )
+                    (f"  · [{ts_s}] {h['summary']}" if ts_s else f"  · {h['summary']}")
                     for h in gdata["handoffs"]
+                    for ts_s in (_format_briefing_ts(h["created_at"], multiday),)
                 ]
                 ot_lines = [f"  · 未完话题: {ot}" for ot in gdata["open_threads"]]
                 # Reserve a bit of space for memories & fresh_raws when present
@@ -1932,13 +2933,22 @@ def _build_admin_group_briefing(
                     else group_cap
                 )
                 for m in gdata["memories"]:
-                    mline = _neutralize_prompt_text(f"  · [{m['speaker']}] {m['text']}")
+                    m_dp = str(m.get("disclosure_policy") or "normal").strip().lower()
+                    if m_dp == "never":
+                        continue
+                    dp_tag = _policy_prefix_tag(m_dp)
+                    joke_tag = "[梗]" if str(m.get("kind") or "").strip().lower() == "joke" else ""
+                    tag_str = f"{dp_tag}{joke_tag}"
+                    prefix_part = f"  · {tag_str} " if tag_str else "  · "
+                    mline = prefix_part + _neutralize_prompt_text(f"[{m['speaker']}] {m['text']}")
+                    min_trunc_avail = max(24, len(prefix_part) + 8)
                     if temp_used + 1 + len(mline) <= m_limit:
                         added_m.append(mline)
                         added_m_meta.append((m["id"], m["text"]))
                         temp_used += 1 + len(mline)
-                    elif not added_m and (m_limit - temp_used) >= 24:
-                        added_m.append(mline[: max(12, m_limit - temp_used - 2)].rstrip() + "…")
+                    elif not added_m and (m_limit - temp_used) >= min_trunc_avail:
+                        cut_len = max(len(prefix_part) + 4, m_limit - temp_used - 2)
+                        added_m.append(mline[:cut_len].rstrip() + "…")
                         added_m_meta.append((m["id"], m["text"]))
                         temp_used = m_limit
                         break
@@ -1960,11 +2970,10 @@ def _build_admin_group_briefing(
                 temp_used = g_used + 1 + len(r_sub)
                 r_candidates = [
                     _neutralize_prompt_text(
-                        f"  · [{_format_briefing_ts(r['ts'], multiday)}] {r['speaker']}: {r['text']}"
-                        if _format_briefing_ts(r["ts"], multiday)
-                        else f"  · {r['speaker']}: {r['text']}"
+                        f"  · [{ts_s}] {r['speaker']}: {r['text']}" if ts_s else f"  · {r['speaker']}: {r['text']}"
                     )
                     for r in gdata["fresh_raws"]
+                    for ts_s in (_format_briefing_ts(r["ts"], multiday),)
                 ]
                 for rline in reversed(r_candidates):
                     if temp_used + 1 + len(rline) <= group_cap:
@@ -2009,6 +3018,21 @@ _ANAPHORA_CUE_RE = re.compile(
 )
 CROSS_SESSION_COOLDOWN_SECS = 86400
 CROSS_SESSION_COOLDOWN_MULT = 0.78
+
+
+_MAX_RECALL_QUERY_CHARS = 2000
+
+
+def _normalize_recall_query(query: Any, max_chars: int = _MAX_RECALL_QUERY_CHARS) -> str:
+    """Normalize oversized recall queries in O(N) time so 30KB combining storms collapse in <2ms (B-R6 P2-1)."""
+    raw = str(query or "").strip()
+    if not raw:
+        return ""
+    if len(raw) > max_chars:
+        raw = normalize.strip_invisible_and_nfkc(raw).strip()
+        if len(raw) > max_chars:
+            raw = raw[:max_chars].rstrip()
+    return raw
 
 
 def build_recall_blocks(
@@ -2065,16 +3089,21 @@ def build_recall_blocks(
                 "channels": [],
                 "semantic_used": False,
             },
+            "has_untrusted_group_data": False,
+            "taint_reasons": [],
         }
 
     now = int(now_ts) if now_ts is not None else db.now_ts()
-    now_dt = datetime.datetime.fromtimestamp(now, db.TZ_CN)
+    now_dt = normalize.safe_fromtimestamp(now, db.TZ_CN)
+    if now_dt is None:
+        now = db.now_ts()
+        now_dt = normalize.safe_fromtimestamp(now, db.TZ_CN) or datetime.datetime.now(db.TZ_CN)
 
     sender_uid = db.sanitize_uid(sender_id)
-    sender_name_clean = str(sender_name or "").strip()
+    sender_name_clean = _format_owner_label(sender_name, "", append_uid=False, max_len=64)
     gid = db.sanitize_uid(group_id) if is_group else ""
     sid = str(session_id or "").strip()
-    query_str = str(query or "").strip()
+    query_str = _normalize_recall_query(query)
     asks_about_history = bool(
         _HISTORICAL_CUE_RE.search(query_str) and _RECALL_QUESTION_RE.search(query_str)
     )
@@ -2125,16 +3154,21 @@ def build_recall_blocks(
     )
     max_chars = max(20, max_chars_raw)
 
-    # Query tokenization & canonical trivial gate (keep query_low strictly from query_str
-    # so V4 lurk L0 peer filtering is never polluted by auxiliary recent_context!).
+    # Query tokenization & canonical trivial gate (keep query_low and is_short_query strictly from raw query_str
+    # so V4 lurk L0 peer filtering and 2-char entity recall are never polluted by auxiliary recent_context!).
     has_anaphora_cue = bool(_ANAPHORA_CUE_RE.search(query_str))
     query_is_trivial = tokenizer.is_trivial_query(query_str) and (not has_anaphora_cue)
     query_low = query_str.lower()
+    raw_q_ascii, raw_q_cjk_segs, raw_q_cjk_bigrams, _, _ = _extract_terms_cached(query_str)
+    is_short_query = (len(raw_q_ascii | raw_q_cjk_bigrams) <= 2) and (len(raw_q_cjk_segs) <= 2)
     recent_ctx_clean = str(recent_context or "").strip()[:240]
     use_recent_ctx = bool(
         recent_ctx_clean and (not query_is_trivial) and (has_anaphora_cue or len(query_str) <= 24)
     )
     search_query_str = f"{query_str} {recent_ctx_clean}".strip() if use_recent_ctx else query_str
+    context_query_str = (
+        f"{query_str} {recent_ctx_clean}".strip()[:320] if use_recent_ctx else query_str[:320]
+    )
     q_ascii, q_cjk_segs, q_cjk_bigrams, q_proper, q_all = _extract_terms_cached(search_query_str)
 
     cur_turn = 0
@@ -2164,6 +3198,9 @@ def build_recall_blocks(
     qvec: list[float] | None = None
 
     with db.read_conn(db_path) as conn:
+        # B-R12 P1-4: Load active 'never' specs ONCE per recall call for L0, relations, briefing & anaphora
+        active_never_specs = ledger.load_active_never_match_specs(conn)
+
         # ------------------------------------------------------------------
         # 0. Admin DM Cross-Group Intent Detection (before trivial gate)
         # ------------------------------------------------------------------
@@ -2173,7 +3210,11 @@ def build_recall_blocks(
         admin_cross_group = False
 
         if is_admin_dm and query_str:
-            known_groups, group_summaries = _load_known_groups(conn, group_names=group_names)
+            known_groups, group_summaries = _load_known_groups(
+                conn,
+                group_names=group_names,
+                active_never_specs=active_never_specs,
+            )
             admin_intent = _detect_admin_recap_intent(
                 query_str,
                 known_groups=known_groups,
@@ -2188,6 +3229,35 @@ def build_recall_blocks(
         if use_session_dedup:
             cur_turn, l0_seen_snapshot, l2_seen_snapshot = _begin_session_turn(
                 sid, increment=(not skip_as_trivial)
+            )
+
+        # B-R13 P1-4: Load active tombstones ONCE per recall call for L0 profiles, relations,
+        # admin group briefings, and anaphora open_threads.
+        if is_group:
+            _tomb_scopes = ["user_public"] + ([f"group:{gid}"] if gid else [])
+            _tomb_owner = ""
+        elif admin_cross_group:
+            _tomb_scopes = (
+                ["user_public"]
+                + ([f"dm:{sender_uid}"] if sender_uid else [])
+                + [f"group:{g}" for g in known_groups.keys() if g]
+            )
+            _tomb_owner = ""
+        else:
+            _tomb_scopes = ["user_public"] + ([f"dm:{sender_uid}"] if sender_uid else [])
+            _tomb_owner = sender_uid
+        active_tombstones = _load_active_tombstones_for_recall(
+            conn,
+            _tomb_scopes,
+            owner_uid=_tomb_owner,
+            include_owner_all_scopes=True,
+        )
+        if admin_cross_group and active_tombstones:
+            known_groups, group_summaries = _load_known_groups(
+                conn,
+                group_names=group_names,
+                active_never_specs=active_never_specs,
+                active_tombstones=active_tombstones,
             )
 
         # ------------------------------------------------------------------
@@ -2216,6 +3286,8 @@ def build_recall_blocks(
             l0_seen_snapshot=l0_seen_snapshot,
             l0_refresh_turns=l0_refresh_turns,
             l0_max_chars=l0_max_chars,
+            active_never_specs=active_never_specs,
+            active_tombstones=active_tombstones,
         )
 
         # ------------------------------------------------------------------
@@ -2235,8 +3307,35 @@ def build_recall_blocks(
             briefing_mem_ids: set[str] = set()
             briefing_mem_texts: list[str] = []
 
-            if is_group or admin_cross_group:
-                members_by_group, groups_by_uid, public_nicks = _load_public_user_group_index(conn)
+            if is_group:
+                extra_group_uids = set(peer_uid_set)
+                if sender_uid:
+                    extra_group_uids.add(sender_uid)
+                members_by_group, groups_by_uid, public_nicks = _load_public_user_group_index(
+                    conn,
+                    group_id=gid,
+                    extra_uids=extra_group_uids,
+                    profile_limit=_MAX_GROUP_PROFILE_SCAN_LIMIT,
+                    active_never_specs=active_never_specs,
+                    active_tombstones=active_tombstones,
+                )
+                for p_uid, p_nick in public_nicks.items():
+                    if p_uid not in resolved_names and p_nick:
+                        resolved_names[p_uid] = p_nick
+            elif admin_cross_group:
+                admin_target_gids = [
+                    db.sanitize_uid(g)
+                    for g in ((admin_intent or {}).get("target_group_ids") or [])
+                    if db.sanitize_uid(g)
+                ]
+                members_by_group, groups_by_uid, public_nicks = _load_public_user_group_index(
+                    conn,
+                    target_group_ids=admin_target_gids or None,
+                    extra_uids=[sender_uid] if sender_uid else None,
+                    profile_limit=_MAX_GROUP_PROFILE_SCAN_LIMIT if admin_target_gids else 2000,
+                    active_never_specs=active_never_specs,
+                    active_tombstones=active_tombstones,
+                )
                 for p_uid, p_nick in public_nicks.items():
                     if p_uid not in resolved_names and p_nick:
                         resolved_names[p_uid] = p_nick
@@ -2264,6 +3363,8 @@ def build_recall_blocks(
                     q_cjk_bigrams=q_cjk_bigrams,
                     q_proper=q_proper,
                     group_memory_enabled=eff_group_memory_enabled,
+                    active_never_specs=active_never_specs,
+                    active_tombstones=active_tombstones,
                 )
                 briefing_block = briefing_res["briefing_block"]
                 briefing_mem_ids = briefing_res["rendered_mem_ids"]
@@ -2373,40 +3474,123 @@ def build_recall_blocks(
             if is_group:
                 participant_uids.update(peer_uid_set)
 
+            def _iter_m1_user_public_clauses() -> Iterable[tuple[str, tuple[Any, ...], bool]]:
+                """Yield M1-isolated ``(where_sql, params, is_uid_chunk)`` filters for ``scope='user_public'``."""
+                if is_group:
+                    explicit_pub_uids = sorted(user_public_allowed_uids or set())
+                    if gid and explicit_pub_uids and len(explicit_pub_uids) <= _SQL_IN_CHUNK_SIZE:
+                        yield (
+                            "scope = 'user_public' AND ( "
+                            "    owner_uid IN (SELECT user_id FROM group_members WHERE group_id = ?) "
+                            " OR group_id = ? "
+                            f" OR owner_uid IN ({_sql_in_placeholders(explicit_pub_uids)}) "
+                            ")",
+                            (gid, gid, *explicit_pub_uids),
+                            False,
+                        )
+                    else:
+                        if gid:
+                            yield (
+                                "scope = 'user_public' AND ( "
+                                "    owner_uid IN (SELECT user_id FROM group_members WHERE group_id = ?) "
+                                " OR group_id = ? "
+                                ")",
+                                (gid, gid),
+                                False,
+                            )
+                        for uid_chunk in _iter_chunks(explicit_pub_uids):
+                            yield (
+                                f"scope = 'user_public' AND owner_uid IN ({_sql_in_placeholders(uid_chunk)})",
+                                tuple(uid_chunk),
+                                True,
+                            )
+                elif not admin_cross_group:
+                    if sender_uid:
+                        yield ("scope = 'user_public' AND owner_uid = ?", (sender_uid,), False)
+                elif user_public_allowed_uids is not None:
+                    target_g_list = sorted(allowed_group_ids or set())
+                    explicit_pub_uids = sorted(user_public_allowed_uids)
+                    if target_g_list and len(target_g_list) <= _SQL_IN_CHUNK_SIZE:
+                        tg_ph = _sql_in_placeholders(target_g_list)
+                        yield (
+                            "scope = 'user_public' AND ( "
+                            f"    owner_uid IN (SELECT user_id FROM group_members WHERE group_id IN ({tg_ph})) "
+                            f" OR group_id IN ({tg_ph}) "
+                            ")",
+                            (*target_g_list, *target_g_list),
+                            False,
+                        )
+                    for uid_chunk in _iter_chunks(explicit_pub_uids):
+                        yield (
+                            f"scope = 'user_public' AND owner_uid IN ({_sql_in_placeholders(uid_chunk)})",
+                            tuple(uid_chunk),
+                            True,
+                        )
+                else:
+                    yield ("scope = 'user_public'", (), False)
+
             group_scope = (
                 f"group:{gid}"
                 if (is_group and gid and f"group:{gid}" in effective_allowed_scope_set)
                 else ""
             )
-            _pool_select = (
-                "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-                "       keywords_json, importance, proof_count, occurred_at, ended_at, "
-                "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
-                "       provenance, confidence, disclosure_policy, evidence_origin "
-                "FROM memories "
-            )
+            _pool_select = f"SELECT {_RECALL_MEM_COLS} FROM memories "
             if effective_allowed_scopes:
                 pool_rows: list[sqlite3.Row] = []
+                seen_pool1_ids: set[str] = set()
+
+                def _extend_pool1_rows(fetched: list[sqlite3.Row]) -> None:
+                    for r in fetched:
+                        mid = str(r["id"] or "")
+                        if not mid or mid in seen_pool1_ids:
+                            continue
+                        seen_pool1_ids.add(mid)
+                        pool_rows.append(r)
+
+                def _fetch_stratified_pool1_rows(
+                    where_sql: str,
+                    params: tuple[Any, ...],
+                    *,
+                    recent_lim: int = _POOL1_RECENT_SCAN_LIMIT,
+                    stable_lim: int = _POOL1_STABLE_SCAN_LIMIT,
+                ) -> None:
+                    """Bounded stratified Pool 1 fetch: recent slice + long-term stable/important slice."""
+                    base_where = (
+                        f"WHERE {where_sql} "
+                        "  AND status = 'active' "
+                        "  AND COALESCE(disclosure_policy, 'normal') != 'never' "
+                    )
+                    if recent_lim > 0:
+                        _extend_pool1_rows(
+                            conn.execute(
+                                _pool_select
+                                + base_where
+                                + "ORDER BY last_mentioned_ts DESC, updated_at DESC LIMIT ?",
+                                (*params, recent_lim),
+                            ).fetchall()
+                        )
+                    if stable_lim > 0:
+                        _extend_pool1_rows(
+                            conn.execute(
+                                _pool_select
+                                + base_where
+                                + "  AND (kind = 'stable' OR COALESCE(importance, 3) >= 4) "
+                                + "ORDER BY importance DESC, updated_at DESC LIMIT ?",
+                                (*params, stable_lim),
+                            ).fetchall()
+                        )
+
                 if participant_uids:
                     sorted_parts = sorted(participant_uids)
                     for sc_chunk in _iter_chunks(effective_allowed_scopes):
                         for part_chunk in _iter_chunks(sorted_parts):
-                            pool_rows.extend(
-                                conn.execute(
-                                    _pool_select
-                                    + f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
-                                    + "  AND status = 'active' "
-                                    + f"  AND owner_uid IN ({_sql_in_placeholders(part_chunk)})",
-                                    (*sc_chunk, *part_chunk),
-                                ).fetchall()
+                            _fetch_stratified_pool1_rows(
+                                f"scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                                f"AND owner_uid IN ({_sql_in_placeholders(part_chunk)})",
+                                (*sc_chunk, *part_chunk),
                             )
                 if group_scope:
-                    pool_rows.extend(
-                        conn.execute(
-                            _pool_select + "WHERE scope = ? AND status = 'active'",
-                            (group_scope,),
-                        ).fetchall()
-                    )
+                    _fetch_stratified_pool1_rows("scope = ?", (group_scope,))
                 elif admin_cross_group and allowed_group_ids:
                     g_scopes = sorted(
                         f"group:{tg}"
@@ -2414,15 +3598,13 @@ def build_recall_blocks(
                         if f"group:{tg}" in effective_allowed_scope_set
                     )
                     for gs_chunk in _iter_chunks(g_scopes):
-                        pool_rows.extend(
-                            conn.execute(
-                                _pool_select
-                                + f"WHERE scope IN ({_sql_in_placeholders(gs_chunk)}) "
-                                + "  AND status = 'active'",
-                                tuple(gs_chunk),
-                            ).fetchall()
+                        _fetch_stratified_pool1_rows(
+                            f"scope IN ({_sql_in_placeholders(gs_chunk)})",
+                            tuple(gs_chunk),
                         )
                 for row in pool_rows:
+                    if not _is_status_and_policy_allowed(row["status"], row["disclosure_policy"]):
+                        continue
                     if not _is_memory_row_eligible(
                         str(row["scope"] or ""),
                         str(row["owner_uid"] or ""),
@@ -2439,17 +3621,13 @@ def build_recall_blocks(
                 fts_scored: dict[str, tuple[float, dict]] = {}
                 for sc_chunk in _iter_chunks(effective_allowed_scopes):
                     fts_sql = (
-                        "SELECT m.id, m.scope, m.owner_uid, m.group_id, m.kind, m.category, "
-                        "       m.fact_key, m.text, m.keywords_json, m.importance, m.proof_count, "
-                        "       m.occurred_at, m.ended_at, m.last_mentioned_ts, m.last_recalled_ts, m.status, "
-                        "       m.created_at, m.updated_at, m.provenance, m.confidence, "
-                        "       m.disclosure_policy, m.evidence_origin, "
-                        "       bm25(memories_fts) AS bm25_score "
+                        f"SELECT {_RECALL_MEM_COLS_M}, bm25(memories_fts) AS bm25_score "
                         "FROM memories_fts "
                         "JOIN memories m ON m.id = memories_fts.mem_id "
                         "WHERE memories_fts MATCH ? "
                         f"  AND m.scope IN ({_sql_in_placeholders(sc_chunk)}) "
                         "  AND (m.status IN ('active', 'archived') OR (m.status = 'ended' AND ?)) "
+                        "  AND COALESCE(m.disclosure_policy, 'normal') != 'never' "
                         "ORDER BY bm25(memories_fts), m.id"
                     )
                     try:
@@ -2459,16 +3637,30 @@ def build_recall_blocks(
                         chunk_kept = 0
                         try:
                             for row in fts_cursor:
+                                if not _is_status_and_policy_allowed(
+                                    row["status"],
+                                    row["disclosure_policy"],
+                                    allow_archived=True,
+                                    allow_ended=asks_about_history,
+                                ):
+                                    continue
                                 if not _is_memory_row_eligible(
                                     str(row["scope"] or ""),
                                     str(row["owner_uid"] or ""),
                                     str(row["group_id"] or ""),
                                 ):
                                     continue
+                                if quality_gate.is_polluted_memory_field(str(row["text"] or "")):
+                                    continue
                                 mid = str(row["id"] or "")
                                 if not mid:
                                     continue
-                                bm25_val = float(row["bm25_score"] or 0.0)
+                                try:
+                                    bm25_val = float(row["bm25_score"] or 0.0)
+                                    if not math.isfinite(bm25_val):
+                                        bm25_val = 0.0
+                                except (TypeError, ValueError):
+                                    bm25_val = 0.0
                                 prev_entry = fts_scored.get(mid)
                                 if prev_entry is None or bm25_val < prev_entry[0]:
                                     fts_scored[mid] = (bm25_val, _row_to_memory_dict(row))
@@ -2486,10 +3678,10 @@ def build_recall_blocks(
                     if mid not in candidates:
                         candidates[mid] = mem_dict
 
-            # Channel C: Optional semantic vector search via embedder.py (strictly M1 isolated)
+            # Channel C: Optional semantic vector search via embedder.py (MEM-H7 SQL pushdown + LIMIT + MEM-M3 context split)
             if embed_fn is not None:
                 try:
-                    raw_vec = embed_fn(query_str)
+                    raw_vec = embed_fn(context_query_str)
                 except Exception:
                     raw_vec = None
                 if isinstance(raw_vec, (list, tuple)) and len(raw_vec) > 0:
@@ -2507,39 +3699,99 @@ def build_recall_blocks(
                     gate_info["semantic_used"] = False
                     gate_info["semantic_skipped_reason"] = "model_mismatch"
                 else:
-                    qvec = embedder.embed_text(query_str, timeout=EMBED_HOTPATH_TIMEOUT)
+                    qvec = embedder.embed_text(context_query_str, timeout=EMBED_HOTPATH_TIMEOUT)
 
             if qvec and effective_allowed_scopes:
                 gate_info["semantic_used"] = True
-                for sc_chunk in _iter_chunks(effective_allowed_scopes):
-                    vec_sql = (
-                        "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-                        "       keywords_json, importance, proof_count, occurred_at, ended_at, "
-                        "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
-                        "       provenance, confidence, disclosure_policy, evidence_origin, embedding "
-                        "FROM memories "
-                        f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                _vec_cols = f"SELECT {_RECALL_MEM_COLS}, embedding FROM memories "
+                vec_rows: list[sqlite3.Row] = []
+                seen_vec_ids: set[str] = set()
+
+                def _extend_vec_rows(fetched: list[sqlite3.Row]) -> None:
+                    for r in fetched:
+                        mid = str(r["id"] or "")
+                        if not mid or mid in seen_vec_ids:
+                            continue
+                        seen_vec_ids.add(mid)
+                        vec_rows.append(r)
+
+                def _fetch_stratified_vec_rows(
+                    where_sql: str,
+                    params: tuple[Any, ...],
+                    *,
+                    recent_lim: int = _VECTOR_RECENT_SCAN_LIMIT,
+                    stable_lim: int = _VECTOR_STABLE_SCAN_LIMIT,
+                ) -> None:
+                    """Carbon P1-1f: Stratified vector candidate pool (recent + long-term stable/important)."""
+                    base_where = (
+                        f"WHERE {where_sql} "
                         "  AND status = 'active' "
-                        "  AND embedding IS NOT NULL"
+                        "  AND COALESCE(disclosure_policy, 'normal') != 'never' "
+                        "  AND embedding IS NOT NULL "
                     )
-                    for row in conn.execute(vec_sql, tuple(sc_chunk)).fetchall():
-                        if not _is_memory_row_eligible(
-                            str(row["scope"] or ""),
-                            str(row["owner_uid"] or ""),
-                            str(row["group_id"] or ""),
-                        ):
-                            continue
-                        mid = str(row["id"] or "")
-                        if not mid:
-                            continue
-                        mvec = embedder.unpack_embedding(row["embedding"])
-                        if not mvec or len(mvec) != len(qvec):
-                            continue
-                        sim = embedder.cosine_similarity(qvec, mvec)
-                        if sim >= SEMANTIC_SIM_MIN:
-                            sem_sims[mid] = sim
-                            if mid not in candidates:
-                                candidates[mid] = _row_to_memory_dict(row)
+                    if recent_lim > 0:
+                        _extend_vec_rows(
+                            conn.execute(
+                                _vec_cols + base_where + "ORDER BY last_mentioned_ts DESC, updated_at DESC LIMIT ?",
+                                (*params, recent_lim),
+                            ).fetchall()
+                        )
+                    if stable_lim > 0:
+                        _extend_vec_rows(
+                            conn.execute(
+                                _vec_cols
+                                + base_where
+                                + "  AND (kind = 'stable' OR COALESCE(importance, 3) >= 4) "
+                                + "ORDER BY importance DESC, updated_at DESC LIMIT ?",
+                                (*params, stable_lim),
+                            ).fetchall()
+                        )
+
+                non_pub_scopes = [sc for sc in effective_allowed_scopes if sc != "user_public"]
+                for sc_chunk in _iter_chunks(non_pub_scopes):
+                    _fetch_stratified_vec_rows(
+                        f"scope IN ({_sql_in_placeholders(sc_chunk)})",
+                        tuple(sc_chunk),
+                    )
+
+                if "user_public" in effective_allowed_scope_set:
+                    for pub_where, pub_params, is_uid_chunk in _iter_m1_user_public_clauses():
+                        if is_uid_chunk:
+                            if len(vec_rows) >= _MAX_VECTOR_SCAN_LIMIT:
+                                break
+                            rem_total = max(1, _MAX_VECTOR_SCAN_LIMIT - len(vec_rows))
+                            rem_stable = min(_VECTOR_STABLE_SCAN_LIMIT, max(1, rem_total // 3))
+                            rem_recent = min(_VECTOR_RECENT_SCAN_LIMIT, max(1, rem_total - rem_stable))
+                            _fetch_stratified_vec_rows(
+                                pub_where, pub_params, recent_lim=rem_recent, stable_lim=rem_stable
+                            )
+                        else:
+                            _fetch_stratified_vec_rows(pub_where, pub_params)
+
+                for row in vec_rows:
+                    if not _is_status_and_policy_allowed(row["status"], row["disclosure_policy"]):
+                        continue
+                    if not _is_memory_row_eligible(
+                        str(row["scope"] or ""),
+                        str(row["owner_uid"] or ""),
+                        str(row["group_id"] or ""),
+                    ):
+                        continue
+                    if quality_gate.is_polluted_memory_field(str(row["text"] or "")):
+                        continue
+                    mid = str(row["id"] or "")
+                    if not mid:
+                        continue
+                    mvec = embedder.unpack_embedding(row["embedding"])
+                    if not mvec or len(mvec) != len(qvec):
+                        continue
+                    sim = embedder.cosine_similarity(qvec, mvec)
+                    if not math.isfinite(sim):
+                        continue
+                    if sim >= SEMANTIC_SIM_MIN:
+                        sem_sims[mid] = sim
+                        if mid not in candidates:
+                            candidates[mid] = _row_to_memory_dict(row)
                 if sem_sims:
                     for idx, (mid, _) in enumerate(
                         sorted(sem_sims.items(), key=lambda kv: (-kv[1], kv[0])), start=1
@@ -2548,7 +3800,7 @@ def build_recall_blocks(
             else:
                 gate_info["semantic_used"] = False
 
-            # Channel D: Direct SQL Temporal Recall (fetches time-window candidates with M1 isolation)
+            # Channel D: Direct SQL Temporal Recall (fetches time-window candidates with M1 SQL pushdown & disclosure gate)
             time_matched_ids: set[str] = set()
             if time_clue is not None and effective_allowed_scopes:
                 t_start = str(time_clue.get("date_from") or time_clue.get("start") or "")
@@ -2559,42 +3811,39 @@ def build_recall_blocks(
                     d_start_ts = _day_start_ts(d_from_date)
                     d_end_ts = _day_end_ts(d_to_date)
                     time_fetched: dict[str, tuple[int, int, str, dict]] = {}
-                    for sc_chunk in _iter_chunks(effective_allowed_scopes):
-                        time_sql = (
-                            "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-                            "       keywords_json, importance, proof_count, occurred_at, ended_at, "
-                            "       last_mentioned_ts, last_recalled_ts, status, created_at, updated_at, "
-                            "       provenance, confidence, disclosure_policy, evidence_origin "
-                            "FROM memories "
-                            f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
-                            "  AND status = 'active' "
-                            "  AND ( "
-                            "        (occurred_at != '' AND occurred_at >= ? AND occurred_at <= ?) "
-                            "     OR (last_mentioned_ts BETWEEN ? AND ?) "
-                            "     OR (created_at BETWEEN ? AND ?) "
-                            "  ) "
-                            "ORDER BY last_mentioned_ts DESC, created_at DESC, id"
+                    _time_win_clause = (
+                        "  AND status = 'active' "
+                        "  AND COALESCE(disclosure_policy, 'normal') != 'never' "
+                        "  AND ( "
+                        "        (occurred_at != '' AND occurred_at >= ? AND occurred_at <= ?) "
+                        "     OR (last_mentioned_ts BETWEEN ? AND ?) "
+                        "     OR (created_at BETWEEN ? AND ?) "
+                        "  ) "
+                    )
+                    _time_win_params = (t_start, t_end, d_start_ts, d_end_ts, d_start_ts, d_end_ts)
+
+                    def _collect_time_where(where_sql: str, params: tuple[Any, ...]) -> None:
+                        cursor = conn.execute(
+                            _pool_select
+                            + f"WHERE {where_sql} "
+                            + _time_win_clause
+                            + "ORDER BY last_mentioned_ts DESC, created_at DESC, id LIMIT ?",
+                            (*params, *_time_win_params, _MAX_TEMPORAL_SCAN_LIMIT),
                         )
-                        time_rows = conn.execute(
-                            time_sql,
-                            (
-                                *sc_chunk,
-                                t_start,
-                                t_end,
-                                d_start_ts,
-                                d_end_ts,
-                                d_start_ts,
-                                d_end_ts,
-                            ),
-                        )
-                        eligible_time_rows = 0
+                        eligible_rows = 0
                         try:
-                            for row in time_rows:
+                            for row in cursor:
+                                if not _is_status_and_policy_allowed(
+                                    row["status"], row["disclosure_policy"]
+                                ):
+                                    continue
                                 if not _is_memory_row_eligible(
                                     str(row["scope"] or ""),
                                     str(row["owner_uid"] or ""),
                                     str(row["group_id"] or ""),
                                 ):
+                                    continue
+                                if quality_gate.is_polluted_memory_field(str(row["text"] or "")):
                                     continue
                                 mid = str(row["id"] or "")
                                 if mid and mid not in time_fetched:
@@ -2604,11 +3853,22 @@ def build_recall_blocks(
                                         mid,
                                         _row_to_memory_dict(row),
                                     )
-                                eligible_time_rows += 1
-                                if eligible_time_rows >= 60:
+                                eligible_rows += 1
+                                if eligible_rows >= 60:
                                     break
                         finally:
-                            time_rows.close()
+                            cursor.close()
+
+                    non_pub_time_scopes = [sc for sc in effective_allowed_scopes if sc != "user_public"]
+                    for sc_chunk in _iter_chunks(non_pub_time_scopes):
+                        _collect_time_where(
+                            f"scope IN ({_sql_in_placeholders(sc_chunk)})",
+                            tuple(sc_chunk),
+                        )
+
+                    if "user_public" in effective_allowed_scope_set:
+                        for pub_where, pub_params, _ in _iter_m1_user_public_clauses():
+                            _collect_time_where(pub_where, pub_params)
                     for _, _, mid, mem_dict in sorted(
                         time_fetched.values(),
                         key=lambda x: (-x[0], -x[1], x[2]),
@@ -2635,11 +3895,23 @@ def build_recall_blocks(
                     for idx, (_, _, _, mid) in enumerate(d_items, start=1):
                         rank_d[mid] = idx
 
-            # Channel A: Score EVERY candidate in the union pool + anti-collision gate
-            is_short_query = (len(q_ascii | q_cjk_bigrams) <= 2) and (len(q_cjk_segs) <= 2)
+            # Channel A + policy/pollution gate:
+            # Drop invalid status/policy rows cheaply first, score Channel A, and run heavier
+            # pollution + active-'never'/tombstone filters ONLY on candidates with actual signal
+            # across at least one channel (A/B/C/D or raw_s_lit > 0); zero-signal rows can never
+            # pass eff_evidence_gate or enter below_gate.
             lit_details: dict[str, dict] = {}
             lit_ranked_items: list[tuple[float, int, int, str]] = []
+            blocked_mids: list[str] = []
             for mid, mem in candidates.items():
+                if not _is_status_and_policy_allowed(
+                    mem.get("status"),
+                    mem.get("disclosure_policy"),
+                    allow_archived=(mid in rank_b),
+                    allow_ended=(asks_about_history and mid in rank_b),
+                ):
+                    blocked_mids.append(mid)
+                    continue
                 info = _score_channel_a(
                     query_low,
                     q_ascii,
@@ -2651,6 +3923,21 @@ def build_recall_blocks(
                     is_short_query=is_short_query,
                     is_bm25_hit=(mid in rank_b),
                 )
+                has_signal = (
+                    info["s_lit"] > 0.0
+                    or info["raw_s_lit"] > 0.0
+                    or (mid in rank_b)
+                    or (mid in rank_c)
+                    or (mid in rank_d)
+                )
+                if not has_signal:
+                    blocked_mids.append(mid)
+                    continue
+                if quality_gate.is_polluted_memory_field(
+                    str(mem.get("text") or "")
+                ) or _memory_row_blocked_by_policy(mem, active_never_specs, active_tombstones):
+                    blocked_mids.append(mid)
+                    continue
                 lit_details[mid] = info
                 if info["s_lit"] > 0.0:
                     lit_ranked_items.append(
@@ -2661,6 +3948,11 @@ def build_recall_blocks(
                             mid,
                         )
                     )
+            for _bad_mid in blocked_mids:
+                candidates.pop(_bad_mid, None)
+                rank_b.pop(_bad_mid, None)
+                rank_c.pop(_bad_mid, None)
+                rank_d.pop(_bad_mid, None)
             lit_ranked_items.sort()
             for idx, (_, _, _, mid) in enumerate(lit_ranked_items, start=1):
                 rank_a[mid] = idx
@@ -2680,6 +3972,31 @@ def build_recall_blocks(
             # --------------------------------------------------------------
             # 2. L2 Step 3 — Rank-Space RRF + Decoupled Evidence C & Freshness A
             # --------------------------------------------------------------
+            def _omitted_entry(
+                mem_d: dict,
+                c_v: float,
+                a_v: float,
+                p_v: float,
+                reason: str,
+                *,
+                owner_uid_ov: str | None = None,
+                rrf_v: float | None = None,
+            ) -> dict:
+                entry = {
+                    "id": mem_d["id"],
+                    "scope": mem_d["scope"],
+                    "owner_uid": mem_d["owner_uid"] if owner_uid_ov is None else owner_uid_ov,
+                    "kind": mem_d["kind"],
+                    "text": mem_d["text"][:80],
+                    "C": round(c_v, 4),
+                    "A": round(a_v, 4),
+                    "P": round(p_v, 4),
+                    "reason": reason,
+                }
+                if rrf_v is not None:
+                    entry["rrf"] = round(rrf_v, 6)
+                return entry
+
             surviving: list[dict] = []
             below_gate: list[dict] = []
 
@@ -2711,7 +4028,7 @@ def build_recall_blocks(
                 )
                 c_time = (
                     TEMPORAL_ONLY_C_SCORE
-                    if (mid in rank_d and is_temporal_only and mem["status"] != "ended")
+                    if (mid in rank_d and is_temporal_only and mem["status"] == "active")
                     else 0.0
                 )
                 c_score = max(c_lit, c_sem, c_time)
@@ -2736,41 +4053,18 @@ def build_recall_blocks(
                 if c_score < eff_evidence_gate:
                     if cand_channels or ld["raw_s_lit"] > 0.0:
                         below_gate.append(
-                            {
-                                "id": mid,
-                                "scope": mem["scope"],
-                                "owner_uid": mem["owner_uid"],
-                                "kind": mem["kind"],
-                                "text": mem["text"][:80],
-                                "C": round(c_score, 4),
-                                "A": round(freshness_a, 4),
-                                "P": 0.0,
-                                "rrf": round(rrf, 6),
-                                "reason": "below_evidence_gate",
-                            }
+                            _omitted_entry(mem, c_score, freshness_a, 0.0, "below_evidence_gate", rrf_v=rrf)
                         )
                     continue
 
                 disc_policy = str(mem.get("disclosure_policy") or "normal").strip().lower()
                 if disc_policy == "on_request_only" and c_score < 0.55:
-                    omitted.append(
-                        {
-                            "id": mid,
-                            "scope": mem["scope"],
-                            "owner_uid": mem["owner_uid"],
-                            "kind": mem["kind"],
-                            "text": mem["text"][:80],
-                            "C": round(c_score, 4),
-                            "A": round(freshness_a, 4),
-                            "P": 0.0,
-                            "reason": "disclosure_on_request_only",
-                        }
-                    )
+                    omitted.append(_omitted_entry(mem, c_score, freshness_a, 0.0, "disclosure_on_request_only"))
                     continue
 
                 proof = max(1, int(mem["proof_count"] or 1))
                 prov = str(mem.get("provenance") or "user_stated")
-                raw_conf = float(mem.get("confidence") if mem.get("confidence") is not None else 0.8)
+                raw_conf = normalize.clamp_confidence(mem.get("confidence"), default=0.8)
                 trust_dim = max(0.2, min(1.0, raw_conf)) * (0.75 if prov == "model_inferred" else 1.0)
                 confirm_dim = min(1.0, math.log1p(proof) / math.log1p(5.0))
                 owner_uid = mem["owner_uid"]
@@ -2854,19 +4148,7 @@ def build_recall_blocks(
                         for btxt in briefing_mem_texts
                     )
                 ):
-                    omitted.append(
-                        {
-                            "id": mid,
-                            "scope": mem["scope"],
-                            "owner_uid": mem["owner_uid"],
-                            "kind": mem["kind"],
-                            "text": mem["text"][:80],
-                            "C": round(item["C"], 4),
-                            "A": round(item["A"], 4),
-                            "P": round(item["P"], 4),
-                            "reason": "in_briefing",
-                        }
-                    )
+                    omitted.append(_omitted_entry(mem, item["C"], item["A"], item["P"], "in_briefing"))
                     continue
 
                 # Skip L2 facts that heavily overlap with already-injected L0 summaries
@@ -2874,19 +4156,7 @@ def build_recall_blocks(
                     tokenizer.text_similarity(mem["text"], l0_sum) >= L0_L2_OVERLAP_SIM_THRESHOLD
                     for l0_sum in l0_injected_summaries
                 ):
-                    omitted.append(
-                        {
-                            "id": mid,
-                            "scope": mem["scope"],
-                            "owner_uid": mem["owner_uid"],
-                            "kind": mem["kind"],
-                            "text": mem["text"][:80],
-                            "C": round(item["C"], 4),
-                            "A": round(item["A"], 4),
-                            "P": round(item["P"], 4),
-                            "reason": "l0_overlap",
-                        }
-                    )
+                    omitted.append(_omitted_entry(mem, item["C"], item["A"], item["P"], "l0_overlap"))
                     continue
 
                 # Repeat window check (invalidated immediately if updated_at changed, e.g. WebUI edit)
@@ -2898,19 +4168,7 @@ def build_recall_blocks(
                         prev_turn, prev_updated_at = int(seen_entry), 0
                     cur_updated_at = int(mem.get("updated_at") or 0)
                     if cur_updated_at == prev_updated_at and (cur_turn - prev_turn) < repeat_window:
-                        omitted.append(
-                            {
-                                "id": mid,
-                                "scope": mem["scope"],
-                                "owner_uid": mem["owner_uid"],
-                                "kind": mem["kind"],
-                                "text": mem["text"][:80],
-                                "C": round(item["C"], 4),
-                                "A": round(item["A"], 4),
-                                "P": round(item["P"], 4),
-                                "reason": "repeat_window",
-                            }
-                        )
+                        omitted.append(_omitted_entry(mem, item["C"], item["A"], item["P"], "repeat_window"))
                         continue
                 post_repeat.append(item)
 
@@ -2949,19 +4207,7 @@ def build_recall_blocks(
                     if len(chosen) < cap:
                         chosen.append(item)
                     else:
-                        omitted.append(
-                            {
-                                "id": item["mem"]["id"],
-                                "scope": item["mem"]["scope"],
-                                "owner_uid": item["mem"]["owner_uid"],
-                                "kind": item["mem"]["kind"],
-                                "text": item["mem"]["text"][:80],
-                                "C": round(item["C"], 4),
-                                "A": round(item["A"], 4),
-                                "P": round(item["P"], 4),
-                                "reason": "dynamic_cap",
-                            }
-                        )
+                        omitted.append(_omitted_entry(item["mem"], item["C"], item["A"], item["P"], "dynamic_cap"))
 
             # Query relevant relations (strictly within effective_allowed_scopes & M1 isolation)
             relations = _query_relevant_relations(
@@ -2981,6 +4227,8 @@ def build_recall_blocks(
                 groups_by_uid=groups_by_uid,
                 allowed_group_ids=allowed_group_ids,
                 allow_dm_scope=allow_dm_scope,
+                active_never_specs=active_never_specs,
+                active_tombstones=active_tombstones,
             )
 
             # Resolve owner display names for chosen memories (strictly within effective_allowed_scopes)
@@ -2989,7 +4237,14 @@ def build_recall_blocks(
                 for item in chosen
                 if item["mem"]["owner_uid"]
             }
-            _resolve_user_names(conn, chosen_owner_uids, effective_allowed_scopes, resolved_names)
+            _resolve_user_names(
+                conn,
+                chosen_owner_uids,
+                effective_allowed_scopes,
+                resolved_names,
+                active_never_specs=active_never_specs,
+                active_tombstones=active_tombstones,
+            )
 
             # --------------------------------------------------------------
             # 2. L2 Step 5 — Render Selected L2 Items & Relations within Char Budget
@@ -2997,44 +4252,62 @@ def build_recall_blocks(
             used_chars = 0
             for item in chosen:
                 mem = item["mem"]
-                owner_uid = mem["owner_uid"]
+                dp = str(mem.get("disclosure_policy") or "normal").strip().lower()
+                owner_uid = db.sanitize_uid(mem["owner_uid"])
+                append_owner_uid = bool(is_group or admin_cross_group)
                 if mem["scope"].startswith("group:") and not owner_uid:
                     g_key = db.sanitize_uid(mem["group_id"] or mem["scope"][6:])
                     g_label = _sanitize_prompt_singleline(
-                        known_groups.get(g_key, "") if admin_cross_group else "",
+                        _strip_spoofed_role_tags(
+                            known_groups.get(g_key, "") if admin_cross_group else ""
+                        ),
                         max_len=64,
                     )
-                    owner_name = f"群「{g_label}」" if g_label else "群共享"
+                    owner_name = (
+                        g_label
+                        if (g_label and g_key and g_label == f"群{g_key}")
+                        else (f"群「{g_label}」" if g_label else "群共享")
+                    )
                 elif owner_uid:
                     owner_name = (
-                        _sanitize_prompt_singleline(resolved_names.get(owner_uid) or owner_uid, max_len=64)
+                        _format_owner_label(
+                            resolved_names.get(owner_uid) or owner_uid,
+                            owner_uid,
+                            append_uid=append_owner_uid,
+                            max_len=64,
+                        )
                         or owner_uid
                     )
                 elif not is_group:
                     owner_name = (
-                        _sanitize_prompt_singleline(resolved_names.get(sender_uid) or "", max_len=64)
+                        _format_owner_label(
+                            resolved_names.get(sender_uid) or "",
+                            "",
+                            append_uid=False,
+                            max_len=64,
+                        )
                         or "私聊记忆"
                     )
                 else:
                     owner_name = "群共享"
 
-                mem_text_render = _sanitize_prompt_singleline(mem["text"])
+                mem_text_render = _sanitize_prompt_singleline(_strip_spoofed_role_tags(mem["text"]))
                 if not mem_text_render:
                     continue
-                if str(mem.get("disclosure_policy") or "normal").strip().lower() == "implicit_only":
-                    mem_text_render = f"{mem_text_render}（隐式遵守·勿主动提及）"
 
                 anchor = format_time_anchor(mem["kind"], mem["occurred_at"], now_dt=now_dt)
                 if mem["status"] == "ended":
                     end_date = db.ts_to_date(mem["ended_at"])
                     anchor = f"已结束于 {end_date}" if end_date else "已结束"
+                policy_tag = _policy_prefix_tag(dp)
                 scope_tag = (
                     "[私聊]"
                     if (not is_group and mem["scope"].startswith("dm:"))
                     else ""
                 )
+                joke_tag = "[梗]" if str(mem.get("kind") or "").strip().lower() == "joke" else ""
                 time_tag = f"[{anchor}]" if anchor else ""
-                prefix = f"{scope_tag}{time_tag}"
+                prefix = f"{policy_tag}{scope_tag}{joke_tag}{time_tag}"
 
                 # In DM, omit redundant owner prefix when the memory belongs to the speaker themselves
                 omit_owner = (not is_group) and (
@@ -3056,17 +4329,7 @@ def build_recall_blocks(
                         line = line[: max_chars - 1] + "…"
                     else:
                         omitted.append(
-                            {
-                                "id": mem["id"],
-                                "scope": mem["scope"],
-                                "owner_uid": owner_uid,
-                                "kind": mem["kind"],
-                                "text": mem["text"][:80],
-                                "C": round(item["C"], 4),
-                                "A": round(item["A"], 4),
-                                "P": round(item["P"], 4),
-                                "reason": "char_budget",
-                            }
+                            _omitted_entry(mem, item["C"], item["A"], item["P"], "char_budget", owner_uid_ov=owner_uid)
                         )
                         continue
 
@@ -3087,7 +4350,7 @@ def build_recall_blocks(
                         "occurred_at": mem["occurred_at"],
                         "time_anchor": anchor,
                         "status": mem["status"],
-                        "disclosure_policy": str(mem.get("disclosure_policy") or "normal"),
+                        "disclosure_policy": dp,
                         "C": round(item["C"], 4),
                         "C_lit": round(item["C_lit"], 4),
                         "C_sem": round(item["C_sem"], 4),
@@ -3113,14 +4376,16 @@ def build_recall_blocks(
                     if (not is_group and rel["scope"].startswith("dm:"))
                     else ""
                 )
-                src_render = _sanitize_prompt_singleline(rel["src_name"], max_len=64) or db.sanitize_uid(
-                    rel.get("src_id", "")
-                )
-                rel_type_render = _sanitize_prompt_singleline(rel["rel_type"])
-                dst_render = _sanitize_prompt_singleline(rel["dst_name"], max_len=64) or db.sanitize_uid(
-                    rel.get("dst_id", "")
-                )
-                note_render = _sanitize_prompt_singleline(rel["note"])
+                src_uid = db.sanitize_uid(rel.get("src_id", "")) if rel.get("src_type") == "user" else ""
+                dst_uid = db.sanitize_uid(rel.get("dst_id", "")) if rel.get("dst_type") == "user" else ""
+                src_render = _format_owner_label(
+                    rel["src_name"], src_uid, append_uid=False, max_len=64
+                ) or src_uid
+                rel_type_render = _sanitize_prompt_singleline(normalize.strip_spoofed_role_tags(rel["rel_type"]))
+                dst_render = _format_owner_label(
+                    rel["dst_name"], dst_uid, append_uid=False, max_len=64
+                ) or dst_uid
+                note_render = _sanitize_prompt_singleline(normalize.strip_spoofed_role_tags(rel["note"]))
                 if not (src_render and rel_type_render and dst_render):
                     continue
                 note_suffix = f"（{note_render}）" if note_render else ""
@@ -3136,10 +4401,9 @@ def build_recall_blocks(
                 rendered_relations.append(rel)
             relations = rendered_relations
 
-            # Anaphora open_threads fast-path (<5ms, 0 LLM): when the user asks a follow-up
-            # like "上次说的那个地方/那件事怎么样了" and L2 recall missed or scored weakly,
-            # surface up to 2 recent strictly-scoped open_threads for this chat (both l2_lines
-            # and `selected` so V4/V2 `render_v2_memory_delta` receives and dedups them!).
+            # Anaphora open_threads fast-path (<5ms, 0 LLM, MEM-M2 hardened):
+            # Require non-empty valid chat_key & scope (reject bare "g:"/"dm:"), enforce 14d TTL,
+            # filter deleted-user handoffs, and integrate with L2 session dedup state!
             anaphora_scope_ok = (not is_group) or (bool(gid) and f"group:{gid}" in effective_allowed_scope_set)
             if (
                 has_anaphora_cue
@@ -3148,51 +4412,124 @@ def build_recall_blocks(
                 and (not chosen or float(gate_info.get("max_c") or 0.0) < 0.35)
                 and effective_allowed_scopes
             ):
-                chat_key_cur = db.make_chat_key(is_group=is_group, group_id=gid, user_id=sender_uid)
-                chat_scope_cur = db.chat_scope_for(is_group=is_group, group_id=gid, user_id=sender_uid)
-                if chat_key_cur:
-                    th_rows = conn.execute(
-                        "SELECT window_id, open_threads, created_at FROM session_handoffs "
-                        "WHERE chat_key = ? AND open_threads != '' "
-                        "ORDER BY created_at DESC LIMIT 2",
-                        (chat_key_cur,),
-                    ).fetchall()
-                    for tr in th_rows:
-                        th_txt = _sanitize_prompt_singleline(str(tr["open_threads"] or ""), max_len=160)
-                        if not th_txt:
-                            continue
-                        th_date = db.ts_to_date(tr["created_at"])
-                        th_anchor = f"近期未完话题·{th_date}" if th_date else "近期未完话题"
-                        th_line = f"- [{th_anchor}] {th_txt}"
-                        sep_len = 1 if l2_lines else 0
-                        if used_chars + sep_len + len(th_line) <= max_chars:
-                            l2_lines.append(th_line)
-                            used_chars += sep_len + len(th_line)
-                            selected.append(
-                                {
-                                    "id": f"handoff:{tr['window_id']}",
-                                    "scope": chat_scope_cur,
-                                    "owner_uid": "",
-                                    "owner_name": "",
-                                    "kind": "episodic",
-                                    "category": "未完话题",
-                                    "text": th_txt,
-                                    "occurred_at": th_date,
-                                    "time_anchor": th_anchor,
-                                    "status": "active",
-                                    "disclosure_policy": "normal",
-                                    "C": 0.38,
-                                    "channels": ["anaphora_handoff"],
-                                }
+                valid_target_id = gid if is_group else sender_uid
+                chat_key_cur = (
+                    db.make_chat_key(is_group=is_group, group_id=gid, user_id=sender_uid)
+                    if valid_target_id
+                    else ""
+                )
+                chat_scope_cur = (
+                    db.chat_scope_for(is_group=is_group, group_id=gid, user_id=sender_uid)
+                    if valid_target_id
+                    else ""
+                )
+                if (
+                    valid_target_id
+                    and chat_key_cur not in ("", "g:", "dm:")
+                    and chat_scope_cur not in ("", "group:", "dm:")
+                ):
+                    th_cutoff = max(0, now - _OPEN_THREADS_TTL_SECS)
+                    th_deleted_wm = db.get_user_deleted_watermarks(conn)
+                    th_added = 0
+                    th_off = 0
+                    th_batch_sz = 24
+                    th_max_scan = 2000
+                    th_has_part_col = True
+                    th_never_specs = active_never_specs
+                    th_tombstones = active_tombstones
+                    while th_added < 2 and th_off < th_max_scan:
+                        p_col = "participant_uids_json" if th_has_part_col else "'[]' AS participant_uids_json"
+                        try:
+                            th_rows = conn.execute(
+                                f"SELECT window_id, summary, open_threads, created_at, {p_col} "
+                                "FROM session_handoffs "
+                                "WHERE chat_key = ? AND scope = ? AND open_threads != '' AND created_at >= ? "
+                                "ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                                (chat_key_cur, chat_scope_cur, th_cutoff, th_batch_sz, th_off),
+                            ).fetchall()
+                        except sqlite3.OperationalError:
+                            if th_has_part_col:
+                                th_has_part_col = False
+                                continue
+                            raise
+                        if not th_rows:
+                            break
+                        th_off += len(th_rows)
+                        for tr in th_rows:
+                            if th_added >= 2:
+                                break
+                            h_ts = int(tr["created_at"] or 0)
+                            if (not is_group) and sender_uid:
+                                dm_del = th_deleted_wm.get(sender_uid, 0)
+                                if dm_del > 0 and dm_del >= h_ts:
+                                    continue
+                            if _handoff_has_deleted_participant(
+                                tr["participant_uids_json"], h_ts, th_deleted_wm
+                            ):
+                                continue
+                            handoff_id = f"handoff:{tr['window_id']}"
+                            if use_session_dedup and repeat_window > 0 and handoff_id in l2_seen_snapshot:
+                                seen_entry = l2_seen_snapshot[handoff_id]
+                                if isinstance(seen_entry, tuple):
+                                    prev_turn, prev_ts = seen_entry[0], seen_entry[1]
+                                else:
+                                    prev_turn, prev_ts = int(seen_entry), 0
+                                if h_ts == prev_ts and (cur_turn - prev_turn) < repeat_window:
+                                    continue
+                            raw_sum = str(tr["summary"] or "").strip()
+                            raw_th = str(tr["open_threads"] or "").strip()
+                            if (not raw_th) or quality_gate.is_polluted_memory_field(raw_th):
+                                continue
+                            _, th_txt = _scrub_handoff_pair(
+                                raw_sum,
+                                raw_th,
+                                handoff_scope=chat_scope_cur,
+                                handoff_ts=h_ts,
+                                tombstones=th_tombstones,
+                                never_specs=th_never_specs,
+                                check_restricted=True,
+                                sum_max_len=160,
+                                ot_max_len=160,
+                                rescrub_with_raw_sum=True,
                             )
-                            gate_info["anaphora_open_threads"] = True
+                            if not th_txt:
+                                continue
+                            th_date = db.ts_to_date(h_ts)
+                            th_anchor = f"近期未完话题·{th_date}" if th_date else "近期未完话题"
+                            th_line = f"- [{th_anchor}] {th_txt}"
+                            sep_len = 1 if l2_lines else 0
+                            if used_chars + sep_len + len(th_line) <= max_chars:
+                                l2_lines.append(th_line)
+                                used_chars += sep_len + len(th_line)
+                                th_added += 1
+                                l2_injected_meta.append((handoff_id, h_ts))
+                                selected.append(
+                                    {
+                                        "id": handoff_id,
+                                        "scope": chat_scope_cur,
+                                        "owner_uid": "",
+                                        "owner_name": "",
+                                        "kind": "episodic",
+                                        "category": "未完话题",
+                                        "text": th_txt,
+                                        "occurred_at": th_date,
+                                        "time_anchor": th_anchor,
+                                        "status": "active",
+                                        "disclosure_policy": "normal",
+                                        "C": 0.38,
+                                        "channels": ["anaphora_handoff"],
+                                    }
+                                )
+                                gate_info["anaphora_open_threads"] = True
+                        if len(th_rows) < th_batch_sz:
+                            break
 
     # Commit session state ONLY for actually rendered items
     if use_session_dedup:
         _commit_session_seen(sid, cur_turn, l0_injected, l2_injected_meta)
 
     # ------------------------------------------------------------------
-    # 3. Step 4 — Throttled last_recalled_ts & Bounded recall_traces (best-effort)
+    # 3. Step 4 — Throttled last_recalled_ts & Bounded recall_traces (synchronous WAL)
     # ------------------------------------------------------------------
     should_write_trace = record_trace and not (
         gate_info.get("skipped") and gate_info.get("reason") == "trivial_query"
@@ -3229,7 +4566,7 @@ def build_recall_blocks(
             pass
 
     # ------------------------------------------------------------------
-    # 4. Assemble Output Blocks
+    # 4. Assemble Output Blocks & Authoritative Taint Output (MEM-C3)
     # ------------------------------------------------------------------
     l0_block = f"{_L0_HEADER}\n" + "\n".join(l0_lines) if l0_lines else ""
     l2_block = f"{_L2_HEADER}\n" + "\n".join(l2_lines) if l2_lines else ""
@@ -3242,6 +4579,38 @@ def build_recall_blocks(
     else:
         combined_block = mem_part
 
+    own_dm_scope = f"dm:{sender_uid}" if ((not is_group) and sender_uid) else ""
+    taint_reasons: list[str] = []
+
+    def _add_taint(reason: str) -> None:
+        if reason and reason not in taint_reasons:
+            taint_reasons.append(reason)
+
+    if briefing_block:
+        _add_taint("briefing_block")
+    if is_admin_dm and gate_info.get("anaphora_open_threads"):
+        _add_taint("anaphora_open_threads")
+    if l0_block and any(
+        pkey.startswith("user_public:") or pkey.startswith("group:")
+        for pkey, _, _ in l0_injected
+    ):
+        _add_taint("l0_public_or_group")
+    for sel_item in selected:
+        sc_val = str(sel_item.get("scope") or "").strip()
+        if is_group or (not own_dm_scope) or sc_val != own_dm_scope:
+            if sc_val == "user_public":
+                _add_taint("l2_user_public")
+            elif sc_val.startswith("group:"):
+                _add_taint("l2_group_memory")
+            else:
+                _add_taint("l2_untrusted_scope")
+    for rel_item in relations:
+        sc_val = str(rel_item.get("scope") or "").strip()
+        if is_group or (not own_dm_scope) or sc_val != own_dm_scope:
+            _add_taint("relations_public_or_group")
+
+    has_untrusted_group_data = bool(taint_reasons)
+
     return {
         "l0_block": l0_block,
         "l2_block": l2_block,
@@ -3252,6 +4621,8 @@ def build_recall_blocks(
         "relations": relations,
         "gate_info": gate_info,
         "query_embedding": qvec,
+        "has_untrusted_group_data": has_untrusted_group_data,
+        "taint_reasons": taint_reasons,
     }
 
 
@@ -3290,17 +4661,24 @@ def build_profile_preview_block(
     lines: list[str] = []
 
     with db.read_conn(db_path) as conn:
+        preview_never_specs = ledger.load_active_never_match_specs(conn)
+        preview_tombstones = ledger.load_active_tombstones_for_handoff(
+            conn,
+            allowed_scopes,
+            owner_uid=uid,
+            include_owner_all_scopes=True,
+        )
         prof_rows: list[sqlite3.Row] = []
         for sc_chunk in _iter_chunks(allowed_scopes):
             for key_chunk in _iter_chunks(profile_keys):
                 prof_rows.extend(
-                    conn.execute(
-                        f"SELECT profile_key, scope, nicknames_json, relationship, summary "
-                        f"FROM profiles "
+                    _query_profiles_compat(
+                        conn,
+                        "profile_key, scope, nicknames_json, relationship, summary, updated_at",
                         f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
                         f"  AND profile_key IN ({_sql_in_placeholders(key_chunk)})",
                         (*sc_chunk, *key_chunk),
-                    ).fetchall()
+                    )
                 )
 
         profiles_by_key: dict[str, dict] = {}
@@ -3309,18 +4687,29 @@ def build_profile_preview_block(
             scope_val = str(row["scope"] or "")
             if scope_val not in allowed_set:
                 continue
-            nick = _last_nickname(row["nicknames_json"])
+            p_upd = int(row["profile_updated_at"] or 0)
+            p_eff_ts = p_upd
+            nick, rel_val, summ_val = _scrub_profile_fields_for_display(
+                row["nicknames_json"],
+                row["relationship"],
+                row["summary"],
+                scope_val=scope_val,
+                entity_id=uid,
+                prof_eff_ts=p_eff_ts,
+                active_tombstones=preview_tombstones,
+                active_never_specs=preview_never_specs,
+            )
             if nick and not fallback_nick:
                 fallback_nick = nick
             profiles_by_key[str(row["profile_key"] or "")] = {
                 "scope": scope_val,
                 "nick": nick,
-                "relationship": str(row["relationship"] or "").strip(),
-                "summary": str(row["summary"] or "").strip(),
+                "relationship": rel_val,
+                "summary": summ_val,
             }
 
         display_name = (
-            _sanitize_prompt_singleline(str(sender_name or "").strip() or fallback_nick or uid, max_len=64)
+            _format_owner_label(str(sender_name or "").strip() or fallback_nick or uid, uid, append_uid=False, max_len=64)
             or uid
         )
 
@@ -3352,24 +4741,47 @@ def build_profile_preview_block(
                     if line:
                         lines.append(line)
 
-        # Top active memories for this user strictly within allowed_scopes
+        # Top active memories for this user strictly within allowed_scopes (bounded batch over-fetch past polluted rows)
         mem_rows_by_id: dict[str, sqlite3.Row] = {}
         for sc_chunk in _iter_chunks(allowed_scopes):
-            fetched = conn.execute(
-                f"SELECT id, scope, kind, category, text, occurred_at, importance, proof_count, updated_at, "
-                f"       COALESCE(disclosure_policy, 'normal') AS disclosure_policy "
-                f"FROM memories "
-                f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
-                f"  AND owner_uid = ? "
-                f"  AND status = 'active' "
-                f"ORDER BY importance DESC, proof_count DESC, updated_at DESC "
-                f"LIMIT 60",
-                (*sc_chunk, uid),
-            ).fetchall()
-            for r in fetched:
-                rid = str(r["id"] or "")
-                if rid and rid not in mem_rows_by_id:
-                    mem_rows_by_id[rid] = r
+            p_off = 0
+            p_batch = 60
+            p_kept = 0
+            while p_kept < 60 and p_off < 2000:
+                fetched = conn.execute(
+                    f"SELECT id, scope, owner_uid, kind, category, fact_key, text, keywords_json, "
+                    f"       root_lineage_id, occurred_at, importance, proof_count, created_at, updated_at, "
+                    f"       status, COALESCE(disclosure_policy, 'normal') AS disclosure_policy "
+                    f"FROM memories "
+                    f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                    f"  AND owner_uid = ? "
+                    f"  AND status = 'active' "
+                    f"  AND COALESCE(disclosure_policy, 'normal') != 'never' "
+                    f"ORDER BY importance DESC, proof_count DESC, updated_at DESC, id ASC "
+                    f"LIMIT ? OFFSET ?",
+                    (*sc_chunk, uid, p_batch, p_off),
+                ).fetchall()
+                if not fetched:
+                    break
+                p_off += len(fetched)
+                for r in fetched:
+                    if not _is_status_and_policy_allowed(r["status"], r["disclosure_policy"]):
+                        continue
+                    raw_mtxt = str(r["text"] or "").strip()
+                    if (not raw_mtxt) or quality_gate.is_polluted_memory_field(raw_mtxt):
+                        continue
+                    if _memory_row_blocked_by_policy(
+                        r, preview_never_specs, preview_tombstones, text_override=raw_mtxt
+                    ):
+                        continue
+                    rid = str(r["id"] or "")
+                    if rid and rid not in mem_rows_by_id:
+                        mem_rows_by_id[rid] = r
+                        p_kept += 1
+                        if p_kept >= 60:
+                            break
+                if len(fetched) < p_batch:
+                    break
         mem_rows = sorted(
             mem_rows_by_id.values(),
             key=lambda r: (
@@ -3386,44 +4798,24 @@ def build_profile_preview_block(
             if sc not in allowed_set:
                 continue
             kind = str(row["kind"] or "stable").strip().lower()
-            if kind == "joke":
-                if len(per_scope_jokes[sc]) < 6:
-                    per_scope_jokes[sc].append(row)
-            else:
-                if len(per_scope_facts[sc]) < 15:
-                    per_scope_facts[sc].append(row)
+            bucket = per_scope_jokes[sc] if kind == "joke" else per_scope_facts[sc]
+            if len(bucket) < (6 if kind == "joke" else 15):
+                bucket.append(row)
 
         for sc in allowed_scopes:
             scope_tag = "[私聊]" if (not is_group and sc.startswith("dm:")) else ""
-            for row in per_scope_facts[sc]:
-                m_text = _sanitize_prompt_singleline(row["text"])
-                if not m_text:
-                    continue
-                _dp = str(row["disclosure_policy"] or "normal").strip().lower() if "disclosure_policy" in row.keys() else "normal"
-                if _dp == "implicit_only":
-                    m_text = f"{m_text}（隐式遵守·勿主动提及）"
-                elif _dp == "on_request_only":
-                    m_text = f"{m_text}（仅被问及时提及）"
-                anchor = format_time_anchor(row["kind"], row["occurred_at"], now_dt=now_dt)
-                time_tag = f"[{anchor}]" if anchor else ""
-                prefix = f"{scope_tag}{time_tag}"
-                if prefix:
-                    lines.append(f"- {prefix} {display_name}: {m_text}")
-                else:
-                    lines.append(f"- {display_name}: {m_text}")
-            for row in per_scope_jokes[sc]:
-                m_text = _sanitize_prompt_singleline(row["text"])
-                if not m_text:
-                    continue
-                _dp = str(row["disclosure_policy"] or "normal").strip().lower() if "disclosure_policy" in row.keys() else "normal"
-                if _dp == "implicit_only":
-                    m_text = f"{m_text}（隐式遵守·勿主动提及）"
-                elif _dp == "on_request_only":
-                    m_text = f"{m_text}（仅被问及时提及）"
-                anchor = format_time_anchor(row["kind"], row["occurred_at"], now_dt=now_dt)
-                time_tag = f"[{anchor}]" if anchor else ""
-                prefix = f"{scope_tag}[梗]{time_tag}"
-                lines.append(f"- {prefix} {display_name}: {m_text}")
+            for rows_group, joke_tag in ((per_scope_facts[sc], ""), (per_scope_jokes[sc], "[梗]")):
+                for row in rows_group:
+                    m_text = _sanitize_prompt_singleline(_strip_spoofed_role_tags(row["text"]))
+                    if not m_text:
+                        continue
+                    policy_tag = _policy_prefix_tag(row["disclosure_policy"])
+                    anchor = format_time_anchor(row["kind"], row["occurred_at"], now_dt=now_dt)
+                    time_tag = f"[{anchor}]" if anchor else ""
+                    prefix = f"{policy_tag}{scope_tag}{joke_tag}{time_tag}"
+                    lines.append(
+                        f"- {prefix} {display_name}: {m_text}" if prefix else f"- {display_name}: {m_text}"
+                    )
 
     if not lines:
         return ""
@@ -3440,6 +4832,9 @@ def _fetch_m1_scoped_wiki_rows(
     allowed_scopes: list[str],
     peer_uids: Iterable[str] | None = None,
     order_limit_sql: str = "",
+    only_normal_policy: bool = False,
+    active_never_specs: list[dict[str, Any]] | None = None,
+    active_tombstones: list[dict[str, Any]] | None = None,
 ) -> tuple[list[sqlite3.Row], dict[str, str]]:
     """Fetch active ``memories`` rows enforcing both ``allowed_scopes`` AND M1 membership isolation.
 
@@ -3456,20 +4851,36 @@ def _fetch_m1_scoped_wiki_rows(
     public_nicks: dict[str, str] = {}
 
     if is_group:
-        members_by_group, _groups_by_uid, public_nicks = _load_public_user_group_index(conn)
-        allowed_pub_uids: set[str] = set(members_by_group.get(gid, set())) if gid else set()
+        extra_uids: list[str] = []
         if uid:
-            allowed_pub_uids.add(uid)
+            extra_uids.append(uid)
         for p in peer_uids or ():
             cp = db.sanitize_uid(p)
             if cp:
-                allowed_pub_uids.add(cp)
+                extra_uids.append(cp)
+        members_by_group, _groups_by_uid, public_nicks = _load_public_user_group_index(
+            conn,
+            group_id=gid,
+            extra_uids=extra_uids,
+            profile_limit=_MAX_GROUP_PROFILE_SCAN_LIMIT,
+            active_never_specs=active_never_specs,
+            active_tombstones=active_tombstones,
+        )
+        allowed_pub_uids: set[str] = set(members_by_group.get(gid, set())) if gid else set()
+        allowed_pub_uids.update(extra_uids)
         allow_dm_scope = ""
     else:
         allowed_pub_uids = {uid} if uid else set()
         allow_dm_scope = f"dm:{uid}" if uid else ""
 
     def _row_eligible(row: sqlite3.Row) -> bool:
+        keys = row.keys() if hasattr(row, "keys") else ()
+        row_st = row["status"] if "status" in keys else "active"
+        row_dp = row["disclosure_policy"] if "disclosure_policy" in keys else "normal"
+        if not _is_status_and_policy_allowed(row_st, row_dp):
+            return False
+        if only_normal_policy and str(row_dp or "normal").strip().lower() != "normal":
+            return False
         sc = str(row["scope"] or "")
         if sc not in allowed_set:
             return False
@@ -3507,6 +4918,11 @@ def _fetch_m1_scoped_wiki_rows(
             collected.append(r)
 
     suffix = f" {order_limit_sql.strip()}" if order_limit_sql.strip() else ""
+    policy_sql = (
+        "COALESCE(disclosure_policy, 'normal') = 'normal'"
+        if only_normal_policy
+        else "COALESCE(disclosure_policy, 'normal') != 'never'"
+    )
 
     if is_group:
         group_scope = f"group:{gid}" if gid else ""
@@ -3514,7 +4930,8 @@ def _fetch_m1_scoped_wiki_rows(
             _extend(
                 conn.execute(
                     f"SELECT {columns_sql} FROM memories "
-                    f"WHERE scope = ? AND status = 'active'{suffix}",
+                    f"WHERE scope = ? AND status = 'active' "
+                    f"  AND {policy_sql}{suffix}",
                     (group_scope,),
                 ).fetchall()
             )
@@ -3523,7 +4940,9 @@ def _fetch_m1_scoped_wiki_rows(
                 _extend(
                     conn.execute(
                         f"SELECT {columns_sql} FROM memories "
-                        f"WHERE scope = 'user_public' AND status = 'active' AND group_id = ?{suffix}",
+                        f"WHERE scope = 'user_public' AND status = 'active' "
+                        f"  AND {policy_sql} "
+                        f"  AND group_id = ?{suffix}",
                         (gid,),
                     ).fetchall()
                 )
@@ -3534,7 +4953,8 @@ def _fetch_m1_scoped_wiki_rows(
                         conn.execute(
                             f"SELECT {columns_sql} FROM memories "
                             f"WHERE scope = 'user_public' AND status = 'active' "
-                            f"AND owner_uid IN ({ph}){suffix}",
+                            f"  AND {policy_sql} "
+                            f"  AND owner_uid IN ({ph}){suffix}",
                             tuple(uid_chunk),
                         ).fetchall()
                     )
@@ -3543,7 +4963,8 @@ def _fetch_m1_scoped_wiki_rows(
             _extend(
                 conn.execute(
                     f"SELECT {columns_sql} FROM memories "
-                    f"WHERE scope = ? AND status = 'active'{suffix}",
+                    f"WHERE scope = ? AND status = 'active' "
+                    f"  AND {policy_sql}{suffix}",
                     (allow_dm_scope,),
                 ).fetchall()
             )
@@ -3551,7 +4972,9 @@ def _fetch_m1_scoped_wiki_rows(
             _extend(
                 conn.execute(
                     f"SELECT {columns_sql} FROM memories "
-                    f"WHERE scope = 'user_public' AND status = 'active' AND owner_uid = ?{suffix}",
+                    f"WHERE scope = 'user_public' AND status = 'active' "
+                    f"  AND {policy_sql} "
+                    f"  AND owner_uid = ?{suffix}",
                     (uid,),
                 ).fetchall()
             )
@@ -3569,12 +4992,27 @@ def build_wiki_index_block(
     db_path: str | None = None,
     max_entities: int = 8,
     max_topics: int = 6,
-) -> str:
+    wrap_fence: bool = True,
+    return_meta: bool = False,
+) -> str | dict[str, Any]:
     """Build a compact Layer-3 entity/topic directory for fresh V4 sessions.
 
     Strictly scoped via ``db.allowed_scopes_for_chat`` + M1 membership isolation
-    and reads ONLY ``status='active'``.
+    and reads ONLY ``status='active'`` with ``disclosure_policy = 'normal'``
+    (excluding ``'never'``, ``'on_request_only'``, and ``'implicit_only'`` so
+    sensitive category names never leak before the user asks — B-R9 P2-3).
+    When ``return_meta=True``, returns ``{"block", "has_untrusted_group_data", "taint_reasons"}``.
     """
+    def _ret(blk: str, *, tainted: bool = False, reasons: list[str] | None = None) -> str | dict[str, Any]:
+        if return_meta:
+            rs = list(reasons or [])
+            return {
+                "block": blk,
+                "has_untrusted_group_data": bool(tainted or rs),
+                "taint_reasons": rs,
+            }
+        return blk
+
     allowed_scopes = db.allowed_scopes_for_chat(
         is_group=is_group,
         group_id=group_id,
@@ -3582,25 +5020,53 @@ def build_wiki_index_block(
         include_group_memory=group_memory_enabled,
     )
     if not allowed_scopes:
-        return ""
+        return _ret("")
     resolved_db = db_path or db.default_db_path()
     if db._is_file_db(resolved_db) and not os.path.isfile(resolved_db):
-        return ""
+        return _ret("")
+    has_untrusted_scope_rows = False
+    wiki_never_specs: list[dict[str, Any]] = []
     try:
         with db.read_conn(resolved_db) as conn:
+            wiki_never_specs = ledger.load_active_never_match_specs(conn)
+            _widx_ouid = db.sanitize_uid(user_id) if not is_group else ""
+            wiki_idx_tombstones = _load_active_tombstones_for_recall(
+                conn,
+                allowed_scopes,
+                owner_uid=_widx_ouid,
+                include_owner_all_scopes=True,
+            )
             rows, public_nicks = _fetch_m1_scoped_wiki_rows(
                 conn,
-                columns_sql="id, scope, owner_uid, group_id, category, updated_at",
+                columns_sql=(
+                    "id, scope, owner_uid, group_id, category, fact_key, text, keywords_json, "
+                    "root_lineage_id, created_at, updated_at, "
+                    "status, COALESCE(disclosure_policy, 'normal') AS disclosure_policy"
+                ),
                 is_group=is_group,
                 group_id=group_id,
                 user_id=user_id,
                 allowed_scopes=allowed_scopes,
                 peer_uids=peer_uids,
+                only_normal_policy=True,
+                active_never_specs=wiki_never_specs,
+                active_tombstones=wiki_idx_tombstones,
             )
             ent_counts: dict[str, int] = {}
             ent_latest: dict[str, int] = {}
             cat_counts: dict[str, int] = {}
             for r in rows:
+                if not _is_status_and_policy_allowed(r["status"], r["disclosure_policy"]):
+                    continue
+                if str(r["disclosure_policy"] or "normal").strip().lower() != "normal":
+                    continue
+                if quality_gate.is_polluted_memory_field(str(r["text"] or "")):
+                    continue
+                if _memory_row_blocked_by_policy(r, wiki_never_specs, wiki_idx_tombstones):
+                    continue
+                r_sc = str(r["scope"] or "").strip()
+                if r_sc == "user_public" or r_sc.startswith("group:"):
+                    has_untrusted_scope_rows = True
                 ouid = str(r["owner_uid"] or "").strip()
                 if ouid:
                     ent_counts[ouid] = ent_counts.get(ouid, 0) + 1
@@ -3608,6 +5074,16 @@ def build_wiki_index_block(
                     if upd > ent_latest.get(ouid, 0):
                         ent_latest[ouid] = upd
                 cat = str(r["category"] or "").strip()
+                if cat:
+                    # B-R12 P1-6: Belt-and-suspenders filter on restricted-disclosure (e.g. allergy)
+                    # and active 'never' categories in build_wiki_index_block.
+                    if firewall.normalize_disclosure_policy("normal", text=cat) != "normal" or (
+                        wiki_never_specs
+                        and ledger.text_matches_active_never_specs(
+                            cat, wiki_never_specs, is_category=True
+                        )
+                    ):
+                        cat = ""
                 if cat:
                     cat_counts[cat] = cat_counts.get(cat, 0) + 1
             top_ents = sorted(
@@ -3619,38 +5095,207 @@ def build_wiki_index_block(
                 key=lambda kv: (-kv[1], kv[0]),
             )[: max(1, int(max_topics))]
             uid_set = {ouid for ouid, _cnt in top_ents}
-            name_map = _resolve_user_names(conn, uid_set, allowed_scopes, {}) if uid_set else {}
+            name_map = (
+                _resolve_user_names(
+                    conn,
+                    uid_set,
+                    allowed_scopes,
+                    {},
+                    active_never_specs=wiki_never_specs,
+                    active_tombstones=wiki_idx_tombstones,
+                )
+                if uid_set
+                else {}
+            )
             for p_uid, p_nick in public_nicks.items():
                 if p_uid in uid_set and p_uid not in name_map and p_nick:
                     name_map[p_uid] = p_nick
     except Exception:
-        return ""
-
-    from bot_core import text_sanitize as _text_sanitize
+        return _ret("")
 
     entities: list[str] = []
     for ouid, cnt in top_ents:
-        nm = _text_sanitize.neutralize_untrusted_delimiters(
-            _sanitize_prompt_singleline(name_map.get(ouid) or ouid)
-        )
+        nm = _format_owner_label(name_map.get(ouid) or ouid, ouid, append_uid=False, max_len=64)
         if nm:
             entities.append(f"{nm[:14]}({int(cnt)})")
     topics: list[str] = []
     for raw_cat, cnt in top_cats:
-        cat = _text_sanitize.neutralize_untrusted_delimiters(
-            _sanitize_prompt_singleline(raw_cat)
-        )
-        if cat:
+        cat = _sanitize_prompt_singleline(_strip_spoofed_role_tags(raw_cat))
+        if (
+            cat
+            and firewall.normalize_disclosure_policy("normal", text=cat) == "normal"
+            and (
+                not wiki_never_specs
+                or not ledger.text_matches_active_never_specs(cat, wiki_never_specs, is_category=True)
+            )
+        ):
             topics.append(f"{cat[:12]}({int(cnt)})")
     if not entities and not topics:
-        return ""
+        return _ret("")
 
     parts: list[str] = ["[记忆目录] 可用 [[QQ:wiki q=\"关键词\"]] 查阅详情"]
     if entities:
         parts.append("人物：" + "、".join(entities))
     if topics:
         parts.append("主题：" + "、".join(topics))
-    return "<data src=memory>\n" + "\n".join(parts) + "\n</data>"
+    body = "\n".join(parts)
+    final_blk = f"<data src=memory>\n{body}\n</data>" if wrap_fence else body
+    taint_reasons = (
+        ["wiki_index_group_entities"]
+        if (bool(body) and (is_group or has_untrusted_scope_rows))
+        else []
+    )
+    return _ret(final_blk, tainted=bool(taint_reasons), reasons=taint_reasons)
+
+
+_WIKI_GENERIC_TOPIC_TOKENS: frozenset[str] = frozenset(
+    {
+        "其他", "other", "general", "资料", "信息", "记忆", "全部", "all",
+        "个人", "情况", "简介", "档案", "背景", "习惯", "偏好", "偏好习惯",
+        "经历", "生活", "日常", "关于", "相关", "内容", "记录", "知识", "知识页",
+        "summary", "profile", "info", "memory", "memories", "fact", "facts",
+    }
+)
+_WIKI_GENERIC_ASCII_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    + "|".join(
+        re.escape(t)
+        for t in sorted(
+            (x for x in _WIKI_GENERIC_TOPIC_TOKENS if x.isascii()),
+            key=len,
+            reverse=True,
+        )
+    )
+    + r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_WIKI_GENERIC_CJK_SORTED: tuple[str, ...] = tuple(
+    sorted(
+        (x for x in _WIKI_GENERIC_TOPIC_TOKENS if not x.isascii()),
+        key=len,
+        reverse=True,
+    )
+)
+
+
+_CJK_ONLY_NAME_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+
+
+def _strip_possessive_particles(text: str) -> str:
+    """Strip standalone/leading/trailing possessive particles ('的', '之') without shredding 2-char words like '目的'/'的士' (B-R8 P2-1)."""
+    if not text or ("的" not in text and "之" not in text):
+        return text
+    out_parts: list[str] = []
+    for part in text.split():
+        p = part
+        if p in ("的", "之") or not p.strip("的之"):
+            continue
+        while len(p) >= 3 and p[0] in ("的", "之"):
+            p = p[1:]
+        while len(p) >= 3 and p[-1] in ("的", "之"):
+            p = p[:-1]
+        if p and p not in ("的", "之"):
+            out_parts.append(p)
+    return " ".join(out_parts)
+
+
+def _strip_wiki_topic_noise(
+    text_norm: str,
+    strip_names: set[str],
+    *,
+    strip_generics: bool = False,
+) -> str:
+    """Remove entity display names/nicknames and (optionally) generic category/meta tokens & possessive particles for on_request_only checks."""
+    s = str(text_norm or "").strip().lower()
+    if not s:
+        return ""
+    for nm in sorted(strip_names, key=len, reverse=True):
+        if len(nm) < 2:
+            continue
+        if nm.isascii():
+            s = re.sub(rf"(?<![a-z0-9]){re.escape(nm)}(?![a-z0-9])", " ", s)
+        else:
+            s = s.replace(nm, " ")
+    if strip_generics:
+        s = _WIKI_GENERIC_ASCII_RE.sub(" ", s)
+        for tok in _WIKI_GENERIC_CJK_SORTED:
+            if tok in s:
+                s = s.replace(tok, " ")
+        s = _strip_possessive_particles(re.sub(r"\s+", " ", s).strip())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+_WIKI_NAME_HONORIFIC_SUFFIXES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "同学", "老师", "哥", "姐", "弟", "妹", "叔", "阿姨", "总", "老板",
+            "桑", "君", "酱", "宝宝", "宝", "大王", "大佬", "博士", "教授",
+            "先生", "女士", "小姐", "同志", "同志们", "大侠", "前辈",
+            "学长", "学姐", "学弟", "学妹", "小哥", "师傅", "大人", "殿下",
+        },
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def _expand_wiki_name_stems(name_norm: str) -> set[str]:
+    """Return normalized person name plus honorific/suffix-stripped base stems and 2-char CJK suffix stems (len >= 2) (B-R7 P2-4, B-R8 P2-1)."""
+    out: set[str] = set()
+    cur = str(name_norm or "").strip().lower()
+    if len(cur) < 2:
+        return out
+    out.add(cur)
+    for _ in range(3):
+        changed = False
+        for suf in _WIKI_NAME_HONORIFIC_SUFFIXES:
+            if cur.endswith(suf) and len(cur) - len(suf) >= 2:
+                cur = cur[: -len(suf)].strip()
+                if len(cur) >= 2:
+                    out.add(cur)
+                    changed = True
+                    break
+        if not changed:
+            break
+    extra_suffixes: set[str] = set()
+    for stem in out:
+        if 3 <= len(stem) <= 4 and _CJK_ONLY_NAME_RE.match(stem):
+            extra_suffixes.add(stem[-2:])
+    out.update(extra_suffixes)
+    return out
+
+
+def _resolve_user_all_nicknames(
+    conn: sqlite3.Connection,
+    uids: set[str],
+    allowed_scopes: list[str],
+) -> dict[str, set[str]]:
+    """Load all normalized nicknames (plus honorific-stripped stems) per owner_uid within allowed_scopes."""
+    out: dict[str, set[str]] = {}
+    clean_uids = [u for u in uids if u]
+    if not clean_uids or not allowed_scopes:
+        return out
+    for sc_chunk in _iter_chunks(allowed_scopes):
+        for uid_chunk in _iter_chunks(clean_uids):
+            rows = conn.execute(
+                f"SELECT entity_id, nicknames_json FROM profiles "
+                f"WHERE scope IN ({_sql_in_placeholders(sc_chunk)}) "
+                f"  AND entity_id IN ({_sql_in_placeholders(uid_chunk)})",
+                (*sc_chunk, *uid_chunk),
+            ).fetchall()
+            for row in rows:
+                eid = str(row["entity_id"] or "")
+                if not eid:
+                    continue
+                nicks = db.json_loads_safe(row["nicknames_json"], [])
+                if not isinstance(nicks, list):
+                    continue
+                bucket = out.setdefault(eid, set())
+                for n in nicks:
+                    nn = normalize.strip_invisible_and_nfkc(n).strip().lower()
+                    if len(nn) >= 2:
+                        bucket.update(_expand_wiki_name_stems(nn))
+    return out
 
 
 def query_wiki_page(
@@ -3665,13 +5310,16 @@ def query_wiki_page(
     group_memory_enabled: bool | None = None,
     db_path: str | None = None,
     record_trace: bool = True,
+    wrap_fence: bool = True,
 ) -> dict[str, Any]:
     """Query active Layer-2 wiki memories strictly constrained by ``db.allowed_scopes_for_chat`` + M1 isolation.
 
     Hard privacy invariant:
     - Group chats can ONLY ever read ``group:<group_id>`` and ``user_public`` rows for members of ``<group_id>``.
     - DMs can ONLY ever read ``dm:<user_id>`` and ``user_public`` rows owned by ``<user_id>``.
-    - Only ``status = 'active'`` rows are ever returned (never ``wiki_candidate`` or ``wiki_archived``).
+    - Only ``status = 'active'`` rows with ``disclosure_policy != 'never'`` are ever returned.
+    - Returns BOTH ``body`` (unwrapped sanitized wiki lines) and ``block`` (wrapped iff ``wrap_fence=True``),
+      plus ``has_untrusted_group_data``.
     """
     allowed_scopes = db.allowed_scopes_for_chat(
         is_group=is_group,
@@ -3680,14 +5328,24 @@ def query_wiki_page(
         include_group_memory=group_memory_enabled,
     )
     lim = max(1, min(10, int(limit or 5)))
-    q_text = str(query or "").strip()
-    who_text = str(who or "").strip()
-    if not allowed_scopes or (not q_text and not who_text):
-        return {"ok": True, "items": [], "block": "<data src=wiki>\n[知识页]\n（未找到相关已激活记忆）\n</data>"}
+    q_text = _normalize_recall_query(query)
+    who_text = _normalize_recall_query(who, max_chars=200)
+    def _empty_wiki(msg: str) -> dict[str, Any]:
+        eb = f"[知识页]\n{msg}"
+        return {
+            "ok": True,
+            "items": [],
+            "body": eb,
+            "block": f"<data src=wiki>\n{eb}\n</data>" if wrap_fence else eb,
+            "has_untrusted_group_data": False,
+            "taint_reasons": [],
+        }
 
     resolved_db = db_path or db.default_db_path()
-    if db._is_file_db(resolved_db) and not os.path.isfile(resolved_db):
-        return {"ok": True, "items": [], "block": "<data src=wiki>\n[知识页]\n（未找到相关已激活记忆）\n</data>"}
+    if not allowed_scopes or (not q_text and not who_text) or (
+        db._is_file_db(resolved_db) and not os.path.isfile(resolved_db)
+    ):
+        return _empty_wiki("（未找到相关已激活记忆）")
 
     combined_q = f"{who_text} {q_text}".strip()
     terms_info = tokenizer.extract_content_terms(combined_q)
@@ -3695,15 +5353,31 @@ def query_wiki_page(
     if not tokens and combined_q:
         tokens = [combined_q.lower()]
 
+    q_norm = normalize.strip_invisible_and_nfkc(q_text).strip().lower()
+    who_norm = normalize.strip_invisible_and_nfkc(who_text).strip().lower()
+    q_terms_info = tokenizer.extract_content_terms(q_text) if q_text else {}
+    q_tokens = sorted({t.lower() for t in (q_terms_info.get("all_terms") or ()) if t and len(t.strip()) >= 2})
+    if not q_tokens and len(q_norm) >= 2:
+        q_tokens = [q_norm]
+
     matched_rows: list[dict[str, Any]] = []
     try:
         with db.read_conn(resolved_db) as conn:
+            wiki_never_specs = ledger.load_active_never_match_specs(conn)
+            _wpage_ouid = db.sanitize_uid(user_id) if not is_group else ""
+            wiki_page_tombstones = _load_active_tombstones_for_recall(
+                conn,
+                allowed_scopes,
+                owner_uid=_wpage_ouid,
+                include_owner_all_scopes=True,
+            )
             rows, public_nicks = _fetch_m1_scoped_wiki_rows(
                 conn,
                 columns_sql=(
-                    "id, scope, owner_uid, group_id, kind, category, text, "
-                    "occurred_at, importance, confidence, proof_count, updated_at, "
-                    "COALESCE(disclosure_policy, 'normal') AS disclosure_policy"
+                    "id, scope, owner_uid, group_id, kind, category, fact_key, text, "
+                    "keywords_json, root_lineage_id, "
+                    "occurred_at, importance, confidence, proof_count, created_at, updated_at, "
+                    "status, COALESCE(disclosure_policy, 'normal') AS disclosure_policy"
                 ),
                 is_group=is_group,
                 group_id=group_id,
@@ -3711,37 +5385,147 @@ def query_wiki_page(
                 allowed_scopes=allowed_scopes,
                 peer_uids=peer_uids,
                 order_limit_sql="ORDER BY importance DESC, proof_count DESC, updated_at DESC LIMIT 1000",
+                active_never_specs=wiki_never_specs,
+                active_tombstones=wiki_page_tombstones,
             )
             uid_set = {str(r["owner_uid"] or "") for r in rows if str(r["owner_uid"] or "")}
-            name_map = _resolve_user_names(conn, uid_set, allowed_scopes, {}) if uid_set else {}
+            name_map = (
+                _resolve_user_names(
+                    conn,
+                    uid_set,
+                    allowed_scopes,
+                    {},
+                    active_never_specs=wiki_never_specs,
+                    active_tombstones=wiki_page_tombstones,
+                )
+                if uid_set
+                else {}
+            )
+            all_nicks_map = _resolve_user_all_nicknames(conn, uid_set, allowed_scopes) if uid_set else {}
             for p_uid, p_nick in public_nicks.items():
-                if p_uid in uid_set and p_uid not in name_map and p_nick:
-                    name_map[p_uid] = p_nick
+                if p_uid in uid_set:
+                    if p_uid not in name_map and p_nick:
+                        name_map[p_uid] = p_nick
+                    pn_norm = normalize.strip_invisible_and_nfkc(p_nick).strip().lower()
+                    if len(pn_norm) >= 2:
+                        all_nicks_map.setdefault(p_uid, set()).update(_expand_wiki_name_stems(pn_norm))
             scored: list[tuple[float, dict[str, Any]]] = []
-            who_low = who_text.lower()
-            q_low = q_text.lower()
             for r in rows:
-                ouid = str(r["owner_uid"] or "")
-                oname = str(name_map.get(ouid) or "")
-                mtxt = str(r["text"] or "")
-                cat = str(r["category"] or "")
-                hay = f"{oname} {ouid} {cat} {mtxt}".lower()
-                if who_low and (who_low not in oname.lower() and who_low != ouid):
+                if not _is_status_and_policy_allowed(r["status"], r["disclosure_policy"]):
                     continue
+                dp = str(r["disclosure_policy"] or "normal").strip().lower()
+                ouid = str(r["owner_uid"] or "")
+                ouid_clean = db.sanitize_uid(ouid).lower()
+                oname = str(name_map.get(ouid) or "")
+                oname_norm = normalize.strip_invisible_and_nfkc(oname).strip().lower()
+                mtxt = str(r["text"] or "")
+                if (not mtxt.strip()) or quality_gate.is_polluted_memory_field(mtxt):
+                    continue
+                if _memory_row_blocked_by_policy(r, wiki_never_specs, wiki_page_tombstones, text_override=mtxt):
+                    continue
+                cat = str(r["category"] or "")
+                cat_norm = normalize.strip_invisible_and_nfkc(cat).lower()
+                mtxt_norm = normalize.strip_invisible_and_nfkc(mtxt).lower()
+                hay = f"{oname_norm} {ouid_clean} {cat_norm} {mtxt_norm}"
+
+                who_exact_uid = bool(who_norm and ouid_clean and who_norm == ouid_clean)
+                who_name_substr = bool(who_norm and len(who_norm) >= 2 and oname_norm and who_norm in oname_norm)
+                who_name_exact = bool(who_norm and oname_norm and who_norm == oname_norm)
+
+                if who_norm:
+                    if not (who_exact_uid or who_name_substr or (dp != "on_request_only" and who_name_exact)):
+                        continue
+
+                if dp == "on_request_only":
+                    # B-R5 P2-4, B-R6 P1-6 & B-R7 P2-4: Require explicit non-name, non-generic topic query match
+                    # (never dump on name-only queries like q="小明", who="小明", honorific stems like
+                    # nicknames=["小明同学"] vs q="小明", or generic q="其他"!).
+                    entity_nicks: set[str] = set(all_nicks_map.get(ouid, ()))
+                    if len(oname_norm) >= 2:
+                        entity_nicks.update(_expand_wiki_name_stems(oname_norm))
+                    if len(who_norm) >= 2:
+                        entity_nicks.update(_expand_wiki_name_stems(who_norm))
+
+                    strip_names: set[str] = set(entity_nicks)
+                    if len(ouid_clean) >= 2:
+                        strip_names.add(ouid_clean)
+
+                    q_topic_norm = _strip_wiki_topic_noise(q_norm, strip_names, strip_generics=True)
+                    # Also strip person-name tokens that are a prefix/substring of any entity profile nickname
+                    extra_name_tokens: set[str] = set()
+                    if len(q_topic_norm) >= 2 and any(q_topic_norm in nk for nk in entity_nicks):
+                        extra_name_tokens.add(q_topic_norm)
+                    elif q_topic_norm:
+                        for w_tok in q_topic_norm.split():
+                            if len(w_tok) >= 2 and any(w_tok in nk for nk in entity_nicks):
+                                extra_name_tokens.add(w_tok)
+                    if extra_name_tokens:
+                        strip_names.update(extra_name_tokens)
+                        q_topic_norm = _strip_wiki_topic_noise(
+                            q_topic_norm, strip_names, strip_generics=True
+                        )
+
+                    mtxt_topic = _strip_wiki_topic_noise(mtxt_norm, strip_names, strip_generics=False)
+                    cat_topic = (
+                        ""
+                        if (not cat_norm or cat_norm in _WIKI_GENERIC_TOPIC_TOKENS)
+                        else _strip_wiki_topic_noise(cat_norm, strip_names, strip_generics=True)
+                    )
+                    topic_hay = f"{cat_topic} {mtxt_topic}".strip()
+
+                    qt_info = tokenizer.extract_content_terms(q_topic_norm) if q_topic_norm else {}
+                    qt_tokens_set: set[str] = set()
+                    for raw_t in (qt_info.get("all_terms") or ()):
+                        t_clean = _strip_possessive_particles(str(raw_t or "").strip().lower())
+                        if (
+                            len(t_clean) >= 2
+                            and t_clean not in _WIKI_GENERIC_TOPIC_TOKENS
+                            and t_clean not in strip_names
+                            and not any(t_clean in nk for nk in entity_nicks)
+                        ):
+                            qt_tokens_set.add(t_clean)
+                    qt_tokens = sorted(qt_tokens_set)
+                    if not qt_tokens and q_topic_norm:
+                        q_alnum = _strip_possessive_particles(re.sub(r"[\s\W_]+", "", q_topic_norm))
+                        if (
+                            len(q_alnum) >= 2
+                            and q_alnum not in _WIKI_GENERIC_TOPIC_TOKENS
+                            and q_alnum not in strip_names
+                            and not any(q_alnum in nk for nk in entity_nicks)
+                            and not tokenizer.is_trivial_message(q_alnum)
+                        ):
+                            qt_tokens = [q_alnum]
+
+                    topic_hit = 0.0
+                    if (
+                        q_topic_norm
+                        and len(q_topic_norm) >= 2
+                        and q_topic_norm not in _WIKI_GENERIC_TOPIC_TOKENS
+                        and q_topic_norm not in strip_names
+                        and q_topic_norm in topic_hay
+                    ):
+                        topic_hit += 2.0
+                    for tk in qt_tokens[:12]:
+                        if tk in topic_hay:
+                            topic_hit += 1.0
+                    if not (qt_tokens and topic_hit > 0.0):
+                        continue
+
                 hit = 0.0
-                if q_low and q_low in hay:
+                if q_norm and q_norm in hay:
                     hit += 2.0
                 for tk in tokens[:12]:
                     if tk in hay:
                         hit += 1.0
-                if hit <= 0.0 and not who_low:
+                if hit <= 0.0 and not who_norm:
                     continue
                 # Separate dimensions: relevance + reliability + confirmation (no recall-hit feedback loop)
                 rel = min(1.0, hit / max(1.0, min(4.0, float(len(tokens) or 1))))
-                conf = max(0.0, min(1.0, float(r["confidence"] if r["confidence"] is not None else 0.7)))
+                conf = normalize.clamp_confidence(r["confidence"], default=0.8)
                 proof = min(1.0, max(0, int(r["proof_count"] or 1)) / 4.0)
                 score = 0.65 * rel + 0.20 * conf + 0.15 * proof
                 row_dict = dict(r)
+                row_dict["confidence"] = conf
                 row_dict["owner_name"] = oname
                 scored.append((score, row_dict))
             scored.sort(key=lambda x: (-x[0], -int(x[1].get("updated_at") or 0)))
@@ -3749,47 +5533,70 @@ def query_wiki_page(
     except Exception:
         matched_rows = []
 
-    from bot_core import text_sanitize as _text_sanitize
-
     now_dt = datetime.datetime.now(db.TZ_CN)
     out_lines: list[str] = []
+    rendered_rows: list[dict[str, Any]] = []
     for row in matched_rows:
-        clean_txt = _sanitize_prompt_singleline(row.get("text") or "")
+        if not _is_status_and_policy_allowed(
+            row.get("status", "active"), row.get("disclosure_policy", "normal")
+        ):
+            continue
+        clean_txt = _sanitize_prompt_singleline(_strip_spoofed_role_tags(row.get("text") or ""))
         if not clean_txt:
             continue
-        clean_txt = _text_sanitize.neutralize_untrusted_delimiters(clean_txt)
-        _wk_dp = str(row.get("disclosure_policy") or "normal").strip().lower()
-        if _wk_dp == "implicit_only":
-            clean_txt = f"{clean_txt}（隐式遵守·勿主动提及）"
-        elif _wk_dp == "on_request_only":
-            clean_txt = f"{clean_txt}（仅被问及时提及）"
-        owner = _sanitize_prompt_singleline(row.get("owner_name") or row.get("owner_uid") or "")
-        owner = _text_sanitize.neutralize_untrusted_delimiters(owner)
-        anchor = format_time_anchor(str(row.get("kind") or "stable"), str(row.get("occurred_at") or ""), now_dt=now_dt)
+        policy_tag = _policy_prefix_tag(row.get("disclosure_policy"))
+        row_ouid = db.sanitize_uid(row.get("owner_uid") or "")
+        raw_oname = str(row.get("owner_name") or "").strip()
+        if row_ouid:
+            owner = _format_owner_label(raw_oname or row_ouid, row_ouid, append_uid=True, max_len=64)
+        else:
+            owner = _format_owner_label(raw_oname, "", append_uid=False, max_len=64)
+        anchor = format_time_anchor(
+            str(row.get("kind") or "stable"),
+            str(row.get("occurred_at") or ""),
+            now_dt=now_dt,
+        )
         sc = str(row.get("scope") or "")
         sc_tag = "[私]" if (not is_group and sc.startswith("dm:")) else ""
+        joke_tag = "[梗]" if str(row.get("kind") or "").strip().lower() == "joke" else ""
         t_tag = f"[{anchor}]" if anchor else ""
-        prefix = f"{sc_tag}{t_tag}"
+        prefix = f"{policy_tag}{sc_tag}{joke_tag}{t_tag}"
         if owner:
             out_lines.append(f"- {prefix} {owner}: {clean_txt}" if prefix else f"- {owner}: {clean_txt}")
         else:
             out_lines.append(f"- {prefix} {clean_txt}" if prefix else f"- {clean_txt}")
+        rendered_rows.append(row)
+
+    clean_caller_uid = db.sanitize_uid(user_id)
+    own_dm_scope = f"dm:{clean_caller_uid}" if ((not is_group) and clean_caller_uid) else ""
+    has_untrusted_group_data = bool(
+        out_lines
+        and (
+            is_group
+            or any(
+                str(r.get("scope") or "").strip() != own_dm_scope
+                for r in rendered_rows
+            )
+        )
+    )
 
     if not out_lines:
-        block = "<data src=wiki>\n[知识页]\n（当前作用域未查到相关记忆）\n</data>"
+        body = "[知识页]\n（当前作用域未查到相关记忆）"
+        block = f"<data src=wiki>\n{body}\n</data>" if wrap_fence else body
     else:
-        block = "<data src=wiki>\n[知识页]\n" + "\n".join(out_lines) + "\n</data>"
-        if record_trace and matched_rows:
+        body = "[知识页]\n" + "\n".join(out_lines)
+        block = f"<data src=wiki>\n{body}\n</data>" if wrap_fence else body
+        if record_trace and rendered_rows:
             try:
                 wk_chat_key = db.make_chat_key(
                     is_group=is_group,
                     group_id=db.sanitize_uid(group_id) if is_group else "",
-                    user_id=db.sanitize_uid(user_id),
+                    user_id=clean_caller_uid,
                 )
                 if wk_chat_key:
                     trace_items = [
                         {"id": str(r.get("id") or ""), "text": str(r.get("text") or "")[:200]}
-                        for r in matched_rows
+                        for r in rendered_rows
                     ]
                     with db.write_tx(resolved_db) as wconn:
                         wconn.execute(
@@ -3799,7 +5606,7 @@ def query_wiki_page(
                             ") VALUES (?, '', ?, ?, ?, ?, '[]', ?)",
                             (
                                 wk_chat_key,
-                                db.sanitize_uid(user_id),
+                                clean_caller_uid,
                                 combined_q[:300],
                                 db.json_dumps_compact({"source": "wiki_lookup"}),
                                 db.json_dumps_compact(trace_items),
@@ -3808,7 +5615,14 @@ def query_wiki_page(
                         )
             except Exception:
                 pass
-    return {"ok": True, "items": matched_rows, "block": block}
+    return {
+        "ok": True,
+        "items": rendered_rows,
+        "body": body,
+        "block": block,
+        "has_untrusted_group_data": has_untrusted_group_data,
+        "taint_reasons": ["wiki_untrusted_group"] if has_untrusted_group_data else [],
+    }
 
 
 __all__ = [

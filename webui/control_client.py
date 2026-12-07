@@ -12,18 +12,43 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
+from hakimi.infra import env as _infra_env
+
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_TOKEN_PATH = os.path.join(PROJECT_DIR, "data", "run", "core.token")
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+DEFAULT_TOKEN_PATH = (
+    os.path.abspath(os.path.expanduser(os.environ.get("CORE_API_TOKEN_PATH", "").strip()))
+    if os.environ.get("CORE_API_TOKEN_PATH", "").strip()
+    else os.path.join(PROJECT_DIR, "data", "run", "core.token")
+)
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB response cap
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP 3xx redirects to prevent redirect-based SSRF / token leakage."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Redirect blocked ({code})",
+            headers,
+            fp,
+        )
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 def is_native_engine(env: Optional[Dict[str, Any]] = None) -> bool:
-    raw = ""
+    merged = dict(os.environ)
     if isinstance(env, dict):
-        raw = str(env.get("CORE_ENGINE") or "").strip().lower()
-    if not raw:
-        raw = str(os.environ.get("CORE_ENGINE") or "").strip().lower()
-    return raw == "native"
+        for k, v in env.items():
+            if v is not None and str(v).strip() != "":
+                merged[k] = str(v)
+    return _infra_env.resolve_core_engine(env=merged) == "native"
 
 
 def _resolve_endpoint(env: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
@@ -66,16 +91,27 @@ def request(
     req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
     try:
         with _NO_PROXY_OPENER.open(req, timeout=max(0.5, float(timeout))) as resp:
-            raw = resp.read()
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                return False, {"error": "response_too_large"}
             payload = json.loads(raw.decode("utf-8", errors="replace")) if raw else {"ok": True}
             return (200 <= resp.status < 300), payload if isinstance(payload, dict) else {"ok": True, "data": payload}
     except urllib.error.HTTPError as exc:
         try:
-            raw = exc.read()
+            raw = exc.read(MAX_RESPONSE_BYTES + 1)
+        except Exception:
+            raw = b""
+        if len(raw) > MAX_RESPONSE_BYTES:
+            return False, {"error": "response_too_large"}
+        if 300 <= int(getattr(exc, "code", 0) or 0) < 400:
+            return False, {"error": "redirect_blocked", "status": int(exc.code)}
+        try:
             payload = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
         except Exception:
             payload = {}
-        return False, payload if isinstance(payload, dict) else {"error": f"http_{exc.code}"}
+        if isinstance(payload, dict) and payload:
+            return False, payload
+        return False, {"error": f"http_{exc.code}"}
     except Exception as exc:
         return False, {"error": type(exc).__name__}
 

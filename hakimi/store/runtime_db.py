@@ -14,7 +14,11 @@ and ``PRAGMA user_version`` fast-path read skip from ``hakimi.infra.sqlite``.
 from __future__ import annotations
 
 import contextlib
+import datetime
+import json
+import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -23,10 +27,15 @@ from typing import Iterator, Optional
 from hakimi.infra import env as _env
 from hakimi.infra import sqlite as _sql
 
-RUNTIME_SCHEMA_VERSION = 1
+RUNTIME_SCHEMA_VERSION = 2
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED: set[tuple[str, Optional[tuple[int, int]]]] = set()
+_READ_VERIFIED: dict[str, tuple[int, int, int, int]] = {}
+
+_MIG_GROUP_KEY_RE = re.compile(r"^(?:system:rollover_summary:)?(?:qq:)?(?:g|group):(\d+)$", re.IGNORECASE)
+_MIG_DM_KEY_RE = re.compile(r"^(?:system:rollover_summary:)?(?:qq|dm|u|user|private):(\d+)$", re.IGNORECASE)
+_MIG_IMG_SPLIT_RE = re.compile(r",\s*(?=https?://)")
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     # 1. Chat message archive + FTS5
@@ -226,6 +235,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS worker_jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         job_type TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 5,
         dedup_key TEXT NOT NULL DEFAULT '',
         payload_json TEXT NOT NULL DEFAULT '{}',
         status TEXT NOT NULL DEFAULT 'pending',
@@ -263,14 +273,209 @@ def resolve_db_path(db_path: Optional[str] = None) -> str:
     return default_db_path()
 
 
+get_db_path = resolve_db_path
+
+
 def _file_identity(path: str) -> Optional[tuple[int, int]]:
     if not path or path == ":memory:" or path.startswith("file:"):
         return None
     try:
         st = os.stat(path)
+        if st.st_size == 0:
+            return None
         return (st.st_dev, st.st_ino)
     except OSError:
         return None
+
+
+def _needs_init(path: str) -> bool:
+    if not path or path == ":memory:" or path.startswith("file:"):
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return True
+    if not os.path.isfile(path) or st.st_size == 0:
+        return True
+    rp = os.path.realpath(path)
+    sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _INIT_LOCK:
+        if _READ_VERIFIED.get(rp) == sig:
+            return False
+    try:
+        with _sql.read_conn(path) as conn:
+            uv = _sql.get_user_version(conn)
+            has_priority_ready = False
+            if uv >= RUNTIME_SCHEMA_VERSION:
+                cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(worker_jobs)").fetchall()}
+                if "priority" in cols:
+                    idx_row = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_worker_jobs_claim'"
+                    ).fetchone()
+                    has_priority_ready = idx_row is not None
+    except sqlite3.Error:
+        return True
+    if uv >= RUNTIME_SCHEMA_VERSION and has_priority_ready:
+        with _INIT_LOCK:
+            if len(_READ_VERIFIED) > 64:
+                _READ_VERIFIED.clear()
+            _READ_VERIFIED[rp] = sig
+        return False
+    with _INIT_LOCK:
+        _READ_VERIFIED.pop(rp, None)
+        _INITIALIZED.discard((path, (st.st_dev, st.st_ino)))
+    return True
+
+
+def _has_meta_flag(conn: sqlite3.Connection, key: str) -> bool:
+    row = conn.execute("SELECT value FROM meta_kv WHERE key = ?", (key,)).fetchone()
+    return row is not None and bool(str(row[0] or "").strip())
+
+
+def _set_meta_flag(conn: sqlite3.Connection, key: str, value: str, now_i: int) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO meta_kv(key, value, updated_at) VALUES (?, ?, ?)",
+        (key, value, now_i),
+    )
+
+
+def _normalize_token_identity_v2(
+    session_key: str,
+    chat_type: str,
+    group_id: str,
+) -> tuple[str, str, str]:
+    s = str(session_key or "").strip()
+    ct = str(chat_type or "").strip().lower()
+    gid = re.sub(r"\D", "", str(group_id or "").strip())
+    if s:
+        mg = _MIG_GROUP_KEY_RE.match(s)
+        if mg:
+            g = mg.group(1)
+            return f"qq:g:{g}", "group", g
+        md = _MIG_DM_KEY_RE.match(s)
+        if md:
+            u = md.group(1)
+            return f"qq:{u}", "dm", ""
+        if s.startswith("system:"):
+            return s, "system", ""
+    if gid:
+        return f"qq:g:{gid}", "group", gid
+    return s, (ct or "system"), gid
+
+
+def _run_v2_migrations(conn: sqlite3.Connection) -> None:
+    """Idempotent Schema v2 data normalizations gated by ``meta_kv`` flags inside one ``write_tx``."""
+    now_i = int(time.time())
+
+    # 1. Canonicalize token_events timestamps (local TZ ISO-T), chat identity, and chat context_used
+    if not _has_meta_flag(conn, "mig:token_events_canonical"):
+        rows = conn.execute(
+            "SELECT id, ts, day_key, hour_key, session_key, chat_type, group_id, source, "
+            "input_tokens, cached_read_tokens, total_tokens, context_used "
+            "FROM token_events "
+            "WHERE hour_key LIKE '% %' "
+            "   OR day_key = '' "
+            "   OR ts > 1e11 "
+            "   OR session_key LIKE 'g:%' "
+            "   OR session_key LIKE 'group:%' "
+            "   OR session_key LIKE 'qq:group:%' "
+            "   OR session_key LIKE 'dm:%' "
+            "   OR session_key LIKE 'u:%' "
+            "   OR session_key LIKE 'user:%' "
+            "   OR session_key LIKE 'private:%' "
+            "   OR session_key LIKE 'system:rollover_summary:%' "
+            "   OR (source IN ('chat', 'history_followup') AND context_used = 0 AND (input_tokens + cached_read_tokens) > 0)"
+        ).fetchall()
+        updates = []
+        for r in rows:
+            raw_ts = r["ts"]
+            try:
+                ts_val = float(raw_ts or 0.0)
+            except (TypeError, ValueError):
+                ts_val = 0.0
+            raw_day = str(r["day_key"] or "")
+            raw_hour = str(r["hour_key"] or "")
+            new_ts = raw_ts
+            new_day = raw_day
+            new_hour = raw_hour.replace(" ", "T", 1)
+            is_ms = math.isfinite(ts_val) and ts_val > 1e11
+            need_ts_norm = (" " in raw_hour) or (not raw_day) or is_ms
+            if need_ts_norm and ts_val > 0.0 and math.isfinite(ts_val):
+                ts_sec = ts_val / 1000.0 if is_ms else ts_val
+                try:
+                    dt = datetime.datetime.fromtimestamp(ts_sec).astimezone()
+                except (OverflowError, OSError, ValueError):
+                    pass
+                else:
+                    if is_ms:
+                        new_ts = ts_sec
+                    new_day = dt.strftime("%Y-%m-%d")
+                    new_hour = dt.strftime("%Y-%m-%dT%H:00")
+
+            new_sess, new_type, new_gid = _normalize_token_identity_v2(
+                str(r["session_key"] or ""),
+                str(r["chat_type"] or ""),
+                str(r["group_id"] or ""),
+            )
+            new_ctx = int(r["context_used"] or 0)
+            src = str(r["source"] or "")
+            if new_ctx <= 0 and src in ("chat", "history_followup"):
+                in_plus_cr = int(r["input_tokens"] or 0) + int(r["cached_read_tokens"] or 0)
+                if in_plus_cr > 0:
+                    new_ctx = in_plus_cr
+            updates.append((new_ts, new_day, new_hour, new_sess, new_type, new_gid, new_ctx, int(r["id"])))
+        if updates:
+            conn.executemany(
+                "UPDATE token_events "
+                "SET ts = ?, day_key = ?, hour_key = ?, session_key = ?, chat_type = ?, group_id = ?, context_used = ? "
+                "WHERE id = ?",
+                updates,
+            )
+        _set_meta_flag(conn, "mig:token_events_canonical", str(len(updates)), now_i)
+
+    # 2. Normalize non-JSON image_urls on messages into JSON array strings
+    if not _has_meta_flag(conn, "mig:messages_image_urls_json"):
+        rows = conn.execute(
+            "SELECT id, image_urls FROM messages WHERE image_urls != '' AND substr(image_urls, 1, 1) != '['"
+        ).fetchall()
+        img_updates = []
+        for r in rows:
+            raw = str(r["image_urls"] or "").strip()
+            urls = [u.strip() for u in _MIG_IMG_SPLIT_RE.split(raw) if u.strip()]
+            norm = json.dumps(urls, ensure_ascii=False) if urls else ""
+            img_updates.append((norm, int(r["id"])))
+        if img_updates:
+            conn.executemany("UPDATE messages SET image_urls = ? WHERE id = ?", img_updates)
+        _set_meta_flag(conn, "mig:messages_image_urls_json", str(len(img_updates)), now_i)
+
+    # 3. Clean up polluted outbound NO_REPLY rows (trg_messages_ad keeps messages_fts in sync)
+    if not _has_meta_flag(conn, "mig:cleanup_bot_no_reply"):
+        cur = conn.execute(
+            "DELETE FROM messages "
+            "WHERE is_bot = 1 AND source IN ('bot_out', 'outbound') "
+            "  AND (upper(trim(text)) = 'NO_REPLY' OR text LIKE '[回复消息#%] NO_REPLY')"
+        )
+        _set_meta_flag(conn, "mig:cleanup_bot_no_reply", str(max(0, int(cur.rowcount or 0))), now_i)
+
+    # 4. Clean up dead alias:% rows with last_active_ts = 0
+    if not _has_meta_flag(conn, "mig:cleanup_dead_aliases"):
+        cur = conn.execute("DELETE FROM sessions WHERE chat_key LIKE 'alias:%' AND last_active_ts = 0")
+        _set_meta_flag(conn, "mig:cleanup_dead_aliases", str(max(0, int(cur.rowcount or 0))), now_i)
+
+
+def _ensure_worker_jobs_priority(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure ``worker_jobs.priority`` column and ``idx_worker_jobs_claim`` index exist."""
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(worker_jobs)").fetchall()}
+    if cols and "priority" not in cols:
+        conn.execute("ALTER TABLE worker_jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 5")
+    idx_row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_worker_jobs_claim'"
+    ).fetchone()
+    if idx_row is None:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_worker_jobs_claim "
+            "ON worker_jobs(status, priority, run_after, id)"
+        )
 
 
 def init_db(db_path: Optional[str] = None) -> str:
@@ -287,27 +492,60 @@ def init_db(db_path: Optional[str] = None) -> str:
         if uv < RUNTIME_SCHEMA_VERSION:
             for stmt in _SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+            need_fts_rebuild = (uv == 0)
+            if not need_fts_rebuild:
+                try:
+                    has_msg = conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None
+                    if has_msg:
+                        has_fts = (
+                            conn.execute("SELECT 1 FROM messages_fts_docsize LIMIT 1").fetchone()
+                            is not None
+                        )
+                        if not has_fts:
+                            need_fts_rebuild = True
+                except sqlite3.Error:
+                    need_fts_rebuild = True
+            if need_fts_rebuild:
+                if conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None:
+                    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+            if uv < 2:
+                _run_v2_migrations(conn)
+            _ensure_worker_jobs_priority(conn)
             _sql.set_user_version(conn, RUNTIME_SCHEMA_VERSION)
             conn.execute(
                 "INSERT OR REPLACE INTO meta_kv(key, value, updated_at) VALUES ('schema_version', ?, ?)",
                 (str(RUNTIME_SCHEMA_VERSION), int(time.time())),
             )
+        else:
+            _ensure_worker_jobs_priority(conn)
     fid_after = _file_identity(resolved)
     if fid_after is not None:
+        try:
+            st_after = os.stat(resolved)
+            rp_after = os.path.realpath(resolved)
+            sig_after = (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns, st_after.st_size)
+        except OSError:
+            rp_after = ""
+            sig_after = None
         with _INIT_LOCK:
             _INITIALIZED.add((resolved, fid_after))
+            if rp_after and sig_after is not None:
+                if len(_READ_VERIFIED) > 64:
+                    _READ_VERIFIED.clear()
+                _READ_VERIFIED[rp_after] = sig_after
     return resolved
 
 
 def reset_init_cache() -> None:
     with _INIT_LOCK:
         _INITIALIZED.clear()
+        _READ_VERIFIED.clear()
 
 
 @contextlib.contextmanager
 def read_conn(db_path: Optional[str] = None) -> Iterator[sqlite3.Connection]:
     resolved = resolve_db_path(db_path)
-    if not os.path.isfile(resolved):
+    if _needs_init(resolved):
         init_db(resolved)
     with _sql.read_conn(resolved) as conn:
         yield conn

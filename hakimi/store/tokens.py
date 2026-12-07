@@ -6,18 +6,59 @@ memory budget checks run as pure index-only scans (<0.3ms).
 from __future__ import annotations
 
 import datetime
+import re
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
 from hakimi.infra import proc as _proc
 from . import runtime_db as _rdb
 
-_TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
+_GROUP_KEY_RE = re.compile(r"^(?:system:rollover_summary:)?(?:qq:)?(?:g|group):(\d+)$", re.IGNORECASE)
+_DM_KEY_RE = re.compile(r"^(?:system:rollover_summary:)?(?:qq|dm|u|user|private):(\d+)$", re.IGNORECASE)
 
 
 def _day_hour_keys(ts: float) -> tuple[str, str]:
-    dt = datetime.datetime.fromtimestamp(float(ts), _TZ_CN)
-    return dt.strftime("%Y-%m-%d"), dt.strftime("%Y-%m-%d %H:00")
+    dt = datetime.datetime.fromtimestamp(float(ts)).astimezone()
+    return dt.strftime("%Y-%m-%d"), dt.strftime("%Y-%m-%dT%H:00")
+
+
+def normalize_chat_identity(
+    session_key: str = "",
+    chat_type: str = "",
+    group_id: str = "",
+    sender_id: str = "",
+    source: str = "",
+) -> tuple[str, str, str]:
+    """Return canonical ``(session_key, chat_type, group_id)`` matching ``token_usage.py``."""
+    s = str(session_key or "").strip()
+    ct = str(chat_type or "").strip().lower()
+    gid = re.sub(r"\D", "", str(group_id or "").strip())
+    suid = re.sub(r"\D", "", str(sender_id or "").strip())
+    src = str(source or "").strip()
+
+    if s:
+        mg = _GROUP_KEY_RE.match(s)
+        if mg:
+            g = mg.group(1)
+            return f"qq:g:{g}", "group", g
+        md = _DM_KEY_RE.match(s)
+        if md:
+            u = md.group(1)
+            return f"qq:{u}", "dm", ""
+        if s.startswith("system:"):
+            return s, "system", ""
+
+    if gid:
+        return f"qq:g:{gid}", "group", gid
+    if ct == "dm" and suid:
+        return f"qq:{suid}", "dm", ""
+    if s:
+        return s, (ct if ct in ("group", "dm", "system") else "system"), ""
+    if suid and ct != "system":
+        return f"qq:{suid}", "dm", ""
+    if src in ("memory_sleep", "sticker_annotate", "silence_judge", "router", "rollover_summary"):
+        return f"system:{src}", "system", ""
+    return "system:global", "system", ""
 
 
 def record_usage(
@@ -52,6 +93,19 @@ def record_usage(
     }
     now_f = float(time.time() if ts is None else ts)
     day_key, hour_key = _day_hour_keys(now_f)
+    src_clean = str(source or "chat").strip() or "chat"
+    canon_sess, canon_type, canon_gid = normalize_chat_identity(
+        session_key=session_key,
+        chat_type=chat_type,
+        group_id=group_id,
+        sender_id=sender_id,
+        source=src_clean,
+    )
+    eff_ctx_used = max(0, int(context_used or 0))
+    if eff_ctx_used <= 0 and src_clean in ("chat", "history_followup"):
+        in_tok = int(u["input_tokens"])
+        cr_tok = int(u["cached_read_tokens"])
+        eff_ctx_used = (in_tok + cr_tok) if in_tok > 0 else (cr_tok or int(u["total_tokens"]))
     with _rdb.write_tx(db_path) as conn:
         conn.execute(
             "INSERT OR IGNORE INTO token_events("
@@ -61,13 +115,13 @@ def record_usage(
             "context_used, context_size, is_silent, is_ambient, duration_ms, response_len, external_key"
             ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                now_f, day_key, hour_key, str(session_key or ""), str(chat_type or "system"),
-                str(group_id or ""), str(sender_id or ""), str(sender_name or ""),
-                str(agent_session_id or ""), str(source or "chat"), str(precision or "exact"),
+                now_f, day_key, hour_key, canon_sess, canon_type,
+                canon_gid, str(sender_id or ""), str(sender_name or ""),
+                str(agent_session_id or ""), src_clean, str(precision or "exact"),
                 str(model or ""), str(thought_level or ""),
                 int(u["input_tokens"]), int(u["cached_read_tokens"]), int(u["cached_write_tokens"]),
                 int(u["output_tokens"]), int(u["thought_tokens"]), int(u["total_tokens"]),
-                int(context_used or 0), int(context_size or 0),
+                eff_ctx_used, max(0, int(context_size or 0)),
                 1 if is_silent else 0, 1 if is_ambient else 0,
                 max(0, int(duration_ms or 0)), max(0, int(response_len or 0)),
                 external_key,
@@ -149,16 +203,17 @@ def prune_old_events(retention_days: int = 90, *, chunk_size: int = 500, db_path
     days = int(retention_days or 0)
     if days <= 0:
         return 0
+    step = max(1, int(chunk_size))
     cutoff = time.time() - days * 86400.0
     total = 0
     while True:
         with _rdb.write_tx(db_path) as conn:
             cur = conn.execute(
                 "DELETE FROM token_events WHERE id IN (SELECT id FROM token_events WHERE ts < ? LIMIT ?)",
-                (cutoff, max(1, int(chunk_size))),
+                (cutoff, step),
             )
             n = max(0, int(cur.rowcount or 0))
             total += n
-            if n < chunk_size:
+            if n < step:
                 break
     return total

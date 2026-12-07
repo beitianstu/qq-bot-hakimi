@@ -13,6 +13,12 @@ import re
 
 import bot_env  # noqa: F401  (loads bot.env before any setting is read)
 from bot_core import safe_primitives as _safe_primitives
+from bot_core import text_sanitize as _text_sanitize
+
+try:
+    from hakimi.infra import env as _hakimi_env
+except Exception:
+    _hakimi_env = None
 
 
 def _flag(name, default):
@@ -26,11 +32,19 @@ def _words(name, default=""):
     return [x.strip().lower() for x in os.environ.get(name, default).split(",") if x.strip()]
 
 
-ENABLED = _flag("REPEAT_ENABLED", "1")
+ENABLED = _flag("REPEAT_CHAIN_ENABLED", os.environ.get("REPEAT_ENABLED", "1"))
 # Offer the chain to the model once this many identical messages are in a row
-MIN_COUNT = _safe_primitives.env_int("REPEAT_MIN_COUNT", 2, min_val=2)
+MIN_COUNT = _safe_primitives.env_int(
+    "REPEAT_CHAIN_MIN_COUNT",
+    _safe_primitives.env_int("REPEAT_MIN_COUNT", 2, min_val=2),
+    min_val=2,
+)
 # Two identical messages further apart than this don't continue a chain
-WINDOW_SECS = _safe_primitives.env_float("REPEAT_WINDOW_SECS", 180.0, min_val=1.0)
+WINDOW_SECS = _safe_primitives.env_float(
+    "REPEAT_CHAIN_WINDOW_SECS",
+    _safe_primitives.env_float("REPEAT_WINDOW_SECS", 180.0, min_val=1.0),
+    min_val=1.0,
+)
 # At most one offer per group in this many seconds
 COOLDOWN_SECS = _safe_primitives.env_float("REPEAT_COOLDOWN_SECS", 60.0, min_val=0.0)
 # Only text up to this many characters
@@ -39,6 +53,76 @@ MAX_CHARS = _safe_primitives.env_int("REPEAT_MAX_CHARS", 60, min_val=1)
 PHOTOS = _flag("REPEAT_PHOTOS", "1")
 # Never offer text containing any of these words
 BLOCK_WORDS = _words("REPEAT_BLOCK_WORDS")
+
+_INIT_ENABLED = ENABLED
+_INIT_MIN_COUNT = MIN_COUNT
+_INIT_WINDOW_SECS = WINDOW_SECS
+_STARTUP_ENV = {
+    k: os.environ.get(k)
+    for k in (
+        "REPEAT_CHAIN_ENABLED",
+        "REPEAT_ENABLED",
+        "REPEAT_CHAIN_MIN_COUNT",
+        "REPEAT_MIN_COUNT",
+        "REPEAT_CHAIN_WINDOW_SECS",
+        "REPEAT_WINDOW_SECS",
+    )
+}
+
+
+def _hot_env_raw(*keys):
+    """Hot-read setting from modified os.environ or stat-cached bot.env on disk (SYS-M10)."""
+    for k in keys:
+        v = os.environ.get(k)
+        if v is not None and v != _STARTUP_ENV.get(k):
+            return v
+    try:
+        if _hakimi_env is not None:
+            env_path = os.environ.get("BOT_ENV_FILE", "").strip() or getattr(bot_env, "ENV_FILE", None)
+            fresh = _hakimi_env.parse_file(env_path)
+        else:
+            fresh = bot_env.parse_file()
+    except Exception:
+        try:
+            fresh = bot_env.parse_file()
+        except Exception:
+            fresh = {}
+    for k in keys:
+        v = fresh.get(k)
+        if v is not None and str(v).strip() != "":
+            return str(v)
+    for k in keys:
+        v = os.environ.get(k)
+        if v is not None and str(v).strip() != "":
+            return v
+    return None
+
+
+def _get_enabled():
+    if ENABLED != _INIT_ENABLED:
+        return bool(ENABLED)
+    raw = _hot_env_raw("REPEAT_CHAIN_ENABLED", "REPEAT_ENABLED")
+    if raw is None:
+        return bool(ENABLED)
+    return str(raw).strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def _get_min_count():
+    if MIN_COUNT != _INIT_MIN_COUNT:
+        return max(2, int(MIN_COUNT))
+    raw = _hot_env_raw("REPEAT_CHAIN_MIN_COUNT", "REPEAT_MIN_COUNT")
+    if raw is None:
+        return max(2, int(MIN_COUNT))
+    return _safe_primitives.safe_int(raw, int(MIN_COUNT), min_val=2)
+
+
+def _get_window_secs():
+    if WINDOW_SECS != _INIT_WINDOW_SECS:
+        return max(1.0, float(WINDOW_SECS))
+    raw = _hot_env_raw("REPEAT_CHAIN_WINDOW_SECS", "REPEAT_WINDOW_SECS")
+    if raw is None:
+        return max(1.0, float(WINDOW_SECS))
+    return _safe_primitives.safe_float(raw, float(WINDOW_SECS), min_val=1.0)
 
 # The model's whole reply when it decides to join the chain
 FOLLOW_TOKEN = "FOLLOW_REPEAT"
@@ -53,7 +137,7 @@ _DIGIT_RUN_RE = re.compile(r"\d{6,}")
 
 
 def _cq_unescape(text):
-    return text.replace("&#91;", "[").replace("&#93;", "]").replace("&amp;", "&")
+    return text.replace("&#91;", "[").replace("&#93;", "]").replace("&#44;", ",").replace("&amp;", "&")
 
 
 def _text_ok(text):
@@ -62,6 +146,13 @@ def _text_ok(text):
     if _LOW_SIGNAL_RE.match(text) or _UNSAFE_RE.search(text):
         return False
     if any(len(set(run)) > 1 for run in _DIGIT_RUN_RE.findall(text)):
+        return False
+    # Never join a repeat chain of internal bot control / silent / thought-leak / directive / upstream-error tokens
+    if (
+        _text_sanitize.is_control_token_text(text, strict_bleed=True)
+        or _text_sanitize.is_upstream_error_text(text)
+        or bool(_text_sanitize.QQ_DIRECTIVE_RE.search(text))
+    ):
         return False
     low = text.lower()
     # Calling the bot is a normal turn, not a repeat chain
@@ -77,7 +168,7 @@ def signature(message):
     to send. Only text, QQ faces, stickers and photos qualify: anything with an
     @, a reply, a file, voice, card or forward is never repeated.
     """
-    if not ENABLED:
+    if not _get_enabled():
         return None
     if isinstance(message, str):
         if "[CQ:" in message:
@@ -91,7 +182,7 @@ def signature(message):
         if not isinstance(seg, dict):
             return None
         st = seg.get("type", "")
-        dt = seg.get("data") or {}
+        dt = seg.get("data") if isinstance(seg.get("data"), dict) else {}
         if st == "text":
             t = str(dt.get("text", ""))
             if items and items[-1][0][0] == "t":
@@ -168,14 +259,37 @@ def run_in_history(messages, sender_id, bot_id=""):
         return None
     key = sig[0]
 
+    def _norm_ts(raw_t):
+        if raw_t is None or isinstance(raw_t, bool):
+            return None
+        if isinstance(raw_t, str):
+            raw_t = raw_t.strip()
+            if not raw_t:
+                return None
+        elif not isinstance(raw_t, (int, float)):
+            return None
+        try:
+            f_t = float(raw_t)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if f_t != f_t or f_t in (float("inf"), float("-inf")):
+            return None
+        if 100_000_000_000 <= f_t <= 100_000_000_000_000:
+            f_t /= 1000.0
+        if f_t <= 0 or f_t > 4_102_444_800:  # > 2100-01-01
+            return None
+        return f_t
+
+    win_secs = _get_window_secs()
+
     def same(a, b):
         # b continues a's run: same content, and not too long after it
         sb = signature(messages[b].get("message"))
         if not sb or sb[0] != key:
             return False
-        ta, tb = messages[a].get("time"), messages[b].get("time")
-        if isinstance(ta, (int, float)) and isinstance(tb, (int, float)):
-            return abs(tb - ta) <= WINDOW_SECS
+        ta, tb = _norm_ts(messages[a].get("time")), _norm_ts(messages[b].get("time"))
+        if ta is not None and tb is not None:
+            return abs(tb - ta) <= win_secs
         return True
 
     lo = target
@@ -199,5 +313,5 @@ def run_in_history(messages, sender_id, bot_id=""):
 def is_offer(run):
     """True if this run is long enough to ask the model whether to join in."""
     return bool(
-        ENABLED and run and run["count"] >= MIN_COUNT and run["users"] >= 2 and not run["bot_in_run"]
+        _get_enabled() and run and run["count"] >= _get_min_count() and run["users"] >= 2 and not run["bot_in_run"]
     )

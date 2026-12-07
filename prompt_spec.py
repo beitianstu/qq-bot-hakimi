@@ -292,7 +292,11 @@ def compute_action_mask(
         elif code == "M" and allow_sticker_library is not None:
             ok = bool(allow_sticker_library)
         else:
-            plug_ok = True if not plug_id else bot_plugins.is_enabled(plug_id)
+            if not plug_id:
+                plug_ok = True
+            else:
+                with bot_plugins.host_custom_plugins_disabled():
+                    plug_ok = bot_plugins.is_enabled(plug_id)
             if not plug_ok:
                 ok = False
             elif code == "I":
@@ -326,10 +330,74 @@ def compute_action_mask(
     return "".join(codes) if codes else "-"
 
 
-def _clean_header_token(val: str, max_len: int = 16) -> str:
-    s = prompt_diet.sanitize_nickname(val, fallback="?", max_len=max_len)
-    s = s.replace("⟦", "").replace("⟧", "").replace("｜", "").replace("|", "")
-    return s.strip() or "?"
+_HEADER_PLUS_T_RE = re.compile(r"[+＋]\s*[tｔ](?![A-Za-z])", re.IGNORECASE)
+_HEADER_ROLE_SPOOF_RE = re.compile(
+    r"(?:管\s*理\s*员|群\s*主|群\s*管|房\s*主|(?<![A-Za-z])a\s*d\s*m\s*i\s*n(?:\s*i\s*s\s*t\s*r\s*a\s*t\s*o\s*r)?(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+
+
+_HEADER_SMUGGLE_STRIP_CHARS: Tuple[str, ...] = (
+    "｜", "|", "<", ">", "＜", "＞", "·", "•", "・", '"', "'", "＂", "＇",
+)
+_HEADER_ENVELOPE_STRIP_CHARS: Tuple[str, ...] = ("⟦", "⟧", "〔", "〕")
+
+
+def _clean_header_token(val: str, max_len: int = 16, *, is_admin: bool = False) -> str:
+    from hakimi.infra import sanitize as _infra_san
+
+    raw_max = max(max_len * 2, 48) if (max_len and max_len > 0) else 48
+
+    def _strip_spoof_fixed_point(text: str) -> str:
+        cur = text
+        limit = max(32, len(cur) + 1)
+        rounds = 0
+        while rounds < limit:
+            rounds += 1
+            nxt = _HEADER_PLUS_T_RE.sub("", cur)
+            if not is_admin:
+                nxt = _HEADER_ROLE_SPOOF_RE.sub("", nxt)
+            if nxt == cur:
+                break
+            cur = nxt
+        return cur
+
+    # B-R6 P1-1: Strip smuggling delimiters (|, <, >, ·, quotes) BEFORE sanitize_nickname,
+    # then run sanitize_nickname + envelope stripping + spoof stripping to fixpoint so NO
+    # character deletion can ever resurrect `(你自己)`, `(管理员)`, or `【...】` fake headers!
+    s = "" if val is None else str(val)
+    for _ in range(4):
+        prev = s
+        s = _infra_san.strip_invisible_probe_chars(s, fold_zs=True)
+        for ch in _HEADER_SMUGGLE_STRIP_CHARS:
+            if ch in s:
+                s = s.replace(ch, "")
+        s = prompt_diet.sanitize_nickname(s, fallback="?", max_len=raw_max)
+        s = _infra_san.strip_invisible_probe_chars(s, fold_zs=True)
+        s = _infra_san.neutralize_untrusted_delimiters(s)
+        for ch in _HEADER_SMUGGLE_STRIP_CHARS + _HEADER_ENVELOPE_STRIP_CHARS:
+            if ch in s:
+                s = s.replace(ch, "")
+        s = _strip_spoof_fixed_point(s).strip()
+        if s == prev:
+            break
+
+    if s:
+        s = prompt_diet.sanitize_nickname(s, fallback="?", max_len=raw_max)
+        for ch in _HEADER_SMUGGLE_STRIP_CHARS + _HEADER_ENVELOPE_STRIP_CHARS:
+            if ch in s:
+                s = s.replace(ch, "")
+        s = _strip_spoof_fixed_point(s).strip()
+
+    if max_len and max_len > 0 and len(s) > max_len:
+        s = _strip_spoof_fixed_point(s[:max_len].rstrip()).strip()
+        if s:
+            s = prompt_diet.sanitize_nickname(s, fallback="?", max_len=max_len)
+            for ch in _HEADER_SMUGGLE_STRIP_CHARS + _HEADER_ENVELOPE_STRIP_CHARS:
+                if ch in s:
+                    s = s.replace(ch, "")
+            s = _strip_spoof_fixed_point(s).strip()
+    return s or "?"
 
 
 def render_v2_status_header(
@@ -369,7 +437,7 @@ def render_v2_status_header(
     # Calculate max nickname length so total length stays strictly <= 60 chars
     fixed_len = len(f"⟦{scene_part}｜({uid})·{role_short}｜{perm_part}⟧")
     max_name = max(1, V2_STATUS_HEADER_MAX_CHARS - fixed_len)
-    safe_name = _clean_header_token(sender_name or uid, max_len=min(12, max_name))
+    safe_name = _clean_header_token(sender_name or uid, max_len=min(12, max_name), is_admin=is_admin)
     header = f"⟦{scene_part}｜{safe_name}({uid})·{role_short}｜{perm_part}⟧"
     if len(header) > V2_STATUS_HEADER_MAX_CHARS:
         # Compact fallback if uid + mask is unusually long
@@ -424,7 +492,7 @@ _V4_SECTION_STYLE = (
 
 
 def _v4_build_style_section(enabled: Dict[str, bool]) -> str:
-    lines = ["## 四、说话风格与自然互动"] + list(_V4_STYLE_BASE_LINES)
+    lines = list(_V4_STYLE_BASE_LINES)
     meme_on = bool(enabled.get("sticker_library", True)) and bool(enabled.get("qq_actions", True))
     poke_on = bool(enabled.get("qq_actions", True)) and bool(enabled.get("poke_wakeup", True))
     if meme_on and poke_on:
@@ -441,24 +509,58 @@ _V4_INTERACTION_EXAMPLES: Tuple[str, ...] = (
 )
 
 
-def _v4_build_decision_section(enabled: Dict[str, bool]) -> str:
+def _v4_build_output_format_section(enabled: Dict[str, bool]) -> str:
+    """Concise V4 Hybrid Structured Outbound Protocol rules (~115 chars)."""
+    lookup_kinds: List[str] = []
+    if enabled.get("memory_recall", True):
+        lookup_kinds.append("wiki")
+    if enabled.get("chat_history_lookup", True):
+        lookup_kinds.append("history")
+    if (
+        enabled.get("sticker_library", True)
+        or enabled.get("qq_actions", True)
+        or enabled.get("chat_history_lookup", True)
+        or enabled.get("memory_recall", True)
+    ):
+        lookup_kinds.append("skill")
+    lines = [
+        "## 输出格式",
+        "- 对外回复必须用 `<reply>回复正文</reply>` 包裹，标签外不写说明。",
+        "- 不说话时仅输出 `<silent/>`。",
+    ]
+    if lookup_kinds:
+        joined = "/".join(lookup_kinds)
+        lines.append(f"- 需先查资料再答时仅输出 `<lookup>[[QQ:{joined} ...]]</lookup>`。")
+    return "\n".join(lines) + "\n"
+
+
+def _v4_build_decision_section(
+    enabled: Dict[str, bool],
+    *,
+    include_follow_repeat: Optional[bool] = None,
+) -> str:
     rows = [
         "| 私聊 · 管理员点名 | 必回 | — |",
-        "| 点名 | 回 | 顺嘴带过、刷屏 @、挑衅、套话 → NO_REPLY |",
+        "| 点名 | 回 | 顺嘴带过、刷屏 @、挑衅、套话 → <silent/> |",
     ]
     if enabled.get("soft_call_wakeup", True):
-        rows.append("| 软呼 | 看上下文 | 像在喊你才回，聊真猫或别人 → NO_REPLY |")
-    rows.append("| 续聊 | 可接 | 话到头、收尾、抬杠 → NO_REPLY |")
+        rows.append("| 软呼 | 看上下文 | 像在喊你才回，聊真猫或别人 → <silent/> |")
+    rows.append("| 续聊 | 可接 | 话到头、收尾、抬杠 → <silent/> |")
     if enabled.get("ambient_listen", True):
-        rows.append("| 潜水 | NO_REPLY | 有梗、离谱发言、立 flag、接龙、无人答的问题 → 接一句短的 |")
-    if enabled.get("repeat_chain", True):
-        rows.append("| 复读 | 自选 | 无害好玩 → 仅输出 FOLLOW_REPEAT；雷区/骂人/看不懂 → NO_REPLY |")
+        rows.append("| 潜水 | <silent/> | 有梗、离谱发言、立 flag、接龙、无人答的问题 → 接一句短的 |")
+    want_follow_repeat = (
+        bool(include_follow_repeat)
+        if include_follow_repeat is not None
+        else bool(enabled.get("repeat_chain", True))
+    )
+    if want_follow_repeat:
+        rows.append("| 复读 | 自选 | 无害好玩 → 仅输出 FOLLOW_REPEAT；雷区/骂人/看不懂 → <silent/> |")
     if enabled.get("poke_wakeup", True):
-        rows.append("| 戳一戳 | 回 | 恶意连戳 → NO_REPLY |")
+        rows.append("| 戳一戳 | 回 | 恶意连戳 → <silent/> |")
     if enabled.get("group_join_welcome", True):
-        rows.append("| 进群 | 欢迎一句 | 群里吵架/刷屏 → NO_REPLY |")
+        rows.append("| 进群 | 欢迎一句 | 群里吵架/刷屏 → <silent/> |")
     return (
-        "## 三、发言决策（不说话时仅输出 NO_REPLY）\n"
+        "## 三、发言决策（不说话时仅输出 <silent/>）\n"
         "| 模式 | 默认 | 例外 |\n"
         "|---|---|---|\n"
         + "\n".join(rows)
@@ -474,7 +576,7 @@ def _v4_build_honesty_section(enabled: Dict[str, bool]) -> str:
         lines.append("- 认真提问先给清晰准确的结论，保持聊天口吻；不确定的事项直说不确定，绝不编造。")
     if enabled.get("multimodal_vision", True):
         lines.append("- 图片已随本轮内联提供（`⟦图N⟧`），直接看图实事求是作答，看不清直说，不调读文件工具。")
-    lines.append("- 不接涉政敏感、擦边、地狱笑话、歧视、网暴与人身攻击；没叫你就 NO_REPLY，叫了就一句话带过。")
+    lines.append("- 不接涉政敏感、擦边、地狱笑话、歧视、网暴与人身攻击；没叫你就 <silent/>，叫了就一句话带过。")
     return "\n".join(lines) + "\n"
 
 
@@ -488,7 +590,13 @@ def _v4_build_memory_section(enabled: Dict[str, bool]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _v4_build_examples(src: str, enabled: Dict[str, bool], max_examples: int = 8) -> str:
+def _v4_build_examples(
+    src: str,
+    enabled: Dict[str, bool],
+    max_examples: int = 8,
+    *,
+    include_follow_repeat: Optional[bool] = None,
+) -> str:
     if not enabled.get("persona_fewshot_examples", True):
         return ""
     ex_sec = _extract_markdown_section(src, "示例")
@@ -501,18 +609,25 @@ def _v4_build_examples(src: str, enabled: Dict[str, bool], max_examples: int = 8
                 cur_q = s[2:].strip()
             elif cur_q and s.startswith("回复："):
                 ans = s[3:].strip()
+                if ans == "NO_REPLY":
+                    ans = "<silent/>"
                 if ans:
                     pairs.append(f"- {cur_q} → {ans}")
                 cur_q = ""
     if len(pairs) < 4:
         base_lines = [
-            ln.strip()
+            ln.strip().replace("→ NO_REPLY", "→ <silent/>")
             for ln in _S_DEFAULT_EXAMPLES.splitlines()
             if ln.strip().startswith("- ")
         ]
         pairs = base_lines
-    # Filter repeat example if repeat_chain disabled
-    if not enabled.get("repeat_chain", True):
+    # Filter repeat example if repeat_chain disabled or native engine handles repeat zero-LLM
+    want_follow_repeat = (
+        bool(include_follow_repeat)
+        if include_follow_repeat is not None
+        else bool(enabled.get("repeat_chain", True))
+    )
+    if not want_follow_repeat:
         pairs = [p for p in pairs if "FOLLOW_REPEAT" not in p]
     if len(pairs) > max_examples:
         step = (len(pairs) - 1) / float(max(1, max_examples - 1))
@@ -533,6 +648,7 @@ def render_v4_constitution(
     plugin_settings: Optional[Dict[str, Dict[str, Any]]] = None,
     *,
     max_chars: int = V4_GEMINI_MAX_CHARS,
+    include_follow_repeat: Optional[bool] = None,
 ) -> str:
     """Conditionally compile the V4 static S-layer constitution (<= 3,500 chars)."""
     import skill_cards as _skill_cards
@@ -543,24 +659,31 @@ def render_v4_constitution(
         enabled: Dict[str, bool] = dict(enabled_plugins)
     else:
         try:
-            cfg = bot_plugins.load_config()
-            enabled = {
-                p.id: bot_plugins.is_enabled(p.id, config=cfg)
-                for p in bot_plugins.list_plugins()
-            }
+            with bot_plugins.host_custom_plugins_disabled():
+                cfg = bot_plugins.load_config()
+                enabled = {
+                    p.id: bot_plugins.is_enabled(p.id, config=cfg)
+                    for p in bot_plugins.list_plugins()
+                }
         except Exception:
             enabled = {}
     src = str(workspace_text or "").lstrip("\ufeff")
     who_block = _extract_who_block(src, max_chars=450)
 
     skill_dir = _skill_cards.render_directory(enabled_plugins=enabled)
-    examples_block = _v4_build_examples(src, enabled, max_examples=8)
+    examples_block = _v4_build_examples(
+        src,
+        enabled,
+        max_examples=8,
+        include_follow_repeat=include_follow_repeat,
+    )
 
     parts = [
         _build_priority_section(src),
         _v4_build_trust_section(enabled),
+        _v4_build_output_format_section(enabled),
         who_block,
-        _v4_build_decision_section(enabled),
+        _v4_build_decision_section(enabled, include_follow_repeat=include_follow_repeat),
         _v4_build_style_section(enabled),
         _v4_build_honesty_section(enabled),
         skill_dir,
@@ -569,7 +692,12 @@ def render_v4_constitution(
     ]
     compiled = "\n".join(p.rstrip("\n") for p in parts if p).rstrip("\n") + "\n"
     if len(compiled) > budget:
-        parts[-1] = _v4_build_examples(src, enabled, max_examples=4)
+        parts[-1] = _v4_build_examples(
+            src,
+            enabled,
+            max_examples=4,
+            include_follow_repeat=include_follow_repeat,
+        )
         compiled = "\n".join(p.rstrip("\n") for p in parts if p).rstrip("\n") + "\n"
     if len(compiled) > budget:
         parts[-1] = ""
@@ -577,6 +705,9 @@ def render_v4_constitution(
     if len(compiled) > budget:
         compiled = compiled[: budget - 1].rstrip() + "\n"
     return compiled
+
+
+_V4_NO_LOOKUP_DIRECTIVE = "⟦本轮禁止 <lookup>，请直接输出 <reply>...</reply> 或 <silent/>⟧"
 
 
 def render_v4_status_header(
@@ -590,8 +721,12 @@ def render_v4_status_header(
     is_task: bool = False,
     allow_local_tools: bool = False,
     web_search_denied: bool = False,
+    allow_lookup: bool = True,
 ) -> str:
-    """Render a clean human-readable V4 status header without cryptic letter codes (<= 60 chars)."""
+    """Render a clean human-readable V4 status header without cryptic letter codes (<= 60 chars for status line).
+
+    When ``allow_lookup=False``, appends an explicit trusted directive forbidding ``<lookup>`` for this turn.
+    """
     scene_prefix = "群" if is_group else "私"
     clean_mode = (mode_label or ("潜水" if is_group else "对话")).replace("⟦", "").replace("⟧", "").replace("｜", "")
     if clean_mode == "管理员点名":
@@ -605,6 +740,8 @@ def render_v4_status_header(
         header = f"⟦{scene_part}｜新人事件{no_web_tag}⟧"
         if len(header) > V2_STATUS_HEADER_MAX_CHARS:
             header = header[: V2_STATUS_HEADER_MAX_CHARS - 1] + "⟧"
+        if not allow_lookup:
+            return f"{header}\n{_V4_NO_LOOKUP_DIRECTIVE}"
         return header
 
     role_short = "管理员" if is_admin else "成员"
@@ -618,10 +755,12 @@ def render_v4_status_header(
 
     fixed_len = len(f"⟦{scene_part}｜({uid})·{role_short}⟧")
     max_name = max(1, V2_STATUS_HEADER_MAX_CHARS - fixed_len)
-    safe_name = _clean_header_token(sender_name or uid, max_len=min(16, max_name))
+    safe_name = _clean_header_token(sender_name or uid, max_len=min(16, max_name), is_admin=is_admin)
     header = f"⟦{scene_part}｜{safe_name}({uid})·{role_short}⟧"
     if len(header) > V2_STATUS_HEADER_MAX_CHARS:
         header = f"⟦{scene_part}｜{uid}·{role_short}⟧"
     if len(header) > V2_STATUS_HEADER_MAX_CHARS:
         header = header[: V2_STATUS_HEADER_MAX_CHARS - 1] + "⟧"
+    if not allow_lookup:
+        return f"{header}\n{_V4_NO_LOOKUP_DIRECTIVE}"
     return header

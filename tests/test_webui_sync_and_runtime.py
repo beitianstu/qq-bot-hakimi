@@ -148,7 +148,10 @@ class TestWebUISandboxAndSchemaSync(IsolatedProjectMixin, unittest.TestCase):
                 ws_text = fh.read()
             with open(self.sb_gemini, "r", encoding="utf-8") as fh:
                 sb_content = fh.read()
-            expected_v2 = bot_plugins.render_sandbox_gemini_md(ws_text, prompt_mode="v2")
+            # Default CORE_ENGINE=native omits FOLLOW_REPEAT from compiled sandbox constitution
+            expected_v2 = bot_plugins.render_sandbox_gemini_md(
+                ws_text, prompt_mode="v2", include_follow_repeat=False
+            )
             self.assertEqual(sb_content, expected_v2)
 
             with open(lean_path, "r", encoding="utf-8") as fh:
@@ -391,13 +394,32 @@ class TestWebUIRuntimeAndSyncEndpoints(IsolatedProjectMixin, unittest.TestCase):
         self.assertEqual(before_env, after_env)
 
     def test_sessions_alias_enrichment_and_archive_query(self):
-        st, s_resp = self._req("GET", "/api/sessions")
-        self.assertEqual(st, 200)
-        sessions = s_resp["data"].get("sessions", [])
-        self.assertEqual(len(sessions), 1)
-        self.assertEqual(sessions[0].get("agy_agent"), "hajimi-chat")
-        self.assertEqual(sessions[0].get("rollover_count"), 2)
-        self.assertEqual(sessions[0].get("agy_session_id"), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        # 1. Native engine (default CORE_ENGINE=native) reads runtime.db:sessions
+        from hakimi.store import runtime_db as rt_db
+        from hakimi.store import sessions as rt_sessions
+
+        rt_path = os.path.join(self.iso_paths["data_dir"], "runtime.db")
+        rt_db.init_db(rt_path)
+        rt_sessions.upsert_session(
+            "g:200001",
+            active_agy_sid="native-sid-200001",
+            model="gemini-3-flash",
+            db_path=rt_path,
+        )
+        st_nat, s_nat = self._req("GET", "/api/sessions")
+        self.assertEqual(st_nat, 200)
+        self.assertEqual(s_nat["data"].get("source"), "runtime-db")
+        nat_sessions = s_nat["data"].get("sessions", [])
+        self.assertEqual(len(nat_sessions), 1)
+        self.assertEqual(nat_sessions[0].get("chat_key"), "g:200001")
+        self.assertEqual(nat_sessions[0].get("agent_session_id"), "native-sid-200001")
+
+        # 2. Native session detail also reads runtime.db messages & metadata
+        st_det, det_resp = self._req("GET", "/api/sessions/g:200001")
+        self.assertEqual(st_det, 200)
+        self.assertEqual(det_resp["data"].get("source"), "runtime-db")
+        self.assertEqual(det_resp["data"].get("chat_key"), "g:200001")
+        self.assertEqual(det_resp["data"].get("agent_session_id"), "native-sid-200001")
 
         st, _ = self._req("GET", "/api/sessions/archive?chat_key=g:200001", auth=False)
         self.assertEqual(st, 401)

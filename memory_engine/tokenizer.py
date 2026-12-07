@@ -18,6 +18,8 @@ import datetime
 import re
 import unicodedata
 
+from . import normalize as _norm
+
 # ---------------------------------------------------------------------------
 # Timezone (Beijing UTC+8)
 # ---------------------------------------------------------------------------
@@ -220,12 +222,32 @@ _NEGATION_RE = re.compile(
     r"(?<![a-zA-Z])(?:not|no|never|don't|doesn't|didn't|won't|can't|cannot|hate|dislike)(?![a-zA-Z]))",
     re.IGNORECASE,
 )
+NEGATION_RE = _NEGATION_RE
+
+
+def count_negation_cues(text: str) -> int:
+    """Count negation/polarity cues after invisible-char stripping and NFKC normalization (MEM-M6)."""
+    if not text:
+        return 0
+    norm = _norm.strip_invisible_and_nfkc(text)
+    if not norm:
+        return 0
+    return len(_NEGATION_RE.findall(norm))
+
+
+def has_negation_cue(text: str) -> bool:
+    """Return True if text contains a genuine negation/opposition cue (MEM-M6)."""
+    if not text:
+        return False
+    norm = _norm.strip_invisible_and_nfkc(text)
+    return bool(norm and _NEGATION_RE.search(norm))
 
 
 def _normalize_nfkc(text: str) -> str:
+    """Strictly O(N) per-char NFKC with combining-mark stripping (eliminates O(N^2) Mn DoS — B-R6 P2-1)."""
     if not text:
         return ""
-    return unicodedata.normalize("NFKC", str(text))
+    return _norm._nfkc_linear(str(text), drop_mn=True)
 
 
 def _strip_non_content_chars(text: str) -> str:
@@ -683,8 +705,8 @@ def text_similarity(text_a: str, text_b: str) -> float:
     dice = (2.0 * overlap) / (len(set_a) + len(set_b))
 
     # Polarity mismatch check: avoid treating opposite statements as near-duplicates
-    neg_a = len(_NEGATION_RE.findall(str_a))
-    neg_b = len(_NEGATION_RE.findall(str_b))
+    neg_a = count_negation_cues(str_a)
+    neg_b = count_negation_cues(str_b)
     if neg_a != neg_b:
         dice *= 0.75
 

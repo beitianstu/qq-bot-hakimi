@@ -22,6 +22,7 @@ from hakimi.infra import proc as _proc
 DEFAULT_IDLE_SECS = 120.0
 DEFAULT_OP_TIMEOUT = 10.0
 DEFAULT_MAX_CONCURRENCY = 2
+MAX_ANIM_FRAMES = 64
 
 
 def _process_image_bytes(raw_bytes: bytes, *, max_dim: int = 1280, quality: int = 82) -> Dict[str, Any]:
@@ -42,13 +43,29 @@ def _process_image_bytes(raw_bytes: bytes, *, max_dim: int = 1280, quality: int 
     try:
         Image.MAX_IMAGE_PIXELS = 25_000_000
         with Image.open(io.BytesIO(raw_bytes)) as im:
-            n_frames = getattr(im, "n_frames", 1)
-            if n_frames > 1:
+            w, h = getattr(im, "size", (0, 0))
+            if w <= 0 or h <= 0 or (w * h) > 25_000_000:
+                return {"ok": False, "error": "image_pixels_exceeded"}
+            # Bounded animated frame probe (NEVER read `im.n_frames`, which walks all frames in huge GIFs!)
+            frame_count = 1
+            if hasattr(im, "seek"):
+                for idx in range(1, MAX_ANIM_FRAMES):
+                    try:
+                        im.seek(idx)
+                        frame_count = idx + 1
+                    except EOFError:
+                        break
+                    except Exception:
+                        break
+            if frame_count > 1:
                 # Stitch up to 3 representative frames (start, middle, end) horizontally
-                picks = sorted({0, n_frames // 2, n_frames - 1})
+                picks = sorted({0, frame_count // 2, frame_count - 1})
                 frames = []
                 for idx in picks:
                     im.seek(idx)
+                    fw, fh = getattr(im, "size", (0, 0))
+                    if fw <= 0 or fh <= 0 or (fw * fh) > 25_000_000:
+                        return {"ok": False, "error": "image_pixels_exceeded"}
                     fr = im.convert("RGB")
                     fr.thumbnail((max_dim // max(1, len(picks)), max_dim))
                     frames.append(fr)
@@ -111,7 +128,7 @@ class MediaHelperClient:
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         project_dir: str = _env.PROJECT_DIR,
     ) -> None:
-        self._idle_secs = max(5.0, float(idle_secs))
+        self._idle_secs = max(0.1, float(idle_secs))
         self._op_timeout = max(1.0, float(op_timeout))
         self._max_concurrency = max(1, int(max_concurrency))
         self._sem: Optional[asyncio.Semaphore] = None
@@ -160,16 +177,27 @@ class MediaHelperClient:
         async def _watchdog() -> None:
             try:
                 while True:
-                    await asyncio.sleep(max(1.0, min(15.0, self._idle_secs / 2.0)))
+                    await asyncio.sleep(max(0.05, min(15.0, self._idle_secs / 2.0)))
                     if not self.is_running:
                         return
                     if (time.monotonic() - self._last_used) >= self._idle_secs:
-                        await self.stop()
-                        return
+                        if await self.stop_if_idle():
+                            return
             except asyncio.CancelledError:
                 pass
 
         self._idle_task = asyncio.create_task(_watchdog())
+
+    async def stop_if_idle(self) -> bool:
+        """Re-check idle deadline under ``io_lock`` before stopping (prevents idle TOCTOU)."""
+        _, io_lock = self._ensure_primitives()
+        async with io_lock:
+            if not self.is_running:
+                return True
+            if (time.monotonic() - self._last_used) < self._idle_secs:
+                return False
+            await self._stop_locked()
+            return True
 
     async def normalize_image(
         self, raw_bytes: bytes, *, max_dim: int = 1280, quality: int = 82
@@ -178,6 +206,7 @@ class MediaHelperClient:
         sem, io_lock = self._ensure_primitives()
         async with sem:
             async with io_lock:
+                pipe_inflight = False
                 try:
                     await self._ensure_started()
                     assert self._proc and self._proc.stdin and self._proc.stdout
@@ -189,12 +218,15 @@ class MediaHelperClient:
                         "max_dim": int(max_dim),
                         "quality": int(quality),
                     }
+                    self._last_used = time.monotonic()
+                    pipe_inflight = True
                     self._proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
                     await asyncio.wait_for(self._proc.stdin.drain(), timeout=self._op_timeout)
                     raw_line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=self._op_timeout)
                     self._last_used = time.monotonic()
                     if not raw_line:
                         raise EOFError("media_helper_eof")
+                    pipe_inflight = False
                     resp = json.loads(raw_line.decode("utf-8", errors="replace"))
                     if resp.get("id") != rid:
                         raise RuntimeError("media_helper_id_mismatch")
@@ -202,6 +234,14 @@ class MediaHelperClient:
                 except Exception as exc:
                     await self._stop_locked()
                     return {"ok": False, "error": f"media_helper_failed:{type(exc).__name__}"}
+                except BaseException:
+                    if pipe_inflight or self.is_running:
+                        stop_task = asyncio.ensure_future(self._stop_locked())
+                        try:
+                            await asyncio.shield(stop_task)
+                        except BaseException:
+                            pass
+                    raise
 
     async def _stop_locked(self) -> None:
         proc = self._proc
@@ -214,16 +254,18 @@ class MediaHelperClient:
         except Exception:
             pass
         if proc.returncode is None:
-            _proc.kill_process_tree(proc, graceful_timeout=0.3, kill_timeout=1.0)
+            await _proc.akill_process_tree(proc, graceful_timeout=0.3, kill_timeout=1.0)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
 
     async def stop(self) -> None:
-        if self._idle_task and not self._idle_task.done():
-            self._idle_task.cancel()
+        cur_task = asyncio.current_task()
+        idle_task = self._idle_task
         self._idle_task = None
+        if idle_task is not None and idle_task is not cur_task and not idle_task.done():
+            idle_task.cancel()
         _, io_lock = self._ensure_primitives()
         async with io_lock:
             await self._stop_locked()

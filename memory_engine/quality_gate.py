@@ -15,74 +15,21 @@ from __future__ import annotations
 import difflib
 import re
 
-from . import db, tokenizer
+from hakimi.infra import sanitize as _infra_san
+
+from . import db, normalize, tokenizer
 
 # ---------------------------------------------------------------------------
-# Prompt Tag / Fence Neutralization Helpers (Shared Contract)
+# Prompt Tag / Fence Neutralization Helpers (Delegated to normalize.py)
 # ---------------------------------------------------------------------------
-# Canonical bracket tags injected by wrapper/history/memory/plugins.
-# Any occurrence inside untrusted chat text, nicknames, profiles, or memories
-# is neutralized by replacing the leading `[` with full-width `［`.
-_FAKE_PROMPT_TAG_RE = re.compile(
-    r"\[(?=\s*(?:"
-    r"cc-connect"
-    r"|权限边界|权限身份|权限"
-    r"|QQ动作权限|可用QQ操作|QQ戳一戳通知|QQ进群通知|QQ消息引用转发"
-    r"|待审入群申请"
-    r"|群聊近期消息记录|群聊触发状态|群聊监听状态|群聊复读规则|群聊复读|群聊新消息|群聊"
-    r"|以上为近期群聊上下文"
-    r"|私聊触发状态|近期私聊消息ID|近期私聊消息记录|近期私聊消息"
-    r"|视觉附件"
-    r"|回复风格补充|回复风格"
-    r"|相关用户长期记忆|近期对话续接|跨群动态与记忆速览"
-    r"|当前引用较早消息|当前引用消息|转发的聊天记录|引用消息中的转发聊天记录|转发聊天记录结束"
-    r"|历史记录查阅|历史聊天记录|历史翻查已关闭|会话归档"
-    r"|表情包库|表情包收藏|只@了你|自定义插件"
-    r"|上下文提醒"
-    r"|插件提示"
-    r"|本轮状态|状态说明|群成员新增|群成员"
-    r"|技能卡|知识页|会话前情|表情候选|常用表情|记忆目录|记忆\+"
-    r"))",
-    re.IGNORECASE,
-)
-
+FAKE_TAG_RE = _infra_san.FAKE_TAG_RE
+QQ_DIRECTIVE_RE = _infra_san.QQ_DIRECTIVE_RE
+_FAKE_PROMPT_TAG_RE = FAKE_TAG_RE
 _QQ_DIRECTIVE_OPEN_RE = re.compile(r"\[\[\s*(?=QQ\s*:)", re.IGNORECASE)
 
-
-def neutralize_prompt_text(text: str) -> str:
-    """Neutralize fake system bracket tags, [[QQ:...]] directives, and prompt fence markers.
-
-    Guarantees that `<<<UNTRUSTED_CHAT_LOG_START>>>`, `<<<UNTRUSTED_CHAT_LOG_END>>>`,
-    `<data>`/`</data>`/`<transcript>`, `⟦...⟧`, `[[QQ:...]]`, and forged system `[标签...]`
-    prefixes never survive verbatim.
-    """
-    if not text:
-        return ""
-    from bot_core import text_sanitize as _text_sanitize
-
-    s = str(text)
-    s = _QQ_DIRECTIVE_OPEN_RE.sub("［［", s)
-    s = _FAKE_PROMPT_TAG_RE.sub("［", s)
-    s = _text_sanitize.neutralize_fake_tags(s)
-    s = _text_sanitize.neutralize_untrusted_delimiters(s, fence_tags=("data", "transcript"))
-    if "<<<" in s:
-        s = s.replace("<<<", "＜＜＜")
-    if ">>>" in s:
-        s = s.replace(">>>", "＞＞＞")
-    return s
-
-
-def sanitize_prompt_singleline(text: str, max_len: int = 0) -> str:
-    """Collapse CR/LF and whitespace to a single line, neutralize tags/fences, and optionally cap length."""
-    if not text:
-        return ""
-    s = re.sub(r"\s+", " ", str(text)).strip()
-    if not s:
-        return ""
-    s = neutralize_prompt_text(s)
-    if max_len and max_len > 0 and len(s) > max_len:
-        s = s[:max_len].rstrip()
-    return s
+neutralize_prompt_text = normalize.neutralize_prompt_text
+sanitize_prompt_singleline = normalize.sanitize_prompt_singleline
+redact_sensitive_text = normalize.redact_sensitive_text
 
 # ---------------------------------------------------------------------------
 # Guardrail 1 — Sensitive Content Regex & Helpers
@@ -101,10 +48,13 @@ SENSITIVE_MEMORY_RE = re.compile(
     r"127\.0\.0\.1|(?<![A-Za-z0-9_])localhost(?![A-Za-z0-9_])|0\.0\.0\.0|"
     r"192\.168\.|(?<!\d)10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?!\d)|"
     r"(?<!\d)172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?!\d)|"
-    # API key / secret prefixes (e.g. sk-..., ghp_..., JWT eyJ..., Bearer ...)
+    # API key / secret prefixes (e.g. sk-..., ghp_..., AIza..., AKIA..., PEM private keys, JWT eyJ..., Bearer ...)
     r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{10,}|"
     r"(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{20,}|"
-    r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|"
+    r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}|"
+    r"(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])|"
+    r"-----BEGIN [A-Z0-9 ]{0,24}PRIVATE KEY-----|"
+    r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|"
     r"(?<![A-Za-z0-9_])Bearer\s+(?:(?=[A-Za-z0-9_./+-]*[\d_./+-])[A-Za-z0-9_./+-]{10,}|[A-Za-z0-9_./+-]{20,})|"
     # Long hex strings (>= 24 hex chars) or long mixed alphanumeric tokens (>= 24 chars with letters+digits),
     # excluding known AI model IDs (claude-..., gemini-..., gpt-..., deepseek-..., qwen-..., llama-..., o1/o3/o4-...)
@@ -134,81 +84,25 @@ SENSITIVE_MEMORY_RE = re.compile(
 
 
 def is_sensitive(text: str) -> bool:
-    """Return True if text matches any sensitive path, URL, LAN IP, secret, token, or ID pattern."""
+    """Return True if normalized text matches any sensitive path, URL, LAN IP, secret, token, or ID pattern."""
     if not text:
         return False
-    return bool(SENSITIVE_MEMORY_RE.search(str(text)))
-
-
-# Pre-L0 redaction patterns: scrub hard secrets & high-risk PII before raw ledger storage,
-# while intentionally preserving ordinary URLs, English prose, and non-Luhn IDs.
-_REDACT_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-_REDACT_EXPLICIT_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
-    r"sk-[A-Za-z0-9_-]{10,}|"
-    r"ghp_[A-Za-z0-9]{20,}|"
-    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)?|"
-    r"Bearer\s+(?:(?=[A-Za-z0-9_./+-]*[\d_./+-])[A-Za-z0-9_./+-]{10,}|[A-Za-z0-9_./+-]{20,})"
-    r")",
-    re.IGNORECASE,
-)
-_REDACT_CRED_ASSIGN_RE = re.compile(
-    r"((?:(?<![A-Za-z])(?:token|password|passwd|api[_\s-]?key|secret)(?![A-Za-z])|密码|口令|密钥))"
-    r"(?:"
-    r"(\s*[:=：是为]\s*)[`\"']?(?:(?=[A-Za-z0-9_./+@!#$*-]*[\d_./+@!#$*-])[A-Za-z0-9_./+@!#$*-]{6,}|[A-Za-z0-9_./+@!#$*-]{10,})[`\"']?"
-    r"|(\s+)[`\"']?(?=[A-Za-z0-9_./+@!#$*-]{8,})(?=[A-Za-z0-9_./+@!#$*-]*[A-Za-z])(?=[A-Za-z0-9_./+@!#$*-]*\d)[A-Za-z0-9_./+@!#$*-]{8,}[`\"']?"
-    r")",
-    re.IGNORECASE,
-)
-_REDACT_CN_ID_RE = re.compile(
-    r"(?<!\d)[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![\dXx])"
-)
-_REDACT_CARD_CAND_RE = re.compile(r"(?<!\d)[34569]\d{15,18}(?!\d)")
-_REDACT_CN_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
-
-
-def _luhn_valid(digits: str) -> bool:
-    if not digits or not digits.isascii() or not digits.isdigit():
+    norm = normalize.strip_invisible_and_nfkc(text)
+    if not norm:
         return False
-    total = 0
-    rev = digits[::-1]
-    for i, ch in enumerate(rev):
-        d = ord(ch) - 48
-        if i % 2 == 1:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return (total % 10) == 0
-
-
-def _redact_non_url_segment(seg: str) -> str:
-    if not seg:
-        return seg
-    out = _REDACT_EXPLICIT_SECRET_RE.sub("[REDACTED:SECRET]", seg)
-    out = _REDACT_CRED_ASSIGN_RE.sub(
-        lambda m: f"{m.group(1)}{m.group(2) or m.group(3) or ''}[REDACTED:SECRET]",
-        out,
-    )
-    out = _REDACT_CN_ID_RE.sub("[REDACTED:ID]", out)
-    out = _REDACT_CARD_CAND_RE.sub(
-        lambda m: "[REDACTED:CARD]" if _luhn_valid(m.group(0)) else m.group(0),
-        out,
-    )
-    out = _REDACT_CN_PHONE_RE.sub("[REDACTED:PHONE]", out)
-    return out
-
-
-from hakimi.infra.sanitize import redact_sensitive_text  # noqa: E402,F401
+    return bool(SENSITIVE_MEMORY_RE.search(norm))
 
 
 def find_sensitive_matches(text: str) -> list[str]:
-    """Return deduplicated list of sensitive substrings found in text (preserving order)."""
+    """Return deduplicated list of sensitive substrings found in normalized text (preserving order)."""
     if not text:
+        return []
+    norm = normalize.strip_invisible_and_nfkc(text)
+    if not norm:
         return []
     matches: list[str] = []
     seen: set[str] = set()
-    for m in SENSITIVE_MEMORY_RE.finditer(str(text)):
+    for m in SENSITIVE_MEMORY_RE.finditer(norm):
         val = m.group(0)[:64]
         key = val.lower()
         if key not in seen:
@@ -248,7 +142,7 @@ _SYNTHETIC_BLOCK_DETECT_RE = re.compile(
     r"表情包库|表情包收藏|只@了你|自定义插件)\b"
     r"|^\s*【(?:前情摘要|近期对话|人物关系|群聊动态速览)】"
     r"|^\s*Sender\s*[:：]"
-    r"|\[\[QQ:[^\]]*\]\]"
+    r"|\[\[QQ:[^\[\]]*\]\]"
     r"|<<<UNTRUSTED_CHAT_LOG)",
     re.MULTILINE,
 )
@@ -272,12 +166,14 @@ def score_memory_quality(text: str) -> tuple[int, list[str]]:
     """Score a memory candidate on 0..100 and return (score, flags).
 
     Candidates with score < 40 (QUALITY_REJECT_THRESHOLD) are rejected.
+    Normalizes invisible chars + NFKC before scanning META_MEMORY_RE / fake tags / directives (MEM-H1).
     """
     s = str(text or "").strip()
+    norm_s = normalize.strip_invisible_and_nfkc(s).strip()
     score = 100
     flags: list[str] = []
 
-    if len(s) < 6:
+    if len(norm_s) < 6:
         score -= 80
         flags.append("too_short")
 
@@ -285,24 +181,29 @@ def score_memory_quality(text: str) -> tuple[int, list[str]]:
         score -= 65
         flags.append("too_long")
 
-    if tokenizer.is_trivial_message(s):
+    if tokenizer.is_trivial_message(norm_s):
         score -= 70
         flags.append("trivial")
 
-    if META_MEMORY_RE.search(s):
+    if META_MEMORY_RE.search(norm_s):
         # Single meta-memory / prompt-injection flag must reject (< 40)
         score -= 65
         flags.append("meta_memory_pollution")
 
-    if tokenizer.compute_3gram_repetition_ratio(s) > 0.7:
+    if tokenizer.compute_3gram_repetition_ratio(norm_s) > 0.7:
         # Single looping / spam 3-gram repetition flag must reject (< 40)
         score -= 65
         flags.append("repetitive_3gram")
-    elif _has_short_block_repetition(s):
+    elif _has_short_block_repetition(norm_s):
         score -= 65
         flags.append("repetitive_block")
 
-    if _SYNTHETIC_BLOCK_DETECT_RE.search(s):
+    if (
+        _SYNTHETIC_BLOCK_DETECT_RE.search(norm_s)
+        or FAKE_TAG_RE.search(norm_s)
+        or QQ_DIRECTIVE_RE.search(norm_s)
+        or _QQ_DIRECTIVE_OPEN_RE.search(norm_s)
+    ):
         score -= 80
         flags.append("synthetic_block")
 
@@ -336,7 +237,7 @@ def normalize_fact_key(raw_key: str) -> str:
     """
     if not raw_key:
         return ""
-    s = str(raw_key).strip()
+    s = normalize.strip_invisible_and_nfkc(raw_key).strip()
     if not s:
         return ""
 
@@ -564,6 +465,19 @@ def check_write_candidate(
             "fact_key": "",
             "matched_id": "",
             "sensitive_matches": sensitive_matches,
+        }
+
+    # Guardrail 1a-2: Control tokens (NO_REPLY/FOLLOW_REPEAT/[SILENT]), CoT leaks, and upstream errors
+    if is_polluted_memory_field(clean_text, privileged=False):
+        return {
+            "allowed": False,
+            "action": "reject",
+            "reason": "polluted_control_or_error",
+            "quality_score": 0,
+            "quality_flags": quality_flags + ["polluted_control_or_error"],
+            "fact_key": "",
+            "matched_id": "",
+            "sensitive_matches": [],
         }
 
     # Guardrail 1b: Scope isolation boundary
@@ -800,22 +714,89 @@ _UPSTREAM_ERROR_RE = re.compile(
 _QQ_DIRECTIVE_RE = re.compile(r"\[\[QQ:[^\]]+\]\]")
 
 
-def is_unworthy_storage_text(text: str, role: str = "user") -> bool:
+_STORAGE_FALLBACK_ERR_RE = re.compile(
+    r"(?:^这个我接不住|Traceback\s*\(most\s+recent\s+call\s+last\))",
+    re.IGNORECASE,
+)
+
+
+def is_upstream_storage_error(text: str, role: str = "user") -> bool:
+    """Return True for raw upstream error dumps / fallback notices, preserving normal Chinese questions."""
+    raw = normalize.strip_invisible_and_nfkc(text).strip()
+    if not raw:
+        return False
+    if _infra_san.is_upstream_error_text(raw):
+        return True
+    if _STORAGE_FALLBACK_ERR_RE.search(raw):
+        return True
+    return False
+
+
+def is_control_storage_text(text: str, role: str = "user", *, privileged: bool = False) -> bool:
+    """Return True if ``text`` is a raw control token / CoT bleed unworthy of memory storage.
+
+    Preserves legitimate user questions (e.g. "NO_REPLY 为什么会泄漏到群里？",
+    "[SILENT] 和 [SKIP] 也要一起拦截吗？", "<thought> 标签怎么处理") and privileged Admin DM
+    assistant discussions, while rejecting standalone control tokens, glued CoT bleeds
+    (``NO_REPLYformat``, ``NO_REPLYThe user...``), and leaked thought boundaries.
+    """
+    raw = normalize.strip_invisible_and_nfkc(text).strip()
+    if not raw:
+        return True
+    if _CONTROL_REPLY_RE.match(raw):
+        return True
+    norm_role = str(role or "user").strip().lower() or "user"
+    if _infra_san.is_silent_marker_only(raw) or _infra_san.is_follow_repeat_only(raw):
+        return True
+    if norm_role == "assistant":
+        if privileged:
+            return bool(_infra_san.has_thought_leak(raw, privileged=True))
+        if _infra_san.is_control_token_text(raw, strict_bleed=True, check_embedded=True, privileged=False):
+            return True
+        folded = _infra_san._fold_for_probe(raw)
+        if _infra_san._GLUED_BLEED_SILENT_RE.search(folded) or _infra_san._GLUED_BLEED_FOLLOW_RE.search(folded):
+            return True
+        return False
+    # User messages: block standalone tokens, glued CoT bleeds, and hard model boundaries,
+    # while allowing natural questions that start with "NO_REPLY ..." or "[SILENT] ...".
+    if _infra_san.has_thought_leak(raw, privileged=True):
+        return True
+    folded = _infra_san._fold_for_probe(raw)
+    if _infra_san._GLUED_BLEED_SILENT_RE.search(folded) or _infra_san._GLUED_BLEED_FOLLOW_RE.search(folded):
+        return True
+    return False
+
+
+def is_polluted_memory_field(text: Any, *, privileged: bool = False) -> bool:
+    """Return True if a distilled memory/profile/handoff field contains control tokens, CoT leaks, or upstream errors."""
+    raw = normalize.strip_invisible_and_nfkc(text).strip()
+    if not raw:
+        return False
+    if is_control_storage_text(raw, role="assistant", privileged=privileged):
+        return True
+    if (not privileged) and _infra_san.has_embedded_control_token(raw, include_follow_repeat=True):
+        return True
+    if (not privileged) and is_upstream_storage_error(raw, role="assistant"):
+        return True
+    return False
+
+
+def is_unworthy_storage_text(text: str, role: str = "user", *, privileged: bool = False) -> bool:
     """Return True for empty text, control tokens, upstream error dumps, or pure synthetic blocks."""
     if not text:
         return True
     raw = str(text).strip()
     if not raw:
         return True
-    if _CONTROL_REPLY_RE.match(raw):
+    if is_control_storage_text(raw, role=role, privileged=privileged):
         return True
-    if _UPSTREAM_ERROR_RE.search(raw):
+    if (not privileged) and is_upstream_storage_error(raw, role=role):
         return True
 
     cleaned = strip_synthetic_blocks(raw)
     if not cleaned:
         return True
-    if _CONTROL_REPLY_RE.match(cleaned):
+    if is_control_storage_text(cleaned, role=role, privileged=privileged):
         return True
 
     if role == "assistant":

@@ -10,10 +10,12 @@ Preserves backwards compatibility with existing callers (`agy-acp-wrapper.py`,
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import importlib
 import inspect
 import os
 import sys
+from typing import Any
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
@@ -21,26 +23,59 @@ if _SCRIPT_DIR not in sys.path:
 
 import bot_env  # noqa: E402,F401  (loads bot.env before reading settings)
 
-try:
-    import bot_plugins as _bot_plugins  # noqa: E402
-except Exception:
-    _bot_plugins = None
+_BOT_PLUGINS_UNSET = object()
+_bot_plugins: Any = _BOT_PLUGINS_UNSET
 
 
-def _plugin_enabled(plugin_id: str, default: bool = True) -> bool:
-    if _bot_plugins is None:
+def _get_bot_plugins():
+    """Lazy-import ``bot_plugins`` ONLY when callers do not pass pure-data plugin snapshots."""
+    global _bot_plugins
+    if _bot_plugins is _BOT_PLUGINS_UNSET:
+        try:
+            import bot_plugins as _bp
+
+            _bot_plugins = _bp
+        except Exception:
+            _bot_plugins = None
+    return _bot_plugins
+
+
+def _plugin_enabled(
+    plugin_id: str,
+    default: bool = True,
+    *,
+    enabled_plugins: Mapping[str, Any] | None = None,
+) -> bool:
+    if isinstance(enabled_plugins, Mapping):
+        if plugin_id in enabled_plugins:
+            return bool(enabled_plugins[plugin_id])
+        return default
+    bp = _get_bot_plugins()
+    if bp is None:
         return default
     try:
-        return bool(_bot_plugins.is_enabled(plugin_id))
+        return bool(bp.is_enabled(plugin_id))
     except Exception:
         return default
 
 
-def _plugin_setting(plugin_id: str, key: str, default=None):
-    if _bot_plugins is None:
+def _plugin_setting(
+    plugin_id: str,
+    key: str,
+    default=None,
+    *,
+    plugin_settings: Mapping[str, Any] | None = None,
+):
+    if isinstance(plugin_settings, Mapping):
+        entry = plugin_settings.get(plugin_id)
+        if isinstance(entry, Mapping) and key in entry:
+            return entry[key]
+        return default
+    bp = _get_bot_plugins()
+    if bp is None:
         return default
     try:
-        return _bot_plugins.get_setting(plugin_id, key, default)
+        return bp.get_setting(plugin_id, key, default)
     except Exception:
         return default
 
@@ -69,7 +104,10 @@ MEMORY_DB_PATH = _db.default_db_path()
 EXTRACTOR_CWD = _db.default_extractor_cwd()
 MEMORY_MODEL = os.environ.get("MEMORY_MODEL", "gemini-4-neon").strip() or "gemini-4-neon"
 MEMORY_EFFORT = os.environ.get("MEMORY_EFFORT", "low").strip() or "low"
-MEMORY_ENABLED = _db.is_memory_enabled()
+_STARTUP_MEMORY_ENABLED = _db.is_memory_enabled()
+_STARTUP_MEMORY_ENV = os.environ.get("USER_MEMORY_ENABLED")
+_SAW_MEMORY_ENABLED_TRUE = bool(_STARTUP_MEMORY_ENABLED)
+MEMORY_ENABLED = _STARTUP_MEMORY_ENABLED
 MEMORY_MAX_CONCURRENT_JOBS = _db.get_env_int("MEMORY_MAX_CONCURRENT_JOBS", 2)
 
 SENSITIVE_MEMORY_RE = _quality_gate.SENSITIVE_MEMORY_RE
@@ -137,8 +175,24 @@ def get_db_path(db_path: str | None = None) -> str:
     return MEMORY_DB_PATH or _db.default_db_path()
 
 
+def _is_memory_enabled() -> bool:
+    """Dynamically check live ``db.is_memory_enabled()`` (MEM-L2) while honoring explicit ``MEMORY_ENABLED=False`` patches."""
+    global _SAW_MEMORY_ENABLED_TRUE
+    if MEMORY_ENABLED:
+        _SAW_MEMORY_ENABLED_TRUE = True
+    live = _db.is_memory_enabled()
+    if not live:
+        return False
+    if not MEMORY_ENABLED:
+        if _SAW_MEMORY_ENABLED_TRUE:
+            return False
+        if os.environ.get("USER_MEMORY_ENABLED") == _STARTUP_MEMORY_ENV:
+            return False
+    return True
+
+
 def _is_enabled() -> bool:
-    return bool(MEMORY_ENABLED) and _db.is_memory_enabled()
+    return _is_memory_enabled()
 
 
 def _now_str(ts: int | None = None) -> str:
@@ -193,16 +247,17 @@ def record_chat_message(
     auto_consolidate: bool = True,
     ts: int | None = None,
     db_path: str | None = None,
+    enabled_plugins: Mapping[str, Any] | None = None,
 ) -> dict:
     """Persist a clean chat message into `raw_messages` (<1ms) and trigger async
     window consolidation when high-signal or full-window thresholds fire.
     """
-    if not _is_enabled():
+    if not _is_memory_enabled():
         return {"recorded": False, "reason": "disabled", "should_consolidate": False}
 
-    ext_on = _plugin_enabled("memory_extraction")
-    cont_on = _plugin_enabled("memory_continuity")
-    rec_on = _plugin_enabled("memory_recall")
+    ext_on = _plugin_enabled("memory_extraction", enabled_plugins=enabled_plugins)
+    cont_on = _plugin_enabled("memory_continuity", enabled_plugins=enabled_plugins)
+    rec_on = _plugin_enabled("memory_recall", enabled_plugins=enabled_plugins)
     if not ext_on and not cont_on and not rec_on:
         return {"recorded": False, "reason": "plugin_disabled", "should_consolidate": False}
     if not ext_on:
@@ -263,6 +318,8 @@ def build_prompt_memory_blocks(
     is_lurking: bool = False,
     prompt_mode: str = "",
     recent_context: str = "",
+    enabled_plugins: Mapping[str, Any] | None = None,
+    plugin_settings: Mapping[str, Any] | None = None,
 ) -> dict:
     """Assemble continuity (first turn only) + L0 hot profiles + L2 hybrid recall.
 
@@ -281,12 +338,14 @@ def build_prompt_memory_blocks(
         "omitted": [],
         "relations": [],
         "gate_info": {},
+        "has_untrusted_group_data": False,
+        "taint_reasons": [],
     }
-    if not _is_enabled():
+    if not _is_memory_enabled():
         return empty
 
-    rec_on = _plugin_enabled("memory_recall")
-    cont_on = _plugin_enabled("memory_continuity")
+    rec_on = _plugin_enabled("memory_recall", enabled_plugins=enabled_plugins)
+    cont_on = _plugin_enabled("memory_continuity", enabled_plugins=enabled_plugins)
     if not rec_on and not cont_on:
         return empty
 
@@ -298,7 +357,9 @@ def build_prompt_memory_blocks(
     continuity_block = ""
     if cont_on and is_first_turn and chat_key:
         try:
-            cont_max_chars = int(_plugin_setting("memory_continuity", "max_chars", 2400))
+            cont_max_chars = int(
+                _plugin_setting("memory_continuity", "max_chars", 2400, plugin_settings=plugin_settings)
+            )
         except (TypeError, ValueError):
             cont_max_chars = 2400
         try:
@@ -327,17 +388,25 @@ def build_prompt_memory_blocks(
         "omitted": [],
         "relations": [],
         "gate_info": {},
+        "has_untrusted_group_data": False,
+        "taint_reasons": [],
     }
     if rec_on:
         try:
-            rec_max_chars = int(_plugin_setting("memory_recall", "max_chars_override", 0) or 0)
+            rec_max_chars = int(
+                _plugin_setting("memory_recall", "max_chars_override", 0, plugin_settings=plugin_settings) or 0
+            )
         except (TypeError, ValueError):
             rec_max_chars = 0
         try:
-            rec_max_items = int(_plugin_setting("memory_recall", "max_items_override", 0) or 0)
+            rec_max_items = int(
+                _plugin_setting("memory_recall", "max_items_override", 0, plugin_settings=plugin_settings) or 0
+            )
         except (TypeError, ValueError):
             rec_max_items = 0
-        rec_group_mem = bool(_plugin_setting("memory_recall", "group_memory_enabled", True))
+        rec_group_mem = bool(
+            _plugin_setting("memory_recall", "group_memory_enabled", True, plugin_settings=plugin_settings)
+        )
         try:
             rec_kwargs = dict(
                 sender_id=uid,
@@ -377,6 +446,37 @@ def build_prompt_memory_blocks(
     if memory_block:
         blocks.append(memory_block)
 
+    gate_info = recall.get("gate_info") or {}
+    taint_reasons: list[str] = []
+    for r in recall.get("taint_reasons") or ():
+        r_str = str(r or "").strip()
+        if r_str and r_str not in taint_reasons:
+            taint_reasons.append(r_str)
+    has_untrusted_group_data = bool(recall.get("has_untrusted_group_data")) or bool(taint_reasons)
+
+    is_cross_group_ctx = bool(
+        is_group
+        or (isinstance(gate_info, dict) and gate_info.get("admin_cross_group"))
+        or bool(briefing_block)
+    )
+    if continuity_block and is_cross_group_ctx:
+        if "continuity_group_raw" not in taint_reasons:
+            taint_reasons.append("continuity_group_raw")
+        has_untrusted_group_data = True
+
+    # B-P1-4: Admin DM sessions must taint when DM continuity_block or anaphora_open_threads are injected
+    admin_id_set = {_sanitize_uid(x) for x in (admin_ids or ()) if _sanitize_uid(x)}
+    is_admin_dm = (not is_group) and (bool(is_admin) or (bool(uid) and uid in admin_id_set))
+    if is_admin_dm:
+        if continuity_block:
+            if "continuity_dm_handoff" not in taint_reasons:
+                taint_reasons.append("continuity_dm_handoff")
+            has_untrusted_group_data = True
+        if isinstance(gate_info, dict) and gate_info.get("anaphora_open_threads"):
+            if "anaphora_open_threads" not in taint_reasons:
+                taint_reasons.append("anaphora_open_threads")
+            has_untrusted_group_data = True
+
     return {
         "continuity_block": continuity_block,
         "l0_block": recall.get("l0_block") or "",
@@ -387,8 +487,10 @@ def build_prompt_memory_blocks(
         "selected": recall.get("selected") or [],
         "omitted": recall.get("omitted") or [],
         "relations": recall.get("relations") or [],
-        "gate_info": recall.get("gate_info") or {},
+        "gate_info": gate_info,
         "query_embedding": recall.get("query_embedding"),
+        "has_untrusted_group_data": has_untrusted_group_data,
+        "taint_reasons": taint_reasons,
     }
 
 
@@ -480,13 +582,20 @@ def build_wiki_index_block(
     user_id: str = "",
     peer_uids: list | tuple | set | None = None,
     db_path: str | None = None,
-) -> str:
+    wrap_fence: bool = True,
+    return_meta: bool = False,
+    enabled_plugins: Mapping[str, Any] | None = None,
+    plugin_settings: Mapping[str, Any] | None = None,
+) -> str | dict:
     """Build compact V4 Layer-3 wiki directory index strictly scoped to this chat."""
-    if not _is_enabled() or not _plugin_enabled("memory_recall"):
-        return ""
-    rec_group_mem = bool(_plugin_setting("memory_recall", "group_memory_enabled", True))
+    empty_meta = {"block": "", "has_untrusted_group_data": False, "taint_reasons": []}
+    if not _is_memory_enabled() or not _plugin_enabled("memory_recall", enabled_plugins=enabled_plugins):
+        return dict(empty_meta) if return_meta else ""
+    rec_group_mem = bool(
+        _plugin_setting("memory_recall", "group_memory_enabled", True, plugin_settings=plugin_settings)
+    )
     try:
-        return _retrieve.build_wiki_index_block(
+        kwargs = dict(
             is_group=is_group,
             group_id=_sanitize_uid(group_id) if is_group else "",
             user_id=_sanitize_uid(user_id),
@@ -494,9 +603,24 @@ def build_wiki_index_block(
             group_memory_enabled=False if not rec_group_mem else None,
             db_path=get_db_path(db_path),
         )
+        if _fn_accepts_kw(_retrieve.build_wiki_index_block, "wrap_fence"):
+            kwargs["wrap_fence"] = bool(wrap_fence)
+        if return_meta and _fn_accepts_kw(_retrieve.build_wiki_index_block, "return_meta"):
+            kwargs["return_meta"] = True
+        res = _retrieve.build_wiki_index_block(**kwargs)
+        if return_meta:
+            if isinstance(res, dict):
+                return res
+            blk = str(res or "")
+            return {
+                "block": blk,
+                "has_untrusted_group_data": bool(blk),
+                "taint_reasons": ["wiki_index_group_entities"] if blk else [],
+            }
+        return str(res or "")
     except Exception as exc:
         _log_err("build_wiki_index_block", exc)
-        return ""
+        return dict(empty_meta) if return_meta else ""
 
 
 def query_wiki_page(
@@ -509,18 +633,26 @@ def query_wiki_page(
     who: str = "",
     limit: int = 5,
     db_path: str | None = None,
+    wrap_fence: bool = True,
+    enabled_plugins: Mapping[str, Any] | None = None,
+    plugin_settings: Mapping[str, Any] | None = None,
 ) -> dict:
     """Query active Layer-2 wiki memories strictly within ``db.allowed_scopes_for_chat``."""
-    if not _is_enabled() or not _plugin_enabled("memory_recall"):
+    if not _is_memory_enabled() or not _plugin_enabled("memory_recall", enabled_plugins=enabled_plugins):
+        body = "[知识页]\n（长期记忆功能未开启）"
         return {
             "ok": False,
             "items": [],
-            "block": "<data src=wiki>\n[知识页]\n（长期记忆功能未开启）\n</data>",
+            "body": body,
+            "block": f"<data src=wiki>\n{body}\n</data>" if wrap_fence else body,
+            "has_untrusted_group_data": False,
+            "taint_reasons": [],
         }
-    rec_group_mem = bool(_plugin_setting("memory_recall", "group_memory_enabled", True))
+    rec_group_mem = bool(
+        _plugin_setting("memory_recall", "group_memory_enabled", True, plugin_settings=plugin_settings)
+    )
     try:
-        return _retrieve.query_wiki_page(
-            query,
+        kwargs = dict(
             is_group=is_group,
             group_id=_sanitize_uid(group_id) if is_group else "",
             user_id=_sanitize_uid(user_id),
@@ -530,12 +662,29 @@ def query_wiki_page(
             group_memory_enabled=False if not rec_group_mem else None,
             db_path=get_db_path(db_path),
         )
+        if _fn_accepts_kw(_retrieve.query_wiki_page, "wrap_fence"):
+            kwargs["wrap_fence"] = bool(wrap_fence)
+        res = _retrieve.query_wiki_page(query, **kwargs)
+        if isinstance(res, dict):
+            has_untrusted = bool(res.get("has_untrusted_group_data", False))
+            res["has_untrusted_group_data"] = has_untrusted
+            res["taint_reasons"] = list(
+                res.get("taint_reasons")
+                or (["wiki_untrusted_group"] if has_untrusted else [])
+            )
+            if "body" not in res:
+                res["body"] = str(res.get("block") or "")
+        return res
     except Exception as exc:
         _log_err("query_wiki_page", exc)
+        body = "[知识页]\n（知识页查询异常）"
         return {
             "ok": False,
             "items": [],
-            "block": "<data src=wiki>\n[知识页]\n（知识页查询异常）\n</data>",
+            "body": body,
+            "block": f"<data src=wiki>\n{body}\n</data>" if wrap_fence else body,
+            "has_untrusted_group_data": False,
+            "taint_reasons": [],
         }
 
 

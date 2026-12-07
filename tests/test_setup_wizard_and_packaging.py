@@ -147,11 +147,17 @@ class TestSetupWizardApplySetup(_SetupAndPackagingTestBase):
             "agy_found": True,
         }
 
-        rendered_sandbox = "# 哈基米人设\n测试沙箱渲染内容。\n<!-- rendered-via-plugins -->\n"
+        from bot_core import sandbox_sync as _sandbox_sync
+        import prompt_spec as _prompt_spec
+
         with mock.patch.object(
+            _sandbox_sync,
+            "sync_chat_sandbox",
+            wraps=_sandbox_sync.sync_chat_sandbox,
+        ) as mock_sync, mock.patch.object(
             bot_plugins,
             "render_sandbox_gemini_md",
-            return_value=rendered_sandbox,
+            side_effect=AssertionError("setup_wizard must use builtins_only=True host-isolated sync"),
         ) as mock_render:
             res = setup_wizard.apply_setup(
                 self.proj_dir,
@@ -161,13 +167,23 @@ class TestSetupWizardApplySetup(_SetupAndPackagingTestBase):
             )
 
         self.assertTrue(res["sandbox_synced"])
-        mock_render.assert_called_once()
-        self.assertEqual(mock_render.call_args[0][0], src_persona)
+        mock_sync.assert_called_once()
+        mock_render.assert_not_called()
 
-        # Verify chat-sandbox/GEMINI.md contains compiled output and workspace/GEMINI.md is intact
+        # Verify chat-sandbox/GEMINI.md and hajimi-chat.md are compiled & synced while workspace/GEMINI.md stays intact
         sb_gemini = os.path.join(self.proj_dir, "chat-sandbox", "GEMINI.md")
+        sb_agent = os.path.join(self.proj_dir, "chat-sandbox", ".agents", "agents", "hajimi-chat.md")
+        self.assertTrue(os.path.isfile(sb_gemini))
+        self.assertTrue(os.path.isfile(sb_agent))
         with open(sb_gemini, "r", encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), rendered_sandbox)
+            sb_content = fh.read()
+        self.assertTrue(sb_content.startswith("# 哈基米人设"))
+        self.assertIn("安全与权限 > 诚实不编造 > 角色扮演", sb_content)
+        self.assertLessEqual(len(sb_content), _prompt_spec.V4_GEMINI_MAX_CHARS)
+        with open(sb_agent, "r", encoding="utf-8") as fh:
+            agent_content = fh.read()
+        self.assertIn("name: hajimi-chat", agent_content)
+        self.assertIn("安全与权限 > 诚实不编造 > 角色扮演", agent_content)
         with open(ws_gemini, "r", encoding="utf-8") as fh:
             self.assertEqual(fh.read(), src_persona)
 
@@ -749,20 +765,13 @@ print(json.dumps({
         for fname in build_packages.CORE_PY_FILES:
             with open(os.path.join(fake_proj, fname), "w", encoding="utf-8") as fh:
                 fh.write(f"# stub {fname}\n")
-        for subpkg in ("bot_core", "memory_engine", "plugins", "webui"):
+        for subpkg in ("hakimi", "bot_core", "memory_engine", "plugins", "webui"):
             os.makedirs(os.path.join(fake_proj, subpkg), exist_ok=True)
             with open(os.path.join(fake_proj, subpkg, "__init__.py"), "w", encoding="utf-8") as fh:
                 fh.write("")
         os.makedirs(os.path.join(fake_proj, "workspace"), exist_ok=True)
         with open(os.path.join(fake_proj, "workspace", "GEMINI.md"), "w", encoding="utf-8") as fh:
             fh.write("# Persona\n")
-        os.makedirs(os.path.join(fake_proj, "patches"), exist_ok=True)
-        with open(
-            os.path.join(fake_proj, "patches", "cc-connect-local.patch"),
-            "w",
-            encoding="utf-8",
-        ) as fh:
-            fh.write("# patch\n")
         for rel_tpl in (
             "CHARACTER_CARD_PUBLIC.md",
             "README_PACKAGE.md",
@@ -777,15 +786,24 @@ print(json.dumps({
 
         with mock.patch.object(build_packages, "PROJECT_DIR", fake_proj), \
              mock.patch.object(build_packages, "INSTALLER_DIR", fake_installer):
-            # Case 1: Absent LICENSE / THIRD_PARTY_LICENSES must not fail
+            # Case 1: Absent LICENSE / THIRD_PARTY_LICENSES / optional patches/cc-connect-local.patch must not fail
             stage_absent = os.path.join(self.proj_dir, "stage_absent")
             build_packages._stage_common(stage_absent)
             self.assertFalse(os.path.exists(os.path.join(stage_absent, "LICENSE")))
             self.assertFalse(os.path.exists(os.path.join(stage_absent, "THIRD_PARTY_LICENSES")))
+            self.assertFalse(os.path.exists(os.path.join(stage_absent, "patches", "cc-connect-local.patch")))
             self.assertTrue(os.path.isfile(os.path.join(stage_absent, "bot_runner.py")))
+            self.assertTrue(os.path.isfile(os.path.join(stage_absent, "hakimi", "__init__.py")))
             self.assertTrue(os.path.isfile(os.path.join(stage_absent, "data", "run", ".gitkeep")))
 
-            # Case 2: Present LICENSE and THIRD_PARTY_LICENSES are copied cleanly (filtering junk)
+            # Case 2: Present LICENSE, THIRD_PARTY_LICENSES, and optional patch are copied cleanly (filtering junk)
+            os.makedirs(os.path.join(fake_proj, "patches"), exist_ok=True)
+            with open(
+                os.path.join(fake_proj, "patches", "cc-connect-local.patch"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write("# patch\n")
             with open(os.path.join(fake_proj, "LICENSE"), "w", encoding="utf-8") as fh:
                 fh.write("MIT License\nCopyright (c) Test\n")
             tp_dir = os.path.join(fake_proj, "THIRD_PARTY_LICENSES")
@@ -800,8 +818,10 @@ print(json.dumps({
 
             staged_license = os.path.join(stage_present, "LICENSE")
             staged_tp = os.path.join(stage_present, "THIRD_PARTY_LICENSES", "cc-connect-LICENSE.txt")
+            staged_patch = os.path.join(stage_present, "patches", "cc-connect-local.patch")
             self.assertTrue(os.path.isfile(staged_license))
             self.assertTrue(os.path.isfile(staged_tp))
+            self.assertTrue(os.path.isfile(staged_patch))
             self.assertFalse(
                 os.path.exists(os.path.join(stage_present, "THIRD_PARTY_LICENSES", ".DS_Store"))
             )

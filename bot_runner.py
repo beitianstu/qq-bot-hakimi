@@ -1,24 +1,21 @@
 #!/usr/bin/env python3
-"""Cross-platform runner, supervisor, and diagnostics CLI for the QQ Bot.
+"""Cross-platform native runner, lifecycle manager, and diagnostics CLI for the QQ Bot.
 
 Zero external dependencies (Python 3.9+ stdlib only; macOS, Linux, Windows).
 
 Subcommands:
-    start             Run cc-connect in foreground (with ws-guard supervised in background)
-    start-bg          Start ws-guard + cc-connect completely in background
-    stop              Stop cc-connect and ws-guard (and their supervisors)
-    stop-all          Stop bot services and Web UI
-    restart           Stop and start-bg (validates config before stopping)
-    restart-ws-guard  Restart only ws-guard without touching cc-connect
-    status [--json]   Show process states, PIDs, and local port reachability
+    start             Run native hakimi-supervisor (hakimi-core + hakimi-worker) in foreground
+    start-bg          Start native hakimi-supervisor completely in background
+    stop              Stop native bot daemons (hakimi-supervisor, hakimi-core, hakimi-worker)
+    stop-all          Stop native bot daemons and Web UI
+    restart           Stop and start-bg (validates bot.env before stopping)
+    restart-ws-guard  Hot-reload hakimi-core config & policies via Control API
+    status [--json]   Show native process states, PIDs, and local port reachability
     webui <action>    Manage local Web UI (start|stop|restart|status|fg|open)
     napcat <action>   Manage NapCat container / check native reachability (up|down|status|logs)
-    sync-sandbox      Atomically copy workspace/GEMINI.md -> chat-sandbox/GEMINI.md
+    sync-sandbox      Atomically compile workspace/GEMINI.md -> chat-sandbox/GEMINI.md & hajimi-chat.md
     doctor            Run full environment, config, NapCat, and service diagnostics
-
-Internal supervisor modes:
-    --supervise-ws-guard   Daemon loop supervising onebot-ws-guard.py
-    --supervise-cc         Daemon loop supervising cc-connect
+    pin-agy           Pin verified agy CLI binary into BOT_AGY_HOME/bin/
 """
 
 import argparse
@@ -37,8 +34,9 @@ import sys
 import tempfile
 import threading
 import time
-import traceback
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 
 
@@ -86,7 +84,7 @@ import file_lock  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Path & PID file helpers
+# Path, PID file & log rotation helpers
 # ---------------------------------------------------------------------------
 
 def _paths(project_dir):
@@ -96,7 +94,6 @@ def _paths(project_dir):
     return {
         "root": root,
         "env": os.path.join(root, "bot.env"),
-        "config": os.path.join(root, "config.toml"),
         "compose": os.path.join(root, "docker-compose.napcat.yml"),
         "data_dir": data_dir,
         "run_dir": run_dir,
@@ -105,30 +102,13 @@ def _paths(project_dir):
         "workspace_gemini": os.path.join(root, "workspace", "GEMINI.md"),
         "sandbox_gemini": os.path.join(root, "chat-sandbox", "GEMINI.md"),
         "napcat_webui_json": os.path.join(root, "napcat", "config", "webui.json"),
-        "guard_script": os.path.join(root, "onebot-ws-guard.py"),
-        "ws_guard_log": os.path.join(data_dir, "ws-guard.log"),
-        "cc_log": os.path.join(data_dir, "cc-connect.log"),
         "webui_log": os.path.join(data_dir, "webui.log"),
-        "pid_ws_sup": os.path.join(run_dir, "ws-guard-supervisor.pid"),
-        "pid_ws_worker": os.path.join(run_dir, "ws-guard-worker.pid"),
-        "pid_start": os.path.join(run_dir, "start.pid"),
-        "pid_cc": os.path.join(run_dir, "cc-connect.pid"),
         "pid_webui": os.path.join(run_dir, "webui.pid"),
-        "stop_ws_sup": os.path.join(run_dir, "ws-guard-supervisor.stop"),
-        "stop_cc_sup": os.path.join(run_dir, "cc-supervisor.stop"),
         "webui_token": os.path.join(run_dir, "webui.token"),
         "lifecycle_lock": os.path.join(run_dir, "lifecycle.lock"),
         "bot_lock": os.path.join(run_dir, "bot.lock"),
         "webui_lock": os.path.join(run_dir, "webui.lock"),
     }
-
-
-def _core_engine(project_dir):
-    try:
-        from hakimi.daemons import runner as _native_runner
-        return _native_runner.resolve_core_engine(project_dir)
-    except Exception:
-        return "cc_connect"
 
 
 def _now_str():
@@ -140,10 +120,10 @@ def _is_ascii_digits(val):
 
 
 _parse_port_int = bot_env.parse_port_int
-
-
 _atomic_write_bytes = bot_env.atomic_write_bytes
 _is_executable = bot_env._is_executable_file
+_mask_secret = bot_env.mask_secret
+_port_from_url = bot_env.port_from_url
 
 _LOG_MAX_BYTES = 10 * 1024 * 1024
 _LOG_BACKUPS = 3
@@ -364,26 +344,11 @@ def _touch_stop_file(path):
         pass
 
 
-def _clear_stop_file(path):
-    if not path:
-        return
-    try:
-        if os.path.exists(path):
-            os.unlink(path)
-    except OSError:
-        pass
-
-
-def _has_stop_file(path):
-    return bool(path and os.path.exists(path))
-
-
 def _rotate_log_if_needed(log_path, max_bytes=_LOG_MAX_BYTES, backups=_LOG_BACKUPS, force=False):
     """Rotate ``log_path`` -> ``log_path.1``..``log_path.<backups>`` if size >= ``max_bytes`` (or forced).
 
-    Stages ``log_path`` to a temporary sibling FIRST so that if ``log_path`` is locked
-    (e.g. open in another Windows process), existing ``.1``..``.N`` backups are never
-    shifted or destroyed.
+    Stages ``log_path`` to a temporary sibling FIRST so locked active files on Windows
+    never destroy existing ``.1``..``.N`` backups.
     """
     if not log_path or backups <= 0:
         return False
@@ -395,9 +360,8 @@ def _rotate_log_if_needed(log_path, max_bytes=_LOG_MAX_BYTES, backups=_LOG_BACKU
                 return False
         except OSError:
             return False
-    else:
-        if not os.path.isfile(log_path):
-            return False
+    elif not os.path.isfile(log_path):
+        return False
 
     stage_path = f"{log_path}.rotating.{os.getpid()}"
     try:
@@ -408,137 +372,22 @@ def _rotate_log_if_needed(log_path, max_bytes=_LOG_MAX_BYTES, backups=_LOG_BACKU
     for idx in range(backups, 1, -1):
         src = f"{log_path}.{idx - 1}"
         dst = f"{log_path}.{idx}"
-        if not os.path.exists(src):
-            continue
-        try:
-            file_lock.atomic_replace(src, dst)
-        except OSError:
-            pass
+        if os.path.exists(src):
+            try:
+                file_lock.atomic_replace(src, dst)
+            except OSError:
+                pass
 
     try:
         file_lock.atomic_replace(stage_path, f"{log_path}.1")
         return True
     except OSError:
-        # Restore active log if moving staged file to .1 failed
         try:
             if not os.path.exists(log_path):
                 file_lock.atomic_replace(stage_path, log_path)
         except OSError:
             pass
         return False
-
-
-class _RotatingLogWriter:
-    """Thread-safe runtime rotating log writer (default 10MB x 3 backups) with optional stdout tee."""
-
-    def __init__(self, log_path, max_bytes=_LOG_MAX_BYTES, backups=_LOG_BACKUPS, tee_stream=None):
-        self.log_path = os.path.abspath(log_path)
-        self.max_bytes = max(1, int(max_bytes))
-        self.backups = max(1, int(backups))
-        self.tee_stream = tee_stream
-        self._lock = threading.Lock()
-        self._fp = None
-        self._size = 0
-        self._closed = False
-        self._open_file()
-
-    def _open_file(self):
-        parent = os.path.dirname(self.log_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        _rotate_log_if_needed(self.log_path, max_bytes=self.max_bytes, backups=self.backups)
-        self._fp = open(self.log_path, "ab")
-        try:
-            self._size = os.fstat(self._fp.fileno()).st_size
-        except OSError:
-            self._size = 0
-
-    def _rotate_locked(self):
-        if self._fp is not None:
-            try:
-                self._fp.flush()
-            except OSError:
-                pass
-            try:
-                self._fp.close()
-            except OSError:
-                pass
-            self._fp = None
-        _rotate_log_if_needed(self.log_path, max_bytes=self.max_bytes, backups=self.backups, force=True)
-        parent = os.path.dirname(self.log_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        self._fp = open(self.log_path, "ab")
-        try:
-            self._size = os.fstat(self._fp.fileno()).st_size
-        except OSError:
-            self._size = 0
-
-    def write_bytes(self, data):
-        if not data:
-            return
-        if isinstance(data, str):
-            raw = data.encode("utf-8", errors="replace")
-        else:
-            raw = bytes(data)
-        with self._lock:
-            if self._closed:
-                return
-            if self._fp is None:
-                self._open_file()
-            if self._size > 0 and self._size + len(raw) >= self.max_bytes:
-                self._rotate_locked()
-            try:
-                self._fp.write(raw)
-                self._fp.flush()
-                self._size += len(raw)
-                if self._size >= self.max_bytes:
-                    self._rotate_locked()
-            except OSError:
-                pass
-        if self.tee_stream is not None:
-            try:
-                self.tee_stream.write(raw.decode("utf-8", errors="replace"))
-                self.tee_stream.flush()
-            except (OSError, ValueError):
-                pass
-
-    def write_line(self, text):
-        s = str(text)
-        if not s.endswith("\n"):
-            s += "\n"
-        self.write_bytes(s.encode("utf-8", errors="replace"))
-
-    def close(self):
-        with self._lock:
-            self._closed = True
-            if self._fp is not None:
-                try:
-                    self._fp.flush()
-                except OSError:
-                    pass
-                try:
-                    self._fp.close()
-                except OSError:
-                    pass
-                self._fp = None
-
-
-def _start_log_pump(pipe, writer):
-    """Pump a child process's stdout/stderr pipe into a _RotatingLogWriter on a daemon thread."""
-    def _pump():
-        try:
-            while True:
-                chunk = pipe.readline(65536)
-                if not chunk:
-                    break
-                writer.write_bytes(chunk)
-        except Exception:
-            pass
-
-    t = threading.Thread(target=_pump, daemon=True)
-    t.start()
-    return t
 
 
 def _read_tail_lines(path, count=20):
@@ -548,22 +397,19 @@ def _read_tail_lines(path, count=20):
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
-            file_size = f.tell()
-            if file_size == 0:
+            pos = f.tell()
+            if pos == 0:
                 return []
-            chunk_size = 8192
-            pos = file_size
             buf = bytearray()
             nl_count = 0
             while pos > 0 and nl_count <= count:
-                read_len = min(chunk_size, pos)
+                read_len = min(8192, pos)
                 pos -= read_len
                 f.seek(pos, os.SEEK_SET)
                 chunk = f.read(read_len)
                 nl_count += chunk.count(b"\n")
                 buf[:0] = chunk
-        text = bytes(buf).decode("utf-8", errors="replace")
-        return text.splitlines()[-count:]
+        return bytes(buf).decode("utf-8", errors="replace").splitlines()[-count:]
     except OSError:
         return []
 
@@ -574,16 +420,14 @@ def _append_log_line(path, text):
         if parent:
             os.makedirs(parent, exist_ok=True)
         with open(path, "a", encoding="utf-8", errors="replace") as f:
-            f.write(text)
-            if not text.endswith("\n"):
-                f.write("\n")
+            f.write(text if text.endswith("\n") else text + "\n")
             f.flush()
     except OSError:
         pass
 
 
 # ---------------------------------------------------------------------------
-# Config parsers (bot.env & config.toml) + validation (shared via bot_env)
+# Config parsing (bot.env) & validation
 # ---------------------------------------------------------------------------
 
 def parse_bot_env(env_path):
@@ -591,16 +435,8 @@ def parse_bot_env(env_path):
     return bot_env.parse_file(env_path)
 
 
-def parse_config_toml(config_path):
-    """Parse sections and key/value pairs from config.toml (stdlib only, Python 3.9+)."""
-    return bot_env.parse_config_toml(config_path)
-
-
-_mask_secret = bot_env.mask_secret
-
-
-def validate_config(project_dir, check_cc_bin=True, native_mode=False):
-    """Validate bot.env, config.toml consistency and cc-connect binary.
+def validate_config(project_dir, **_ignored):
+    """Validate pure-native bot.env configuration.
 
     Returns: (ok: bool, problems: list[str], info: dict)
     """
@@ -608,33 +444,33 @@ def validate_config(project_dir, check_cc_bin=True, native_mode=False):
     problems = []
     info = {
         "env_exists": os.path.isfile(p["env"]),
-        "config_exists": os.path.isfile(p["config"]),
         "env": {},
-        "toml": {},
-        "cc_bin": "",
-        "cc_bin_ok": False,
     }
 
     if not info["env_exists"]:
         problems.append(f"找不到 {p['env']}（请先运行 setup_wizard.py 生成配置）")
-    if not native_mode and not info["config_exists"]:
-        problems.append(f"找不到 {p['config']}（请先运行 setup_wizard.py 生成配置）")
+        return False, problems, info
 
-    if info["env_exists"]:
-        env = parse_bot_env(p["env"])
-        info["env"] = env
-        if info["config_exists"]:
-            toml = parse_config_toml(p["config"])
-            info["toml"] = toml
-            if not native_mode:
-                problems.extend(bot_env.check_config_consistency(env, toml))
+    env = parse_bot_env(p["env"])
+    info["env"] = env
 
-    cc_bin = bot_env.resolve_cc_connect_bin(p["root"])
-    cc_ok = _is_executable(cc_bin)
-    info["cc_bin"] = cc_bin
-    info["cc_bin_ok"] = cc_ok
-    if check_cc_bin and not cc_ok:
-        problems.append(f"找不到可执行的 cc-connect 二进制：{cc_bin}")
+    bot_qq = str(env.get("BOT_QQ_ID") or "").strip()
+    if not bot_qq:
+        problems.append("bot.env 里 BOT_QQ_ID 为空")
+    elif not _is_ascii_digits(bot_qq):
+        problems.append(f"bot.env 里 BOT_QQ_ID=[{bot_qq}] 必须是纯数字 QQ 号")
+
+    raw_admins = str(env.get("ADMIN_QQ_IDS") or "").strip()
+    admin_ids = [x.strip() for x in raw_admins.split(",") if x.strip()]
+    if not admin_ids:
+        problems.append("bot.env 里 ADMIN_QQ_IDS 为空")
+    else:
+        bad_admins = [x for x in admin_ids if not _is_ascii_digits(x)]
+        if bad_admins:
+            problems.append(f"bot.env 里 ADMIN_QQ_IDS 包含非数字 QQ 号：{','.join(bad_admins)}")
+
+    if not str(env.get("NAPCAT_TOKEN") or "").strip():
+        problems.append("bot.env 里 NAPCAT_TOKEN 为空")
 
     return (len(problems) == 0), problems, info
 
@@ -664,9 +500,7 @@ def _filter_safe_env_overlay(env_dict):
     if not isinstance(env_dict, dict):
         return safe
     for k, v in env_dict.items():
-        if _is_dangerous_env_key(k):
-            continue
-        if not _is_safe_env_value(v):
+        if _is_dangerous_env_key(k) or not _is_safe_env_value(v):
             continue
         safe[str(k).strip()] = str(v)
     return safe
@@ -680,7 +514,6 @@ def _build_project_env(project_dir, env_dict=None, extra=None):
     overlay["BOT_ENV_FILE"] = p["env"]
     env = bot_env.build_subprocess_env(extra=overlay)
 
-    # Prepend local .tools/node_modules/.bin if present (matching start.sh)
     node_bin = os.path.join(p["root"], ".tools", "node_modules", ".bin")
     if os.path.isdir(node_bin):
         cur_path = env.get("PATH", "")
@@ -706,12 +539,12 @@ def _build_docker_env(env_cfg=None):
         "WINDIR", "COMSPEC", "PROGRAMFILES", "PROGRAMDATA", "SYSTEMDRIVE",
     }
     allow_prefixes = ("DOCKER_", "COMPOSE_", "ORBSTACK_", "COLIMA_", "WSL")
-    minimal = {}
-    for k, v in base_sys.items():
-        ku = k.upper()
-        if (ku in allow_exact or any(ku.startswith(pref) for pref in allow_prefixes)) and _is_safe_env_value(v):
-            minimal[k] = v
-
+    minimal = {
+        k: v
+        for k, v in base_sys.items()
+        if (k.upper() in allow_exact or any(k.upper().startswith(pref) for pref in allow_prefixes))
+        and _is_safe_env_value(v)
+    }
     if isinstance(env_cfg, dict):
         bot_qq = str(env_cfg.get("BOT_QQ_ID") or "").strip()
         if _is_ascii_digits(bot_qq):
@@ -723,39 +556,22 @@ def _build_docker_env(env_cfg=None):
 # Cross-platform process management
 # ---------------------------------------------------------------------------
 
-def _windows_child_creationflags():
-    """Creation flags for Windows background/supervised children (group-addressable, no console)."""
-    if os.name != "nt":
-        return 0
-    new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    return new_group | no_win
-
-
 def _posix_child_pids(parent_pid):
     """Return direct and descendant child PIDs of parent_pid on POSIX."""
     if os.name == "nt":
         return []
     try:
-        proc = subprocess.run(
-            ["ps", "-eo", "pid=,ppid="],
-            capture_output=True,
-            text=True,
-            timeout=3.0,
-        )
+        proc = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True, timeout=3.0)
         if proc.returncode != 0:
             return []
         children_map = {}
         for line in proc.stdout.splitlines():
             parts = line.split()
-            if len(parts) != 2:
-                continue
-            try:
-                pid_i = int(parts[0])
-                ppid_i = int(parts[1])
-            except ValueError:
-                continue
-            children_map.setdefault(ppid_i, []).append(pid_i)
+            if len(parts) == 2:
+                try:
+                    children_map.setdefault(int(parts[1]), []).append(int(parts[0]))
+                except ValueError:
+                    continue
         found = []
         queue = list(children_map.get(int(parent_pid), []))
         seen = set()
@@ -781,15 +597,26 @@ def _is_alive_reaping(pid, proc=None):
             reaped_pid, _ = os.waitpid(int(pid), os.WNOHANG)
             if reaped_pid == int(pid):
                 return False
-        except ChildProcessError:
-            pass
         except OSError:
             pass
     return file_lock.is_pid_alive(pid)
 
 
+_ROLE_CMD_MARKERS = {
+    "hakimi-supervisor": (("hakimi.daemons.runner", "bot_runner.py"), "--project-dir"),
+    "hakimi-core": ("hakimi.daemons.core", "--project-dir"),
+    "hakimi-worker": ("hakimi.daemons.worker", "--project-dir"),
+    "webui": ("webui.server", ""),
+}
+
+_BOT_RUNNER_NON_START_SUBCMDS_RE = re.compile(
+    r"(?:^|\s)(?:start-bg|stop|stop-all|restart|restart-ws-guard|status|webui|napcat|sync-sandbox|doctor|pin-agy)(?:\s|$)"
+)
+_BOT_RUNNER_START_SUBCMD_RE = re.compile(r"(?:^|\s)start(?:\s|$)")
+
+
 def _cmdline_matches_role_and_project(cmdline, role="", project_dir=""):
-    """Verify a live process command line matches expected bot role and project directory."""
+    """Verify a live process command line matches expected native role and project directory."""
     cmd_norm = os.path.normcase(str(cmdline or ""))
     if not cmd_norm:
         return False
@@ -799,45 +626,28 @@ def _cmdline_matches_role_and_project(cmdline, role="", project_dir=""):
         proj_norms.add(os.path.normcase(os.path.abspath(project_dir)))
         proj_norms.add(os.path.normcase(os.path.realpath(project_dir)))
 
-    def _matches_proj_if_present(flag_hint=""):
-        if not proj_norms:
-            return True
-        if any(pn in cmd_norm for pn in proj_norms):
-            return True
-        # If the flag/absolute path is present for a DIFFERENT project, reject.
-        if flag_hint and flag_hint in cmd_norm:
-            return False
-        return True
-
     r = str(role or "").strip()
-    if r == "ws-guard-supervisor":
-        if "bot_runner.py" in cmd_norm and "--supervise-ws-guard" in cmd_norm:
-            return _matches_proj_if_present("--project-dir")
-        # Legacy shell supervisor loop compatibility
-        if "onebot-ws-guard.py" in cmd_norm:
-            return _matches_proj_if_present()
-        return False
-    if r == "ws-guard-worker":
-        if "onebot-ws-guard.py" not in cmd_norm:
+    if r in _ROLE_CMD_MARKERS:
+        marker_spec, flag_hint = _ROLE_CMD_MARKERS[r]
+        markers = (marker_spec,) if isinstance(marker_spec, str) else tuple(marker_spec)
+        matched = [os.path.normcase(m) for m in markers if m and os.path.normcase(m) in cmd_norm]
+        if not matched:
             return False
-        if proj_norms and not any(pn in cmd_norm for pn in proj_norms):
-            # Reject if another absolute path to onebot-ws-guard.py is referenced
-            if os.path.sep in cmd_norm or "/" in cmd_norm:
-                if re.search(r"[/\\]onebot-ws-guard\.py\b", cmd_norm):
-                    return False
+        if (
+            r == "hakimi-supervisor"
+            and os.path.normcase("hakimi.daemons.runner") not in cmd_norm
+            and all(m == os.path.normcase("bot_runner.py") for m in matched)
+        ):
+            idx = cmd_norm.find(os.path.normcase("bot_runner.py"))
+            tail = cmd_norm[idx + len("bot_runner.py"):] if idx >= 0 else cmd_norm
+            if _BOT_RUNNER_NON_START_SUBCMDS_RE.search(tail) or not _BOT_RUNNER_START_SUBCMD_RE.search(tail):
+                return False
+        if flag_hint and proj_norms:
+            if any(pn in cmd_norm for pn in proj_norms):
+                return True
+            if flag_hint in cmd_norm:
+                return False
         return True
-    if r == "cc-supervisor":
-        if "bot_runner.py" not in cmd_norm:
-            return False
-        return _matches_proj_if_present("--project-dir")
-    if r == "cc-connect":
-        if "cc-connect" not in cmd_norm:
-            return False
-        if proj_norms and "--config" in cmd_norm and not any(pn in cmd_norm for pn in proj_norms):
-            return False
-        return True
-    if r == "webui":
-        return "webui.server" in cmd_norm
 
     if proj_norms:
         return any(pn in cmd_norm for pn in proj_norms)
@@ -871,7 +681,6 @@ def _verify_pid_identity(pid, expected_meta=None, expected_role="", expected_pro
     if cmdline is not None:
         return _cmdline_matches_role_and_project(cmdline, role=role, project_dir=proj)
 
-    # If cmdline inspection failed, trust verified create_time; otherwise refuse if identity was requested
     if ct_verified:
         return True
     if expected_meta is not None or role or proj:
@@ -926,18 +735,11 @@ def terminate_pid(
             return True
 
     timeout = max(0.5, float(timeout))
-
     if stop_file:
         _touch_stop_file(stop_file)
 
     if os.name != "nt":
-        targets = [pid]
-        if tree:
-            # Terminate children too (bottom-up + parent)
-            children = _posix_child_pids(pid)
-            targets = list(reversed(children)) + [pid]
-
-        # Check if pid leads its own process group (different from ours)
+        targets = (list(reversed(_posix_child_pids(pid))) + [pid]) if tree else [pid]
         pgid = None
         if tree:
             try:
@@ -955,8 +757,6 @@ def terminate_pid(
         for tpid in targets:
             try:
                 os.kill(tpid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
             except OSError:
                 pass
 
@@ -967,7 +767,6 @@ def terminate_pid(
                     return True
             time.sleep(0.15)
 
-        # Force kill remaining processes
         if pgid is not None:
             try:
                 os.killpg(pgid, signal.SIGKILL)
@@ -1008,10 +807,7 @@ def terminate_pid(
             pass
 
     flags = bot_env.subprocess_creationflags(detached=False)
-    base_cmd = ["taskkill", "/PID", str(pid)]
-    if tree:
-        base_cmd.append("/T")
-
+    base_cmd = ["taskkill", "/PID", str(pid)] + (["/T"] if tree else [])
     graceful_rc = 1
     graceful_err = ""
     try:
@@ -1033,8 +829,6 @@ def terminate_pid(
     if not _is_alive_reaping(pid, proc=proc):
         return True
 
-    # Console apps on Windows without a window often reject non-forced taskkill immediately;
-    # avoid stalling the full timeout when taskkill explicitly demands /F.
     if graceful_rc == 0:
         wait_secs = timeout
     elif "/F" in graceful_err or "cannot be terminated" in graceful_err.lower():
@@ -1049,9 +843,7 @@ def terminate_pid(
         time.sleep(0.15)
 
     if _is_alive_reaping(pid, proc=proc):
-        force_cmd = ["taskkill", "/F", "/PID", str(pid)]
-        if tree:
-            force_cmd.append("/T")
+        force_cmd = ["taskkill", "/F", "/PID", str(pid)] + (["/T"] if tree else [])
         try:
             subprocess.run(
                 force_cmd,
@@ -1089,9 +881,7 @@ def _find_matching_pids(required_substrings, exclude_substrings=(), required_reg
             return False
         if any(ex in cmd for ex in exc_norm):
             return False
-        if req_res and not all(rx.search(cmd_raw) for rx in req_res):
-            return False
-        return True
+        return all(rx.search(cmd_raw) for rx in req_res)
 
     found = []
     if os.name != "nt":
@@ -1110,16 +900,13 @@ def _find_matching_pids(required_substrings, exclude_substrings=(), required_reg
                     if not m:
                         continue
                     pid_i = int(m.group(1))
-                    if pid_i == me:
-                        continue
-                    if _matches(m.group(2)):
+                    if pid_i != me and _matches(m.group(2)):
                         found.append(pid_i)
                 return found
             except Exception:
                 continue
         return found
 
-    # Windows: best-effort PowerShell CIM query (UTF-8 safe)
     try:
         ps_cmd = (
             "Get-CimInstance Win32_Process | "
@@ -1131,46 +918,13 @@ def _find_matching_pids(required_substrings, exclude_substrings=(), required_reg
                 if "\t" not in line:
                     continue
                 pid_s, cmd_s = line.split("\t", 1)
-                if not _is_ascii_digits(pid_s):
-                    continue
-                pid_i = int(pid_s.strip())
-                if pid_i == me:
-                    continue
-                if _matches(cmd_s):
-                    found.append(pid_i)
+                if _is_ascii_digits(pid_s):
+                    pid_i = int(pid_s.strip())
+                    if pid_i != me and _matches(cmd_s):
+                        found.append(pid_i)
     except Exception:
         pass
     return found
-
-
-def _find_orphan_cc_supervisor_pids(project_dir):
-    p = _paths(project_dir)
-    return _find_matching_pids(
-        required_substrings=["bot_runner.py", "--supervise-cc", p["root"]],
-    )
-
-
-def _find_orphan_ws_supervisor_pids(project_dir):
-    p = _paths(project_dir)
-    return _find_matching_pids(
-        required_substrings=["bot_runner.py", "--supervise-ws-guard", p["root"]],
-    )
-
-
-def _find_orphan_cc_pids(project_dir):
-    p = _paths(project_dir)
-    return _find_matching_pids(
-        required_substrings=["cc-connect", p["config"]],
-        exclude_substrings=["--supervise-cc", "bot_runner.py"],
-    )
-
-
-def _find_orphan_ws_guard_pids(project_dir):
-    p = _paths(project_dir)
-    return _find_matching_pids(
-        required_substrings=[p["guard_script"]],
-        exclude_substrings=["--supervise-ws-guard", "bot_runner.py", "bash -c"],
-    )
 
 
 def _find_orphan_webui_pids(project_dir, port=None):
@@ -1205,9 +959,6 @@ def _tcp_port_open(host, port, timeout=0.5):
         return False
 
 
-_port_from_url = bot_env.port_from_url
-
-
 def _spawn_detached(cmd, cwd, env, log_path=None):
     """Spawn a detached background process across macOS, Linux, and Windows."""
     kwargs = {
@@ -1216,11 +967,7 @@ def _spawn_detached(cmd, cwd, env, log_path=None):
         "stdin": subprocess.DEVNULL,
         "close_fds": True,
     }
-    if os.name == "nt":
-        # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (never DETACHED_PROCESS so graceful signals work)
-        kwargs["creationflags"] = _windows_child_creationflags()
-    else:
-        kwargs["start_new_session"] = True
+    kwargs.update(_proc_util.isolated_popen_kwargs(detached=False))
 
     logf = None
     try:
@@ -1251,53 +998,25 @@ def _compile_sandbox_artifacts(project_dir, src_path):
     """Compile effective (chat-sandbox/GEMINI.md bytes, hajimi-chat.md bytes) from workspace/GEMINI.md."""
     with open(src_path, "r", encoding="utf-8-sig") as f:
         src_text = f.read()
-    cfg_override = None
     try:
-        import bot_plugins
-        proj_root = os.path.abspath(project_dir)
-        if (
-            not os.environ.get("BOT_PLUGINS_FILE", "").strip()
-            and os.path.normcase(proj_root) != os.path.normcase(os.path.abspath(_SCRIPT_DIR))
-        ):
-            other_cfg_path = os.path.join(proj_root, "data", "bot_plugins.json")
-            if os.path.isfile(other_cfg_path):
-                with open(other_cfg_path, "r", encoding="utf-8-sig") as cf:
-                    cfg_override = bot_plugins.normalize_config(json.load(cf))
-            else:
-                cfg_override = bot_plugins.default_config()
-        else:
-            cfg_override = bot_plugins.load_config(force=True)
-        env_mode = (os.environ.get("BOT_PROMPT_MODE") or "").strip().lower()
-        if not env_mode:
-            bot_env_path = os.path.join(proj_root, "bot.env")
-            if os.path.isfile(bot_env_path):
-                try:
-                    env_mode = (bot_env.parse_file(bot_env_path).get("BOT_PROMPT_MODE") or "").strip().lower()
-                except Exception:
-                    env_mode = ""
-        compiled = bot_plugins.render_sandbox_gemini_md(
+        res = _sandbox_sync.compile_sandbox_artifacts(
+            project_dir,
             src_text,
-            config=cfg_override,
-            prompt_mode=(env_mode or None),
+            prefer_disk_env=True,
+            builtins_only=True,
         )
-        lean_md = bot_plugins.render_lean_chat_agent_md(compiled, config=cfg_override)
+        compiled = str(res.get("compiled_text") or "")
+        lean_md = str(res.get("lean_agent_text") or "")
     except Exception:
         compiled = src_text
         lean_md = ""
     return compiled.encode("utf-8"), (lean_md.encode("utf-8") if lean_md else b"")
 
 
-def _compile_sandbox_gemini_bytes(project_dir, src_path):
-    """Compile effective chat-sandbox/GEMINI.md bytes from workspace/GEMINI.md via bot_plugins."""
-    gemini_bytes, _lean_bytes = _compile_sandbox_artifacts(project_dir, src_path)
-    return gemini_bytes
-
-
-def sync_sandbox(project_dir, quiet=False):
+def sync_sandbox(project_dir, quiet=False, *, builtins_only=True):
     """Atomically compile and sync workspace/GEMINI.md -> chat-sandbox/GEMINI.md & hajimi-chat.md."""
     p = _paths(project_dir)
     src = p["workspace_gemini"]
-
     if not os.path.isfile(src):
         if not quiet:
             print(f"提示：找不到 {src}，跳过人设沙箱同步。", file=sys.stderr)
@@ -1307,891 +1026,244 @@ def sync_sandbox(project_dir, quiet=False):
         p["root"],
         workspace_gemini_path=src,
         sandbox_dir=p["sandbox_dir"],
+        builtins_only=bool(builtins_only),
     )
     if not res.get("ok"):
         if not quiet:
             print(f"提示：找不到 {src}，跳过人设沙箱同步。", file=sys.stderr)
         return False
 
-    if not res.get("changed"):
-        if not quiet:
-            print("chat-sandbox/GEMINI.md 与精简 Agent 已与当前人设及插件配置一致，无需更新。")
-        return True
-
     if not quiet:
-        print("已将 workspace/GEMINI.md 按当前插件配置同步到 chat-sandbox/GEMINI.md 与精简 Agent（hajimi-chat.md）")
+        if res.get("changed"):
+            print("已将 workspace/GEMINI.md 按当前插件配置同步到 chat-sandbox/GEMINI.md 与精简 Agent（hajimi-chat.md）")
+        else:
+            print("chat-sandbox/GEMINI.md 与精简 Agent 已与当前人设及插件配置一致，无需更新。")
     return True
-
-
-# ---------------------------------------------------------------------------
-# Internal supervisor loops (--supervise-ws-guard / --supervise-cc)
-# ---------------------------------------------------------------------------
-
-_SUPERVISOR_BACKOFF_BASE = 2.0
-_SUPERVISOR_BACKOFF_MAX = 60.0
-_SUPERVISOR_HEALTHY_SECS = 60.0
-
-
-def _compute_backoff_delay(consec_failures, base=_SUPERVISOR_BACKOFF_BASE, cap=_SUPERVISOR_BACKOFF_MAX):
-    exp = min(10, max(0, int(consec_failures)))
-    return min(float(cap), float(base) * (2 ** exp))
-
-
-def _wait_stop_or_timeout(stop_event, stop_file, seconds):
-    """Sleep up to ``seconds``, waking promptly on ``stop_event`` or ``stop_file``."""
-    deadline = time.monotonic() + max(0.0, float(seconds))
-    while time.monotonic() < deadline:
-        if stop_event.is_set() or _has_stop_file(stop_file):
-            stop_event.set()
-            return True
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        if stop_event.wait(min(0.25, remaining)):
-            return True
-    if _has_stop_file(stop_file):
-        stop_event.set()
-        return True
-    return stop_event.is_set()
-
-
-def _install_stop_signals(stop_event):
-    def _handler(signum, frame):
-        stop_event.set()
-
-    for sig_name in ("SIGTERM", "SIGINT", "SIGBREAK"):
-        sig = getattr(signal, sig_name, None)
-        if sig is not None:
-            try:
-                signal.signal(sig, _handler)
-            except (OSError, ValueError):
-                pass
-
-
-def run_supervise_ws_guard(project_dir):
-    """Daemon loop supervising onebot-ws-guard.py with runtime log rotation & exponential backoff."""
-    p = _paths(project_dir)
-    os.makedirs(p["run_dir"], exist_ok=True)
-    os.makedirs(p["data_dir"], exist_ok=True)
-
-    my_pid = os.getpid()
-    _clear_stop_file(p["stop_ws_sup"])
-    _write_pid(p["pid_ws_sup"], my_pid, role="ws-guard-supervisor", project_dir=p["root"])
-    stop_event = threading.Event()
-    _install_stop_signals(stop_event)
-
-    worker_proc = None
-    consec_failures = 0
-    try:
-        while not stop_event.is_set() and not _has_stop_file(p["stop_ws_sup"]):
-            py_bin = bot_env.resolve_python_bin(p["root"])
-            env = _build_project_env(p["root"])
-
-            if not os.path.isfile(p["guard_script"]):
-                _append_log_line(
-                    p["ws_guard_log"],
-                    f"[supervisor] 找不到 {p['guard_script']}，退出守护循环",
-                )
-                return 1
-
-            log_writer = _RotatingLogWriter(p["ws_guard_log"], max_bytes=_LOG_MAX_BYTES, backups=_LOG_BACKUPS)
-            pump_t = None
-            started_at = time.monotonic()
-            rc = None
-            try:
-                log_writer.write_line(f"\n===== START {_now_str()} =====")
-                worker_proc = subprocess.Popen(
-                    [py_bin, p["guard_script"]],
-                    cwd=p["root"],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    **_proc_util.isolated_popen_kwargs(detached=False),
-                )
-                _write_pid(
-                    p["pid_ws_worker"],
-                    worker_proc.pid,
-                    role="ws-guard-worker",
-                    project_dir=p["root"],
-                )
-                pump_t = _start_log_pump(worker_proc.stdout, log_writer)
-
-                while worker_proc.poll() is None:
-                    if stop_event.is_set() or _has_stop_file(p["stop_ws_sup"]):
-                        stop_event.set()
-                        terminate_pid(worker_proc.pid, timeout=10.0, tree=True, proc=worker_proc)
-                        break
-                    time.sleep(0.25)
-            finally:
-                if worker_proc is not None:
-                    rc = worker_proc.poll()
-                    if rc is None:
-                        terminate_pid(worker_proc.pid, timeout=5.0, tree=True, proc=worker_proc)
-                        rc = worker_proc.poll()
-                    _proc_util.safe_close_pipe(worker_proc.stdout, pump_t, join_timeout=3.0)
-                    _remove_pid(p["pid_ws_worker"], expected_pid=worker_proc.pid)
-                    worker_proc = None
-                log_writer.close()
-
-            if stop_event.is_set() or _has_stop_file(p["stop_ws_sup"]):
-                _append_log_line(
-                    p["ws_guard_log"],
-                    f"[supervisor] ws-guard stopped (code {rc})",
-                )
-                break
-
-            uptime = time.monotonic() - started_at
-            if uptime >= _SUPERVISOR_HEALTHY_SECS:
-                consec_failures = 0
-            delay = _compute_backoff_delay(consec_failures)
-            consec_failures += 1
-            _append_log_line(
-                p["ws_guard_log"],
-                f"[supervisor] ws-guard exited (code {rc}), restarting in {delay:.0f}s",
-            )
-            if _wait_stop_or_timeout(stop_event, p["stop_ws_sup"], delay):
-                break
-        return 0
-    except Exception:
-        _append_log_line(p["ws_guard_log"], "[supervisor] fatal error:\n" + traceback.format_exc())
-        return 1
-    finally:
-        if worker_proc is not None and worker_proc.poll() is None:
-            terminate_pid(worker_proc.pid, timeout=5.0, tree=True, proc=worker_proc)
-            _remove_pid(p["pid_ws_worker"], expected_pid=worker_proc.pid)
-        _remove_pid(p["pid_ws_sup"], expected_pid=my_pid)
-        _clear_stop_file(p["stop_ws_sup"])
-
-
-def run_supervise_cc(project_dir, extra_args=None):
-    """Daemon loop supervising cc-connect with runtime log rotation & exponential backoff."""
-    p = _paths(project_dir)
-    os.makedirs(p["run_dir"], exist_ok=True)
-    os.makedirs(p["data_dir"], exist_ok=True)
-
-    my_pid = os.getpid()
-    _clear_stop_file(p["stop_cc_sup"])
-    _write_pid(p["pid_start"], my_pid, role="cc-supervisor", project_dir=p["root"])
-    stop_event = threading.Event()
-    _install_stop_signals(stop_event)
-
-    extra_args = list(extra_args or [])
-    cc_proc = None
-    consec_failures = 0
-    try:
-        while not stop_event.is_set() and not _has_stop_file(p["stop_cc_sup"]):
-            cc_bin = bot_env.resolve_cc_connect_bin(p["root"])
-            if not _is_executable(cc_bin):
-                _append_log_line(p["cc_log"], f"[supervisor] 找不到可执行的 cc-connect：{cc_bin}")
-                return 1
-
-            env = _build_project_env(p["root"])
-            sync_sandbox(p["root"], quiet=True)
-
-            log_writer = _RotatingLogWriter(p["cc_log"], max_bytes=_LOG_MAX_BYTES, backups=_LOG_BACKUPS)
-            pump_t = None
-            started_at = time.monotonic()
-            rc = None
-            try:
-                log_writer.write_line(f"\n===== START CC-CONNECT {_now_str()} =====")
-                cc_proc = subprocess.Popen(
-                    [cc_bin, "--config", p["config"]] + extra_args,
-                    cwd=p["root"],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    **_proc_util.isolated_popen_kwargs(detached=False),
-                )
-                _write_pid(
-                    p["pid_cc"],
-                    cc_proc.pid,
-                    role="cc-connect",
-                    project_dir=p["root"],
-                )
-                pump_t = _start_log_pump(cc_proc.stdout, log_writer)
-
-                while cc_proc.poll() is None:
-                    if stop_event.is_set() or _has_stop_file(p["stop_cc_sup"]):
-                        stop_event.set()
-                        terminate_pid(cc_proc.pid, timeout=15.0, tree=True, proc=cc_proc)
-                        break
-                    time.sleep(0.25)
-            finally:
-                if cc_proc is not None:
-                    rc = cc_proc.poll()
-                    if rc is None:
-                        terminate_pid(cc_proc.pid, timeout=5.0, tree=True, proc=cc_proc)
-                        rc = cc_proc.poll()
-                    _proc_util.safe_close_pipe(cc_proc.stdout, pump_t, join_timeout=3.0)
-                    _remove_pid(p["pid_cc"], expected_pid=cc_proc.pid)
-                    cc_proc = None
-                log_writer.close()
-
-            if stop_event.is_set() or _has_stop_file(p["stop_cc_sup"]) or rc == 0:
-                _append_log_line(
-                    p["cc_log"],
-                    f"[supervisor] cc-connect exited cleanly (code {rc})",
-                )
-                break
-
-            uptime = time.monotonic() - started_at
-            if uptime >= _SUPERVISOR_HEALTHY_SECS:
-                consec_failures = 0
-            delay = _compute_backoff_delay(consec_failures)
-            consec_failures += 1
-            _append_log_line(
-                p["cc_log"],
-                f"[supervisor] cc-connect exited (code {rc}), restarting in {delay:.0f}s",
-            )
-            if _wait_stop_or_timeout(stop_event, p["stop_cc_sup"], delay):
-                break
-        return 0
-    except Exception:
-        _append_log_line(p["cc_log"], "[supervisor] fatal error:\n" + traceback.format_exc())
-        return 1
-    finally:
-        if cc_proc is not None and cc_proc.poll() is None:
-            terminate_pid(cc_proc.pid, timeout=10.0, tree=True, proc=cc_proc)
-            _remove_pid(p["pid_cc"], expected_pid=cc_proc.pid)
-        _remove_pid(p["pid_start"], expected_pid=my_pid)
-        _clear_stop_file(p["stop_cc_sup"])
-
-
-def _ensure_ws_guard_running(project_dir):
-    """Ensure detached ws-guard supervisor is running; start it if not."""
-    p = _paths(project_dir)
-    os.makedirs(p["run_dir"], exist_ok=True)
-    os.makedirs(p["data_dir"], exist_ok=True)
-
-    sup_pid, _ = _is_managed_pid_alive(p["pid_ws_sup"], role="ws-guard-supervisor", project_dir=p["root"])
-    if sup_pid:
-        worker_pid, _ = _is_managed_pid_alive(p["pid_ws_worker"], role="ws-guard-worker", project_dir=p["root"])
-        worker_info = f"，worker PID {worker_pid}" if worker_pid else ""
-        print(f"ws-guard 守护进程已在运行（守护 PID {sup_pid}{worker_info}）")
-        return True, sup_pid
-
-    # Clean up any verified orphaned ws-guard worker before starting a new supervisor
-    old_worker, old_worker_meta = _is_managed_pid_alive(
-        p["pid_ws_worker"], role="ws-guard-worker", project_dir=p["root"]
-    )
-    if old_worker:
-        terminate_pid(
-            old_worker,
-            timeout=5.0,
-            tree=True,
-            expected_meta=old_worker_meta,
-            expected_role="ws-guard-worker",
-            expected_project_dir=p["root"],
-        )
-    _remove_pid(p["pid_ws_worker"])
-    for orphan_pid in _find_orphan_ws_guard_pids(p["root"]):
-        terminate_pid(
-            orphan_pid,
-            timeout=5.0,
-            tree=True,
-            expected_role="ws-guard-worker",
-            expected_project_dir=p["root"],
-        )
-
-    _clear_stop_file(p["stop_ws_sup"])
-    py_bin = bot_env.resolve_python_bin(p["root"])
-    runner_script = os.path.abspath(__file__)
-    env = _build_project_env(p["root"])
-    proc = _spawn_detached(
-        [py_bin, runner_script, "--project-dir", p["root"], "--supervise-ws-guard"],
-        cwd=p["root"],
-        env=env,
-        log_path=None,
-    )
-
-    deadline = time.monotonic() + 3.0
-    worker_pid = None
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            print(f"ws-guard 守护进程启动失败，请查看日志：{p['ws_guard_log']}", file=sys.stderr)
-            return False, None
-        w, _ = _is_managed_pid_alive(p["pid_ws_worker"], role="ws-guard-worker", project_dir=p["root"])
-        if w:
-            worker_pid = w
-            break
-        time.sleep(0.2)
-
-    w_text = f"，worker PID {worker_pid}" if worker_pid else ""
-    print(f"ws-guard 守护进程已启动（守护 PID {proc.pid}{w_text}，日志 {p['ws_guard_log']}）")
-    return True, proc.pid
 
 
 # ---------------------------------------------------------------------------
 # Subcommands: start / start-bg / stop / stop-all / restart / restart-ws-guard
 # ---------------------------------------------------------------------------
 
-def _print_validation_errors(problems):
-    print("配置校验失败，未启动：", file=sys.stderr)
+def _print_validation_errors(problems, header="配置校验失败，未启动："):
+    print(header, file=sys.stderr)
     for item in problems:
         print(f"  - {item}", file=sys.stderr)
 
 
-def _print_startup_banner(project_dir, cc_bin, env_cfg, toml_cfg):
-    p = _paths(project_dir)
-    guard_port = env_cfg.get("GUARD_LISTEN_PORT", "3002") or "3002"
-    napcat_ws = env_cfg.get("NAPCAT_WS_URL", "ws://127.0.0.1:3001") or "ws://127.0.0.1:3001"
-    mgmt_port = (toml_cfg.get("[management]") or {}).get("port", 9820) or 9820
-    print("==========================================")
-    print("  QQ-ACP (cc-connect + Antigravity ACP)")
-    print("==========================================")
-    print(f"程序路径: {cc_bin}")
-    print(f"配置文件: {p['config']} + {p['env']}")
-    print(f"WS 守护 : ws://127.0.0.1:{guard_port} -> {napcat_ws}")
-    print(f"管理 API : http://127.0.0.1:{mgmt_port}（仅本机）")
-    print("==========================================")
-    print("")
-
-
-def _detect_running_cc(project_dir):
-    """Return (start_sup_pid_or_None, cc_pid_or_None) for currently alive verified processes."""
-    p = _paths(project_dir)
-    start_pid, _ = _is_managed_pid_alive(p["pid_start"], role="cc-supervisor", project_dir=p["root"])
-    cc_pid, _ = _is_managed_pid_alive(p["pid_cc"], role="cc-connect", project_dir=p["root"])
-    if cc_pid is None:
-        orphans = _find_orphan_cc_pids(p["root"])
-        if orphans:
-            cc_pid = orphans[0]
-    return start_pid, cc_pid
+def _run_with_lock(lock_path, timeout, busy_msg, fn):
+    try:
+        with file_lock.file_lock(lock_path, exclusive=True, timeout=timeout):
+            return fn()
+    except TimeoutError:
+        print(busy_msg, file=sys.stderr)
+        return 1
 
 
 def cmd_start(project_dir, extra_args=None):
-    """Run bot engine in foreground with runtime log rotation, exponential backoff & lifecycle lock."""
+    """Run native hakimi-supervisor (hakimi-core + hakimi-worker) in foreground (or delegate --background)."""
+    extra = [str(a).strip() for a in (extra_args or []) if str(a).strip()]
+    if any(flag in extra for flag in ("--background", "-b", "--bg")):
+        return cmd_start_bg(project_dir)
+
     p = _paths(project_dir)
-    if _core_engine(p["root"]) == "native":
-        ok, problems, _info = validate_config(p["root"], check_cc_bin=False, native_mode=True)
+    from hakimi.daemons import runner as _native_runner
+
+    np = _native_runner.native_paths(p["root"])
+    proc_box = []
+
+    def _prepare():
+        ok, problems, _info = validate_config(p["root"])
         if not ok:
             _print_validation_errors(problems)
             return 1
-        sync_sandbox(p["root"], quiet=False)
-        from hakimi.daemons import runner as _native_runner
-        return _native_runner.start_native_bot(p["root"], foreground=True)
-
-    my_pid = os.getpid()
-
-    try:
-        with file_lock.file_lock(p["lifecycle_lock"], exclusive=True, timeout=15.0):
-            ok, problems, info = validate_config(p["root"], check_cc_bin=True)
-            if not ok:
-                _print_validation_errors(problems)
-                return 1
-
-            start_pid, cc_pid = _detect_running_cc(p["root"])
-            if cc_pid or start_pid:
-                active = cc_pid or start_pid
-                print(
-                    f"机器人已在运行中（PID {active}），请先执行 stop 再前台启动。",
-                    file=sys.stderr,
-                )
-                return 1
-
-            sync_sandbox(p["root"], quiet=False)
-            _print_startup_banner(p["root"], info["cc_bin"], info["env"], info["toml"])
-
-            ws_ok, _ = _ensure_ws_guard_running(p["root"])
-            if not ws_ok:
-                return 1
-
-            os.makedirs(p["run_dir"], exist_ok=True)
-            os.makedirs(p["data_dir"], exist_ok=True)
-            _clear_stop_file(p["stop_cc_sup"])
-            _write_pid(p["pid_start"], my_pid, role="cc-supervisor", project_dir=p["root"])
-    except TimeoutError:
-        print("另一个启动/停止/重启操作正在进行中，等待锁超时，请稍后重试。", file=sys.stderr)
-        return 1
-
-    stop_event = threading.Event()
-    _install_stop_signals(stop_event)
-
-    extra_args = list(extra_args or [])
-    cc_proc = None
-    consec_failures = 0
-    try:
-        while not stop_event.is_set() and not _has_stop_file(p["stop_cc_sup"]):
-            env = _build_project_env(p["root"])
-            sync_sandbox(p["root"], quiet=True)
-            log_writer = _RotatingLogWriter(
-                p["cc_log"],
-                max_bytes=_LOG_MAX_BYTES,
-                backups=_LOG_BACKUPS,
-                tee_stream=sys.stdout,
-            )
-            tee_t = None
-            started_at = time.monotonic()
-            rc = None
+        nat_st = _native_runner.native_status(p["root"])
+        active = (nat_st.get("core") or {}).get("pid") or (nat_st.get("supervisor") or {}).get("pid")
+        if active:
+            print(f"机器人已在运行中（PID {active}），请先执行 stop 再前台启动。", file=sys.stderr)
+            return 1
+        sync_sandbox(p["root"], quiet=False, builtins_only=True)
+        os.makedirs(np["run_dir"], exist_ok=True)
+        for sf in (np["stop_supervisor"], np["stop_core"], np["stop_worker"]):
             try:
-                log_writer.write_line(f"\n===== START CC-CONNECT {_now_str()} (foreground) =====")
-                cc_proc = subprocess.Popen(
-                    [info["cc_bin"], "--config", p["config"]] + extra_args,
-                    cwd=p["root"],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    **_proc_util.isolated_popen_kwargs(detached=False),
-                )
-                _write_pid(p["pid_cc"], cc_proc.pid, role="cc-connect", project_dir=p["root"])
-                tee_t = _start_log_pump(cc_proc.stdout, log_writer)
-
-                while cc_proc.poll() is None:
-                    if stop_event.is_set() or _has_stop_file(p["stop_cc_sup"]):
-                        stop_event.set()
-                        terminate_pid(cc_proc.pid, timeout=15.0, tree=True, proc=cc_proc)
-                        break
-                    time.sleep(0.2)
-            finally:
-                if cc_proc is not None:
-                    rc = cc_proc.poll()
-                    if rc is None:
-                        terminate_pid(cc_proc.pid, timeout=5.0, tree=True, proc=cc_proc)
-                        rc = cc_proc.poll()
-                    _proc_util.safe_close_pipe(cc_proc.stdout, tee_t, join_timeout=3.0)
-                    _remove_pid(p["pid_cc"], expected_pid=cc_proc.pid)
-                    cc_proc = None
-                log_writer.close()
-
-            if stop_event.is_set() or _has_stop_file(p["stop_cc_sup"]) or rc == 0:
-                print(
-                    f"cc-connect 已退出（code={rc}）。ws-guard 仍在后台，全部停止请运行："
-                    f" python bot_runner.py stop"
-                )
-                return 0
-
-            uptime = time.monotonic() - started_at
-            if uptime >= _SUPERVISOR_HEALTHY_SECS:
-                consec_failures = 0
-            delay = _compute_backoff_delay(consec_failures)
-            consec_failures += 1
-            print(f"cc-connect 异常退出（code={rc}），{delay:.0f} 秒后自动重启……（Ctrl+C 停止）")
-            if _wait_stop_or_timeout(stop_event, p["stop_cc_sup"], delay):
-                return 0
+                if os.path.exists(sf):
+                    os.remove(sf)
+            except OSError:
+                pass
+        py_bin = bot_env.resolve_python_bin(p["root"])
+        sup_env = _native_runner._build_daemon_env(p["root"])
+        if not os.path.isdir(os.path.join(p["root"], "hakimi")):
+            cur_pp = sup_env.get("PYTHONPATH", "")
+            sup_env["PYTHONPATH"] = _SCRIPT_DIR + (os.pathsep + cur_pp if cur_pp else "")
+        sup_cmd = [
+            py_bin,
+            "-m",
+            "hakimi.daemons.runner",
+            "supervise",
+            "--project-dir",
+            p["root"],
+            "--foreground",
+        ]
+        try:
+            proc = subprocess.Popen(sup_cmd, cwd=p["root"], env=sup_env)
+        except OSError as exc:
+            print(f"启动 hakimi-supervisor 失败：{exc}", file=sys.stderr)
+            return 1
+        _native_runner._write_pid_file(
+            np["pid_supervisor"], proc.pid, role="hakimi-supervisor", project_dir=p["root"]
+        )
+        proc_box.append(proc)
         return 0
+
+    prep_rc = _run_with_lock(
+        p["lifecycle_lock"], 15.0, "另一个启动/停止/重启操作正在进行中，等待锁超时，请稍后重试。", _prepare
+    )
+    if prep_rc != 0:
+        return prep_rc
+
+    proc = proc_box[0]
+    prev_handlers = {}
+    in_main_thread = threading.current_thread() is threading.main_thread()
+
+    def _forward_sig(signum, _frame):
+        if proc.poll() is None:
+            try:
+                if os.name != "nt":
+                    os.kill(proc.pid, signum)
+                else:
+                    proc.terminate()
+            except OSError:
+                pass
+
+    if in_main_thread:
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _forward_sig)
+                except (ValueError, OSError):
+                    pass
+
+    try:
+        while True:
+            try:
+                return int(proc.wait())
+            except KeyboardInterrupt:
+                _forward_sig(signal.SIGINT, None)
     finally:
-        if cc_proc is not None and cc_proc.poll() is None:
-            terminate_pid(cc_proc.pid, timeout=10.0, tree=True, proc=cc_proc)
-            _remove_pid(p["pid_cc"], expected_pid=cc_proc.pid)
-        _remove_pid(p["pid_start"], expected_pid=my_pid)
-        _clear_stop_file(p["stop_cc_sup"])
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=10.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    pass
+        _native_runner._remove_pid_file(np["pid_supervisor"], expected_pid=proc.pid)
+        if in_main_thread:
+            for sig, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
 
 
 def _cmd_start_bg_locked(project_dir):
-    """Start bot daemons detached in the background (caller holds lifecycle/bot lock)."""
+    """Start native bot daemons detached in the background (caller holds lifecycle.lock)."""
     p = _paths(project_dir)
-    if _core_engine(p["root"]) == "native":
-        ok, problems, _info = validate_config(p["root"], check_cc_bin=False, native_mode=True)
-        if not ok:
-            _print_validation_errors(problems)
-            return 1
-        sync_sandbox(p["root"], quiet=False)
-        from hakimi.daemons import runner as _native_runner
-        return _native_runner.start_native_bot(p["root"], foreground=False)
-
-    ok, problems, info = validate_config(p["root"], check_cc_bin=True)
+    ok, problems, _info = validate_config(p["root"])
     if not ok:
         _print_validation_errors(problems)
         return 1
-
-    sync_sandbox(p["root"], quiet=False)
-    ws_ok, ws_sup_pid = _ensure_ws_guard_running(p["root"])
-    if not ws_ok:
-        return 1
-
-    start_pid, cc_pid = _detect_running_cc(p["root"])
-    if cc_pid or start_pid:
-        details = []
-        if cc_pid:
-            details.append(f"cc-connect PID {cc_pid}")
-        if start_pid:
-            details.append(f"守护 PID {start_pid}")
-        print(f"机器人已在后台运行中（{'，'.join(details)}），无需重复启动。")
-        return 0
-
-    _rotate_log_if_needed(p["cc_log"])
-    _append_log_line(p["cc_log"], f"\n===== RESTART {_now_str()} (start-bg) =====")
-    _clear_stop_file(p["stop_cc_sup"])
-
-    py_bin = bot_env.resolve_python_bin(p["root"])
-    runner_script = os.path.abspath(__file__)
-    env = _build_project_env(p["root"], env_dict=info["env"])
-    sup_proc = _spawn_detached(
-        [py_bin, runner_script, "--project-dir", p["root"], "--supervise-cc"],
-        cwd=p["root"],
-        env=env,
-        log_path=None,
-    )
-
-    def _cleanup_failed_supervisor(live_cc_pid=None):
-        if sup_proc.poll() is None:
-            terminate_pid(
-                sup_proc.pid,
-                timeout=8.0,
-                tree=True,
-                proc=sup_proc,
-                stop_file=p["stop_cc_sup"],
-            )
-        _remove_pid(p["pid_start"], expected_pid=sup_proc.pid)
-        _clear_stop_file(p["stop_cc_sup"])
-        if live_cc_pid and file_lock.is_pid_alive(live_cc_pid):
-            terminate_pid(
-                live_cc_pid,
-                timeout=5.0,
-                tree=True,
-                expected_role="cc-connect",
-                expected_project_dir=p["root"],
-            )
-            _remove_pid(p["pid_cc"], expected_pid=live_cc_pid)
-
-    # Wait up to 5s to verify supervisor + cc-connect come up and stay alive
-    deadline = time.monotonic() + 5.0
-    cc_seen_at = None
-    cc_live_pid = None
-
-    while time.monotonic() < deadline:
-        if sup_proc.poll() is not None:
-            print(f"后台守护进程启动后立即退出（code={sup_proc.returncode}），请查看日志：{p['cc_log']}", file=sys.stderr)
-            tail = _read_tail_lines(p["cc_log"], count=15)
-            if tail:
-                print("--- 最近日志 ---", file=sys.stderr)
-                for line in tail:
-                    print(f"  {line}", file=sys.stderr)
-            _cleanup_failed_supervisor(cc_live_pid)
-            return 1
-
-        cand_cc, _ = _is_managed_pid_alive(p["pid_cc"], role="cc-connect", project_dir=p["root"])
-        if cand_cc:
-            if cc_live_pid != cand_cc:
-                cc_live_pid = cand_cc
-                cc_seen_at = time.monotonic()
-            elif cc_seen_at is not None and (time.monotonic() - cc_seen_at) >= 1.5:
-                break
-        elif cc_live_pid is not None and not file_lock.is_pid_alive(cc_live_pid):
-            # cc-connect started then died immediately
-            print(f"cc-connect 启动后立即异常退出，请查看日志：{p['cc_log']}", file=sys.stderr)
-            tail = _read_tail_lines(p["cc_log"], count=15)
-            if tail:
-                print("--- 最近日志 ---", file=sys.stderr)
-                for line in tail:
-                    print(f"  {line}", file=sys.stderr)
-            _cleanup_failed_supervisor(cc_live_pid)
-            return 1
-        time.sleep(0.25)
-
-    final_cc, _ = _is_managed_pid_alive(p["pid_cc"], role="cc-connect", project_dir=p["root"])
-    if sup_proc.poll() is not None or not final_cc:
-        print(f"cc-connect 未能在 5 秒内保持存活，请查看日志：{p['cc_log']}", file=sys.stderr)
-        tail = _read_tail_lines(p["cc_log"], count=15)
-        if tail:
-            print("--- 最近日志 ---", file=sys.stderr)
-            for line in tail:
-                print(f"  {line}", file=sys.stderr)
-        _cleanup_failed_supervisor(final_cc or cc_live_pid)
-        return 1
-
-    print("机器人已在后台启动！")
-    print(f"  cc-connect : PID {final_cc}（守护 PID {sup_proc.pid}）")
-    print(f"  ws-guard   : 守护 PID {ws_sup_pid}")
-    print(f"  日志文件   : {p['cc_log']}")
-    print(f"  停止命令   : python bot_runner.py stop")
-    return 0
+    sync_sandbox(p["root"], quiet=False, builtins_only=True)
+    from hakimi.daemons import runner as _native_runner
+    return _native_runner.start_native_bot(p["root"], foreground=False)
 
 
 def cmd_start_bg(project_dir):
-    """Start ws-guard and cc-connect detached in the background (serialized by lifecycle.lock)."""
+    """Start native bot daemons detached in the background (serialized by lifecycle.lock)."""
     p = _paths(project_dir)
-    try:
-        with file_lock.file_lock(p["lifecycle_lock"], exclusive=True, timeout=15.0):
-            return _cmd_start_bg_locked(p["root"])
-    except TimeoutError:
-        print("另一个启动/重启操作正在进行中，等待锁超时，请稍后重试。", file=sys.stderr)
-        return 1
+    return _run_with_lock(
+        p["lifecycle_lock"],
+        15.0,
+        "另一个启动/重启操作正在进行中，等待锁超时，请稍后重试。",
+        lambda: _cmd_start_bg_locked(p["root"]),
+    )
 
 
 def _cmd_stop_locked(project_dir):
-    """Cleanly stop native daemons (hakimi-core/worker) AND legacy cc-connect/ws-guard."""
+    """Cleanly stop native daemons (hakimi-supervisor, hakimi-core, hakimi-worker)."""
     p = _paths(project_dir)
+    from hakimi.daemons import runner as _native_runner
+
+    nat_res = _native_runner.stop_native_bot(p["root"], timeout=12.0)
     stopped_any = False
-
-    # 0. Stop native Architecture B daemons if running (ensures clean switch in both directions)
-    try:
-        from hakimi.daemons import runner as _native_runner
-        nat_res = _native_runner.stop_native_bot(p["root"], timeout=12.0)
-        if nat_res.get("core"):
-            print("hakimi-core 已停止")
+    for key, label in (
+        ("supervisor", "hakimi-supervisor"),
+        ("core", "hakimi-core"),
+        ("worker", "hakimi-worker"),
+    ):
+        if nat_res.get(key):
+            print(f"{label} 已停止")
             stopped_any = True
-        if nat_res.get("worker"):
-            print("hakimi-worker 已停止")
-            stopped_any = True
-    except Exception:
-        pass
-
-    # 1. Stop cc-connect supervisor first (wait longer than its 15s inner child stop)
-    start_pid, start_meta = _is_managed_pid_alive(
-        p["pid_start"], role="cc-supervisor", project_dir=p["root"]
-    )
-    if start_pid:
-        terminate_pid(
-            start_pid,
-            timeout=18.0,
-            tree=False,
-            expected_meta=start_meta,
-            expected_role="cc-supervisor",
-            expected_project_dir=p["root"],
-            stop_file=p["stop_cc_sup"],
-        )
-        stopped_any = True
-    for orphan_sup in _find_orphan_cc_supervisor_pids(p["root"]):
-        if orphan_sup != start_pid and file_lock.is_pid_alive(orphan_sup):
-            terminate_pid(
-                orphan_sup,
-                timeout=15.0,
-                tree=False,
-                expected_role="cc-supervisor",
-                expected_project_dir=p["root"],
-                stop_file=p["stop_cc_sup"],
-            )
-            stopped_any = True
-    _remove_pid(p["pid_start"])
-    _clear_stop_file(p["stop_cc_sup"])
-
-    # 2. Stop cc-connect by verified PID file
-    cc_pid, cc_meta = _is_managed_pid_alive(
-        p["pid_cc"], role="cc-connect", project_dir=p["root"]
-    )
-    cc_stopped = False
-    if cc_pid:
-        terminate_pid(
-            cc_pid,
-            timeout=15.0,
-            tree=True,
-            expected_meta=cc_meta,
-            expected_role="cc-connect",
-            expected_project_dir=p["root"],
-        )
-        cc_stopped = True
-        stopped_any = True
-    _remove_pid(p["pid_cc"])
-
-    # 3. Stop any orphaned cc-connect for this project
-    for orphan in _find_orphan_cc_pids(p["root"]):
-        if file_lock.is_pid_alive(orphan):
-            terminate_pid(
-                orphan,
-                timeout=15.0,
-                tree=True,
-                expected_role="cc-connect",
-                expected_project_dir=p["root"],
-            )
-            cc_stopped = True
-            stopped_any = True
-
-    if cc_stopped or start_pid:
-        print("cc-connect 已停止")
-    else:
-        print("cc-connect 未在运行")
-
-    # 4. Stop ws-guard supervisor FIRST (wait longer than its 10s inner child stop)
-    ws_sup_pid, ws_sup_meta = _is_managed_pid_alive(
-        p["pid_ws_sup"], role="ws-guard-supervisor", project_dir=p["root"]
-    )
-    ws_stopped = False
-    if ws_sup_pid:
-        terminate_pid(
-            ws_sup_pid,
-            timeout=14.0,
-            tree=False,
-            expected_meta=ws_sup_meta,
-            expected_role="ws-guard-supervisor",
-            expected_project_dir=p["root"],
-            stop_file=p["stop_ws_sup"],
-        )
-        ws_stopped = True
-        stopped_any = True
-    for orphan_ws_sup in _find_orphan_ws_supervisor_pids(p["root"]):
-        if orphan_ws_sup != ws_sup_pid and file_lock.is_pid_alive(orphan_ws_sup):
-            terminate_pid(
-                orphan_ws_sup,
-                timeout=12.0,
-                tree=False,
-                expected_role="ws-guard-supervisor",
-                expected_project_dir=p["root"],
-                stop_file=p["stop_ws_sup"],
-            )
-            ws_stopped = True
-            stopped_any = True
-    _remove_pid(p["pid_ws_sup"])
-    _clear_stop_file(p["stop_ws_sup"])
-
-    # 5. Stop ws-guard worker by verified PID file
-    ws_worker_pid, ws_worker_meta = _is_managed_pid_alive(
-        p["pid_ws_worker"], role="ws-guard-worker", project_dir=p["root"]
-    )
-    if ws_worker_pid:
-        terminate_pid(
-            ws_worker_pid,
-            timeout=8.0,
-            tree=True,
-            expected_meta=ws_worker_meta,
-            expected_role="ws-guard-worker",
-            expected_project_dir=p["root"],
-        )
-        ws_stopped = True
-        stopped_any = True
-    _remove_pid(p["pid_ws_worker"])
-
-    # 6. Stop any orphaned ws-guard worker for this project
-    for orphan in _find_orphan_ws_guard_pids(p["root"]):
-        if file_lock.is_pid_alive(orphan):
-            terminate_pid(
-                orphan,
-                timeout=5.0,
-                tree=True,
-                expected_role="ws-guard-worker",
-                expected_project_dir=p["root"],
-            )
-            ws_stopped = True
-            stopped_any = True
-
-    if ws_stopped:
-        print("ws-guard 已停止")
-    else:
-        print("ws-guard 未在运行")
-
     if not stopped_any:
         print("（没有检测到需要停止的机器人后台进程）")
     return 0
 
 
 def cmd_stop(project_dir):
-    """Cleanly stop start supervisor, cc-connect (+ orphans), ws-guard supervisor & worker."""
+    """Cleanly stop native bot daemons (serialized by lifecycle.lock)."""
     p = _paths(project_dir)
-    try:
-        with file_lock.file_lock(p["lifecycle_lock"], exclusive=True, timeout=20.0):
-            return _cmd_stop_locked(p["root"])
-    except TimeoutError:
-        print("另一个启动/停止/重启操作正在进行中，等待锁超时，请稍后重试。", file=sys.stderr)
-        return 1
+    return _run_with_lock(
+        p["lifecycle_lock"],
+        20.0,
+        "另一个启动/停止/重启操作正在进行中，等待锁超时，请稍后重试。",
+        lambda: _cmd_stop_locked(p["root"]),
+    )
 
 
 def cmd_stop_all(project_dir):
     p = _paths(project_dir)
-    try:
-        with file_lock.file_lock(p["lifecycle_lock"], exclusive=True, timeout=20.0):
-            rc1 = _cmd_stop_locked(p["root"])
+
+    def _run():
+        rc1 = _cmd_stop_locked(p["root"])
+        with file_lock.file_lock(p["webui_lock"], exclusive=True, timeout=15.0):
             rc2 = _cmd_webui_locked(p["root"], "stop")
-            return 0 if (rc1 == 0 and rc2 == 0) else 1
-    except TimeoutError:
-        print("另一个启动/停止/重启操作正在进行中，等待锁超时，请稍后重试。", file=sys.stderr)
-        return 1
+        return 0 if (rc1 == 0 and rc2 == 0) else 1
+
+    return _run_with_lock(
+        p["lifecycle_lock"], 20.0, "另一个启动/停止/重启操作正在进行中，等待锁超时，请稍后重试。", _run
+    )
 
 
 def cmd_restart(project_dir):
     p = _paths(project_dir)
-    try:
-        with file_lock.file_lock(p["lifecycle_lock"], exclusive=True, timeout=20.0):
-            is_native = _core_engine(p["root"]) == "native"
-            ok, problems, _ = validate_config(p["root"], check_cc_bin=not is_native, native_mode=is_native)
-            if not ok:
-                print("配置校验未通过，拒绝重启（避免停机后无法启动）：", file=sys.stderr)
-                for item in problems:
-                    print(f"  - {item}", file=sys.stderr)
-                return 1
-            _cmd_stop_locked(p["root"])
-            time.sleep(1.0)
-            return _cmd_start_bg_locked(p["root"])
-    except TimeoutError:
-        print("另一个启动/重启操作正在进行中，等待锁超时，请稍后重试。", file=sys.stderr)
-        return 1
+
+    def _run():
+        ok, problems, _ = validate_config(p["root"])
+        if not ok:
+            _print_validation_errors(problems, header="配置校验未通过，拒绝重启（避免停机后无法启动）：")
+            return 1
+        _cmd_stop_locked(p["root"])
+        time.sleep(0.5)
+        return _cmd_start_bg_locked(p["root"])
+
+    return _run_with_lock(
+        p["lifecycle_lock"], 20.0, "另一个启动/重启操作正在进行中，等待锁超时，请稍后重试。", _run
+    )
 
 
 def cmd_restart_ws_guard(project_dir):
-    """Restart ONLY ws-guard worker (or hot-reload hakimi-core in native mode)."""
+    """Hot-reload hakimi-core config & policies via Control API (CLI alias preserved)."""
     p = _paths(project_dir)
-    if _core_engine(p["root"]) == "native":
-        from hakimi.daemons import runner as _native_runner
-        ok, msg = _native_runner.reload_native_core(p["root"])
-        print(msg)
-        return 0 if ok else 1
-    os.makedirs(p["run_dir"], exist_ok=True)
+    from hakimi.daemons import runner as _native_runner
 
-    try:
-        with file_lock.file_lock(p["lifecycle_lock"], exclusive=True, timeout=15.0):
-            sup_pid, _ = _is_managed_pid_alive(
-                p["pid_ws_sup"], role="ws-guard-supervisor", project_dir=p["root"]
-            )
-            if sup_pid:
-                worker_pid, worker_meta = _is_managed_pid_alive(
-                    p["pid_ws_worker"], role="ws-guard-worker", project_dir=p["root"]
-                )
-                killed = False
-                if worker_pid:
-                    terminate_pid(
-                        worker_pid,
-                        timeout=8.0,
-                        tree=True,
-                        expected_meta=worker_meta,
-                        expected_role="ws-guard-worker",
-                        expected_project_dir=p["root"],
-                    )
-                    _remove_pid(p["pid_ws_worker"], expected_pid=worker_pid)
-                    killed = True
-                elif os.name != "nt":
-                    # Legacy bash supervisor without worker pid file: kill ONLY verified direct children
-                    for child in _posix_child_pids(sup_pid):
-                        terminate_pid(
-                            child,
-                            timeout=8.0,
-                            tree=True,
-                            expected_role="ws-guard-worker",
-                            expected_project_dir=p["root"],
-                        )
-                        killed = True
-                if killed:
-                    print(
-                        f"已结束旧的 ws-guard（守护进程 PID {sup_pid} 仍在运行），"
-                        "将自动用最新配置拉起，cc-connect 会自动重连。"
-                    )
-                else:
-                    print(
-                        f"ws-guard 守护进程（PID {sup_pid}）正在运行，将自动拉起 ws-guard。"
-                    )
-                return 0
-
-            # Supervisor not running: clear stale files/orphans and spawn detached supervisor
-            _remove_pid(p["pid_ws_sup"])
-            worker_pid, worker_meta = _is_managed_pid_alive(
-                p["pid_ws_worker"], role="ws-guard-worker", project_dir=p["root"]
-            )
-            if worker_pid:
-                terminate_pid(
-                    worker_pid,
-                    timeout=5.0,
-                    tree=True,
-                    expected_meta=worker_meta,
-                    expected_role="ws-guard-worker",
-                    expected_project_dir=p["root"],
-                )
-            _remove_pid(p["pid_ws_worker"])
-            for orphan in _find_orphan_ws_guard_pids(p["root"]):
-                terminate_pid(
-                    orphan,
-                    timeout=5.0,
-                    tree=True,
-                    expected_role="ws-guard-worker",
-                    expected_project_dir=p["root"],
-                )
-            time.sleep(0.5)
-
-            ok, _ = _ensure_ws_guard_running(p["root"])
-            return 0 if ok else 1
-    except TimeoutError:
-        print("另一个启动/停止/重启操作正在进行中，等待锁超时，请稍后重试。", file=sys.stderr)
-        return 1
+    ok, msg = _native_runner.reload_native_core(p["root"])
+    print(msg)
+    return 0 if ok else 1
 
 
 # ---------------------------------------------------------------------------
@@ -2203,8 +1275,7 @@ def _webui_settings(project_dir):
     # read strictly from process environment variables with loopback default.
     _ = project_dir
     host = (os.environ.get("WEBUI_HOST") or "127.0.0.1").strip() or "127.0.0.1"
-    raw_port = (os.environ.get("WEBUI_PORT") or "8765").strip()
-    port = _parse_port_int(raw_port, 8765)
+    port = _parse_port_int((os.environ.get("WEBUI_PORT") or "8765").strip(), 8765)
     display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     url = _safe_primitives.format_host_port_url("http", display_host, port)
     return host, port, display_host, url
@@ -2224,17 +1295,51 @@ def _read_webui_token(token_path):
     return tok
 
 
-def _build_webui_open_url(base_url, token=""):
+def _build_webui_open_url(base_url, token="", *, code=""):
+    if code:
+        sep = "&" if "?" in base_url else "?"
+        return f"{base_url}{sep}{urllib.parse.urlencode({'code': code})}"
     if not token:
         return base_url
     sep = "&" if "?" in base_url else "?"
     return f"{base_url}{sep}{urllib.parse.urlencode({'token': token})}"
 
 
+def _request_webui_exchange_code(base_url, token, timeout=2.0):
+    """Exchange master WebUI token for a short-lived one-time ?code= via local API (SYS-M7)."""
+    tok = str(token or "").strip()
+    if not tok or not base_url:
+        return ""
+    endpoint = f"{str(base_url).rstrip('/')}/api/auth/exchange-code"
+    req = urllib.request.Request(
+        endpoint,
+        data=b"{}",
+        headers={
+            "X-WebUI-Token": tok,
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=max(0.5, float(timeout))) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                return ""
+            raw = resp.read(65536)
+        payload = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+        if isinstance(payload, dict):
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            return str(data.get("code") or "").strip()
+    except Exception:
+        return ""
+    return ""
+
+
 def _webui_env(project_dir):
     p = _paths(project_dir)
     env = _build_project_env(p["root"])
-    # Allow running webui.server even when --project-dir points elsewhere
     if not os.path.isdir(os.path.join(p["root"], "webui")):
         cur_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = _SCRIPT_DIR + (os.pathsep + cur_pp if cur_pp else "")
@@ -2242,7 +1347,7 @@ def _webui_env(project_dir):
 
 
 def _cmd_webui_locked(project_dir, action):
-    """Execute webui lifecycle action (mutating actions expect caller to hold lifecycle.lock)."""
+    """Execute webui lifecycle action (mutating actions expect caller to hold webui.lock)."""
     p = _paths(project_dir)
     os.makedirs(p["run_dir"], exist_ok=True)
     os.makedirs(p["data_dir"], exist_ok=True)
@@ -2252,8 +1357,7 @@ def _cmd_webui_locked(project_dir, action):
     log_file = p["webui_log"]
 
     def _running_pid():
-        pid, meta = _is_managed_pid_alive(pid_file, role="webui", project_dir=p["root"])
-        return pid, meta
+        return _is_managed_pid_alive(pid_file, role="webui", project_dir=p["root"])
 
     act = (action or "status").strip().lower()
 
@@ -2261,11 +1365,9 @@ def _cmd_webui_locked(project_dir, action):
         pid, _ = _running_pid()
         if not pid:
             orphans = _find_orphan_webui_pids(p["root"], port=port)
-            if orphans:
-                pid = orphans[0]
+            pid = orphans[0] if orphans else None
         if pid:
-            reachable = _tcp_port_open(display_host, port, timeout=0.5)
-            extra = "" if reachable else "（端口暂未就绪）"
+            extra = "" if _tcp_port_open(display_host, port, timeout=0.5) else "（端口暂未就绪）"
             print(f"Web UI 运行中（PID {pid}）：{url}{extra}")
             return 0
         print("Web UI 未运行")
@@ -2276,30 +1378,20 @@ def _cmd_webui_locked(project_dir, action):
         stopped_pids = []
         if pid:
             terminate_pid(
-                pid,
-                timeout=6.0,
-                tree=True,
-                expected_meta=meta,
-                expected_role="webui",
-                expected_project_dir=p["root"],
+                pid, timeout=6.0, tree=True, expected_meta=meta, expected_role="webui", expected_project_dir=p["root"]
             )
             stopped_pids.append(pid)
         _remove_pid(pid_file)
         for orphan in _find_orphan_webui_pids(p["root"], port=port):
             if orphan not in stopped_pids and file_lock.is_pid_alive(orphan):
                 terminate_pid(
-                    orphan,
-                    timeout=6.0,
-                    tree=True,
-                    expected_role="webui",
-                    expected_project_dir=p["root"],
+                    orphan, timeout=6.0, tree=True, expected_role="webui", expected_project_dir=p["root"]
                 )
                 stopped_pids.append(orphan)
         if not stopped_pids:
             print("Web UI 未在运行")
-            return 0
-        pid_desc = ", ".join(str(x) for x in stopped_pids)
-        print(f"Web UI 已停止（原 PID {pid_desc}）")
+        else:
+            print(f"Web UI 已停止（原 PID {', '.join(str(x) for x in stopped_pids)}）")
         return 0
 
     if act == "start":
@@ -2350,8 +1442,7 @@ def _cmd_webui_locked(project_dir, action):
         pid, _ = _running_pid()
         if not pid:
             orphans = _find_orphan_webui_pids(p["root"], port=port)
-            if orphans:
-                pid = orphans[0]
+            pid = orphans[0] if orphans else None
         if pid:
             print(f"后台 Web UI 已在运行（PID {pid}），请先执行 webui stop", file=sys.stderr)
             return 1
@@ -2385,16 +1476,25 @@ def _cmd_webui_locked(project_dir, action):
         token = _read_webui_token(p["webui_token"])
         if started_now and not token:
             wait_end = time.monotonic() + 1.5
-            while time.monotonic() < wait_end:
-                token = _read_webui_token(p["webui_token"])
-                if token:
-                    break
+            while time.monotonic() < wait_end and not token:
                 time.sleep(0.15)
-        open_url = _build_webui_open_url(url, token)
+                token = _read_webui_token(p["webui_token"])
+        code = ""
+        if token:
+            code = _request_webui_exchange_code(url, token)
+            if not code and started_now:
+                wait_code_end = time.monotonic() + 1.0
+                while time.monotonic() < wait_code_end and not code:
+                    time.sleep(0.15)
+                    code = _request_webui_exchange_code(url, token)
+        # Never embed master ?token= in browser URL or command args (SYS-M7)
+        open_url = _build_webui_open_url(url, code=code)
         try:
             webbrowser.open(open_url)
-            if token:
-                print(f"已在浏览器打开：{url}（已自动附带本地访问令牌）")
+            if code:
+                print(f"已在浏览器打开：{url}（已自动附带一次性登录验证码）")
+            elif token:
+                print(f"已在浏览器打开：{url}（未能获取一次性验证码，请手动输入 {p['webui_token']} 中的本地访问令牌）")
             else:
                 print(f"已在浏览器打开：{url}")
         except Exception as exc:
@@ -2410,12 +1510,12 @@ def cmd_webui(project_dir, action):
     p = _paths(project_dir)
     act = (action or "status").strip().lower()
     if act in ("start", "stop", "restart", "open"):
-        try:
-            with file_lock.file_lock(p["webui_lock"], exclusive=True, timeout=15.0):
-                return _cmd_webui_locked(p["root"], act)
-        except TimeoutError:
-            print("另一个 Web UI 启停操作正在进行中，等待锁超时，请稍后重试。", file=sys.stderr)
-            return 1
+        return _run_with_lock(
+            p["webui_lock"],
+            15.0,
+            "另一个 Web UI 启停操作正在进行中，等待锁超时，请稍后重试。",
+            lambda: _cmd_webui_locked(p["root"], act),
+        )
     return _cmd_webui_locked(p["root"], act)
 
 
@@ -2460,9 +1560,7 @@ def _detect_docker_compose(env):
         except Exception:
             pass
     dc_bin = shutil.which("docker-compose", path=env.get("PATH", ""))
-    if dc_bin:
-        return [dc_bin]
-    return None
+    return [dc_bin] if dc_bin else None
 
 
 def _inspect_napcat_docker(env):
@@ -2504,11 +1602,7 @@ def _inspect_napcat_docker(env):
             return info
         err = (res.stderr or "").strip()
         if "No such object" in err or "Error: No such" in err:
-            info.update({
-                "docker_running": True,
-                "container_exists": False,
-                "status": "not_created",
-            })
+            info.update({"docker_running": True, "container_exists": False, "status": "not_created"})
         else:
             info["status"] = "daemon_unavailable"
             info["error"] = err
@@ -2524,7 +1618,6 @@ def _inspect_napcat_docker(env):
 def cmd_napcat(project_dir, action, tail=80, follow=False):
     p = _paths(project_dir)
     env_cfg = parse_bot_env(p["env"])
-    # Pass only minimal OS/Docker vars + BOT_QQ_ID; never leak bot.env secrets to Docker.
     env = _build_docker_env(env_cfg)
     http_port, ws_port, webui_port = _napcat_ports(p["root"], env_cfg)
 
@@ -2545,7 +1638,7 @@ def cmd_napcat(project_dir, action, tail=80, follow=False):
     if not compose_cmd or not has_compose_file:
         reason = "未检测到 Docker / docker compose" if not compose_cmd else f"找不到 {p['compose']}"
         print(f"提示：{reason}（若使用本机原生 NapCat，无需 Docker）。")
-        h_ok, w_ok, u_ok = _print_native_ports()
+        h_ok, w_ok, _ = _print_native_ports()
         if act == "status":
             if h_ok or w_ok:
                 print("检测到本机原生 NapCat 正在运行。")
@@ -2566,25 +1659,22 @@ def cmd_napcat(project_dir, action, tail=80, follow=False):
 
     if act == "down":
         print("正在停止并移除 NapCat 容器（登录态和配置保留在 napcat/ 目录）……")
-        res = subprocess.run(base + ["down"], cwd=p["root"], env=env)
-        return res.returncode
+        return subprocess.run(base + ["down"], cwd=p["root"], env=env).returncode
 
     if act == "status":
         dinfo = _inspect_napcat_docker(env)
         if dinfo["docker_running"]:
-            print(f"Docker 状态：正常 | 容器 napcat：{dinfo['status']}" + (f" ({dinfo['image']})" if dinfo["image"] else ""))
+            img_note = f" ({dinfo['image']})" if dinfo["image"] else ""
+            print(f"Docker 状态：正常 | 容器 napcat：{dinfo['status']}{img_note}")
         else:
             print(f"Docker 引擎未运行或不可访问：{dinfo['error'] or dinfo['status']}")
         h_ok, w_ok, _ = _print_native_ports()
         return 0 if (dinfo["container_running"] or (h_ok and w_ok)) else 1
 
     if act == "logs":
-        cmd = base + ["logs", "--tail", str(max(1, int(tail or 80)))]
-        if follow:
-            cmd.append("-f")
+        cmd = base + ["logs", "--tail", str(max(1, int(tail or 80)))] + (["-f"] if follow else [])
         try:
-            res = subprocess.run(cmd, cwd=p["root"], env=env)
-            return res.returncode
+            return subprocess.run(cmd, cwd=p["root"], env=env).returncode
         except KeyboardInterrupt:
             return 0
 
@@ -2597,34 +1687,18 @@ def cmd_napcat(project_dir, action, tail=80, follow=False):
 # ---------------------------------------------------------------------------
 
 def collect_status(project_dir):
-    """Gather structured runtime status for processes and local ports."""
+    """Gather structured pure-native runtime status for processes and local ports."""
     p = _paths(project_dir)
     env_cfg = parse_bot_env(p["env"])
-    toml_cfg = parse_config_toml(p["config"])
 
-    ws_sup_pid, _ = _is_managed_pid_alive(p["pid_ws_sup"], role="ws-guard-supervisor", project_dir=p["root"])
-    ws_sup_alive = bool(ws_sup_pid)
-    ws_worker_pid, _ = _is_managed_pid_alive(p["pid_ws_worker"], role="ws-guard-worker", project_dir=p["root"])
-    ws_worker_alive = bool(ws_worker_pid)
-    if not ws_worker_alive:
-        orphans = _find_orphan_ws_guard_pids(p["root"])
-        if orphans:
-            ws_worker_pid = orphans[0]
-            ws_worker_alive = True
-
-    start_pid, cc_pid = _detect_running_cc(p["root"])
     webui_host, webui_port, webui_disp_host, webui_url = _webui_settings(p["root"])
     webui_pid, _ = _is_managed_pid_alive(p["pid_webui"], role="webui", project_dir=p["root"])
-    webui_alive = bool(webui_pid)
-    if not webui_alive:
+    if not webui_pid:
         webui_orphans = _find_orphan_webui_pids(p["root"], port=webui_port)
-        if webui_orphans:
-            webui_pid = webui_orphans[0]
-            webui_alive = True
+        webui_pid = webui_orphans[0] if webui_orphans else None
+    webui_alive = bool(webui_pid)
 
     napcat_http_port, napcat_ws_port, napcat_webui_port = _napcat_ports(p["root"], env_cfg)
-    ws_guard_port = _parse_port_int(env_cfg.get("GUARD_LISTEN_PORT"), 3002)
-    cc_mgmt_port = _parse_port_int((toml_cfg.get("[management]") or {}).get("port"), 9820)
     core_api_port = _parse_port_int(env_cfg.get("CORE_API_PORT"), 9820)
 
     try:
@@ -2632,7 +1706,8 @@ def collect_status(project_dir):
         nat = _native_runner.native_status(p["root"])
     except Exception:
         nat = {
-            "engine": "cc_connect",
+            "engine": "native",
+            "supervisor": {"running": False, "pid": None},
             "core": {"running": False, "pid": None, "api_port": core_api_port, "api_reachable": False},
             "worker": {"running": False, "pid": None},
         }
@@ -2641,32 +1716,18 @@ def collect_status(project_dir):
         "napcat_http": {"port": napcat_http_port, "reachable": _tcp_port_open("127.0.0.1", napcat_http_port)},
         "napcat_ws": {"port": napcat_ws_port, "reachable": _tcp_port_open("127.0.0.1", napcat_ws_port)},
         "napcat_webui": {"port": napcat_webui_port, "reachable": _tcp_port_open("127.0.0.1", napcat_webui_port)},
-        "ws_guard": {"port": ws_guard_port, "reachable": _tcp_port_open("127.0.0.1", ws_guard_port)},
-        "cc_management": {"port": cc_mgmt_port, "reachable": _tcp_port_open("127.0.0.1", cc_mgmt_port)},
-        "core_api": {"port": core_api_port, "reachable": bool(nat["core"].get("api_reachable"))},
+        "core_api": {"port": core_api_port, "reachable": bool((nat.get("core") or {}).get("api_reachable"))},
         "webui": {"port": webui_port, "reachable": _tcp_port_open(webui_disp_host, webui_port)},
     }
 
     return {
         "timestamp": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "project_dir": p["root"],
-        "core_engine": nat.get("engine", "cc_connect"),
+        "core_engine": "native",
         "processes": {
-            "hakimi_core": nat["core"],
-            "hakimi_worker": nat["worker"],
-            "ws_guard": {
-                "running": bool(ws_worker_alive or ws_sup_alive),
-                "supervisor_running": ws_sup_alive,
-                "supervisor_pid": ws_sup_pid if ws_sup_alive else None,
-                "worker_running": ws_worker_alive,
-                "worker_pid": ws_worker_pid if ws_worker_alive else None,
-            },
-            "cc_connect": {
-                "running": bool(cc_pid is not None),
-                "pid": cc_pid,
-                "supervisor_running": bool(start_pid is not None),
-                "supervisor_pid": start_pid,
-            },
+            "hakimi_supervisor": nat.get("supervisor") or {"running": False, "pid": None},
+            "hakimi_core": nat.get("core") or {"running": False, "pid": None, "api_port": core_api_port, "api_reachable": False},
+            "hakimi_worker": nat.get("worker") or {"running": False, "pid": None},
             "webui": {
                 "running": webui_alive,
                 "pid": webui_pid if webui_alive else None,
@@ -2687,66 +1748,45 @@ def cmd_status(project_dir, as_json=False):
 
     procs = st["processes"]
     ports = st["ports"]
-
-    ws = procs["ws_guard"]
-    cc = procs["cc_connect"]
-    wu = procs["webui"]
+    hs = procs.get("hakimi_supervisor") or {}
+    hc = procs.get("hakimi_core") or {}
+    hw = procs.get("hakimi_worker") or {}
+    wu = procs.get("webui") or {}
 
     def _badge(ok_flag):
         return "[运行中]" if ok_flag else "[未运行]"
 
-    def _port_badge(ok_flag):
-        return "已连通" if ok_flag else "未连通"
-
     print("==========================================")
     print("  QQ 机器人运行状态")
     print("==========================================")
-    print(f"项目目录: {st['project_dir']}  (引擎: {st.get('core_engine', 'cc_connect')})")
+    print(f"项目目录: {st['project_dir']}  (引擎: native)")
     print("")
     print("【核心进程】")
-    hc = procs.get("hakimi_core") or {}
-    hw = procs.get("hakimi_worker") or {}
-    if st.get("core_engine") == "native" or hc.get("running") or hw.get("running"):
-        print(
-            f"  hakimi-core   {_badge(hc.get('running'))}  "
-            f"PID: {hc.get('pid') or '-'}  |  Control API: 127.0.0.1:{hc.get('api_port', 9820)}"
-        )
-        print(
-            f"  hakimi-worker {_badge(hw.get('running'))}  "
-            f"PID: {hw.get('pid') or '-'}"
-        )
-    if st.get("core_engine") != "native" or ws["running"] or cc["running"]:
-        print(
-            f"  ws-guard   {_badge(ws['running'])}  "
-            f"守护 PID: {ws['supervisor_pid'] or '-'}  |  worker PID: {ws['worker_pid'] or '-'}"
-        )
-        print(
-            f"  cc-connect {_badge(cc['running'])}  "
-            f"进程 PID: {cc['pid'] or '-'}  |  守护 PID: {cc['supervisor_pid'] or '-'}"
-        )
+    print(f"  hakimi-supervisor {_badge(hs.get('running'))}  PID: {hs.get('pid') or '-'}")
     print(
-        f"  Web UI     {_badge(wu['running'])}  "
-        f"进程 PID: {wu['pid'] or '-'}  |  地址: {wu['url']}"
+        f"  hakimi-core       {_badge(hc.get('running'))}  "
+        f"PID: {hc.get('pid') or '-'}  |  Control API: 127.0.0.1:{hc.get('api_port', 9820)}"
     )
+    print(f"  hakimi-worker     {_badge(hw.get('running'))}  PID: {hw.get('pid') or '-'}")
+    print(f"  Web UI            {_badge(wu.get('running'))}  PID: {wu.get('pid') or '-'}  |  地址: {wu.get('url', '-')}")
     print("")
     print("【本地端口连通性】")
-    port_rows = [
+    for label, key in (
         ("NapCat HTTP API", "napcat_http"),
         ("NapCat WebSocket", "napcat_ws"),
         ("NapCat WebUI", "napcat_webui"),
-        ("ws-guard 代理", "ws_guard"),
-        ("cc-connect 管理", "cc_management"),
+        ("hakimi-core API", "core_api"),
         ("机器人 Web UI", "webui"),
-    ]
-    for label, key in port_rows:
+    ):
         item = ports[key]
-        print(f"  {label:<16} 127.0.0.1:{item['port']:<5}  {_port_badge(item['reachable'])}")
+        state = "已连通" if item["reachable"] else "未连通"
+        print(f"  {label:<16} 127.0.0.1:{item['port']:<5}  {state}")
     print("==========================================")
     return 0
 
 
 # ---------------------------------------------------------------------------
-# Subcommand: doctor
+# Subcommand: pin-agy & doctor
 # ---------------------------------------------------------------------------
 
 def _probe_version(cmd, env, timeout=5.0):
@@ -2849,11 +1889,9 @@ def _is_pinned_agy_bin(agy_bin, bot_agy_home):
     try:
         bin_dir = os.path.normcase(os.path.realpath(os.path.expanduser(os.path.join(bot_agy_home, "bin"))))
         cand_real = os.path.normcase(os.path.realpath(os.path.expanduser(agy_bin)))
-        if cand_real != bin_dir and os.path.commonpath([cand_real, bin_dir]) == bin_dir:
-            return True
+        return cand_real != bin_dir and os.path.commonpath([cand_real, bin_dir]) == bin_dir
     except (OSError, ValueError):
         return False
-    return False
 
 
 def _extract_exec_target_from_script(script_path):
@@ -2870,7 +1908,6 @@ def _extract_exec_target_from_script(script_path):
     text = raw.decode("utf-8", errors="replace")
     low_ext = os.path.splitext(script_path)[1].lower()
 
-    # Windows .cmd/.bat launcher generated by pin-agy (prevents recursive re-pinning)
     if low_ext in (".cmd", ".bat"):
         for line in text.splitlines():
             s = line.strip()
@@ -2898,7 +1935,6 @@ def _extract_exec_target_from_script(script_path):
             continue
         if not tokens:
             continue
-        # Only unwrap lines whose prefix before `exec` is empty or pure AGY_CLI_DISABLE_AUTO_UPDATE=...
         idx = 0
         while idx < len(tokens) and tokens[idx].startswith("AGY_CLI_DISABLE_AUTO_UPDATE="):
             idx += 1
@@ -2918,9 +1954,7 @@ def _extract_exec_target_from_script(script_path):
             break
         if j >= len(tokens):
             continue
-        # Only unwrap when trailing args are empty or pure pass-through ($@ / $*)
-        rest = tokens[j + 1 :]
-        if any(r not in ("$@", "$*") for r in rest):
+        if any(r not in ("$@", "$*") for r in tokens[j + 1 :]):
             continue
         cand = os.path.expanduser(tokens[j])
         if not os.path.isabs(cand):
@@ -2949,7 +1983,7 @@ def _extract_version_tag(ver_str):
     m = re.search(r"(\d+(?:\.\d+)+(?:[-+._][A-Za-z0-9]+)*)", s)
     raw = m.group(1) if m else "pinned"
     safe = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip(".-")
-    return (safe[:48] or "pinned")
+    return safe[:48] or "pinned"
 
 
 def _file_sha256(path):
@@ -3003,8 +2037,7 @@ def _friendly_tilde_path(path):
         norm_home = os.path.normcase(os.path.abspath(home))
         norm_path = os.path.normcase(os.path.abspath(path))
         if norm_path.startswith(norm_home + os.sep):
-            rel = os.path.abspath(path)[len(os.path.abspath(home)) + 1 :]
-            return "~" + os.sep + rel
+            return "~" + os.sep + os.path.abspath(path)[len(os.path.abspath(home)) + 1 :]
     return path
 
 
@@ -3017,10 +2050,11 @@ def cmd_pin_agy(project_dir, home_override=None, agy_bin_override=None):
     env_cfg = parse_bot_env(p["env"])
     env = _build_project_env(p["root"], env_dict=env_cfg)
 
-    if home_override is not None:
-        raw_home = home_override
-    else:
-        raw_home = env_cfg.get("BOT_AGY_HOME", "") or os.environ.get("BOT_AGY_HOME", "")
+    raw_home = (
+        home_override
+        if home_override is not None
+        else (env_cfg.get("BOT_AGY_HOME", "") or os.environ.get("BOT_AGY_HOME", ""))
+    )
     home, home_err = bot_env.validate_bot_agy_home(raw_home, project_dir=p["root"])
     if home_err:
         print(f"[ERROR] BOT_AGY_HOME 无效（{home_err}），已拒绝执行版本固定。", file=sys.stderr)
@@ -3066,9 +2100,7 @@ def cmd_pin_agy(project_dir, home_override=None, agy_bin_override=None):
         print("[ERROR] 解析后的 agy 二进制不可执行", file=sys.stderr)
         return 1
 
-    probe_env = bot_env.build_sandbox_subprocess_env(
-        extra={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
-    )
+    probe_env = bot_env.build_sandbox_subprocess_env(extra={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
     ver_ok, ver_str = _probe_version([real_bin, "--version"], env=probe_env, timeout=10.0)
     ver_tag = _extract_version_tag(ver_str if ver_ok else "")
 
@@ -3088,7 +2120,6 @@ def cmd_pin_agy(project_dir, home_override=None, agy_bin_override=None):
         dst_bin = os.path.join(bin_dir, f"antigravity-{ver_tag}")
         launcher_path = os.path.join(bin_dir, "agy-pinned")
 
-    # Avoid self-overwriting if dst_bin is already the exact same non-symlink file
     same_target = False
     if os.path.exists(dst_bin) and not os.path.islink(dst_bin):
         try:
@@ -3147,7 +2178,7 @@ def cmd_pin_agy(project_dir, home_override=None, agy_bin_override=None):
 
 
 def cmd_doctor(project_dir):
-    """Run friendly, comprehensive Chinese diagnostics across environment & runtime."""
+    """Run friendly, comprehensive Chinese diagnostics across environment & pure-native runtime."""
     p = _paths(project_dir)
     env_cfg = parse_bot_env(p["env"])
     env = _build_project_env(p["root"], env_dict=env_cfg)
@@ -3155,9 +2186,7 @@ def cmd_doctor(project_dir):
 
     py_bin = bot_env.resolve_python_bin(p["root"])
     venv_dir = os.path.join(p["root"], ".venv")
-    venv_active = os.path.normcase(os.path.abspath(py_bin)).startswith(
-        os.path.normcase(os.path.abspath(venv_dir))
-    )
+    venv_active = os.path.normcase(os.path.abspath(py_bin)).startswith(os.path.normcase(os.path.abspath(venv_dir)))
     py_ver_tup, py_ver_str = _probe_python_version(py_bin, env)
     py_ok = bool(py_ver_tup is not None and py_ver_tup[:2] >= (3, 9))
 
@@ -3175,7 +2204,11 @@ def cmd_doctor(project_dir):
 
     # 1. OS & Python
     os_name = f"{platform.system()} {platform.release()} ({platform.machine()})"
-    venv_note = "已启用项目 .venv" if venv_active else ("存在 .venv 但当前未激活" if os.path.isdir(venv_dir) else "使用系统 Python（未创建 .venv）")
+    venv_note = (
+        "已启用项目 .venv"
+        if venv_active
+        else ("存在 .venv 但当前未激活" if os.path.isdir(venv_dir) else "使用系统 Python（未创建 .venv）")
+    )
     _line("OK" if py_ok else "FAIL", "1. 系统与 Python", f"{os_name} | Python {py_ver_str} | {venv_note}")
     print(f"       解释器路径: {py_bin}")
     if not py_ok:
@@ -3199,9 +2232,7 @@ def cmd_doctor(project_dir):
         if which_agy and _is_executable(which_agy):
             agy_bin = which_agy
             agy_found = True
-    bot_home_valid, _ = bot_env.validate_bot_agy_home(
-        env_cfg.get("BOT_AGY_HOME", ""), project_dir=p["root"]
-    )
+    bot_home_valid, _ = bot_env.validate_bot_agy_home(env_cfg.get("BOT_AGY_HOME", ""), project_dir=p["root"])
     if agy_found:
         ver_ok, ver_str = _probe_version([agy_bin, "--version"], env=env, timeout=5.0)
         ver_note = ver_str if ver_ok and ver_str else "已找到可执行文件"
@@ -3216,25 +2247,16 @@ def cmd_doctor(project_dir):
         _line("FAIL", "3. Antigravity CLI (agy)", f"未找到可执行文件（当前解析：{agy_bin}）")
         next_steps.append("请先安装 Antigravity CLI (agy) 并完成登录，然后检查 bot.env 中的 AGY_BIN。")
 
-    # 4. cc-connect binary
-    cc_bin = bot_env.resolve_cc_connect_bin(p["root"])
-    cc_found = _is_executable(cc_bin)
-    if cc_found:
-        ver_ok, ver_str = _probe_version([cc_bin, "--version"], env=env, timeout=5.0)
-        ver_note = ver_str if ver_ok and ver_str else "已找到可执行文件"
-        _line("OK", "4. cc-connect 二进制", f"{cc_bin} ({ver_note})")
-    else:
-        core_ok = False
-        _line("FAIL", "4. cc-connect 二进制", f"未找到可执行文件（期望位置：{cc_bin}）")
-        next_steps.append("请运行安装脚本下载/编译 patched cc-connect 到 .tools/ 目录，或确保 cc-connect 在 PATH 中。")
+    # 4. Core engine (pure-native)
+    _line("OK", "4. 核心引擎 (CORE_ENGINE)", "原生 Python 引擎模式 (native)")
 
-    # 5. bot.env + config.toml consistency
-    cfg_ok, cfg_problems, _ = validate_config(p["root"], check_cc_bin=False)
+    # 5. bot.env validation
+    cfg_ok, cfg_problems, _ = validate_config(p["root"])
     if cfg_ok:
         _line(
             "OK",
             "5. 配置文件一致性",
-            f"bot.env 与 config.toml 校验通过（机器人 QQ {env_cfg.get('BOT_QQ_ID', '-')}，Token {_mask_secret(env_cfg.get('NAPCAT_TOKEN'))}）",
+            f"bot.env 校验通过（原生模式 CORE_ENGINE=native，机器人 QQ {env_cfg.get('BOT_QQ_ID', '-')}，Token {_mask_secret(env_cfg.get('NAPCAT_TOKEN'))}）",
         )
     else:
         core_ok = False
@@ -3271,8 +2293,7 @@ def cmd_doctor(project_dir):
         extra_files = []
         try:
             extra_files = [
-                name for name in os.listdir(p["sandbox_dir"])
-                if name != "GEMINI.md" and not name.startswith(".")
+                name for name in os.listdir(p["sandbox_dir"]) if name != "GEMINI.md" and not name.startswith(".")
             ]
         except OSError:
             pass
@@ -3282,11 +2303,10 @@ def cmd_doctor(project_dir):
             msgs = []
             if not synced:
                 msgs.append("GEMINI.md 内容不一致")
-                next_steps.append("同步人设到沙箱目录：python bot_runner.py sync-sandbox")
             if not agent_synced:
                 msgs.append("hajimi-chat.md 未同步")
-                if "同步人设到沙箱目录：python bot_runner.py sync-sandbox" not in next_steps:
-                    next_steps.append("同步人设到沙箱目录：python bot_runner.py sync-sandbox")
+            if not synced or not agent_synced:
+                next_steps.append("同步人设到沙箱目录：python bot_runner.py sync-sandbox")
             if extra_files:
                 msgs.append(f"沙箱存在多余文件：{', '.join(extra_files[:5])}")
             _line("WARN", "6. 人设与沙箱同步", "；".join(msgs))
@@ -3299,7 +2319,7 @@ def cmd_doctor(project_dir):
     u_ok = _tcp_port_open("127.0.0.1", webui_port)
 
     if dinfo["container_running"]:
-        docker_desc = f"Docker 容器 napcat 运行中"
+        docker_desc = "Docker 容器 napcat 运行中"
     elif dinfo["docker_running"]:
         docker_desc = f"Docker 已就绪（napcat 容器状态：{dinfo['status']}）"
     elif dinfo["docker_installed"]:
@@ -3312,51 +2332,46 @@ def cmd_doctor(project_dir):
         f"WS({ws_port}):{'通' if w_ok else '断'} / "
         f"WebUI({webui_port}):{'通' if u_ok else '断'}"
     )
-    napcat_tag = "OK" if (h_ok and w_ok) else "WARN"
-    _line(napcat_tag, "7. Docker 与 NapCat", f"{docker_desc} | {port_desc}")
+    _line("OK" if (h_ok and w_ok) else "WARN", "7. Docker 与 NapCat", f"{docker_desc} | {port_desc}")
     if not (h_ok and w_ok):
         if dinfo["docker_installed"] and os.path.isfile(p["compose"]):
             next_steps.append("启动 NapCat 容器：python bot_runner.py napcat up（然后访问 http://127.0.0.1:6099/webui/ 扫码登录）")
         else:
             next_steps.append("请启动本机原生 NapCat（或安装 Docker 后运行 python bot_runner.py napcat up），并确认 3000/3001 端口已开启。")
 
-    # 8. Running status
+    # 8. Running status (pure-native)
     st = collect_status(p["root"])
-    ws_st = st["processes"]["ws_guard"]
-    cc_st = st["processes"]["cc_connect"]
-    wu_st = st["processes"]["webui"]
-    ws_port_ok = st["ports"]["ws_guard"]["reachable"]
-    cc_port_ok = st["ports"]["cc_management"]["reachable"]
-    wu_port_ok = st["ports"]["webui"]["reachable"]
-
+    procs = st.get("processes") or {}
+    ports_st = st.get("ports") or {}
+    hc_st = procs.get("hakimi_core") or {"running": False}
+    hw_st = procs.get("hakimi_worker") or {"running": False}
+    wu_st = procs.get("webui") or {"running": False}
+    core_api_ok = bool((ports_st.get("core_api") or {}).get("reachable"))
+    wu_port_ok = bool((ports_st.get("webui") or {}).get("reachable"))
     run_summary = (
-        f"ws-guard:{'运行中' if ws_st['running'] else '未运行'}(端口{'通' if ws_port_ok else '断'}) | "
-        f"cc-connect:{'运行中' if cc_st['running'] else '未运行'}(管理口{'通' if cc_port_ok else '断'}) | "
-        f"WebUI:{'运行中' if wu_st['running'] else '未运行'}(端口{'通' if wu_port_ok else '断'})"
+        f"hakimi-core:{'运行中' if hc_st.get('running') else '未运行'}(控制口{'通' if core_api_ok else '断'}) | "
+        f"hakimi-worker:{'运行中' if hw_st.get('running') else '未运行'} | "
+        f"WebUI:{'运行中' if wu_st.get('running') else '未运行'}(端口{'通' if wu_port_ok else '断'})"
     )
-    _line("OK" if (ws_st["running"] and cc_st["running"]) else "INFO", "8. 机器人服务状态", run_summary)
+    bot_running = bool(hc_st.get("running"))
+    _line("OK" if (hc_st.get("running") and hw_st.get("running")) else "INFO", "8. 机器人服务状态", run_summary)
 
-    # 9. Bot-only agy root (evaluate before core_ok gates the "start bot" suggestion)
-    home_tag, home_detail, home_step = _check_bot_agy_home(
-        env_cfg.get("BOT_AGY_HOME", ""), project_dir=p["root"]
-    )
+    # 9. Bot-only agy root
+    home_tag, home_detail, home_step = _check_bot_agy_home(env_cfg.get("BOT_AGY_HOME", ""), project_dir=p["root"])
     _line(home_tag, "9. 机器人专用 agy 目录", home_detail)
     if home_tag == "FAIL":
         core_ok = False
     if home_step:
         next_steps.append(home_step)
 
-    if core_ok and not cc_st["running"]:
+    if core_ok and not bot_running:
         next_steps.append("启动机器人：python bot_runner.py start-bg（后台）或 python bot_runner.py start（前台）")
-    if not wu_st["running"]:
+    if not wu_st.get("running"):
         next_steps.append("打开可视化控制面板：python bot_runner.py webui open")
 
     print("")
     print("==========================================")
-    if core_ok:
-        print("检查结果：核心运行前置条件已全部通过！")
-    else:
-        print("检查结果：存在核心前置条件未就绪（标记为 [FAIL] 的项）。")
+    print("检查结果：核心运行前置条件已全部通过！" if core_ok else "检查结果：存在核心前置条件未就绪（标记为 [FAIL] 的项）。")
     if next_steps:
         print("")
         print("建议下一步：")
@@ -3380,51 +2395,41 @@ def _build_parser():
 
     parser = argparse.ArgumentParser(
         prog="bot_runner.py",
-        description="QQ 机器人跨平台启动、守护与诊断工具（macOS / Linux / Windows）",
+        description="QQ 机器人跨平台启动、守护与诊断工具（原生 Python 引擎 · macOS / Linux / Windows）",
     )
     parser.add_argument(
         "--project-dir",
         default=_SCRIPT_DIR,
         help="项目根目录路径（默认为 bot_runner.py 所在目录）",
     )
-    parser.add_argument(
-        "--supervise-ws-guard",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--supervise-cc",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
 
     sub = parser.add_subparsers(dest="command")
 
-    p_start = sub.add_parser("start", parents=[common], help="前台运行 cc-connect（后台守护 ws-guard）")
-    p_start.add_argument("cc_args", nargs=argparse.REMAINDER, help="透传给 cc-connect 的额外参数")
+    p_start = sub.add_parser("start", parents=[common], help="前台运行原生机器人（hakimi-core + hakimi-worker）")
+    p_start.add_argument(
+        "-b",
+        "--background",
+        "--bg",
+        action="store_true",
+        dest="background",
+        help="在后台启动原生机器人（等价于 start-bg）",
+    )
+    p_start.add_argument("extra_args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
 
-    sub.add_parser("start-bg", parents=[common], help="完全在后台启动 ws-guard 与 cc-connect")
-    sub.add_parser("stop", parents=[common], help="停止 cc-connect 与 ws-guard")
+    sub.add_parser("start-bg", parents=[common], help="完全在后台启动原生机器人服务")
+    sub.add_parser("stop", parents=[common], help="停止原生机器人服务（hakimi-supervisor/core/worker）")
     sub.add_parser("stop-all", parents=[common], help="停止机器人服务与 Web UI")
-    sub.add_parser("restart", parents=[common], help="重启机器人服务（先校验再停启）")
-    sub.add_parser("restart-ws-guard", parents=[common], help="仅重启 ws-guard，不影响 cc-connect")
+    sub.add_parser("restart", parents=[common], help="重启机器人服务（先校验 bot.env 再停启）")
+    sub.add_parser("restart-ws-guard", parents=[common], help="热重载 hakimi-core 配置与策略（保留兼容命令名）")
 
     p_status = sub.add_parser("status", parents=[common], help="查看各进程与本地端口状态")
     p_status.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 格式输出")
 
     p_webui = sub.add_parser("webui", parents=[common], help="管理本地可视化 Web UI")
-    p_webui.add_argument(
-        "action",
-        choices=["start", "stop", "restart", "status", "fg", "open"],
-        help="Web UI 操作",
-    )
+    p_webui.add_argument("action", choices=["start", "stop", "restart", "status", "fg", "open"], help="Web UI 操作")
 
     p_napcat = sub.add_parser("napcat", parents=[common], help="管理 NapCat 容器或检查原生 NapCat")
-    p_napcat.add_argument(
-        "action",
-        choices=["up", "down", "status", "logs"],
-        help="NapCat 操作",
-    )
+    p_napcat.add_argument("action", choices=["up", "down", "status", "logs"], help="NapCat 操作")
     p_napcat.add_argument("-n", "--tail", type=int, default=80, help="logs 显示行数（默认 80）")
     p_napcat.add_argument("-f", "--follow", action="store_true", help="logs 持续跟踪输出")
 
@@ -3449,20 +2454,17 @@ def main(argv=None):
         os.environ["BOT_ENV_FILE"] = env_path
         bot_env.ENV_FILE = env_path
 
-    if args.supervise_ws_guard:
-        return run_supervise_ws_guard(project_dir)
-    if args.supervise_cc:
-        return run_supervise_cc(project_dir)
-
     cmd = args.command
     if not cmd:
         parser.print_help()
         return 1
 
     if cmd == "start":
-        extra = list(args.cc_args or [])
+        extra = list(args.extra_args or [])
         if extra and extra[0] == "--":
             extra = extra[1:]
+        if getattr(args, "background", False) and "--background" not in extra:
+            extra.insert(0, "--background")
         return cmd_start(project_dir, extra_args=extra)
     if cmd == "start-bg":
         return cmd_start_bg(project_dir)

@@ -35,6 +35,7 @@ Python 3.9 standard library only.
 import atexit
 import datetime
 import json
+import math
 import os
 import queue
 import re
@@ -49,6 +50,7 @@ if _SCRIPT_DIR not in sys.path:
 
 import bot_env  # noqa: E402,F401  (loads bot.env before settings are read)
 from bot_core import safe_primitives as _safe_primitives  # noqa: E402
+from bot_core import text_sanitize as _text_sanitize  # noqa: E402
 import onebot_common  # noqa: E402
 
 try:
@@ -58,21 +60,33 @@ except Exception:
 
 
 def _plugin_enabled(pid, default=True):
-    """Fail-open hot-reloaded plugin toggle query."""
+    """Fail-open hot-reloaded plugin toggle query (pure-data, never executes custom plugins)."""
+    try:
+        from hakimi.infra import plugins as _h_plugins
+        return bool(_h_plugins.is_enabled(pid))
+    except Exception:
+        pass
     if bot_plugins is None:
         return default
     try:
-        return bool(bot_plugins.is_enabled(pid))
+        with bot_plugins.host_custom_plugins_disabled():
+            return bool(bot_plugins.is_enabled(pid))
     except Exception:
         return default
 
 
 def _plugin_setting(pid, key, default=None):
-    """Fail-open hot-reloaded plugin setting query."""
+    """Fail-open hot-reloaded plugin setting query (pure-data, never executes custom plugins)."""
+    try:
+        from hakimi.infra import plugins as _h_plugins
+        return _h_plugins.get_setting(pid, key, default)
+    except Exception:
+        pass
     if bot_plugins is None:
         return default
     try:
-        return bot_plugins.get_setting(pid, key, default)
+        with bot_plugins.host_custom_plugins_disabled():
+            return bot_plugins.get_setting(pid, key, default)
     except Exception:
         return default
 
@@ -111,11 +125,11 @@ HISTORY_RESULT_MAX_CHARS = max(
 
 # Matches [[QQ:history ...]] directives emitted by the model
 HISTORY_DIRECTIVE_RE = re.compile(
-    r"\[\[\s*QQ\s*:\s*history\b([^\]]*)\]\]",
+    r"\[\[\s*QQ\s*:\s*history\b([^\[\]]*)\]\]",
     re.IGNORECASE,
 )
 _MSG_ID_RE = re.compile(r"^-?\d{1,20}$")
-_CQ_CODE_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,([^\]]*))?\]")
+_CQ_CODE_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,([^\[\]]*))?\]")
 _CC_HEADER_RE = re.compile(
     r'^\[cc-connect\s+sender_id=(\S+)(?:\s+sender_name="(.*)")?\s+platform=(\S+)\s+chat_id=([^\s\]]+)\]$'
 )
@@ -234,12 +248,54 @@ def _resolve_history_db_path(db_path=None):
     return HISTORY_DB_PATH
 
 
+def _is_target_runtime_db(norm_path):
+    """Return True if ``norm_path`` points to ``runtime.db`` (by canonical path or basename)."""
+    if not norm_path:
+        return False
+    if os.path.basename(norm_path).lower() == "runtime.db":
+        return True
+    try:
+        from hakimi.store import runtime_db as _h_rdb
+        rt_default = os.path.abspath(_h_rdb.get_db_path())
+        if os.path.normcase(norm_path) == os.path.normcase(rt_default):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_runtime_db_conn(conn):
+    """Return True if ``conn`` points to an already-initialized ``runtime.db`` (PRAGMA user_version >= 1)."""
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+        ver = int(row[0]) if row else 0
+        if ver < 1:
+            return False
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages' LIMIT 1"
+        ).fetchone()
+        return tbl is not None
+    except Exception:
+        return False
+
+
 def _connect(db_path=None):
     path = _resolve_history_db_path(db_path)
     norm_path = os.path.abspath(path)
     parent = os.path.dirname(norm_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
+    need_init = (
+        norm_path not in _initialized_dbs
+        or not os.path.isfile(norm_path)
+        or os.path.getsize(norm_path) == 0
+    )
+    if need_init and _is_target_runtime_db(norm_path):
+        try:
+            from hakimi.store import runtime_db as _h_rdb
+            _h_rdb.init_db(norm_path)
+        except Exception:
+            pass
     conn = sqlite3.connect(path, timeout=5.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
@@ -249,16 +305,28 @@ def _connect(db_path=None):
     except sqlite3.DatabaseError:
         pass
     conn.execute("PRAGMA temp_store=MEMORY")
-    if norm_path not in _initialized_dbs or not os.path.isfile(norm_path):
+    if (
+        norm_path not in _initialized_dbs
+        or not os.path.isfile(norm_path)
+        or os.path.getsize(norm_path) == 0
+    ):
         with _init_lock:
-            if norm_path not in _initialized_dbs or not os.path.isfile(norm_path):
-                try:
-                    conn.execute("PRAGMA journal_mode=WAL")
-                    conn.execute("PRAGMA synchronous=NORMAL")
-                except sqlite3.DatabaseError:
-                    pass
-                conn.executescript(_SCHEMA_SQL)
-                _initialized_dbs.add(norm_path)
+            if (
+                norm_path not in _initialized_dbs
+                or not os.path.isfile(norm_path)
+                or os.path.getsize(norm_path) == 0
+            ):
+                if _is_runtime_db_conn(conn):
+                    # Round-2 P1-5: already-initialized runtime.db owns its schema & WAL; skip legacy DDL
+                    _initialized_dbs.add(norm_path)
+                else:
+                    try:
+                        conn.execute("PRAGMA journal_mode=WAL")
+                        conn.execute("PRAGMA synchronous=NORMAL")
+                    except sqlite3.DatabaseError:
+                        pass
+                    conn.executescript(_SCHEMA_SQL)
+                    _initialized_dbs.add(norm_path)
     return conn
 
 
@@ -364,7 +432,7 @@ def render_onebot_message(segments, member_map=None, bot_qq_id="", _depth=0):
         if not isinstance(seg, dict):
             continue
         st = str(seg.get("type") or "").strip().lower()
-        dt = seg.get("data") or {}
+        dt = seg.get("data") if isinstance(seg.get("data"), dict) else {}
         if st == "text":
             parts.append(str(dt.get("text") or ""))
         elif st == "at":
@@ -472,6 +540,32 @@ def render_onebot_message(segments, member_map=None, bot_qq_id="", _depth=0):
     return {"text": text[:4000], "reply_to_id": reply_to_id, "image_urls": image_urls[:4]}
 
 
+def _sanitize_event_timestamp(raw_ts, fallback=None):
+    """Normalize and clamp an event timestamp to a safe POSIX second range.
+
+    Rejects booleans, non-finite floats, non-positive values, and absurd future timestamps
+    (e.g. ``10**18``) while downscaling millisecond timestamps (``1e11..1e14``) to seconds.
+    """
+    now_ts = int(time.time())
+    fb = now_ts if fallback is None else int(fallback)
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return fb
+    if isinstance(raw_ts, float) and not math.isfinite(raw_ts):
+        return fb
+    try:
+        f_ts = float(raw_ts)
+        if not math.isfinite(f_ts):
+            return fb
+        ts = int(f_ts)
+    except (TypeError, ValueError, OverflowError):
+        return fb
+    if 100_000_000_000 <= ts <= 100_000_000_000_000:
+        ts //= 1000
+    if ts <= 0 or ts > now_ts + 86400:
+        return fb
+    return ts
+
+
 def onebot_msg_to_record(msg_obj, chat_key, bot_qq_id="", member_map=None, source="live"):
     """Convert a OneBot v11 message event or history item into a DB row dict."""
     if not isinstance(msg_obj, dict) or not chat_key:
@@ -501,13 +595,7 @@ def onebot_msg_to_record(msg_obj, chat_key, bot_qq_id="", member_map=None, sourc
     except (TypeError, ValueError):
         seq = 0
 
-    raw_ts = msg_obj.get("time")
-    try:
-        ts = int(float(raw_ts)) if raw_ts else int(time.time())
-    except (TypeError, ValueError):
-        ts = int(time.time())
-    if ts <= 0:
-        ts = int(time.time())
+    ts = _sanitize_event_timestamp(msg_obj.get("time"))
 
     segs = msg_obj.get("message")
     if segs is None:
@@ -515,6 +603,10 @@ def onebot_msg_to_record(msg_obj, chat_key, bot_qq_id="", member_map=None, sourc
     rendered = render_onebot_message(segs, member_map=member_map, bot_qq_id=bot_qq_id)
     text = rendered["text"]
     if not text and not rendered["image_urls"]:
+        return None
+    if is_bot and text and _text_sanitize.is_history_control_text(
+        text, privileged=_is_admin_dm_chat_key(chat_key)
+    ):
         return None
 
     return {
@@ -549,11 +641,28 @@ def _redact_history_text(text):
         return s
 
 
-def upsert_records(records, db_path=None):
-    """Synchronously upsert a list of normalized message records into SQLite."""
+def upsert_records(records, db_path=None, *, allow_control_bot=False):
+    """Synchronously upsert a list of normalized message records into SQLite.
+
+    Drops bot-authored internal control/error records unless ``allow_control_bot=True``,
+    and clamps out-of-range timestamps via ``_sanitize_event_timestamp``.
+    """
     if not HISTORY_ENABLED or not records:
         return 0
-    valid = [r for r in records if isinstance(r, dict) and r.get("chat_key") and r.get("message_id")]
+    valid = []
+    for r in records:
+        if not (isinstance(r, dict) and r.get("chat_key") and r.get("message_id")):
+            continue
+        if (
+            (not allow_control_bot)
+            and bool(r.get("is_bot"))
+            and _text_sanitize.is_history_control_text(
+                str(r.get("text") or ""),
+                privileged=_is_admin_dm_chat_key(r.get("chat_key")),
+            )
+        ):
+            continue
+        valid.append(r)
     if not valid:
         return 0
 
@@ -581,7 +690,7 @@ def upsert_records(records, db_path=None):
             r["chat_key"],
             str(r["message_id"]),
             int(r.get("message_seq") or 0),
-            int(r.get("ts") or int(time.time())),
+            _sanitize_event_timestamp(r.get("ts")),
             str(r.get("user_id") or ""),
             _sanitize_sender_name(r.get("sender_name"), max_len=80),
             int(r.get("is_bot") or 0),
@@ -605,7 +714,7 @@ def upsert_records(records, db_path=None):
                 # Clean up any temporary synthetic outbound rows superseded by real NapCat bot messages
                 for idx, r in enumerate(valid):
                     if r.get("is_bot") and _MSG_ID_RE.match(str(r["message_id"])):
-                        ts_val = int(r.get("ts") or 0)
+                        ts_val = int(params[idx][3])
                         if ts_val > 0:
                             conn.execute(
                                 """
@@ -653,6 +762,9 @@ def upsert_records(records, db_path=None):
 
 def _maybe_prune_locked(conn):
     """Infrequently prune expired history rows to keep the SQLite DB bounded."""
+    if _is_runtime_db_conn(conn):
+        # Round-2 P1-5: runtime.db uses bounded chunked retention via hakimi-worker, never unchunked DELETE
+        return
     global _last_prune_ts
     now = time.time()
     if now - _last_prune_ts < 3600:
@@ -661,9 +773,17 @@ def _maybe_prune_locked(conn):
     try:
         if HISTORY_RETENTION_DAYS > 0:
             cutoff = int(now - HISTORY_RETENTION_DAYS * 86400)
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("DELETE FROM messages WHERE ts > 0 AND ts < ?", (cutoff,))
-            conn.execute("COMMIT")
+            while True:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "DELETE FROM messages WHERE id IN ("
+                    "SELECT id FROM messages WHERE ts > 0 AND ts < ? LIMIT 200)",
+                    (cutoff,),
+                )
+                deleted = max(0, int(cur.rowcount or 0))
+                conn.execute("COMMIT")
+                if deleted < 200:
+                    break
         if HISTORY_MAX_MSGS_PER_CHAT > 0:
             chats = [
                 row["chat_key"]
@@ -673,21 +793,29 @@ def _maybe_prune_locked(conn):
                 ).fetchall()
             ]
             for ck in chats:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """
-                    DELETE FROM messages
-                    WHERE chat_key = ?
-                      AND id NOT IN (
-                          SELECT id FROM messages
-                          WHERE chat_key = ?
-                          ORDER BY ts DESC, id DESC
-                          LIMIT ?
-                      )
-                    """,
-                    (ck, ck, HISTORY_MAX_MSGS_PER_CHAT),
-                )
-                conn.execute("COMMIT")
+                while True:
+                    conn.execute("BEGIN IMMEDIATE")
+                    cur = conn.execute(
+                        """
+                        DELETE FROM messages
+                        WHERE id IN (
+                            SELECT id FROM messages
+                            WHERE chat_key = ?
+                              AND id NOT IN (
+                                  SELECT id FROM messages
+                                  WHERE chat_key = ?
+                                  ORDER BY ts DESC, id DESC
+                                  LIMIT ?
+                              )
+                            LIMIT 200
+                        )
+                        """,
+                        (ck, ck, HISTORY_MAX_MSGS_PER_CHAT),
+                    )
+                    deleted = max(0, int(cur.rowcount or 0))
+                    conn.execute("COMMIT")
+                    if deleted < 200:
+                        break
     except Exception:
         try:
             conn.execute("ROLLBACK")
@@ -825,6 +953,14 @@ def record_onebot_event_async(obj, bot_qq_id="", ignored_bot_ids=None, db_path=N
         record_record_async(rec, db_path=db_path)
 
 
+def _is_admin_dm_chat_key(chat_key):
+    ck = str(chat_key or "").strip()
+    if not ck.startswith("dm:"):
+        return False
+    admin_ids = {s.strip() for s in os.environ.get("ADMIN_QQ_IDS", "").split(",") if s.strip()}
+    return ck[3:] in admin_ids
+
+
 def record_outbound_bot_message_async(
     chat_key,
     text,
@@ -839,7 +975,8 @@ def record_outbound_bot_message_async(
     if not HISTORY_ENABLED or not _archive_allowed() or not chat_key:
         return
     clean = str(text or "").strip()
-    if not clean or _NO_REPLY_RE.match(clean):
+    is_admin_dm = _is_admin_dm_chat_key(chat_key)
+    if not clean or _NO_REPLY_RE.match(clean) or _text_sanitize.is_history_control_text(clean, privileged=is_admin_dm):
         return
     mid = str(message_id or "").strip()
     if not mid or mid == "0":
@@ -875,11 +1012,14 @@ def record_napcat_messages_async(
     chat_key = make_chat_key(is_group, group_id=group_id, dm_user_id=dm_user_id)
     if not chat_key:
         return
+    is_admin_dm = _is_admin_dm_chat_key(chat_key)
     for m in messages:
         rec = onebot_msg_to_record(
             m, chat_key=chat_key, bot_qq_id=bot_qq_id, member_map=member_map, source="napcat"
         )
         if rec:
+            if rec.get("is_bot") and _text_sanitize.is_history_control_text(rec.get("text"), privileged=is_admin_dm):
+                continue
             record_record_async(rec, db_path=db_path)
 
 
@@ -904,7 +1044,14 @@ def lookup_message_local(chat_key, message_id, db_path=None):
             """,
             (chat_key, mid),
         ).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        d = dict(row)
+        if d.get("is_bot") and _text_sanitize.is_history_control_text(
+            d.get("text"), privileged=_is_admin_dm_chat_key(chat_key)
+        ):
+            return None
+        return d
     except Exception:
         return None
     finally:
@@ -918,6 +1065,31 @@ def lookup_message_local(chat_key, message_id, db_path=None):
 _LEDGER_CONTROL_TOKENS = frozenset({"no_reply", "follow_repeat", "/compact", "/compress"})
 
 
+def _fetch_clean_sql_rows(conn, sql_no_limit, params, limit, *, is_admin_dm=False, keep_fn=None, max_scan=2000):
+    """Fetch up to ``limit`` clean rows in batches so tail polluted bot rows never truncate results."""
+    lim = max(1, int(limit or 1))
+    batch_sz = max(lim * 2, 40)
+    out = []
+    offset = 0
+    while len(out) < lim and offset < max_scan:
+        batch = conn.execute(f"{sql_no_limit} LIMIT ? OFFSET ?", list(params) + [batch_sz, offset]).fetchall()
+        if not batch:
+            break
+        offset += len(batch)
+        for r in batch:
+            if keep_fn is not None:
+                if not keep_fn(r):
+                    continue
+            elif r["is_bot"] and _text_sanitize.is_history_control_text(r["text"], privileged=is_admin_dm):
+                continue
+            out.append(dict(r))
+            if len(out) >= lim:
+                break
+        if len(batch) < batch_sz:
+            break
+    return out
+
+
 def fetch_clean_ledger_messages(is_group, group_id="", dm_user_id="", since_ts=0, limit=60, db_path=None):
     """Fetch chronological clean messages from the SQLite archive ledger without creating an empty DB."""
     chat_key = make_chat_key(is_group, group_id=group_id, dm_user_id=dm_user_id)
@@ -929,22 +1101,34 @@ def fetch_clean_ledger_messages(is_group, group_id="", dm_user_id="", since_ts=0
     conn = None
     try:
         conn = _connect(db_path=db_path)
-        rows = conn.execute(
+        lim = max(1, min(200, int(limit or 60)))
+        is_admin_dm = _is_admin_dm_chat_key(chat_key)
+
+        def _keep_ledger_row(r):
+            txt = str(r["text"] or "").strip()
+            return not (
+                not txt
+                or txt.lower() in _LEDGER_CONTROL_TOKENS
+                or (r["is_bot"] and _text_sanitize.is_history_control_text(txt, privileged=is_admin_dm))
+            )
+
+        rows = _fetch_clean_sql_rows(
+            conn,
             """
             SELECT id, ts, message_id, user_id, sender_name, is_bot, text
             FROM messages
             WHERE chat_key = ? AND ts > ?
             ORDER BY ts DESC, id DESC
-            LIMIT ?
             """,
-            (chat_key, max(0, int(since_ts or 0)), max(1, min(200, int(limit or 60)))),
-        ).fetchall()
+            (chat_key, max(0, int(since_ts or 0))),
+            lim,
+            is_admin_dm=is_admin_dm,
+            keep_fn=_keep_ledger_row,
+        )
         rows.reverse()
         out = []
         for r in rows:
             txt = str(r["text"] or "").strip()
-            if not txt or txt.lower() in _LEDGER_CONTROL_TOKENS:
-                continue
             out.append(
                 {
                     "id": int(r["id"]),
@@ -1095,7 +1279,7 @@ def backfill_from_napcat(
         ordered = sorted(
             [m for m in raw_msgs if isinstance(m, dict)],
             key=lambda m: (
-                int(m.get("time") or 0),
+                _sanitize_event_timestamp(m.get("time"), fallback=0),
                 int(m.get("message_seq") or 0)
                 if _is_ascii_digits(m.get("message_seq"), allow_negative=True)
                 else 0,
@@ -1104,7 +1288,7 @@ def backfill_from_napcat(
         if not ordered:
             return 0, 0
         first = ordered[0]
-        ts_val = int(first.get("time") or 0)
+        ts_val = _sanitize_event_timestamp(first.get("time"), fallback=0)
         seq_raw = first.get("message_seq")
         if seq_raw is None:
             seq_raw = first.get("real_seq")
@@ -1132,11 +1316,16 @@ def backfill_from_napcat(
                 with _last_napcat_sync_lock:
                     _last_napcat_sync[chat_key] = time.monotonic()
                 recs = []
+                is_admin_dm_bf = _is_admin_dm_chat_key(chat_key)
                 for m in raw_latest:
                     r = onebot_msg_to_record(
                         m, chat_key=chat_key, bot_qq_id=bot_qq_id, member_map=member_map, source="napcat"
                     )
                     if r:
+                        if r.get("is_bot") and _text_sanitize.is_history_control_text(
+                            r.get("text"), privileged=is_admin_dm_bf
+                        ):
+                            continue
                         seen_mids.add(r["message_id"])
                         recs.append(r)
                 next_cur, oldest_ts = _extract_oldest_cursor(raw_latest)
@@ -1182,11 +1371,16 @@ def backfill_from_napcat(
 
         recs = []
         new_count = 0
+        is_admin_dm_bf2 = _is_admin_dm_chat_key(chat_key)
         for m in raw_page:
             r = onebot_msg_to_record(
                 m, chat_key=chat_key, bot_qq_id=bot_qq_id, member_map=member_map, source="napcat"
             )
             if r:
+                if r.get("is_bot") and _text_sanitize.is_history_control_text(
+                    r.get("text"), privileged=is_admin_dm_bf2
+                ):
+                    continue
                 if r["message_id"] not in seen_mids:
                     seen_mids.add(r["message_id"])
                     new_count += 1
@@ -1285,6 +1479,8 @@ def _load_cc_session_messages(is_group, group_id="", dm_user_id="", bot_qq_id=""
         if not uid:
             return []
         cc_key = f"qq:{uid}"
+    chat_key = make_chat_key(is_group, group_id=group_id, dm_user_id=dm_user_id)
+    is_admin_dm = (not is_group) and _is_admin_dm_chat_key(chat_key)
 
     items = []
     try:
@@ -1329,7 +1525,11 @@ def _load_cc_session_messages(is_group, group_id="", dm_user_id="", bot_qq_id=""
                     continue
                 role = str(entry.get("role") or "").strip().lower()
                 content = str(entry.get("content") or "").strip()
-                if not content or _NO_REPLY_RE.match(content):
+                if (
+                    not content
+                    or _NO_REPLY_RE.match(content)
+                    or (role == "assistant" and _text_sanitize.is_history_control_text(content, privileged=is_admin_dm))
+                ):
                     continue
                 if content.startswith(("/compact", "/compress", "/new", "/reset")):
                     continue
@@ -1701,17 +1901,15 @@ def normalize_history_query(raw_args):
     }
 
 
-_FENCE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
-
-
 def extract_history_directives(text):
     """Extract all `[[QQ:history ...]]` directives from model output outside fenced code blocks."""
     if not text or "history" not in text.lower():
         return []
     out = []
-    parts = _FENCE_SPLIT_RE.split(str(text))
-    for idx in range(0, len(parts), 2):
-        for m in HISTORY_DIRECTIVE_RE.finditer(parts[idx]):
+    for is_fence, chunk in _text_sanitize.split_fenced_blocks(str(text), close_unclosed=True):
+        if is_fence:
+            continue
+        for m in HISTORY_DIRECTIVE_RE.finditer(chunk):
             out.append(normalize_history_query(m.group(1)))
     return out
 
@@ -1724,9 +1922,9 @@ def strip_history_directives(text):
     if "[[" not in s:
         cleaned = s
     else:
-        parts = _FENCE_SPLIT_RE.split(s)
-        for idx in range(0, len(parts), 2):
-            parts[idx] = HISTORY_DIRECTIVE_RE.sub("", parts[idx])
+        parts = []
+        for is_fence, chunk in _text_sanitize.split_fenced_blocks(s, close_unclosed=True):
+            parts.append(chunk if is_fence else HISTORY_DIRECTIVE_RE.sub("", chunk))
         cleaned = "".join(parts)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
@@ -1843,17 +2041,25 @@ def _format_row_line(row, bot_qq_id="", admin_qq_ids=None, max_text_len=300, hig
     return neutralize_text(f"{prefix}[{t_str}] {id_tag}{sender_label}: {raw_text}")
 
 
+_CSV_IMAGE_URL_SPLIT_RE = re.compile(r",\s*(?=https?://)", re.IGNORECASE)
+
+
 def _extract_row_image_urls(row):
     raw = row.get("image_urls")
     if isinstance(raw, list):
         return [str(u).strip() for u in raw if isinstance(u, str) and u.strip()]
     if isinstance(raw, str) and raw.strip():
-        try:
-            arr = json.loads(raw)
-            if isinstance(arr, list):
-                return [str(u).strip() for u in arr if isinstance(u, str) and u.strip()]
-        except Exception:
-            pass
+        s = raw.strip()
+        if s.startswith("["):
+            try:
+                arr = json.loads(s)
+                if isinstance(arr, list):
+                    return [str(u).strip() for u in arr if isinstance(u, str) and u.strip()]
+            except Exception:
+                pass
+        # SYS-H8: tolerate legacy CSV format alongside canonical JSON list
+        parts = _CSV_IMAGE_URL_SPLIT_RE.split(s)
+        return [p.strip() for p in parts if p.strip().startswith(("http://", "https://"))]
     return []
 
 
@@ -1873,10 +2079,10 @@ def _fetch_db_rows(chat_key, start_ts=None, end_ts=None, limit=5000, db_path=Non
             "SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name, "
             "is_bot, reply_to_id, text, has_image, image_urls, source "
             f"FROM messages WHERE {' AND '.join(clauses)} "
-            "ORDER BY ts DESC, id DESC LIMIT ?"
+            "ORDER BY ts DESC, id DESC"
         )
-        params.append(int(limit))
-        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        is_admin_dm = _is_admin_dm_chat_key(chat_key)
+        rows = _fetch_clean_sql_rows(conn, sql, params, int(limit), is_admin_dm=is_admin_dm)
         rows.reverse()  # chronological (oldest -> newest)
         return rows
     except Exception as exc:
@@ -1904,7 +2110,14 @@ def _find_anchor_row_in_db(chat_key, msg_id, db_path=None):
             """,
             (chat_key, str(msg_id)),
         ).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        d = dict(row)
+        if d.get("is_bot") and _text_sanitize.is_history_control_text(
+            d.get("text"), privileged=_is_admin_dm_chat_key(chat_key)
+        ):
+            return None
+        return d
     except Exception:
         return None
     finally:
@@ -1928,70 +2141,74 @@ def _fetch_db_rows_around(chat_key, anchor_row, window=8, db_path=None):
         anchor_id = anchor_row.get("id")
         anchor_mid = str(anchor_row.get("message_id") or "")
         win = max(1, int(window))
+        is_admin_dm = _is_admin_dm_chat_key(chat_key)
+
+        def _keep_row(r):
+            return not (r["is_bot"] and _text_sanitize.is_history_control_text(r["text"], privileged=is_admin_dm))
 
         if anchor_id is not None:
             aid = int(anchor_id)
-            before = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
-                           is_bot, reply_to_id, text, has_image, image_urls, source
-                    FROM messages
-                    WHERE chat_key = ? AND ts <= ? AND (ts < ? OR id < ?)
-                    ORDER BY ts DESC, id DESC
-                    LIMIT ?
-                    """,
-                    (chat_key, anchor_ts, anchor_ts, aid, win),
-                ).fetchall()
-            ]
+            before = _fetch_clean_sql_rows(
+                conn,
+                """
+                SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
+                       is_bot, reply_to_id, text, has_image, image_urls, source
+                FROM messages
+                WHERE chat_key = ? AND ts <= ? AND (ts < ? OR id < ?)
+                ORDER BY ts DESC, id DESC
+                """,
+                (chat_key, anchor_ts, anchor_ts, aid),
+                win,
+                is_admin_dm=is_admin_dm,
+                keep_fn=_keep_row,
+            )
             before.reverse()
-            after = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
-                           is_bot, reply_to_id, text, has_image, image_urls, source
-                    FROM messages
-                    WHERE chat_key = ? AND ts >= ? AND (ts > ? OR id > ?)
-                    ORDER BY ts ASC, id ASC
-                    LIMIT ?
-                    """,
-                    (chat_key, anchor_ts, anchor_ts, aid, win),
-                ).fetchall()
-            ]
+            after = _fetch_clean_sql_rows(
+                conn,
+                """
+                SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
+                       is_bot, reply_to_id, text, has_image, image_urls, source
+                FROM messages
+                WHERE chat_key = ? AND ts >= ? AND (ts > ? OR id > ?)
+                ORDER BY ts ASC, id ASC
+                """,
+                (chat_key, anchor_ts, anchor_ts, aid),
+                win,
+                is_admin_dm=is_admin_dm,
+                keep_fn=_keep_row,
+            )
             return before, after
 
-        before = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
-                       is_bot, reply_to_id, text, has_image, image_urls, source
-                FROM messages
-                WHERE chat_key = ? AND ts <= ? AND message_id != ?
-                ORDER BY ts DESC, id DESC
-                LIMIT ?
-                """,
-                (chat_key, anchor_ts, anchor_mid, win),
-            ).fetchall()
-        ]
+        before = _fetch_clean_sql_rows(
+            conn,
+            """
+            SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
+                   is_bot, reply_to_id, text, has_image, image_urls, source
+            FROM messages
+            WHERE chat_key = ? AND ts <= ? AND message_id != ?
+            ORDER BY ts DESC, id DESC
+            """,
+            (chat_key, anchor_ts, anchor_mid),
+            win,
+            is_admin_dm=is_admin_dm,
+            keep_fn=_keep_row,
+        )
         before.reverse()
         before_mids = {str(r["message_id"]) for r in before}
-        raw_after = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
-                       is_bot, reply_to_id, text, has_image, image_urls, source
-                FROM messages
-                WHERE chat_key = ? AND ts >= ? AND message_id != ?
-                ORDER BY ts ASC, id ASC
-                LIMIT ?
-                """,
-                (chat_key, anchor_ts, anchor_mid, win + len(before_mids)),
-            ).fetchall()
-        ]
+        raw_after = _fetch_clean_sql_rows(
+            conn,
+            """
+            SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
+                   is_bot, reply_to_id, text, has_image, image_urls, source
+            FROM messages
+            WHERE chat_key = ? AND ts >= ? AND message_id != ?
+            ORDER BY ts ASC, id ASC
+            """,
+            (chat_key, anchor_ts, anchor_mid),
+            win + len(before_mids),
+            is_admin_dm=is_admin_dm,
+            keep_fn=_keep_row,
+        )
         after = [r for r in raw_after if str(r["message_id"]) not in before_mids][:win]
         return before, after
     except Exception as exc:
@@ -2014,53 +2231,58 @@ def _fetch_db_recent_before(chat_key, before_row=None, before_ts=None, limit=35,
     try:
         conn = _connect(db_path=db_path)
         lim = max(1, int(limit))
+        is_admin_dm = _is_admin_dm_chat_key(chat_key)
+
+        def _keep_rec_row(r):
+            return not (r["is_bot"] and _text_sanitize.is_history_control_text(r["text"], privileged=is_admin_dm))
+
         if isinstance(before_row, dict) and before_row.get("id") is not None:
             bts = int(before_row.get("ts") or 0)
             bid = int(before_row["id"])
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
-                           is_bot, reply_to_id, text, has_image, image_urls, source
-                    FROM messages
-                    WHERE chat_key = ? AND ts <= ? AND (ts < ? OR id < ?)
-                    ORDER BY ts DESC, id DESC
-                    LIMIT ?
-                    """,
-                    (chat_key, bts, bts, bid, lim),
-                ).fetchall()
-            ]
+            rows = _fetch_clean_sql_rows(
+                conn,
+                """
+                SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
+                       is_bot, reply_to_id, text, has_image, image_urls, source
+                FROM messages
+                WHERE chat_key = ? AND ts <= ? AND (ts < ? OR id < ?)
+                ORDER BY ts DESC, id DESC
+                """,
+                (chat_key, bts, bts, bid),
+                lim,
+                is_admin_dm=is_admin_dm,
+                keep_fn=_keep_rec_row,
+            )
         elif before_ts is not None and int(before_ts) > 0:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
-                           is_bot, reply_to_id, text, has_image, image_urls, source
-                    FROM messages
-                    WHERE chat_key = ? AND ts < ?
-                    ORDER BY ts DESC, id DESC
-                    LIMIT ?
-                    """,
-                    (chat_key, int(before_ts), lim),
-                ).fetchall()
-            ]
+            rows = _fetch_clean_sql_rows(
+                conn,
+                """
+                SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
+                       is_bot, reply_to_id, text, has_image, image_urls, source
+                FROM messages
+                WHERE chat_key = ? AND ts < ?
+                ORDER BY ts DESC, id DESC
+                """,
+                (chat_key, int(before_ts)),
+                lim,
+                is_admin_dm=is_admin_dm,
+                keep_fn=_keep_rec_row,
+            )
         else:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
-                           is_bot, reply_to_id, text, has_image, image_urls, source
-                    FROM messages
-                    WHERE chat_key = ?
-                    ORDER BY ts DESC, id DESC
-                    LIMIT ?
-                    """,
-                    (chat_key, lim),
-                ).fetchall()
-            ]
+            rows = _fetch_clean_sql_rows(
+                conn,
+                """
+                SELECT id, chat_key, message_id, message_seq, ts, user_id, sender_name,
+                       is_bot, reply_to_id, text, has_image, image_urls, source
+                FROM messages
+                WHERE chat_key = ?
+                ORDER BY ts DESC, id DESC
+                """,
+                (chat_key,),
+                lim,
+                is_admin_dm=is_admin_dm,
+                keep_fn=_keep_rec_row,
+            )
         rows.reverse()
         return rows
     except Exception as exc:
@@ -2078,9 +2300,12 @@ def _build_quote_map(rows, chat_key, db_path=None):
     qmap = {}
     missing = []
     missing_seen = set()
+    priv = _is_admin_dm_chat_key(chat_key)
     for r in rows:
         mid = str(r.get("message_id") or "").strip()
         if mid and not mid.startswith(("sess:", "out:", "in:")):
+            if r.get("is_bot") and _text_sanitize.is_history_control_text(r.get("text"), privileged=priv):
+                continue
             qmap[mid] = (str(r.get("sender_name") or r.get("user_id") or ""), str(r.get("text") or ""))
     for r in rows:
         rid = str(r.get("reply_to_id") or "").strip()
@@ -2094,10 +2319,12 @@ def _build_quote_map(rows, chat_key, db_path=None):
             conn = _connect(db_path=db_path)
             placeholders = ",".join(["?"] * len(batch))
             found = conn.execute(
-                f"SELECT message_id, sender_name, user_id, text FROM messages WHERE chat_key = ? AND message_id IN ({placeholders})",
+                f"SELECT message_id, sender_name, user_id, is_bot, text FROM messages WHERE chat_key = ? AND message_id IN ({placeholders})",
                 [chat_key] + batch,
             ).fetchall()
             for frow in found:
+                if frow["is_bot"] and _text_sanitize.is_history_control_text(frow["text"], privileged=priv):
+                    continue
                 qmap[str(frow["message_id"])] = (
                     str(frow["sender_name"] or frow["user_id"] or ""),
                     str(frow["text"] or ""),
@@ -2180,8 +2407,16 @@ def run_query(
                     raw_msg, chat_key=chat_key, bot_qq_id=bot_qq_id, member_map=member_map, source="napcat"
                 )
                 if rec:
+                    if rec.get("is_bot") and _text_sanitize.is_history_control_text(
+                        rec.get("text"), privileged=_is_admin_dm_chat_key(chat_key)
+                    ):
+                        return None
                     upsert_records([rec], db_path=db_path)
                     row = _find_anchor_row_in_db(chat_key, mid, db_path=db_path) or rec
+        if row is not None and row.get("is_bot") and _text_sanitize.is_history_control_text(
+            row.get("text"), privileged=_is_admin_dm_chat_key(chat_key)
+        ):
+            return None
         return row
 
     # ------------------------------------------------------------------
@@ -2384,8 +2619,14 @@ def run_query(
                         raw_b, chat_key=chat_key, bot_qq_id=bot_qq_id, member_map=member_map, source="napcat"
                     )
                     if rec_b:
-                        upsert_records([rec_b], db_path=db_path)
-                        b_row = _find_anchor_row_in_db(chat_key, before_id, db_path=db_path)
+                        if not (
+                            rec_b.get("is_bot")
+                            and _text_sanitize.is_history_control_text(
+                                rec_b.get("text"), privileged=_is_admin_dm_chat_key(chat_key)
+                            )
+                        ):
+                            upsert_records([rec_b], db_path=db_path)
+                            b_row = _find_anchor_row_in_db(chat_key, before_id, db_path=db_path)
                         anchor_seq = int(rec_b.get("message_seq") or 0) or max(0, int(before_id))
                         anchor_ts = int(rec_b.get("ts") or 0)
                 else:

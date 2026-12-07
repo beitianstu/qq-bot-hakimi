@@ -9,7 +9,9 @@ import math
 import os
 import re
 import shutil
+import stat
 import sys
+import threading
 import types
 from typing import Any, Dict, Mapping, Optional
 
@@ -25,6 +27,33 @@ _DANGEROUS_KEYS = frozenset({
     "NODE_OPTIONS", "BASH_ENV", "ENV", "ZDOTDIR",
 })
 _SECRET_SUBSTRS = ("TOKEN", "SECRET", "KEY", "PASS", "AUTH", "COOKIE")
+_PRIVILEGED_ACP_STRIP_KEYS = frozenset({
+    "NAPCAT_TOKEN",
+    "CORE_API_TOKEN",
+    "WEBUI_TOKEN",
+    "WEBUI_AUTH_TOKEN",
+    "INTERNAL_IPC_SECRET",
+    "MEMORY_EMBED_API_KEY",
+    "BOT_ROUTER_API_KEY",
+    "BOT_AGY_HOME",
+})
+_BOT_ENV_SECRET_SUBSTRS = (
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "API_KEY",
+    "COOKIE",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+)
+_PRIVILEGED_SECRET_KEY_RE = re.compile(
+    r"(?:TOKEN|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|PASSWORD|PASSWD|COOKIE|CREDENTIAL|AUTHORIZATION)",
+    re.IGNORECASE,
+)
+_HOME_ENV_KEYS = frozenset({"HOME", "USER", "LOGNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"})
+_PARSE_FILE_CACHE_LOCK = threading.Lock()
+_PARSE_FILE_CACHE: Dict[str, tuple[tuple[int, int, int], Dict[str, str]]] = {}
+_PARSE_FILE_CACHE_MAX = 64
 
 
 def is_ascii_digits(value: Any) -> bool:
@@ -162,9 +191,24 @@ def default_env_file(project_dir: str = PROJECT_DIR) -> str:
 
 def parse_file(path: Optional[str] = None) -> Dict[str, str]:
     target = default_env_file() if path is None else os.path.abspath(os.path.expanduser(str(path)))
+    if not target:
+        return {}
+    try:
+        st = os.stat(target)
+    except OSError:
+        with _PARSE_FILE_CACHE_LOCK:
+            _PARSE_FILE_CACHE.pop(target, None)
+        return {}
+    if not stat.S_ISREG(st.st_mode):
+        with _PARSE_FILE_CACHE_LOCK:
+            _PARSE_FILE_CACHE.pop(target, None)
+        return {}
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    with _PARSE_FILE_CACHE_LOCK:
+        cached = _PARSE_FILE_CACHE.get(target)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
     data: Dict[str, str] = {}
-    if not target or not os.path.isfile(target):
-        return data
     try:
         with open(target, "r", encoding="utf-8-sig") as f:
             for line in f:
@@ -172,7 +216,11 @@ def parse_file(path: Optional[str] = None) -> Dict[str, str]:
                 if parsed and not is_dangerous_env_key(parsed[0]):
                     data[parsed[0]] = parsed[1]
     except OSError:
-        pass
+        return {}
+    with _PARSE_FILE_CACHE_LOCK:
+        if len(_PARSE_FILE_CACHE) >= _PARSE_FILE_CACHE_MAX and target not in _PARSE_FILE_CACHE:
+            _PARSE_FILE_CACHE.clear()
+        _PARSE_FILE_CACHE[target] = (sig, dict(data))
     return data
 
 
@@ -202,8 +250,8 @@ def resolve_internal_ipc_secret(*, fallback_napcat: bool = True, env: Optional[M
     return ""
 
 
-def resolve_core_engine(*, env: Optional[Mapping[str, str]] = None) -> str:
-    """Return active engine mode: ``'native'`` or ``'cc_connect'``."""
+def resolve_core_engine(env: Optional[Mapping[str, str]] = None) -> str:
+    """Return active engine mode: ``'native'`` or ``'cc_connect'`` (authoritative default: ``'native'``)."""
     src = os.environ if env is None else env
     raw = str(src.get("CORE_ENGINE") or "native").strip().lower()
     return "cc_connect" if raw in ("cc_connect", "cc-connect", "legacy") else "native"
@@ -248,12 +296,183 @@ def resolve_bot_agy_home(*, env: Optional[Mapping[str, str]] = None) -> str:
     raw = str(src.get("BOT_AGY_HOME") or "").strip()
     if not raw:
         return ""
-    return os.path.abspath(os.path.expanduser(raw))
+    default_chat = os.path.abspath(os.path.expanduser("~/.gemini-hajimi"))
+    if any(c in raw for c in ("\r", "\n", "\x00")):
+        return default_chat
+    cand = os.path.abspath(os.path.expanduser(raw))
+    if _is_unsafe_gemini_dir(cand):
+        return default_chat
+    return cand
+
+
+def _norm_real_path(path: str) -> str:
+    rp = os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(path))))
+    if sys.platform == "darwin":
+        rp = rp.lower()
+    return rp
+
+
+def _gemini_dirs_overlap(path_a: str, path_b: str) -> bool:
+    """Return True if ``path_a`` and ``path_b`` resolve to the same path or nest under one another."""
+    if not path_a or not path_b:
+        return False
+    ra = _norm_real_path(path_a)
+    rb = _norm_real_path(path_b)
+    if ra == rb:
+        return True
+    try:
+        return os.path.commonpath([ra, rb]) in (ra, rb)
+    except ValueError:
+        return False
+
+
+def _is_unsafe_gemini_dir(path: str, *, project_dir: str = PROJECT_DIR) -> bool:
+    """Return True if ``path`` resolves to ``~/.gemini``, inside ``<project_dir>/data/``, dangerous root, or has control chars."""
+    if not path or any(c in path for c in ("\r", "\n", "\x00")):
+        return True
+    abs_p = os.path.abspath(path)
+    real_p = _norm_real_path(abs_p)
+    root_abs = _norm_real_path(os.sep)
+    home_abs = os.path.abspath(os.path.expanduser("~"))
+    home_real = _norm_real_path(home_abs)
+    proj_abs = os.path.abspath(project_dir)
+    proj_real = _norm_real_path(proj_abs)
+    default_gemini_abs = os.path.abspath(os.path.expanduser("~/.gemini"))
+    default_gemini_real = _norm_real_path(default_gemini_abs)
+    data_abs = os.path.abspath(os.path.join(project_dir, "data"))
+    data_real = _norm_real_path(data_abs)
+
+    exact_forbidden = (root_abs, home_abs, home_real, proj_abs, proj_real)
+    subtree_forbidden = (default_gemini_abs, default_gemini_real, data_abs, data_real)
+    for cand in (abs_p, real_p):
+        cand_norm = _norm_real_path(cand)
+        if cand in exact_forbidden or cand_norm in exact_forbidden:
+            return True
+        for forbidden in subtree_forbidden:
+            forb_norm = _norm_real_path(forbidden)
+            if cand == forbidden or cand_norm == forb_norm:
+                return True
+            try:
+                if os.path.commonpath([cand_norm, forb_norm]) == forb_norm:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _gemini_env_source(env: Optional[Mapping[str, str]] = None) -> Mapping[str, str]:
+    if env is not None:
+        return env
+    return snapshot_env()
+
+
+def resolve_chat_gemini_dir(env: Optional[Mapping[str, str]] = None) -> str:
+    """Return isolated non-privileged chat ``--gemini-dir`` (never ``~/.gemini`` or ``<project>/data/``)."""
+    src = _gemini_env_source(env)
+    default_chat = os.path.abspath(os.path.expanduser("~/.gemini-hajimi"))
+    raw = str(src.get("BOT_AGY_HOME") or "").strip()
+    if raw and not any(c in raw for c in ("\r", "\n", "\x00")):
+        cand = os.path.abspath(os.path.expanduser(raw))
+        if not _is_unsafe_gemini_dir(cand):
+            return cand
+    return default_chat
+
+
+def resolve_admin_gemini_dir(env: Optional[Mapping[str, str]] = None) -> str:
+    """Return isolated privileged admin ``--gemini-dir`` (distinct and non-overlapping with chat dir,
+    never ``~/.gemini`` or ``<project>/data/``)."""
+    src = _gemini_env_source(env)
+    chat_dir = resolve_chat_gemini_dir(env=src)
+    default_admin = os.path.abspath(os.path.expanduser("~/.gemini-hajimi-admin"))
+    isolated_admin = os.path.abspath(os.path.expanduser("~/.gemini-hajimi-admin-isolated"))
+
+    def _is_valid_admin(cand: str) -> bool:
+        return bool(cand) and (not _is_unsafe_gemini_dir(cand)) and (not _gemini_dirs_overlap(cand, chat_dir))
+
+    raw_admin = str(src.get("BOT_AGY_ADMIN_HOME") or "").strip()
+    if raw_admin and not any(c in raw_admin for c in ("\r", "\n", "\x00")):
+        cand = os.path.abspath(os.path.expanduser(raw_admin))
+        if _is_valid_admin(cand):
+            return cand
+        if _is_valid_admin(default_admin):
+            return default_admin
+        if _is_valid_admin(isolated_admin):
+            return isolated_admin
+
+    raw_chat = str(src.get("BOT_AGY_HOME") or "").strip()
+    if raw_chat and not any(c in raw_chat for c in ("\r", "\n", "\x00")):
+        cand_derived = f"{chat_dir}-admin"
+        if _is_valid_admin(cand_derived):
+            return cand_derived
+
+    if _is_valid_admin(default_admin):
+        return default_admin
+    if _is_valid_admin(isolated_admin):
+        return isolated_admin
+    return f"{chat_dir}-admin"
+
+
+def sanitize_chat_gemini_dir(cand: str, *, env: Optional[Mapping[str, str]] = None) -> str:
+    """Validate an explicit chat ``--gemini-dir`` candidate, falling back safely if unsafe."""
+    raw = str(cand or "").strip()
+    if raw and not any(c in raw for c in ("\r", "\n", "\x00")):
+        cand_abs = os.path.abspath(os.path.expanduser(raw))
+        if not _is_unsafe_gemini_dir(cand_abs):
+            return cand_abs
+    return resolve_chat_gemini_dir(env=env)
+
+
+def ensure_distinct_admin_gemini_dir(admin_cand: str, chat_dir: str) -> str:
+    """Ensure ``admin_cand`` is safe (never ``~/.gemini`` / ``<project>/data``) and never aliases or nests with ``chat_dir``."""
+    chat_abs = sanitize_chat_gemini_dir(chat_dir) if chat_dir else resolve_chat_gemini_dir()
+    if admin_cand and not any(c in admin_cand for c in ("\r", "\n", "\x00")):
+        cand_abs = os.path.abspath(os.path.expanduser(admin_cand))
+        if not _is_unsafe_gemini_dir(cand_abs) and not _gemini_dirs_overlap(cand_abs, chat_abs):
+            return cand_abs
+    derived = f"{chat_abs}-admin"
+    if not _is_unsafe_gemini_dir(derived) and not _gemini_dirs_overlap(derived, chat_abs):
+        return derived
+    default_admin = os.path.abspath(os.path.expanduser("~/.gemini-hajimi-admin"))
+    if not _is_unsafe_gemini_dir(default_admin) and not _gemini_dirs_overlap(default_admin, chat_abs):
+        return default_admin
+    return os.path.abspath(os.path.expanduser("~/.gemini-hajimi-admin-isolated"))
 
 
 def agy_home_args(*, env: Optional[Mapping[str, str]] = None) -> list[str]:
     home = resolve_bot_agy_home(env=env)
     return ["--gemini-dir", home] if home else []
+
+
+def build_privileged_acp_env(
+    extra: Optional[Dict[str, str]] = None,
+    *,
+    keep_home: bool = True,
+) -> Dict[str, str]:
+    """Build an environment for privileged admin ACP processes with dangerous keys and bot secrets stripped."""
+    bot_env_secret_keys = {
+        str(k).strip().upper()
+        for k in parse_file().keys()
+        if any(sub in str(k).strip().upper() for sub in _BOT_ENV_SECRET_SUBSTRS)
+    }
+    out: Dict[str, str] = {}
+    for k, v in os.environ.items():
+        ku = str(k).strip().upper()
+        if is_dangerous_env_key(ku):
+            continue
+        if (
+            ku in _PRIVILEGED_ACP_STRIP_KEYS
+            or ku in bot_env_secret_keys
+            or _PRIVILEGED_SECRET_KEY_RE.search(ku)
+        ):
+            continue
+        if not keep_home and ku in _HOME_ENV_KEYS:
+            continue
+        out[k] = v
+    if extra:
+        for k, v in extra.items():
+            if v is not None and not is_dangerous_env_key(str(k)):
+                out[str(k)] = str(v)
+    return out
 
 
 def build_scrubbed_env(*, extra: Optional[Mapping[str, str]] = None, keep_home: bool = True) -> Dict[str, str]:
@@ -263,7 +482,7 @@ def build_scrubbed_env(*, extra: Optional[Mapping[str, str]] = None, keep_home: 
         "SYSTEMROOT", "COMSPEC", "WINDIR", "PATHEXT", "PYTHONUTF8", "PYTHONIOENCODING",
     }
     if keep_home:
-        keep_keys.update({"HOME", "USER", "LOGNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"})
+        keep_keys.update(_HOME_ENV_KEYS)
     out: Dict[str, str] = {}
     for k, v in os.environ.items():
         if k.upper() in keep_keys and not any(s in k.upper() for s in _SECRET_SUBSTRS):

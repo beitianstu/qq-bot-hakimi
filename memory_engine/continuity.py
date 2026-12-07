@@ -14,12 +14,13 @@ Python 3 standard library ONLY.
 from __future__ import annotations
 
 from collections import OrderedDict
-import datetime
+import os
 import re
+import sqlite3
 import threading
 import time
 
-from . import db, quality_gate, tokenizer
+from . import db, normalize, quality_gate, tokenizer
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -148,7 +149,7 @@ def _resolve_continuity_target(
     gid = db.sanitize_uid(group_id)
     uid = db.sanitize_uid(user_id)
 
-    if raw_ck and raw_ck.startswith(_EXPLICIT_CHAT_KEY_PREFIXES):
+    if raw_ck and raw_ck.lower().startswith(_EXPLICIT_CHAT_KEY_PREFIXES):
         ck_is_group, ck_gid, ck_uid = db.parse_chat_key(raw_ck)
         if ck_is_group:
             # Reject explicit contradiction between two different group IDs
@@ -194,20 +195,18 @@ def _format_mmdd_hhmm(ts: int) -> str:
     val = db.parse_ts(ts, 0)
     if val <= 0:
         return ""
-    try:
-        return datetime.datetime.fromtimestamp(val, db.TZ_CN).strftime("%m-%d %H:%M")
-    except (OSError, OverflowError, ValueError):
-        return ""
+    dt = normalize.safe_fromtimestamp(val, db.TZ_CN)
+    return dt.strftime("%m-%d %H:%M") if dt is not None else ""
 
 
 def _neutralize_prompt_text(text: str) -> str:
     """Neutralize fake system tags, `[[QQ:...]]` directives, and untrusted-log fences."""
-    return quality_gate.neutralize_prompt_text(text)
+    return normalize.neutralize_prompt_text(text)
 
 
 def _sanitize_prompt_singleline(text: str, max_len: int = 0) -> str:
     """Sanitize untrusted text into a single neutralized line with optional max_len cap."""
-    return quality_gate.sanitize_prompt_singleline(text, max_len=max_len)
+    return normalize.sanitize_prompt_singleline(text, max_len=max_len)
 
 
 def _compact_one_line(text: str, max_len: int) -> str:
@@ -256,28 +255,29 @@ def _is_covered_by_napcat(
 
 
 def _format_handoff_line(summary: str, open_threads: str, created_at: int) -> str:
-    s_clean = _compact_one_line(summary, 500)
-    t_clean = _compact_one_line(open_threads, 300)
+    s_clean = _compact_one_line(normalize.strip_spoofed_role_tags(summary), 500)
+    t_clean = _compact_one_line(normalize.strip_spoofed_role_tags(open_threads), 300)
     if not s_clean and not t_clean:
         return ""
     ts_str = _format_mmdd_hhmm(created_at)
     prefix = f"- [{ts_str}] " if ts_str else "- "
     if s_clean and t_clean:
-        return f"{prefix}{s_clean}（未完话题：{t_clean}）"
-    if s_clean:
-        return f"{prefix}{s_clean}"
-    return f"{prefix}未完话题：{t_clean}"
+        raw_line = f"{prefix}{s_clean}（未完话题：{t_clean}）"
+    elif s_clean:
+        raw_line = f"{prefix}{s_clean}"
+    else:
+        raw_line = f"{prefix}未完话题：{t_clean}"
+    return normalize.neutralize_prompt_text(raw_line)
 
 
 def _format_dm_replay_line(role: str, text: str, ts: int) -> str:
-    body = _compact_one_line(text, DM_LINE_MAX_CHARS)
+    body = _compact_one_line(normalize.strip_spoofed_role_tags(text), DM_LINE_MAX_CHARS)
     if not body:
         return ""
     speaker = "你" if str(role or "").strip().lower() == "assistant" else "对方"
     ts_str = _format_mmdd_hhmm(ts)
-    if ts_str:
-        return f"- [{ts_str}] {speaker}: {body}"
-    return f"- {speaker}: {body}"
+    raw_line = f"- [{ts_str}] {speaker}: {body}" if ts_str else f"- {speaker}: {body}"
+    return normalize.neutralize_prompt_text(raw_line)
 
 
 def _format_group_replay_line(
@@ -287,20 +287,45 @@ def _format_group_replay_line(
     text: str,
     ts: int,
 ) -> str:
-    body = _compact_one_line(text, GROUP_LINE_MAX_CHARS)
+    body = _compact_one_line(normalize.strip_spoofed_role_tags(text), GROUP_LINE_MAX_CHARS)
     if not body:
         return ""
     norm_role = str(role or "").strip().lower()
     if norm_role == "assistant":
         speaker = "你"
     else:
-        name = _sanitize_prompt_singleline(sender_name, max_len=64)
+        name = _sanitize_prompt_singleline(normalize.strip_spoofed_role_tags(sender_name), max_len=64)
         uid = db.sanitize_uid(sender_uid)
         speaker = name or (f"成员{uid}" if uid else "群友")
     ts_str = _format_mmdd_hhmm(ts)
-    if ts_str:
-        return f"- [{ts_str}] {speaker}: {body}"
-    return f"- {speaker}: {body}"
+    raw_line = f"- [{ts_str}] {speaker}: {body}" if ts_str else f"- {speaker}: {body}"
+    return normalize.neutralize_prompt_text(raw_line)
+
+
+def _handoff_blocked_by_deleted_user(
+    participant_uids_raw: object,
+    created_at: int,
+    deleted_watermarks: dict[str, int],
+    *,
+    dm_uid: str = "",
+) -> bool:
+    """Return True if any handoff participant (or DM owner) was deleted at or after ``created_at``."""
+    if not deleted_watermarks:
+        return False
+    if dm_uid:
+        del_cut = deleted_watermarks.get(dm_uid, 0)
+        if del_cut > 0 and del_cut >= created_at:
+            return True
+    p_uids = db.json_loads_safe(participant_uids_raw, [])
+    if isinstance(p_uids, list):
+        for raw_u in p_uids:
+            uid = db.sanitize_uid(raw_u)
+            if not uid:
+                continue
+            del_cut = deleted_watermarks.get(uid, 0)
+            if del_cut > 0 and del_cut >= created_at:
+                return True
+    return False
 
 
 def _fit_recent_lines(lines: list[str], budget: int, min_trunc: int = 20) -> list[str]:
@@ -389,37 +414,77 @@ def build_continuity_block(
     replay_formatted: list[str] = []
 
     with db.read_conn(db_path) as conn:
+        _admin_ids_c = {s.strip() for s in os.environ.get("ADMIN_QQ_IDS", "").split(",") if s.strip()}
+        eff_dm_uid = db.sanitize_uid(eff_chat_key[3:]) if (not eff_is_group and eff_chat_key.startswith("dm:")) else ""
+        is_admin_dm_c = bool((not eff_is_group) and eff_dm_uid and eff_dm_uid in _admin_ids_c)
+        deleted_watermarks = db.get_user_deleted_watermarks(conn)
+
         # 1. Load latest session_handoffs strictly scoped to (chat_key, scope) within TTL
+        # Bounded batch over-fetch so polluted legacy tail rows or deleted-user handoffs NEVER truncate clean handoffs!
         if handoff_limit > 0:
-            fetch_limit = max(handoff_limit * 3, handoff_limit + 4)
-            if cutoff_ts > 0:
-                handoff_rows = conn.execute(
-                    "SELECT summary, open_threads, created_at "
-                    "FROM session_handoffs "
-                    "WHERE chat_key = ? AND scope = ? AND created_at >= ? "
-                    "ORDER BY created_at DESC, rowid DESC "
-                    "LIMIT ?",
-                    (eff_chat_key, scope, cutoff_ts, fetch_limit),
-                ).fetchall()
-            else:
-                handoff_rows = conn.execute(
-                    "SELECT summary, open_threads, created_at "
-                    "FROM session_handoffs "
-                    "WHERE chat_key = ? AND scope = ? "
-                    "ORDER BY created_at DESC, rowid DESC "
-                    "LIMIT ?",
-                    (eff_chat_key, scope, fetch_limit),
-                ).fetchall()
+            clean_handoffs_desc: list[tuple[str, str, int]] = []
+            want_raw_h = max(handoff_limit * 3, handoff_limit + 4)
+            h_batch_sz = max(want_raw_h * 2, 24)
+            h_off = 0
+            h_max_scan = 2000
+            has_part_col = True
+            while len(clean_handoffs_desc) < want_raw_h and h_off < h_max_scan:
+                p_col_sql = "participant_uids_json" if has_part_col else "'[]'"
+                try:
+                    if cutoff_ts > 0:
+                        batch_h = conn.execute(
+                            f"SELECT summary, open_threads, created_at, {p_col_sql} "
+                            "FROM session_handoffs "
+                            "WHERE chat_key = ? AND scope = ? AND created_at >= ? "
+                            "ORDER BY created_at DESC, rowid DESC "
+                            "LIMIT ? OFFSET ?",
+                            (eff_chat_key, scope, cutoff_ts, h_batch_sz, h_off),
+                        ).fetchall()
+                    else:
+                        batch_h = conn.execute(
+                            f"SELECT summary, open_threads, created_at, {p_col_sql} "
+                            "FROM session_handoffs "
+                            "WHERE chat_key = ? AND scope = ? "
+                            "ORDER BY created_at DESC, rowid DESC "
+                            "LIMIT ? OFFSET ?",
+                            (eff_chat_key, scope, h_batch_sz, h_off),
+                        ).fetchall()
+                except sqlite3.OperationalError:
+                    if has_part_col:
+                        has_part_col = False
+                        continue
+                    raise
+                if not batch_h:
+                    break
+                h_off += len(batch_h)
+                for row in batch_h:
+                    s_raw = str(row[0] or "").strip()
+                    t_raw = str(row[1] or "").strip()
+                    c_ts = int(row[2] or 0)
+                    p_uids_raw = row[3] if len(row) > 3 else "[]"
+                    if _handoff_blocked_by_deleted_user(
+                        p_uids_raw,
+                        c_ts,
+                        deleted_watermarks,
+                        dm_uid=eff_dm_uid,
+                    ):
+                        continue
+                    if s_raw and quality_gate.is_polluted_memory_field(s_raw, privileged=is_admin_dm_c):
+                        s_raw = ""
+                    if t_raw and quality_gate.is_polluted_memory_field(t_raw, privileged=is_admin_dm_c):
+                        t_raw = ""
+                    if not s_raw and not t_raw:
+                        continue
+                    clean_handoffs_desc.append((s_raw, t_raw, c_ts))
+                    if len(clean_handoffs_desc) >= want_raw_h:
+                        break
+                if len(batch_h) < h_batch_sz:
+                    break
 
             # Deduplicate near-identical consecutive handoffs chronologically
             dedup_handoffs: list[tuple[str, str, int]] = []
             prev_summary = ""
-            for row in reversed(handoff_rows):
-                s_raw = str(row[0] or "").strip()
-                t_raw = str(row[1] or "").strip()
-                c_ts = int(row[2] or 0)
-                if not s_raw and not t_raw:
-                    continue
+            for s_raw, t_raw, c_ts in reversed(clean_handoffs_desc):
                 if (
                     s_raw
                     and prev_summary
@@ -442,6 +507,8 @@ def build_continuity_block(
                     handoff_formatted.append(line)
 
         # 2. Load verbatim raw_messages strictly scoped to (chat_key, scope) within TTL
+        # Strictly exclude WebUI-cleared (distilled=2) & DLQ poison rows (distilled=3) + deleted users (MEM-H5, Red P0-6).
+        # Bounded batch over-fetch so polluted legacy assistant tail rows NEVER truncate clean replay!
         if not eff_is_group:
             turns = (
                 db.get_env_int("MEMORY_CONTINUITY_DM_TURNS", 12)
@@ -451,27 +518,56 @@ def build_continuity_block(
             turns = max(0, turns)
             if turns > 0:
                 max_rows = turns * 2
-                fetch_rows = max_rows + (1 if cur_user_norm else 0)
-                if cutoff_ts > 0:
-                    msg_rows = conn.execute(
-                        "SELECT role, text, ts "
-                        "FROM raw_messages "
-                        "WHERE chat_key = ? AND scope = ? AND ts >= ? "
-                        "ORDER BY id DESC "
-                        "LIMIT ?",
-                        (eff_chat_key, scope, cutoff_ts, fetch_rows),
-                    ).fetchall()
-                else:
-                    msg_rows = conn.execute(
-                        "SELECT role, text, ts "
-                        "FROM raw_messages "
-                        "WHERE chat_key = ? AND scope = ? "
-                        "ORDER BY id DESC "
-                        "LIMIT ?",
-                        (eff_chat_key, scope, fetch_rows),
-                    ).fetchall()
+                need_rows = max_rows + (1 if cur_user_norm else 0)
+                dm_batch_sz = max(need_rows * 2, 50)
+                dm_off = 0
+                dm_max_scan = 2000
+                clean_dm_desc: list[tuple[str, str, int]] = []
+                while len(clean_dm_desc) < need_rows and dm_off < dm_max_scan:
+                    if cutoff_ts > 0:
+                        batch_m = conn.execute(
+                            "SELECT role, text, ts, sender_uid "
+                            "FROM raw_messages "
+                            "WHERE chat_key = ? AND scope = ? "
+                            "  AND distilled NOT IN (2, 3) AND ts >= ? "
+                            "ORDER BY id DESC "
+                            "LIMIT ? OFFSET ?",
+                            (eff_chat_key, scope, cutoff_ts, dm_batch_sz, dm_off),
+                        ).fetchall()
+                    else:
+                        batch_m = conn.execute(
+                            "SELECT role, text, ts, sender_uid "
+                            "FROM raw_messages "
+                            "WHERE chat_key = ? AND scope = ? "
+                            "  AND distilled NOT IN (2, 3) "
+                            "ORDER BY id DESC "
+                            "LIMIT ? OFFSET ?",
+                            (eff_chat_key, scope, dm_batch_sz, dm_off),
+                        ).fetchall()
+                    if not batch_m:
+                        break
+                    dm_off += len(batch_m)
+                    for row in batch_m:
+                        row_role = str(row[0] or "user")
+                        raw_text = str(row[1] or "")
+                        row_ts = int(row[2] or 0)
+                        row_suid = db.sanitize_uid(row[3])
+                        check_uid = row_suid or eff_dm_uid
+                        if check_uid:
+                            del_cut = deleted_watermarks.get(check_uid, 0)
+                            if del_cut > 0 and row_ts <= del_cut:
+                                continue
+                        if row_role.strip().lower() == "assistant" and quality_gate.is_polluted_memory_field(
+                            raw_text, privileged=is_admin_dm_c
+                        ):
+                            continue
+                        clean_dm_desc.append((row_role, raw_text, row_ts))
+                        if len(clean_dm_desc) >= need_rows:
+                            break
+                    if len(batch_m) < dm_batch_sz:
+                        break
 
-                chrono_rows = list(reversed(msg_rows))
+                chrono_rows = list(reversed(clean_dm_desc))
                 # Exclude current-turn echo if very latest raw message matches current_user_text
                 if cur_user_norm and chrono_rows:
                     last_role = str(chrono_rows[-1][0] or "user").strip().lower()
@@ -486,43 +582,72 @@ def build_continuity_block(
                 if len(chrono_rows) > max_rows:
                     chrono_rows = chrono_rows[-max_rows:]
 
-                for row in chrono_rows:
-                    raw_text = str(row[1] or "")
+                for row_role, raw_text, row_ts in chrono_rows:
                     if napcat_lines and _is_covered_by_napcat(
                         raw_text, napcat_full_norms, napcat_body_norms
                     ):
                         continue
                     line = _format_dm_replay_line(
-                        role=str(row[0] or "user"),
+                        role=row_role,
                         text=raw_text,
-                        ts=int(row[2] or 0),
+                        ts=row_ts,
                     )
                     if line:
                         replay_formatted.append(line)
         else:
             # Group chat: only supplement from raw_messages if NapCat returned < 10 lines
             if len(napcat_lines) < GROUP_NAPCAT_SUFFICIENT_LINES:
-                fetch_rows = DEFAULT_GROUP_FALLBACK_ROWS + (1 if cur_user_norm else 0)
-                if cutoff_ts > 0:
-                    msg_rows = conn.execute(
-                        "SELECT role, sender_name, sender_uid, text, ts "
-                        "FROM raw_messages "
-                        "WHERE chat_key = ? AND scope = ? AND ts >= ? "
-                        "ORDER BY id DESC "
-                        "LIMIT ?",
-                        (eff_chat_key, scope, cutoff_ts, fetch_rows),
-                    ).fetchall()
-                else:
-                    msg_rows = conn.execute(
-                        "SELECT role, sender_name, sender_uid, text, ts "
-                        "FROM raw_messages "
-                        "WHERE chat_key = ? AND scope = ? "
-                        "ORDER BY id DESC "
-                        "LIMIT ?",
-                        (eff_chat_key, scope, fetch_rows),
-                    ).fetchall()
+                need_rows = DEFAULT_GROUP_FALLBACK_ROWS + (1 if cur_user_norm else 0)
+                grp_batch_sz = max(need_rows * 2, 50)
+                grp_off = 0
+                grp_max_scan = 2000
+                clean_grp_desc: list[tuple[str, str, str, str, int]] = []
+                while len(clean_grp_desc) < need_rows and grp_off < grp_max_scan:
+                    if cutoff_ts > 0:
+                        batch_g = conn.execute(
+                            "SELECT role, sender_name, sender_uid, text, ts "
+                            "FROM raw_messages "
+                            "WHERE chat_key = ? AND scope = ? "
+                            "  AND distilled NOT IN (2, 3) AND ts >= ? "
+                            "ORDER BY id DESC "
+                            "LIMIT ? OFFSET ?",
+                            (eff_chat_key, scope, cutoff_ts, grp_batch_sz, grp_off),
+                        ).fetchall()
+                    else:
+                        batch_g = conn.execute(
+                            "SELECT role, sender_name, sender_uid, text, ts "
+                            "FROM raw_messages "
+                            "WHERE chat_key = ? AND scope = ? "
+                            "  AND distilled NOT IN (2, 3) "
+                            "ORDER BY id DESC "
+                            "LIMIT ? OFFSET ?",
+                            (eff_chat_key, scope, grp_batch_sz, grp_off),
+                        ).fetchall()
+                    if not batch_g:
+                        break
+                    grp_off += len(batch_g)
+                    for row in batch_g:
+                        row_role = str(row[0] or "user")
+                        raw_text = str(row[3] or "")
+                        row_ts = int(row[4] or 0)
+                        row_suid = db.sanitize_uid(row[2])
+                        if row_suid:
+                            del_cut = deleted_watermarks.get(row_suid, 0)
+                            if del_cut > 0 and row_ts <= del_cut:
+                                continue
+                        if row_role.strip().lower() == "assistant" and quality_gate.is_polluted_memory_field(
+                            raw_text, privileged=False
+                        ):
+                            continue
+                        clean_grp_desc.append(
+                            (row_role, str(row[1] or ""), str(row[2] or ""), raw_text, row_ts)
+                        )
+                        if len(clean_grp_desc) >= need_rows:
+                            break
+                    if len(batch_g) < grp_batch_sz:
+                        break
 
-                chrono_rows = list(reversed(msg_rows))
+                chrono_rows = list(reversed(clean_grp_desc))
                 if cur_user_norm and chrono_rows:
                     last_role = str(chrono_rows[-1][0] or "user").strip().lower()
                     last_text = str(chrono_rows[-1][3] or "")
@@ -536,18 +661,17 @@ def build_continuity_block(
                 if len(chrono_rows) > DEFAULT_GROUP_FALLBACK_ROWS:
                     chrono_rows = chrono_rows[-DEFAULT_GROUP_FALLBACK_ROWS:]
 
-                for row in chrono_rows:
-                    raw_text = str(row[3] or "")
+                for row_role, s_name, s_uid, raw_text, row_ts in chrono_rows:
                     if napcat_lines and _is_covered_by_napcat(
                         raw_text, napcat_full_norms, napcat_body_norms
                     ):
                         continue
                     line = _format_group_replay_line(
-                        role=str(row[0] or "user"),
-                        sender_name=str(row[1] or ""),
-                        sender_uid=str(row[2] or ""),
+                        role=row_role,
+                        sender_name=s_name,
+                        sender_uid=s_uid,
                         text=raw_text,
-                        ts=int(row[4] or 0),
+                        ts=row_ts,
                     )
                     if line:
                         replay_formatted.append(line)

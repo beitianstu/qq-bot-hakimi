@@ -157,12 +157,19 @@ def isolated_project_env(tmp_dir=None, stub_services=False, extra_env=None):
         "BOT_LEAN_AGENT": "0",
         "BOT_LEAN_AGENT_ONLY": "",
         "BOT_AGY_HOME": "",
+        "BOT_AGY_ADMIN_HOME": "",
         "BOT_SILENCE_JUDGE_MODE": "off",
         "MEMORY_AGY_TRANSPORT": "print",
         "MEMORY_DAILY_TOKEN_BUDGET": "0",
+        "MEMORY_DLQ_TRANSIENT_MAX_FAILS": "",
+        "MEMORY_HIGH_SIGNAL_COOLDOWN_SECS": "",
         "MEMORY_FLUSH_MAX_MSGS": "",
         "MEMORY_FLUSH_MAX_AGE_MINS": "",
         "INTERNAL_IPC_SECRET": "",
+        "CORE_API_TOKEN": "",
+        "CORE_API_TOKEN_PATH": os.path.join(paths["run_dir"], "core.token"),
+        "WEBUI_TRUST_PROXY": "",
+        "NAPCAT_ALLOW_NON_LOOPBACK_BIND": "",
         "RUNTIME_DB_PATH": os.path.join(paths["data_dir"], "runtime.db"),
     }
     if extra_env:
@@ -203,6 +210,8 @@ def isolated_project_env(tmp_dir=None, stub_services=False, extra_env=None):
             os.path.join(paths["napcat_cfg_dir"], "webui.json"),
         )
         _maybe_patch("webui.memory_store", "BOT_ENV_PATH", paths["bot_env_file"])
+        _maybe_patch("webui.control_client", "DEFAULT_TOKEN_PATH", os.path.join(paths["run_dir"], "core.token"))
+        _maybe_patch("hakimi.store.runtime_db", "DEFAULT_DB_PATH", os.path.join(paths["data_dir"], "runtime.db"))
 
         _maybe_patch("webui.services", "DATA_DIR", paths["data_dir"])
         _maybe_patch("webui.services", "RUN_DIR", paths["run_dir"])

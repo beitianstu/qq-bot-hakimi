@@ -10,6 +10,7 @@ Storage: ``data/bot_permissions.json`` (cross-process locked via ``file_lock.py`
 atomically replaced; consumers hot-reload automatically when the file's mtime changes).
 """
 
+from collections.abc import Mapping
 import copy
 import datetime
 import json
@@ -1470,7 +1471,7 @@ def resolve_capability(capability_id, group_id=None, policy=None):
             "overridden": False,
         }
 
-    pol = policy if isinstance(policy, dict) else load_policy()
+    pol = policy if isinstance(policy, Mapping) else load_policy()
     glob = (pol.get("global") or {}).get(capability_id) or spec["default"]
     eff_enabled = bool(glob.get("enabled", False))
     eff_roles = {
@@ -1483,14 +1484,14 @@ def resolve_capability(capability_id, group_id=None, policy=None):
     gid = str(group_id or "").strip()
     if gid and not spec.get("dm_admin_only"):
         g_entry = (pol.get("groups") or {}).get(gid)
-        if isinstance(g_entry, dict):
+        if isinstance(g_entry, Mapping):
             ov = (g_entry.get("overrides") or {}).get(capability_id)
-            if isinstance(ov, dict) and ov:
+            if isinstance(ov, Mapping) and ov:
                 overridden = True
                 source = f"group:{gid}"
                 if "enabled" in ov and ov["enabled"] is not None:
                     eff_enabled = bool(ov["enabled"])
-                if isinstance(ov.get("roles"), dict):
+                if isinstance(ov.get("roles"), Mapping):
                     for r in VALID_ROLES:
                         if r in ov["roles"] and ov["roles"][r] is not None:
                             eff_roles[r] = bool(ov["roles"][r])
@@ -1560,7 +1561,7 @@ def check_permission(
             "overridden": False,
             "reason": f"「{label}」仅支持在指定 QQ 群聊中使用",
         }
-    if spec.get("dm_admin_only") and (not is_dm or role != "admin" or is_global_admin is False):
+    if spec.get("dm_admin_only") and (not is_dm or role != "admin" or is_global_admin is not True):
         return {
             "allowed": False,
             "capability": capability_id,
@@ -1572,7 +1573,7 @@ def check_permission(
             "reason": f"「{label}」永久锁定仅限全局管理员私聊使用",
         }
     if spec.get("global_admin_only"):
-        if role != "admin" or is_global_admin is False or (not is_dm and is_global_admin is not True):
+        if role != "admin" or is_global_admin is not True:
             return {
                 "allowed": False,
                 "capability": capability_id,
@@ -1584,7 +1585,7 @@ def check_permission(
                 "reason": f"「{label}」仅限全局管理员使用，分群管理员与普通成员不可访问宿主机本地文件",
             }
 
-    pol = policy if isinstance(policy, dict) else load_policy()
+    pol = policy if isinstance(policy, Mapping) else load_policy()
     if not is_dm and gid and not is_group_enabled(gid, policy=pol):
         return {
             "allowed": False,
@@ -1597,10 +1598,10 @@ def check_permission(
             "reason": f"群 {gid} 已关闭本群响应总开关",
         }
 
-    # Master plugin switch check (Fail-Closed on any lookup exception)
+    # Master plugin switch check (static AST + JSON only — NEVER executes third-party plugins in host!)
     try:
-        import bot_plugins
-        plug_res = bot_plugins.check_capability_plugin(capability_id)
+        from hakimi.infra import plugins as _hplugins
+        plug_res = _hplugins.check_capability_plugin(capability_id)
     except Exception as exc:
         return {
             "allowed": False,
@@ -1687,14 +1688,21 @@ def is_allowed(
 
 
 def get_limits(policy=None, group_id=None):
-    pol = policy if isinstance(policy, dict) else load_policy()
-    base = copy.deepcopy(pol.get("limits") or DEFAULT_LIMITS)
+    pol = policy if isinstance(policy, Mapping) else load_policy()
+    raw_lim = pol.get("limits")
+    if isinstance(raw_lim, Mapping):
+        base = {
+            k: (list(v) if isinstance(v, (list, tuple)) else copy.deepcopy(v))
+            for k, v in raw_lim.items()
+        }
+    else:
+        base = copy.deepcopy(DEFAULT_LIMITS)
     gid = str(group_id or "").strip()
     if gid:
         g_entry = (pol.get("groups") or {}).get(gid)
-        if isinstance(g_entry, dict):
+        if isinstance(g_entry, Mapping):
             g_limits = g_entry.get("limits")
-            if isinstance(g_limits, dict):
+            if isinstance(g_limits, Mapping):
                 for k in GROUP_LIMIT_KEYS:
                     if k in g_limits and g_limits[k] is not None:
                         base[k] = g_limits[k]
@@ -1753,11 +1761,11 @@ def is_group_enabled(group_id, policy=None):
     gid = str(group_id or "").strip()
     if not gid:
         return True
-    pol = policy if isinstance(policy, dict) else load_policy()
+    pol = policy if isinstance(policy, Mapping) else load_policy()
     if pol.get("_fail_closed"):
         return False
     g_entry = (pol.get("groups") or {}).get(gid)
-    if isinstance(g_entry, dict) and g_entry.get("enabled") is False:
+    if isinstance(g_entry, Mapping) and g_entry.get("enabled") is False:
         return False
     return True
 
@@ -1767,12 +1775,12 @@ def get_group_admins(group_id, policy=None):
     gid = str(group_id or "").strip()
     if not gid:
         return []
-    pol = policy if isinstance(policy, dict) else load_policy()
+    pol = policy if isinstance(policy, Mapping) else load_policy()
     g_entry = (pol.get("groups") or {}).get(gid)
-    if not isinstance(g_entry, dict):
+    if not isinstance(g_entry, Mapping):
         return []
     admins = g_entry.get("admins")
-    return list(admins) if isinstance(admins, list) else []
+    return list(admins) if isinstance(admins, (list, tuple)) else []
 
 
 def is_group_admin_user(user_id, group_id=None, global_admins=None, policy=None):
@@ -1795,12 +1803,12 @@ def get_group_listening_overrides(group_id, policy=None):
     gid = str(group_id or "").strip()
     if not gid or not _GROUP_ID_RE.match(gid):
         return {}
-    pol = policy if isinstance(policy, dict) else load_policy()
+    pol = policy if isinstance(policy, Mapping) else load_policy()
     g_entry = (pol.get("groups") or {}).get(gid)
-    if not isinstance(g_entry, dict):
+    if not isinstance(g_entry, Mapping):
         return {}
     lst = g_entry.get("listening")
-    return dict(lst) if isinstance(lst, dict) else {}
+    return dict(lst) if isinstance(lst, Mapping) else {}
 
 
 def resolve_group_listening(
@@ -1811,8 +1819,8 @@ def resolve_group_listening(
     enforce_plugin_master=False,
 ):
     """Resolve effective group listening & bubbling parameters with global baseline + overrides."""
-    pol = policy if isinstance(policy, dict) else load_policy()
-    live_env = env_overrides if isinstance(env_overrides, dict) else _load_live_env_map()
+    pol = policy if isinstance(policy, Mapping) else load_policy()
+    live_env = env_overrides if isinstance(env_overrides, Mapping) else _load_live_env_map()
 
     def _raw_env(key):
         if key in live_env:
@@ -1836,28 +1844,28 @@ def resolve_group_listening(
         return max(int(spec["min"]), min(int(spec["max"]), val))
 
     try:
-        import bot_plugins
+        from hakimi.infra import plugins as _hplugins
     except Exception:
-        bot_plugins = None
+        _hplugins = None
 
     def plug_on(pid, default=False):
-        if bot_plugins is None:
+        if _hplugins is None:
             return bool(default)
         try:
             if isinstance(plugin_cfg, dict):
-                return bool(bot_plugins.is_enabled(pid, config=plugin_cfg))
-            return bool(bot_plugins.is_enabled(pid))
+                return bool(_hplugins.is_enabled(pid, config=plugin_cfg))
+            return bool(_hplugins.is_enabled(pid))
         except Exception:
             # Fail-Closed on plugin lookup exception
             return False
 
     def plug_setting(pid, key, default=True):
-        if bot_plugins is None:
+        if _hplugins is None:
             return default
         try:
             if isinstance(plugin_cfg, dict):
-                return bot_plugins.get_setting(pid, key, default, config=plugin_cfg)
-            return bot_plugins.get_setting(pid, key, default)
+                return _hplugins.get_setting(pid, key, default, config=plugin_cfg)
+            return _hplugins.get_setting(pid, key, default)
         except Exception:
             return False if isinstance(default, bool) else default
 
@@ -1928,7 +1936,7 @@ def resolve_group_listening(
 
 def get_effective_matrix(group_id=None, policy=None):
     """Return full capability resolution map for UI display."""
-    pol = policy if isinstance(policy, dict) else load_policy()
+    pol = policy if isinstance(policy, Mapping) else load_policy()
     out = {}
     for c in CAPABILITY_CATALOG:
         cid = c["id"]

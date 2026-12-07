@@ -208,7 +208,15 @@ class TestRuntimeDbMigration(unittest.TestCase):
         self.assertEqual(res1["counts"]["token_events"]["target"], 2)
         self.assertEqual(res1["counts"]["group_requests"]["target"], 1)
         self.assertEqual(res1["counts"]["stickers"]["target"], 1)
-        self.assertEqual(res1["counts"]["sessions_alias"]["target"], 1)
+        # SYS-H8: migrate.py no longer writes dead alias:<sid> rows into runtime.db:sessions
+        self.assertEqual(res1["counts"]["sessions_alias"]["source"], 1)
+        self.assertEqual(res1["counts"]["sessions_alias"]["target"], 0)
+        self.assertEqual(res1["counts"]["sessions_alias"]["skipped"], 1)
+        with runtime_db.read_conn(rt_path) as conn:
+            alias_rows = conn.execute(
+                "SELECT COUNT(*) FROM sessions WHERE chat_key LIKE 'alias:%'"
+            ).fetchone()[0]
+            self.assertEqual(alias_rows, 0)
 
         # Idempotency on second run
         res2 = store_migrate.migrate_legacy_to_runtime_db(

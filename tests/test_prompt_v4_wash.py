@@ -85,28 +85,6 @@ def _make_png(seed: int = 0, width: int = 16, height: int = 16) -> bytes:
     )
 
 
-def _extract_filler_opener_regex() -> re.Pattern[str]:
-    """Extract and compile the exact `FILLER_OPENER_RE` defined in `agy-acp-wrapper.py`."""
-    wrapper_path = os.path.join(PROJECT_DIR, "agy-acp-wrapper.py")
-    with open(wrapper_path, "r", encoding="utf-8") as f:
-        src = f.read()
-    tree = ast.parse(src, filename=wrapper_path)
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "FILLER_OPENER_RE":
-                    call = node.value
-                    if (
-                        isinstance(call, ast.Call)
-                        and isinstance(call.func, ast.Attribute)
-                        and call.func.attr == "compile"
-                        and call.args
-                    ):
-                        pattern_val = ast.literal_eval(call.args[0])
-                        return re.compile(pattern_val)
-    raise AssertionError("FILLER_OPENER_RE not found in agy-acp-wrapper.py")
-
-
 # ---------------------------------------------------------------------------
 # Guardrail 1: Capabilities & Hygiene
 # ---------------------------------------------------------------------------
@@ -186,13 +164,6 @@ class TestGuardrail1CapabilitiesAndHygiene(IsolatedProjectMixin, unittest.TestCa
         self.assertIn("I", m_url_only)
         self.assertIn("I", m_sticker_only)
         self.assertNotIn("I", m_none)
-
-    def test_filler_opener_regex_preserves_bare_ellipsis(self) -> None:
-        regex = _extract_filler_opener_regex()
-        self.assertIsNone(regex.match("……只许一下"))
-        m = regex.match("嗯……好的")
-        self.assertIsNotNone(m)
-        self.assertEqual(regex.sub("", "嗯……好的", count=1), "好的")
 
     def test_sticker_plugin_single_image_hint_emits_tu1(self) -> None:
         plugin = sticker_plugin_mod.StickerLibraryPlugin()
@@ -1086,7 +1057,8 @@ class TestGuardrail4ImmutableLedgerAntiFeedbackAndWikiIsolation(
                 "active",
             )
 
-            # 2. Same root_lineage_id or overlapping source_event_ids in consolidate NEVER inflates proof_count
+            # 2. Overlapping source_event_ids in consolidate NEVER inflates proof_count
+            #    (and V3 Rule 4 strips LLM provenance override keys such as root_lineage_id / source_event_ids)
             stats_lin = mem_consolidate.apply_consolidation_result(
                 conn,
                 chat_key="g:30000001",
@@ -1094,7 +1066,7 @@ class TestGuardrail4ImmutableLedgerAntiFeedbackAndWikiIsolation(
                 group_id="30000001",
                 dm_uid="",
                 window_id="win_lin",
-                messages=[{"id": 2, "role": "user", "sender_uid": "20001", "text": "确实爱喝龙井茶", "ts": now, "event_uid": "evt_new_2"}],
+                messages=[{"id": 2, "role": "user", "sender_uid": "20001", "text": "确实爱喝龙井茶", "ts": now, "event_uid": "evt_base_1"}],
                 ref_map=db_ref_map,
                 result={
                     "ops": [
@@ -1102,8 +1074,9 @@ class TestGuardrail4ImmutableLedgerAntiFeedbackAndWikiIsolation(
                             "op": "reinforce",
                             "target_ref": "M1",
                             "owner_uid": "20001",
-                            "root_lineage_id": "lin_tea",
-                            "source_event_ids": ["evt_new_2"],
+                            "root_lineage_id": "lin_spoofed",
+                            "source_event_ids": ["evt_spoofed_new"],
+                            "evidence_spans": [{"msg_id": 2, "quote": "爱喝龙井茶"}],
                         }
                     ]
                 },
@@ -1171,11 +1144,11 @@ class TestGuardrail4ImmutableLedgerAntiFeedbackAndWikiIsolation(
                 "id, scope, owner_uid, group_id, kind, category, fact_key, text, "
                 "keywords_json, importance, proof_count, occurred_at, ended_at, "
                 "last_mentioned_ts, last_recalled_ts, status, superseded_by, history_json, "
-                "source_window_id, created_at, updated_at, wiki_version"
+                "source_window_id, created_at, updated_at, wiki_version, evidence_origin"
                 ") VALUES ("
                 "'mem_v1', 'group:30000001', '', '30000001', 'group_event', '话题', '', "
                 "'初代群规喜欢吃清汤火锅', '[\"清汤火锅\"]', 4, 2, '', 0, ?, 0, 'active', '', '[]', "
-                "'w_v1', ?, ?, 1"
+                "'w_v1', ?, ?, 1, 'user_spontaneous'"
                 ")",
                 (now, now, now),
             )
@@ -1202,6 +1175,7 @@ class TestGuardrail4ImmutableLedgerAntiFeedbackAndWikiIsolation(
                     "text": "新版共识每周五玩狼人杀",
                     "keywords": ["狼人杀"],
                     "provenance": "user_stated",
+                    "evidence_origin": "user_spontaneous",
                 }
             ],
             db_path=self.db_path,
@@ -1329,6 +1303,7 @@ class TestGuardrail4ImmutableLedgerAntiFeedbackAndWikiIsolation(
                             "category": "群事件",
                             "text": "群里约定周五晚上去吃碳火烧烤",
                             "keywords": ["烧烤", "周五"],
+                            "evidence_spans": [{"msg_id": 99, "quote": "周五改吃烧烤"}],
                         }
                     ]
                 },
@@ -1380,6 +1355,7 @@ class TestGuardrail4ImmutableLedgerAntiFeedbackAndWikiIsolation(
                     "category": "群事件",
                     "text": "群30000001决定周日爬山",
                     "keywords": ["爬山"],
+                    "evidence_origin": "user_spontaneous",
                 },
                 {
                     "id": "mem_s2",
@@ -1759,114 +1735,7 @@ class TestGuardrail5V4RolloverWashEchoAndAudit(IsolatedProjectMixin, unittest.Te
         self.assertIn("data:stickers", tags)
         self.assertIn("data:continuity", tags)
 
-    # --- Subprocess E2E tests ---
-
-    def _run_v4_wrapper(
-        self,
-        requests,
-        *,
-        session_key=f"qq:g:{GID}",
-        extra_env=None,
-        agent_cfg=None,
-        log_name=None,
-    ):
-        script = os.path.join(PROJECT_DIR, "agy-acp-wrapper.py")
-        tag = log_name or f"{time.time_ns()}"
-        agent_log = os.path.join(self.tmp, f"agent_{tag}.jsonl")
-        fake_agy = os.path.join(self.tmp, f"fake-agy-{tag}")
-        with open(fake_agy, "w", encoding="utf-8") as f:
-            f.write(FAKE_V4_AGENT_TMPL.replace("__DEFAULT_LOG_PATH__", repr(agent_log)))
-        os.chmod(fake_agy, 0o755)
-        if agent_cfg:
-            with open(agent_log + ".cfg.json", "w", encoding="utf-8") as cf:
-                json.dump(agent_cfg, cf)
-        stderr_path = os.path.join(self.tmp, f"stderr_{tag}.txt")
-        sb_dir = os.path.join(self.tmp, f"sb_{tag}")
-
-        env = {k: os.environ[k] for k in ("PATH", "LANG", "TMPDIR") if k in os.environ}
-        env["PYTHONPATH"] = self.shim_dir + os.pathsep + PROJECT_DIR
-        env.update(
-            build_subprocess_isolated_env(
-                self.tmp,
-                extra={
-                    "HOME": self.user,
-                    "BOT_ENV_FILE": self.empty_env,
-                    "AGY_BIN": fake_agy,
-                    "FAKE_AGENT_LOG": agent_log,
-                    "FAKE_NAPCAT_FILE": self.napcat_file,
-                    "FAKE_PROJECT_DIR": PROJECT_DIR,
-                    "FAKE_UDP_FILE": self.udp_file,
-                    "AGY_WORK_DIR": self.work_dir,
-                    "CHAT_SANDBOX_DIR": sb_dir,
-                    "CC_SESSION_KEY": session_key,
-                    "BOT_QQ_ID": BOT,
-                    "ADMIN_QQ_IDS": ADMIN,
-                    "NAPCAT_HTTP_URL": "http://127.0.0.1:9",
-                    "NAPCAT_TOKEN": "t",
-                    "GUARD_UDP_PORT": "39999",
-                    "USER_MEMORY_ENABLED": "0",
-                    "AGY_SESSION_ALIAS_FILE": self.alias_file,
-                    "AGY_ROLLOVER_SUMMARY_TIMEOUT_SECS": "5.0",
-                },
-            )
-        )
-        if extra_env:
-            env.update(extra_env)
-
-        out_q: "queue.Queue[str]" = queue.Queue()
-        responses = []
-        with open(stderr_path, "w", encoding="utf-8") as stderr_f:
-            proc = subprocess.Popen(
-                [sys.executable, script],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=stderr_f,
-                env=env,
-                cwd=self.tmp,
-                text=True,
-                encoding="utf-8",
-                bufsize=1,
-            )
-            pump = threading.Thread(target=lambda: [out_q.put(ln) for ln in proc.stdout], daemon=True)
-            pump.start()
-            try:
-                for item in requests:
-                    if len(item) == 3:
-                        mid, method, params = item
-                    else:
-                        mid, method, params = None, item[0], item[1]
-                    req = {"jsonrpc": "2.0", "method": method, "params": params}
-                    if mid is not None:
-                        req["id"] = mid
-                    proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
-                    proc.stdin.flush()
-                    if mid is None:
-                        time.sleep(0.1)
-                        continue
-                    deadline = time.time() + 15.0
-                    while True:
-                        try:
-                            ln = out_q.get(timeout=max(0.1, deadline - time.time()))
-                        except queue.Empty:
-                            with open(stderr_path, encoding="utf-8") as ef:
-                                self.fail(f"timeout waiting for {method}:\n{ef.read()[-2000:]}")
-                        responses.append(ln)
-                        if json.loads(ln).get("id") == mid:
-                            break
-            finally:
-                proc.stdin.close()
-                proc.wait(timeout=10)
-                pump.join(timeout=5)
-                proc.stdout.close()
-
-        with open(agent_log, encoding="utf-8") as f:
-            notes = [json.loads(ln) for ln in f if ln.strip()]
-        with open(stderr_path, encoding="utf-8") as f:
-            err = f.read()
-        return notes, [json.loads(r) for r in responses], err
-
-    @unittest.skipIf(os.name == "nt", "fake agent script uses POSIX shebang")
-    def test_v4_pre_dispatch_serial_clean_ledger_wash_across_restart(self) -> None:
+    def test_v4_chat_history_write_gate_blocks_bot_no_reply(self) -> None:
         base_ts = 1700000100
         older_texts = [
             "旧话题1：周六一起去公园踏青",
@@ -1894,7 +1763,7 @@ class TestGuardrail5V4RolloverWashEchoAndAudit(IsolatedProjectMixin, unittest.Te
                     "source": "live",
                 }
             )
-        # 1 NO_REPLY message that MUST be filtered out of the clean ledger
+        # 1 NO_REPLY bot message MUST be blocked at the chat_history write gate
         records.append(
             {
                 "chat_key": f"g:{GID}",
@@ -1908,7 +1777,6 @@ class TestGuardrail5V4RolloverWashEchoAndAudit(IsolatedProjectMixin, unittest.Te
                 "source": "outbound",
             }
         )
-        napcat_recent = []
         for j, txt in enumerate(recent_texts, start=6):
             ts_val = base_ts + j * 10
             records.append(
@@ -1924,255 +1792,15 @@ class TestGuardrail5V4RolloverWashEchoAndAudit(IsolatedProjectMixin, unittest.Te
                     "source": "live",
                 }
             )
-            napcat_recent.append(
-                {
-                    "message_id": 1000 + j,
-                    "message_seq": 1000 + j,
-                    "time": ts_val,
-                    "user_id": int(MEMBER),
-                    "group_id": int(GID),
-                    "sender": {"user_id": int(MEMBER), "nickname": "群友乙"},
-                    "message": [{"type": "text", "data": {"text": txt}}],
-                }
-            )
 
         inserted = chat_history.upsert_records(records, db_path=self.paths["chat_history_db"])
-        self.assertEqual(inserted, 8)
-        with open(self.napcat_file, "w", encoding="utf-8") as f:
-            json.dump({"gid": GID, "messages": napcat_recent}, f, ensure_ascii=False)
-
-        v4_env = {
-            "BOT_PROMPT_MODE": "v4",
-            "BOT_ROLLOVER_TURNS": "2",
-            "BOT_ROLLOVER_KEEP_RECENT": "3",
-            "BOT_LEAN_AGENT": "1",
-        }
-
-        # Process 1: Turn 1 and Turn 2 on S1
-        reqs_p1 = [
-            (1, "initialize", {"protocolVersion": 1}),
-            (2, "session/load", {"sessionId": S1, "cwd": "/x", "mcpServers": []}),
-            (
-                3,
-                "session/prompt",
-                {
-                    "sessionId": S1,
-                    "prompt": [
-                        {
-                            "type": "text",
-                            "text": f'[cc-connect sender_id={MEMBER} sender_name="群友乙" platform=qq chat_id={GID}]\n@哈基米 第一轮测试',
-                        }
-                    ],
-                },
-            ),
-            (
-                4,
-                "session/prompt",
-                {
-                    "sessionId": S1,
-                    "prompt": [
-                        {
-                            "type": "text",
-                            "text": f'[cc-connect sender_id={MEMBER} sender_name="群友乙" platform=qq chat_id={GID}]\n@哈基米 第二轮测试',
-                        }
-                    ],
-                },
-            ),
-        ]
-        notes1, resps1, _ = self._run_v4_wrapper(reqs_p1, extra_env=v4_env, log_name="v4_p1")
-
-        # After Turn 2, rollover_due=True and turns_since_rollover=2 persisted; NO session/new yet!
-        st_p1 = agy_session_alias.get_rollover_state(S1, alias_file=self.alias_file)
-        self.assertEqual(st_p1["turns_since_rollover"], 2)
-        self.assertTrue(st_p1["rollover_due"])
-        self.assertNotIn("session/new", [n["method"] for n in notes1 if n.get("event") == "recv"])
-        self.assertEqual(agy_session_alias.resolve(S1, alias_file=self.alias_file), (S1, None))
-
-        # Process 2 (fresh restart): session/load(S1) then Turn 3 -> serial pre-dispatch wash BEFORE Turn 3
-        reqs_p2 = [
-            (1, "initialize", {"protocolVersion": 1}),
-            (2, "session/load", {"sessionId": S1, "cwd": "/x", "mcpServers": []}),
-            (
-                3,
-                "session/prompt",
-                {
-                    "sessionId": S1,
-                    "prompt": [
-                        {
-                            "type": "text",
-                            "text": f'[cc-connect sender_id={MEMBER} sender_name="群友乙" platform=qq chat_id={GID}]\n@哈基米 第三轮接着聊',
-                        }
-                    ],
-                },
-            ),
-        ]
-        notes2, resps2, _ = self._run_v4_wrapper(
-            reqs_p2,
-            extra_env=v4_env,
-            agent_cfg={"new_sids": [S2]},
-            log_name="v4_p2",
-        )
-
-        # Verify independent --agent hajimi-rollover-summary oneshot (tool-free plain text, NOT JSON-only hajimi-memory!)
-        rollover_md_events = [n for n in notes2 if n.get("event") == "rollover_agent_md"]
-        self.assertEqual(len(rollover_md_events), 1)
-        rollover_md_txt = rollover_md_events[0]["text"]
-        self.assertIn("tools: []", rollover_md_txt)
-        self.assertIn("excludeDefaultComponents: true", rollover_md_txt)
-        self.assertNotIn("JSON Schema", rollover_md_txt)
-
-        mem_prompts = [
-            n
-            for n in notes2
-            if n.get("event") == "recv"
-            and n.get("agent") == "hajimi-rollover-summary"
-            and n.get("method") == "session/prompt"
-        ]
-        self.assertEqual(len(mem_prompts), 1)
-        mem_text = mem_prompts[0]["msg"]["params"]["prompt"][0]["text"]
-        for old_t in older_texts:
-            self.assertIn(old_t, mem_text)
-        for rec_t in recent_texts:
-            self.assertNotIn(rec_t, mem_text)
-        self.assertNotIn("NO_REPLY", mem_text)
-        self.assertNotIn("[技能卡", mem_text)
-        self.assertNotIn("<data src=memory>", mem_text)
-
-        # Old polluted S1 was NEVER prompted during rollover; main prompt went ONLY to fresh S2
-        main_prompts = [
-            n
-            for n in notes2
-            if n.get("event") == "recv"
-            and n.get("agent") != "hajimi-rollover-summary"
-            and n.get("method") == "session/prompt"
-        ]
-        self.assertEqual(len(main_prompts), 1)
-        self.assertEqual(main_prompts[0]["sid"], S2)
-
-        # Inspect Turn 3 prompt on S2
-        turn3_text = main_prompts[0]["msg"]["params"]["prompt"][0]["text"]
-        cont_m = re.search(r"<data src=continuity>\n([\s\S]*?)\n</data>", turn3_text)
-        self.assertIsNotNone(cont_m, f"Missing <data src=continuity> in Turn 3 prompt:\n{turn3_text}")
-        cont_body = cont_m.group(1)
-        self.assertIn("[会话前情]", cont_body)
-        summary_only = cont_body.split("[会话前情]\n", 1)[1].strip()
-        self.assertLessEqual(len(summary_only), 350)
-        for rec_t in recent_texts:
-            self.assertNotIn(rec_t, cont_body)
-
-        chat_m = re.search(r"<data src=chat>\n([\s\S]*?)\n</data>", turn3_text)
-        self.assertIsNotNone(chat_m, f"Missing <data src=chat> in Turn 3 prompt:\n{turn3_text}")
-        chat_body = chat_m.group(1)
-        for rec_t in recent_texts:
-            self.assertEqual(chat_body.count(rec_t), 1)
-
-        # Turn 3 reply delivered cleanly to client with translated S1
-        self.assertTrue(
-            any(
-                r.get("id") == 3 and (r.get("result") or {}).get("stopReason") == "end_turn"
-                for r in resps2
-            )
-        )
-        self.assertIn("收到啦 咱们接着聊", json.dumps(resps2, ensure_ascii=False))
-
-        # Alias updated S1 -> S2 with turns_since_rollover=1, rollover_due=False,
-        # and last_ledger_ts anchored to older_msgs[-1]["ts"] (NOT wall-clock time.time()!)
-        self.assertEqual(agy_session_alias.resolve(S1, alias_file=self.alias_file), (S2, "hajimi-chat"))
-        st_p2 = agy_session_alias.get_rollover_state(S1, alias_file=self.alias_file)
-        self.assertEqual(st_p2["turns_since_rollover"], 1)
-        self.assertFalse(st_p2["rollover_due"])
-        self.assertEqual(st_p2["last_ledger_ts"], base_ts + 40)
-        self.assertGreaterEqual(st_p2["last_rollover_ts"], int(time.time()) - 60)
-
-    @unittest.skipIf(os.name == "nt", "fake agent script uses POSIX shebang")
-    def test_v4_compact_60s_anti_double_rollover_guard(self) -> None:
-        self.assertTrue(agy_session_alias.record_rollover(S1, S2, "hajimi-chat", alias_file=self.alias_file))
-        agy_session_alias.update_rollover_state(
-            S1,
-            turns_since_rollover=0,
-            last_rollover_ts=int(time.time()),
-            rollover_due=False,
-            alias_file=self.alias_file,
-        )
-        reqs = [
-            (1, "initialize", {"protocolVersion": 1}),
-            (2, "session/load", {"sessionId": S1, "cwd": "/x", "mcpServers": []}),
-            (3, "session/prompt", {"sessionId": S1, "prompt": [{"type": "text", "text": "/compact"}]}),
-        ]
-        notes, resps, err = self._run_v4_wrapper(
-            reqs,
-            extra_env={
-                "BOT_PROMPT_MODE": "v4",
-                "BOT_ROLLOVER_TURNS": "20",
-                "BOT_LEAN_AGENT": "1",
-            },
-            log_name="v4_compact_guard",
-        )
-        methods = [n["method"] for n in notes if n.get("event") == "recv"]
-        self.assertNotIn("session/new", methods)
-        compact_resp = next(r for r in resps if r.get("id") == 3)
-        self.assertEqual(compact_resp["result"], {"stopReason": "end_turn"})
-        self.assertIn("skipped duplicate /compact", err)
-
-    @unittest.skipIf(os.name == "nt", "fake agent script uses POSIX shebang")
-    def test_v4_privileged_admin_dm_never_rolls_over(self) -> None:
-        reqs = [
-            (1, "initialize", {"protocolVersion": 1}),
-            (2, "session/load", {"sessionId": S1, "cwd": "/x", "mcpServers": []}),
-            (
-                3,
-                "session/prompt",
-                {
-                    "sessionId": S1,
-                    "prompt": [
-                        {
-                            "type": "text",
-                            "text": f'[cc-connect sender_id={ADMIN} sender_name="主人" platform=qq chat_id={ADMIN}]\n第一轮',
-                        }
-                    ],
-                },
-            ),
-            (
-                4,
-                "session/prompt",
-                {
-                    "sessionId": S1,
-                    "prompt": [
-                        {
-                            "type": "text",
-                            "text": f'[cc-connect sender_id={ADMIN} sender_name="主人" platform=qq chat_id={ADMIN}]\n第二轮',
-                        }
-                    ],
-                },
-            ),
-            (
-                5,
-                "session/prompt",
-                {
-                    "sessionId": S1,
-                    "prompt": [
-                        {
-                            "type": "text",
-                            "text": f'[cc-connect sender_id={ADMIN} sender_name="主人" platform=qq chat_id={ADMIN}]\n第三轮',
-                        }
-                    ],
-                },
-            ),
-        ]
-        notes, resps, _ = self._run_v4_wrapper(
-            reqs,
-            session_key=f"qq:{ADMIN}",
-            extra_env={
-                "BOT_PROMPT_MODE": "v4",
-                "BOT_ROLLOVER_TURNS": "1",
-                "BOT_LEAN_AGENT": "1",
-            },
-            log_name="v4_priv_admin",
-        )
-        methods = [n["method"] for n in notes if n.get("event") == "recv"]
-        self.assertNotIn("session/new", methods)
-        self.assertEqual(agy_session_alias.resolve(S1, alias_file=self.alias_file), (S1, None))
-        self.assertEqual(sum(1 for r in resps if r.get("id") in (3, 4, 5)), 3)
+        self.assertEqual(inserted, 7)
+        with sqlite3.connect(self.paths["chat_history_db"]) as conn:
+            texts = [r[0] for r in conn.execute("SELECT text FROM messages ORDER BY ts ASC").fetchall()]
+        self.assertEqual(len(texts), 7)
+        self.assertNotIn("NO_REPLY", texts)
+        for expected in older_texts + recent_texts:
+            self.assertIn(expected, texts)
 
 
 class TestV4PromptAuditOptimizations(IsolatedProjectMixin, unittest.TestCase):

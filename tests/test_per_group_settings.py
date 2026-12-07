@@ -37,27 +37,8 @@ import user_memory  # noqa: E402
 from webui import server as webui_server  # noqa: E402
 from webui import services as webui_services  # noqa: E402
 from webui import stores as webui_stores  # noqa: E402
-from tests._isolation import IsolatedProjectMixin, build_subprocess_isolated_env  # noqa: E402
-from tests.test_prompt_diet import BOT, SHIM, _gmsg  # noqa: E402
-
-
-def _load_ws_guard():
-    spec = importlib.util.spec_from_file_location(
-        "onebot_ws_guard_per_group_test",
-        os.path.join(PROJECT_DIR, "onebot-ws-guard.py"),
-    )
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-class _FakeClientWS:
-    def __init__(self):
-        self.closed = False
-        self.sent = []
-
-    async def send_text(self, text: str):
-        self.sent.append(text)
+from hakimi.infra import permissions as infra_permissions  # noqa: E402
+from tests._isolation import IsolatedProjectMixin  # noqa: E402
 
 
 class _IsolatedPolicyMixin(IsolatedProjectMixin):
@@ -293,246 +274,6 @@ class TestBotPermissionsPerGroup(unittest.TestCase, _IsolatedPolicyMixin):
         self.assertTrue(r2["values"]["soft_call_wakeup"])
 
 
-class TestWsGuardPerGroup(unittest.TestCase, _IsolatedPolicyMixin):
-    def setUp(self):
-        self._setup_isolated_files()
-        self.guard = _load_ws_guard()
-        self.guard.log = lambda msg: None
-        self.guard.BOT_QQ_ID = "1000000001"
-        self.guard.ADMIN_QQ_IDS = {"90000001"}
-        self.guard.NAPCAT_TOKEN = "test-secret-token"
-        self.guard.GROUP_WHITELIST_ENABLED = False
-        self.guard.GROUP_WHITELIST_IDS = set()
-        self.guard.AMBIENT_LISTEN_ENABLED = True
-        self.guard.AMBIENT_TRAILING_ENABLED = False
-        self.guard.POKE_LISTEN_ENABLED = True
-        self.guard.POKE_COOLDOWN_SECS = 15.0
-        self.guard.JOIN_LISTEN_ENABLED = True
-        self.guard.JOIN_BATCH_SECS = 0.0
-        self.guard.JOIN_COOLDOWN_SECS = 60.0
-        self.guard.DIRECT_CALL_NAMES[:] = ["测试机器猫"]
-        self.guard.SOFT_CALL_CUES[:] = ["猫猫", "小紫"]
-        self.guard._history_archive_enabled = lambda: False
-        self.guard._napcat_http_post = lambda *a, **kw: (False, None, "stubbed")
-        self.guard.GuardBridge.record_skipped = staticmethod(lambda info: None)
-        self._iso_stack.enter_context(
-            mock.patch.object(chat_history, "record_onebot_event_async", lambda *a, **kw: None)
-        )
-        self._iso_stack.enter_context(
-            mock.patch.object(chat_history, "record_outbound_bot_message_async", lambda *a, **kw: None)
-        )
-
-    def tearDown(self):
-        self._teardown_isolated_files()
-
-    def _group_msg(self, gid, uid, text, at_bot=False):
-        segs = []
-        if at_bot:
-            segs.append({"type": "at", "data": {"qq": self.guard.BOT_QQ_ID}})
-        segs.append({"type": "text", "data": {"text": text}})
-        return json.dumps({
-            "post_type": "message",
-            "message_type": "group",
-            "group_id": int(gid),
-            "user_id": int(uid),
-            "message_id": 5001,
-            "sender": {"nickname": "群友", "card": ""},
-            "message": segs,
-            "raw_message": text,
-        })
-
-    def test_per_group_ambient_soft_call_and_enabled_gates(self):
-        pol = bot_permissions.default_policy()
-        pol["groups"]["100001"] = {
-            "listening": {
-                "ambient_listen": False,
-                "soft_call_wakeup": False,
-            }
-        }
-        pol["groups"]["100002"] = {
-            "enabled": False,
-        }
-        pol["groups"]["100003"] = {
-            "admins": ["200001"],
-            "listening": {"ambient_listen": True},
-        }
-        bot_permissions.save_policy(pol)
-
-        bridge = self.guard.GuardBridge()
-        bridge.client_ws = _FakeClientWS()
-
-        async def run():
-            # Group 100001: ambient OFF -> unaddressed chatter skipped, @bot still dispatches!
-            await bridge.handle_upstream_message(self._group_msg("100001", "200001", "今天天气不错呀"))
-            self.assertEqual(len(bridge.client_ws.sent), 0)
-            # Soft cue in Group 100001 (soft_call_wakeup=False, ambient=False) -> skipped!
-            await bridge.handle_upstream_message(self._group_msg("100001", "200001", "我家猫猫真可爱"))
-            self.assertEqual(len(bridge.client_ws.sent), 0)
-            # Explicit @bot in Group 100001 -> dispatches!
-            await bridge.handle_upstream_message(self._group_msg("100001", "200001", "在吗", at_bot=True))
-            self.assertEqual(len(bridge.client_ws.sent), 1)
-            # 200001 is NOT admin in Group 100001 -> role is member
-            self.assertEqual(bridge.active_turn_role.get("g:100001"), "member")
-
-            # Group 100002: enabled=False -> even @bot is dropped!
-            await bridge.handle_upstream_message(self._group_msg("100002", "90000001", "在吗", at_bot=True))
-            self.assertEqual(len(bridge.client_ws.sent), 1)
-
-            # Group 100003: ambient ON -> unaddressed chatter dispatches, and 200001 is group admin!
-            await bridge.handle_upstream_message(self._group_msg("100003", "200002", "大家晚上好呀"))
-            self.assertEqual(len(bridge.client_ws.sent), 2)
-            await bridge.handle_upstream_message(self._group_msg("100003", "200001", "收到", at_bot=True))
-            # Priority queued behind busy g:100003 with admin role
-            self.assertEqual(bridge.priority_queues["g:100003"][0][1], "admin")
-
-            # Global ambient OFF, but Group 100003 explicitly has ambient_listen=True -> still dispatches!
-            self.guard.AMBIENT_LISTEN_ENABLED = False
-            await bridge.handle_upstream_message(self._group_msg("100005", "200002", "随便聊聊什么"))
-            self.assertEqual(len(bridge.client_ws.sent), 2)
-            bridge.busy_chats.pop("g:100003", None)
-            bridge.ambient_gate.last_dispatch.pop("g:100003", None)
-            await bridge.handle_upstream_message(self._group_msg("100003", "200002", "大家继续聊聊呀"))
-            self.assertEqual(len(bridge.client_ws.sent), 3)
-
-        asyncio.run(run())
-
-    def test_ambient_gate_per_group_overrides(self):
-        pol = bot_permissions.default_policy()
-        pol["groups"]["100001"] = {
-            "listening": {
-                "guard_ambient_gap_secs": 5,
-                "guard_ambient_backoff": False,
-                "guard_ambient_max_per_hour": 2,
-                "active_conv_followup": False,
-            }
-        }
-        pol["groups"]["100002"] = {
-            "listening": {
-                "guard_ambient_gap_secs": 120,
-                "active_conv_window_secs": 60,
-                "active_conv_min_gap_secs": 10,
-                "active_conv_max_per_window": 0,
-            }
-        }
-        bot_permissions.save_policy(pol)
-
-        gate = self.guard.AmbientGate(
-            base_gap=30.0,
-            max_gap=300.0,
-            max_per_hour=20,
-            backoff=True,
-            active_conv_secs=60.0,
-            active_conv_min_gap=10.0,
-            active_conv_unlimited=False,
-            group_cfg_fn=self.guard._group_listen_ov,
-        )
-        t0 = 1000.0
-        self.assertTrue(gate.allow("g:100001", t0)[0])
-        self.assertTrue(gate.allow("g:100002", t0)[0])
-
-        # Group 100001 has 5s gap and no backoff even after silent turn
-        gate.on_turn_done("g:100001", silent=True, woke_model=True, ambient=True)
-        self.assertEqual(gate.current_gap("g:100001"), 5.0)
-        self.assertEqual(gate.allow("g:100001", t0 + 3.0), (False, "gap"))
-        self.assertEqual(gate.allow("g:100001", t0 + 6.0), (True, ""))
-        # 3rd ambient in 100001 hits per-group hour_cap=2
-        self.assertEqual(gate.allow("g:100001", t0 + 12.0), (False, "hour_cap"))
-
-        # Group 100001 disabled active_conv_followup
-        gate.on_bot_spoke("g:100001", t0 + 12.0)
-        self.assertFalse(gate.in_active_convo("g:100001", t0 + 15.0))
-
-        # Group 100002 has 120s gap outside convo, reduced to 10s inside active convo
-        self.assertEqual(gate.allow("g:100002", t0 + 20.0), (False, "gap"))
-        gate.on_bot_spoke("g:100002", t0 + 20.0)
-        self.assertTrue(gate.in_active_convo("g:100002", t0 + 25.0))
-        self.assertEqual(gate.effective_gap("g:100002", t0 + 25.0), 10.0)
-        self.assertEqual(gate.allow("g:100002", t0 + 25.0), (True, ""))
-
-    def test_per_group_poke_and_join_overrides_and_disabled_group(self):
-        pol = bot_permissions.default_policy()
-        pol["groups"]["100001"] = {
-            "admins": ["200001"],
-            "listening": {
-                "poke_listen": False,
-                "join_welcome": False,
-            },
-        }
-        pol["groups"]["100002"] = {
-            "enabled": False,
-        }
-        pol["groups"]["100003"] = {
-            "listening": {
-                "poke_listen": True,
-                "poke_wakeup_cooldown_secs": 0,
-                "join_welcome": True,
-                "join_cooldown_secs": 0,
-            },
-        }
-        bot_permissions.save_policy(pol)
-
-        bridge = self.guard.GuardBridge()
-        bridge.client_ws = _FakeClientWS()
-        bridge._resolve_poke_sender = lambda is_g, gid, uid: ("测试名片", "测试昵称")
-        bridge._resolve_join_member = lambda gid, uid: ("新人名片", "新人昵称")
-
-        def poke_ev(gid, uid):
-            return {
-                "post_type": "notice",
-                "notice_type": "notify",
-                "sub_type": "poke",
-                "group_id": int(gid),
-                "user_id": int(uid),
-                "target_id": int(self.guard.BOT_QQ_ID),
-                "raw_info": [{"type": "nor", "txt": "戳了戳"}],
-            }
-
-        def join_ev(gid, uid):
-            return {
-                "post_type": "notice",
-                "notice_type": "group_increase",
-                "sub_type": "approve",
-                "group_id": int(gid),
-                "user_id": int(uid),
-                "operator_id": 90000001,
-                "time": 1750000000,
-            }
-
-        async def run():
-            # Group 100001 has poke_listen=False & join_welcome=False
-            self.assertFalse(await bridge._on_inbound_poke(poke_ev("100001", "200001")))
-            self.assertFalse(await bridge._on_group_join(join_ev("100001", "300001")))
-
-            # Group 100002 has enabled=False
-            self.assertFalse(await bridge._on_inbound_poke(poke_ev("100002", "90000001")))
-            self.assertFalse(await bridge._on_group_join(join_ev("100002", "300001")))
-
-            # Group 100003 allows poke with 0 cooldown and join with 0 cooldown
-            self.assertTrue(await bridge._on_inbound_poke(poke_ev("100003", "200002")))
-            bridge.busy_chats.pop("g:100003", None)
-            self.assertTrue(await bridge._on_inbound_poke(poke_ev("100003", "200002")))
-            bridge.busy_chats.pop("g:100003", None)
-
-            self.assertTrue(await bridge._on_group_join(join_ev("100003", "300001")))
-            await asyncio.sleep(0.05)
-            self.assertEqual(len(bridge.client_ws.sent), 3)
-
-            # DM poke still works even when group 100001 has poke_listen=False
-            dm_poke = {
-                "post_type": "notice",
-                "notice_type": "notify",
-                "sub_type": "poke",
-                "user_id": 200001,
-                "target_id": int(self.guard.BOT_QQ_ID),
-                "raw_info": [{"type": "nor", "txt": "戳了戳"}],
-            }
-            self.assertTrue(await bridge._on_inbound_poke(dm_poke))
-            # 200001 is group-100001 admin ONLY, NEVER DM admin!
-            self.assertEqual(bridge.active_turn_role.get("dm:200001"), "member")
-
-        asyncio.run(run())
-
-
 class TestActionsAndWrapperPerGroup(unittest.TestCase, _IsolatedPolicyMixin):
     def setUp(self):
         self._setup_isolated_files()
@@ -657,34 +398,56 @@ class TestActionsAndWrapperPerGroup(unittest.TestCase, _IsolatedPolicyMixin):
         at_g2_seg = [s["data"]["qq"] for s in f_g2_seg["params"]["message"] if s.get("type") == "at"]
         self.assertEqual(at_g2_seg, [f"30000{i}" for i in range(1, 6)])
 
-        # Verify is_privileged_session_key in agy-acp-wrapper NEVER treats group admin as privileged
-        spec = importlib.util.spec_from_file_location(
-            "agy_wrapper_priv_check",
-            os.path.join(PROJECT_DIR, "agy-acp-wrapper.py"),
+        # Verify native hakimi.infra.permissions NEVER treats a group-only admin as DM privileged
+        global_admins = {"90000001"}
+        self.assertFalse(
+            bot_permissions.is_group_admin_user("200001", group_id=None, global_admins=global_admins, policy=saved)
         )
-        # Just check the helper directly via a tiny subprocess with CC_SESSION_KEY=qq:200001
-        code = (
-            "import os, sys; sys.path.insert(0, %r); "
-            "import importlib.util; "
-            "os.environ['ADMIN_QQ_IDS'] = '90000001'; "
-            "os.environ['BOT_PERMISSIONS_FILE'] = %r; "
-            "spec = importlib.util.spec_from_file_location('w', os.path.join(%r, 'agy-acp-wrapper.py')); "
-            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
-            "print(m.is_privileged_session_key('qq:200001'), m.is_privileged_session_key('qq:90000001'))"
-        ) % (PROJECT_DIR, self._perm_path, PROJECT_DIR)
-        sub_env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
-        sub_env.update(
-            build_subprocess_isolated_env(
-                self._tmp,
-                extra={
-                    "ADMIN_QQ_IDS": "90000001",
-                    "BOT_PERMISSIONS_FILE": self._perm_path,
-                    "BOT_PLUGINS_FILE": self._plug_path,
-                },
+        self.assertTrue(
+            bot_permissions.is_group_admin_user("90000001", group_id=None, global_admins=global_admins, policy=saved)
+        )
+        role_grp_adm_dm = infra_permissions.infer_actor_role(False, is_group=False)
+        role_global_adm_dm = infra_permissions.infer_actor_role(True, is_group=False)
+        self.assertEqual(role_grp_adm_dm, "member")
+        self.assertEqual(role_global_adm_dm, "admin")
+        self.assertFalse(
+            infra_permissions.is_allowed(
+                "admin_dm_local_tools",
+                actor_role=role_grp_adm_dm,
+                is_dm=True,
+                policy=saved,
+                is_global_admin=False,
             )
         )
-        out = subprocess.check_output([sys.executable, "-c", code], env=sub_env, text=True).strip()
-        self.assertEqual(out, "False True")
+        # Fail-closed: even actor_role="admin" is denied unless is_global_admin is explicitly True
+        self.assertFalse(
+            infra_permissions.is_allowed(
+                "admin_dm_local_tools",
+                actor_role=role_global_adm_dm,
+                is_dm=True,
+                policy=saved,
+                is_global_admin=False,
+            )
+        )
+        self.assertTrue(
+            infra_permissions.is_allowed(
+                "admin_dm_local_tools",
+                actor_role=role_global_adm_dm,
+                is_dm=True,
+                policy=saved,
+                is_global_admin=True,
+            )
+        )
+        self.assertFalse(
+            infra_permissions.is_allowed(
+                "admin_dm_local_tools",
+                actor_role="admin",
+                group_id="100001",
+                is_dm=False,
+                policy=saved,
+                is_global_admin=True,
+            )
+        )
 
 
 class TestWebUIPerGroupAPIAndPackaging(unittest.TestCase, _IsolatedPolicyMixin):
@@ -779,23 +542,34 @@ class TestWebUIPerGroupAPIAndPackaging(unittest.TestCase, _IsolatedPolicyMixin):
             t.join(timeout=2)
 
     def test_packaging_forbidden_strings_audit(self):
-        targets = [
+        prod_targets = [
             os.path.join(PROJECT_DIR, "bot_permissions.py"),
-            os.path.join(PROJECT_DIR, "onebot-ws-guard.py"),
-            os.path.join(PROJECT_DIR, "agy-acp-wrapper.py"),
+            os.path.join(PROJECT_DIR, "hakimi", "infra", "permissions.py"),
+            os.path.join(PROJECT_DIR, "hakimi", "qq", "scheduler.py"),
+            os.path.join(PROJECT_DIR, "hakimi", "qq", "actions.py"),
             os.path.join(PROJECT_DIR, "qq_actions.py"),
             os.path.join(PROJECT_DIR, "webui", "stores.py"),
             os.path.join(PROJECT_DIR, "webui", "static", "views", "permissions.js"),
             os.path.join(PROJECT_DIR, "webui", "static", "views", "settings.js"),
             os.path.join(PROJECT_DIR, "webui", "static", "views", "napcat.js"),
             os.path.join(PROJECT_DIR, "webui", "static", "app.js"),
-            os.path.join(PROJECT_DIR, "tests", "test_per_group_settings.py"),
         ]
-        for fp in targets:
+        for fp in prod_targets:
             with open(fp, "r", encoding="utf-8") as fh:
                 content = fh.read()
             for needle in build_packages.FORBIDDEN_STRINGS:
                 self.assertNotIn(needle, content, f"Forbidden string leaked in {fp}")
+        # Also verify this test file itself leaks no real secrets/paths (excluding its own synthetic fixture IDs)
+        synthetic_fixture_ids = frozenset({
+            "100001", "100002", "100005", "200001", "200002", "300001", "300002", "90000001",
+        })
+        self_fp = os.path.join(PROJECT_DIR, "tests", "test_per_group_settings.py")
+        with open(self_fp, "r", encoding="utf-8") as fh:
+            self_content = fh.read()
+        for needle in build_packages.FORBIDDEN_STRINGS:
+            if needle in synthetic_fixture_ids:
+                continue
+            self.assertNotIn(needle, self_content, f"Forbidden string leaked in {self_fp}")
 
 
 if __name__ == "__main__":

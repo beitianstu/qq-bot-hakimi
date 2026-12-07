@@ -98,22 +98,140 @@ def migrate_legacy_to_runtime_db(
         if dst_total < src_total:
             errors.append(f"row_count_mismatch:{table}:src={src_total}:dst={dst_total}")
 
+    def _copy_token_events(src_db: str) -> None:
+        if not os.path.isfile(src_db):
+            return
+        table = "token_events"
+        cols = [
+            "ts", "day_key", "hour_key", "session_key", "chat_type", "group_id",
+            "sender_id", "sender_name", "agent_session_id", "source", "precision",
+            "model", "thought_level", "input_tokens", "cached_read_tokens",
+            "cached_write_tokens", "output_tokens", "thought_tokens", "total_tokens",
+            "context_used", "context_size", "is_silent", "is_ambient",
+            "duration_ms", "response_len", "external_key",
+        ]
+        with _rdb.read_conn(rt_path) as dconn:
+            dst_cols = {str(r[1]) for r in dconn.execute(f"PRAGMA table_info({table})").fetchall()}
+        with _sql.read_conn(src_db) as sconn:
+            if not _table_exists(sconn, table):
+                return
+            src_total = _table_count(sconn, table)
+            src_cols = [str(r[1]) for r in sconn.execute(f"PRAGMA table_info({table})").fetchall()]
+            use_cols = [c for c in cols if c in src_cols and c in dst_cols]
+            if not use_cols:
+                return
+            insert_cols = list(use_cols)
+            has_src_ext = "external_key" in use_cols
+            if not has_src_ext and "external_key" in dst_cols:
+                insert_cols.append("external_key")
+            has_src_id = "id" in src_cols
+            sel_cols = ["rowid AS _mig_rowid"]
+            if has_src_id:
+                sel_cols.append("id AS _mig_id")
+            sel_cols.extend(use_cols)
+            col_sql = ", ".join(insert_cols)
+            ph = ", ".join("?" for _ in insert_cols)
+            ext_idx = insert_cols.index("external_key") if "external_key" in insert_cols else -1
+            cur = sconn.execute(f"SELECT {', '.join(sel_cols)} FROM {table}")
+            while True:
+                batch = cur.fetchmany(500)
+                if not batch:
+                    break
+                rows_out = []
+                for r in batch:
+                    legacy_id = r["_mig_id"] if (has_src_id and r["_mig_id"] is not None) else r["_mig_rowid"]
+                    vals = [r[c] for c in use_cols]
+                    if not has_src_ext and ext_idx >= 0:
+                        vals.append(None)
+                    if ext_idx >= 0:
+                        raw_ext = vals[ext_idx]
+                        if raw_ext is None or not str(raw_ext).strip():
+                            ts_v = r["ts"] if "ts" in use_cols else ""
+                            ck_v = r["session_key"] if "session_key" in use_cols else ""
+                            tot_v = r["total_tokens"] if "total_tokens" in use_cols else ""
+                            vals[ext_idx] = f"legacy_migrate:{legacy_id}:{ts_v}:{ck_v}:{tot_v}"
+                    rows_out.append(tuple(vals))
+                with _rdb.write_tx(rt_path) as dconn:
+                    dconn.executemany(
+                        f"INSERT OR IGNORE INTO {table}({col_sql}) VALUES ({ph})",
+                        rows_out,
+                    )
+        with _rdb.read_conn(rt_path) as dconn:
+            dst_total = _table_count(dconn, table)
+        counts[table] = {"source": src_total, "target": dst_total}
+        if dst_total < src_total:
+            errors.append(f"row_count_mismatch:{table}:src={src_total}:dst={dst_total}")
+
+    def _copy_request_events(src_db: str) -> None:
+        if not os.path.isfile(src_db):
+            return
+        table = "request_events"
+        data_cols = ["event_type", "request_id", "flag", "group_id", "payload_json", "created_at"]
+        with _rdb.read_conn(rt_path) as dconn:
+            dst_cols = {str(r[1]) for r in dconn.execute(f"PRAGMA table_info({table})").fetchall()}
+        with _sql.read_conn(src_db) as sconn:
+            if not _table_exists(sconn, table):
+                return
+            src_total = _table_count(sconn, table)
+            src_cols = [str(r[1]) for r in sconn.execute(f"PRAGMA table_info({table})").fetchall()]
+            use_cols = [c for c in data_cols if c in src_cols and c in dst_cols]
+            if not use_cols:
+                return
+            has_seq = "seq" in src_cols
+            has_id = "id" in src_cols
+            sel_cols = ["rowid AS _mig_rowid"]
+            if has_seq:
+                sel_cols.append("seq AS _mig_seq")
+            if has_id:
+                sel_cols.append("id AS _mig_id")
+            sel_cols.extend(use_cols)
+            cur = sconn.execute(f"SELECT {', '.join(sel_cols)} FROM {table}")
+            with_seq_cols = ["seq"] + use_cols
+            with_seq_sql = f"INSERT OR IGNORE INTO {table}({', '.join(with_seq_cols)}) VALUES ({', '.join('?' for _ in with_seq_cols)})"
+            no_seq_sql = f"INSERT INTO {table}({', '.join(use_cols)}) VALUES ({', '.join('?' for _ in use_cols)})"
+            where_parts = [f"({c} IS ?)" for c in use_cols]
+            dedup_check_sql = f"SELECT 1 FROM {table} WHERE {' AND '.join(where_parts)} LIMIT 1"
+            while True:
+                batch = cur.fetchmany(500)
+                if not batch:
+                    break
+                with _rdb.write_tx(rt_path) as dconn:
+                    for r in batch:
+                        cand_seq = None
+                        if has_seq and r["_mig_seq"] is not None:
+                            cand_seq = int(r["_mig_seq"])
+                        elif has_id and r["_mig_id"] is not None:
+                            cand_seq = int(r["_mig_id"])
+                        elif r["_mig_rowid"] is not None:
+                            cand_seq = int(r["_mig_rowid"])
+                        vals = tuple(r[c] for c in use_cols)
+                        if cand_seq is not None and cand_seq > 0:
+                            existing_seq = dconn.execute(
+                                f"SELECT 1 FROM {table} WHERE seq = ? LIMIT 1", (cand_seq,)
+                            ).fetchone()
+                            if existing_seq is not None:
+                                if dconn.execute(dedup_check_sql, vals).fetchone() is not None:
+                                    continue
+                                dconn.execute(no_seq_sql, vals)
+                            else:
+                                dconn.execute(with_seq_sql, (cand_seq,) + vals)
+                        else:
+                            if dconn.execute(dedup_check_sql, vals).fetchone() is not None:
+                                continue
+                            dconn.execute(no_seq_sql, vals)
+        with _rdb.read_conn(rt_path) as dconn:
+            dst_total = _table_count(dconn, table)
+        counts[table] = {"source": src_total, "target": dst_total}
+        if dst_total < src_total:
+            errors.append(f"row_count_mismatch:{table}:src={src_total}:dst={dst_total}")
+
     _copy_table(
         os.path.join(data_abs, "chat_history.db"),
         "messages",
         ["chat_key", "message_id", "message_seq", "ts", "user_id", "sender_name",
          "is_bot", "reply_to_id", "text", "has_image", "image_urls", "source"],
     )
-    _copy_table(
-        os.path.join(data_abs, "token_usage.db"),
-        "token_events",
-        ["ts", "day_key", "hour_key", "session_key", "chat_type", "group_id",
-         "sender_id", "sender_name", "agent_session_id", "source", "precision",
-         "model", "thought_level", "input_tokens", "cached_read_tokens",
-         "cached_write_tokens", "output_tokens", "thought_tokens", "total_tokens",
-         "context_used", "context_size", "is_silent", "is_ambient",
-         "duration_ms", "response_len", "external_key"],
-    )
+    _copy_token_events(os.path.join(data_abs, "token_usage.db"))
     _copy_table(
         os.path.join(data_abs, "token_usage.db"),
         "sync_state",
@@ -123,50 +241,22 @@ def migrate_legacy_to_runtime_db(
     _copy_table(
         os.path.join(data_abs, "group_requests.db"),
         "group_requests",
-        ["id", "flag", "sub_type", "group_id", "group_name", "user_id", "user_name",
+        ["flag", "sub_type", "group_id", "group_name", "user_id", "user_name",
          "invitor_id", "invitor_name", "comment", "qq_level", "is_ignored",
          "status", "decision_source", "operator_id", "reject_reason",
          "error_msg", "source", "raw_json", "created_at", "updated_at", "handled_at"],
     )
-    _copy_table(
-        os.path.join(data_abs, "group_requests.db"),
-        "request_events",
-        ["id", "seq", "event_type", "request_id", "flag", "group_id", "payload_json", "created_at"],
-    )
+    _copy_request_events(os.path.join(data_abs, "group_requests.db"))
 
-    # Migrate agy_session_alias.json -> sessions
+    # Legacy agy_session_alias.json is no longer written as dead alias:<sid> rows to sessions
     alias_file = os.path.join(data_abs, "agy_session_alias.json")
     if os.path.isfile(alias_file):
         try:
             with open(alias_file, "r", encoding="utf-8") as f:
                 alias_data = json.load(f)
             if isinstance(alias_data, dict):
-                imported_sess = 0
-                with _rdb.write_tx(rt_path) as dconn:
-                    for cc_sid, ent in alias_data.items():
-                        if not isinstance(ent, dict):
-                            continue
-                        cur_sid = str(ent.get("current") or cc_sid).strip()
-                        hist = ent.get("history") if isinstance(ent.get("history"), list) else []
-                        taint = ent.get("untrusted_taint") if isinstance(ent.get("untrusted_taint"), list) else []
-                        dconn.execute(
-                            "INSERT OR IGNORE INTO sessions("
-                            "chat_key, active_agy_sid, agent_name, history_sids_json, "
-                            "turns_since_rollover, rollover_due, untrusted_taint_json, updated_at"
-                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            (
-                                f"alias:{cc_sid}",
-                                cur_sid,
-                                str(ent.get("agent") or "hajimi-chat"),
-                                json.dumps(hist, ensure_ascii=False),
-                                int(ent.get("turns_since_rollover") or 0),
-                                1 if ent.get("rollover_due") else 0,
-                                json.dumps(taint, ensure_ascii=False),
-                                int(ent.get("updated_at") or time.time()),
-                            ),
-                        )
-                        imported_sess += 1
-                counts["sessions_alias"] = {"source": imported_sess, "target": imported_sess}
+                skipped_sess = sum(1 for ent in alias_data.values() if isinstance(ent, dict))
+                counts["sessions_alias"] = {"source": skipped_sess, "target": 0, "skipped": skipped_sess}
         except Exception as exc:
             errors.append(f"alias_migrate_error:{type(exc).__name__}")
 
@@ -201,12 +291,24 @@ def migrate_legacy_to_runtime_db(
         except Exception as exc:
             errors.append(f"stickers_migrate_error:{type(exc).__name__}")
 
-    if not errors:
+    sqlite_copied = any(
+        tbl in counts
+        for tbl in ("messages", "token_events", "sync_state", "group_requests", "request_events")
+    )
+    if sqlite_copied or not errors:
         with _rdb.write_tx(rt_path) as dconn:
+            # Re-run v2 data normalizations on newly migrated legacy rows (image_urls, NO_REPLY, token_events, aliases)
             dconn.execute(
-                "INSERT OR REPLACE INTO meta_kv(key, value, updated_at) VALUES ('migrated_from_legacy', ?, ?)",
-                (str(int(time.time())), int(time.time())),
+                "DELETE FROM meta_kv WHERE key IN ("
+                "'mig:token_events_canonical', 'mig:messages_image_urls_json', "
+                "'mig:cleanup_bot_no_reply', 'mig:cleanup_dead_aliases')"
             )
+            _rdb._run_v2_migrations(dconn)
+            if not errors:
+                dconn.execute(
+                    "INSERT OR REPLACE INTO meta_kv(key, value, updated_at) VALUES ('migrated_from_legacy', ?, ?)",
+                    (str(int(time.time())), int(time.time())),
+                )
 
     return {
         "ok": len(errors) == 0,

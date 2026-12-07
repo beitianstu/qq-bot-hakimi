@@ -43,8 +43,6 @@ MAC_DMG_NAME = "QQ机器人-哈基米-macOS-通用版.dmg"
 WIN_ZIP_NAME = "QQ机器人-哈基米-Windows-x64懒人包.zip"
 
 CORE_PY_FILES = [
-    "agy-acp-wrapper.py",
-    "onebot-ws-guard.py",
     "onebot_common.py",
     "bot_permissions.py",
     "bot_plugins.py",
@@ -169,13 +167,14 @@ def _load_forbidden_strings():
         and agy_bin_val not in ("/usr/local/bin/agy", "/opt/homebrew/bin/agy", "/usr/bin/agy")
     ):
         _add(agy_bin_val)
-    webui_token_file = os.path.join(PROJECT_DIR, "data", "run", "webui.token")
-    if os.path.isfile(webui_token_file):
-        try:
-            with open(webui_token_file, "r", encoding="utf-8-sig") as tf:
-                _add(tf.read().strip())
-        except OSError:
-            pass
+    for token_rel in ("data/run/webui.token", "data/run/core.token"):
+        token_file = os.path.join(PROJECT_DIR, *token_rel.split("/"))
+        if os.path.isfile(token_file):
+            try:
+                with open(token_file, "r", encoding="utf-8-sig") as tf:
+                    _add(tf.read().strip())
+            except OSError:
+                pass
 
     # 2. Local config.toml (management token, admin_from, admin user_ids, platform token, paths)
     toml_path = os.path.join(PROJECT_DIR, "config.toml")
@@ -437,11 +436,17 @@ FORBIDDEN_EXACT_NAMES = {
     "onebot11.json",
     "webui.json",
     "webui.token",
+    "core.token",
     "passkey.json",
     ".build_secrets.local",
     ".DS_Store",
     "Thumbs.db",
     "desktop.ini",
+}
+
+FORBIDDEN_REL_PATHS = {
+    "data/run/webui.token",
+    "data/run/core.token",
 }
 
 FORBIDDEN_SUFFIXES = (
@@ -485,6 +490,33 @@ def _copy_tree_filtered(src_root, dst_root):
             if name in (".DS_Store", "Thumbs.db", "desktop.ini") or name.endswith((".pyc", ".pyo")):
                 continue
             _copy_file(os.path.join(root, name), os.path.join(target_dir, name))
+
+
+_CANONICAL_PLUGIN_SUPPORT_FILES = frozenset({
+    "__init__.py",
+    "_helpers.py",
+    "README.md",
+    "_template.py.example",
+})
+
+
+def _copy_builtin_plugins(src_root, dst_root):
+    """Copy ONLY canonical built-in plugin files & helpers (never arbitrary user custom plugins)."""
+    from hakimi.infra import plugins as _hplugins
+
+    allowed = set(_CANONICAL_PLUGIN_SUPPORT_FILES) | set(
+        getattr(_hplugins, "_BUILTIN_PLUGIN_FILES", ())
+    )
+    os.makedirs(dst_root, exist_ok=True)
+    if not os.path.isdir(src_root):
+        return
+    for name in sorted(os.listdir(src_root)):
+        if name not in allowed:
+            continue
+        full = os.path.join(src_root, name)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        _copy_file(full, os.path.join(dst_root, name))
 
 
 def _touch_gitkeep(path):
@@ -608,7 +640,7 @@ def _stage_common(stage_root):
         os.path.join(PROJECT_DIR, "memory_engine"),
         os.path.join(stage_root, "memory_engine"),
     )
-    _copy_tree_filtered(
+    _copy_builtin_plugins(
         os.path.join(PROJECT_DIR, "plugins"),
         os.path.join(stage_root, "plugins"),
     )
@@ -630,10 +662,12 @@ def _stage_common(stage_root):
         os.path.join(tpl_dir, "CHARACTER_CARD_PUBLIC.md"),
         os.path.join(stage_root, "docs", "CHARACTER_CARD.md"),
     )
-    _copy_file(
-        os.path.join(PROJECT_DIR, "patches", "cc-connect-local.patch"),
-        os.path.join(stage_root, "patches", "cc-connect-local.patch"),
-    )
+    patch_src = os.path.join(PROJECT_DIR, "patches", "cc-connect-local.patch")
+    if os.path.isfile(patch_src):
+        _copy_file(
+            patch_src,
+            os.path.join(stage_root, "patches", "cc-connect-local.patch"),
+        )
     _copy_file(
         os.path.join(tpl_dir, "README_PACKAGE.md"),
         os.path.join(stage_root, "README.md"),
@@ -681,9 +715,10 @@ def _stage_common(stage_root):
         _touch_gitkeep(os.path.join(stage_root, rel_dir))
 
 
-def _stage_macos(stage_root, mac_bin):
+def _stage_macos(stage_root, mac_bin=None):
     _stage_common(stage_root)
-    _copy_file(mac_bin, os.path.join(stage_root, ".tools", "cc-connect"), mode=0o755)
+    if mac_bin and os.path.isfile(mac_bin):
+        _copy_file(mac_bin, os.path.join(stage_root, ".tools", "cc-connect"), mode=0o755)
 
     mac_src = os.path.join(INSTALLER_DIR, "macos")
     for name in sorted(os.listdir(mac_src)):
@@ -694,9 +729,10 @@ def _stage_macos(stage_root, mac_bin):
         _copy_file(src, os.path.join(stage_root, name), mode=mode)
 
 
-def _stage_windows(stage_root, win_bin):
+def _stage_windows(stage_root, win_bin=None):
     _stage_common(stage_root)
-    _copy_file(win_bin, os.path.join(stage_root, ".tools", "cc-connect.exe"))
+    if win_bin and os.path.isfile(win_bin):
+        _copy_file(win_bin, os.path.join(stage_root, ".tools", "cc-connect.exe"))
 
     win_src = os.path.join(INSTALLER_DIR, "windows")
     for name in sorted(os.listdir(win_src)):
@@ -726,7 +762,7 @@ def audit_staged_package(stage_root, platform_name):
             ext = os.path.splitext(name)[1].lower()
             rel_norm = rel.replace("\\", "/")
 
-            if name in FORBIDDEN_EXACT_NAMES:
+            if name in FORBIDDEN_EXACT_NAMES or rel_norm in FORBIDDEN_REL_PATHS:
                 errors.append(f"[{platform_name}] 禁止打包敏感/运行态文件: {rel}")
             if name.endswith(FORBIDDEN_SUFFIXES):
                 errors.append(f"[{platform_name}] 禁止打包临时/日志/个人后缀文件: {rel}")
@@ -875,11 +911,14 @@ def _sha256_file(path):
 
 def main():
     parser = argparse.ArgumentParser(description="构建 QQ 机器人「哈基米」macOS 与 Windows 懒人安装包")
-    parser.add_argument("--rebuild-go", action="store_true", help="强制重新交叉编译 cc-connect 二进制")
+    parser.add_argument("--rebuild-go", action="store_true", help="（遗留兼容）强制重新交叉编译 cc-connect 二进制")
+    parser.add_argument("--include-legacy-cc-connect", action="store_true", help="（遗留兼容）在安装包中附带 cc-connect 二进制")
     parser.add_argument("--no-dmg", action="store_true", help="跳过 macOS .dmg 生成，仅生成 .zip")
     args = parser.parse_args()
 
-    mac_bin, win_bin = _ensure_cc_connect_binaries(rebuild=args.rebuild_go)
+    mac_bin, win_bin = (None, None)
+    if args.rebuild_go or args.include_legacy_cc_connect:
+        mac_bin, win_bin = _ensure_cc_connect_binaries(rebuild=args.rebuild_go)
     os.makedirs(DIST_DIR, exist_ok=True)
 
     artifacts = []

@@ -2377,7 +2377,8 @@ def _load_settings(force_settings: Optional[Dict[str, Any]] = None) -> Dict[str,
         return defaults
     try:
         import bot_plugins
-        cfg = bot_plugins.get_settings("sticker_library")
+        with bot_plugins.host_custom_plugins_disabled():
+            cfg = bot_plugins.get_settings("sticker_library")
         if isinstance(cfg, dict):
             defaults.update(cfg)
     except Exception:

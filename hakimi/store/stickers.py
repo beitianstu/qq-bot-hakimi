@@ -162,8 +162,13 @@ def search_stickers(
     return [it for _s, it in scored[: max(1, int(limit or 8))]]
 
 
-def gc_orphan_files(stickers_dir: str, *, db_path: Optional[str] = None) -> int:
-    """Delete unreferenced image files inside ``stickers_dir/files`` safely."""
+def gc_orphan_files(
+    stickers_dir: str,
+    *,
+    min_age_secs: int = 600,
+    db_path: Optional[str] = None,
+) -> int:
+    """Delete unreferenced image files inside ``stickers_dir/files`` older than ``min_age_secs``."""
     files_dir = os.path.join(stickers_dir, "files")
     if not os.path.isdir(files_dir):
         return 0
@@ -173,6 +178,8 @@ def gc_orphan_files(stickers_dir: str, *, db_path: Optional[str] = None) -> int:
             for r in conn.execute("SELECT file_path FROM stickers").fetchall()
             if r[0]
         }
+    now = time.time()
+    grace = max(0, int(min_age_secs))
     removed = 0
     for name in os.listdir(files_dir):
         if name.startswith(".") or name in known:
@@ -180,6 +187,8 @@ def gc_orphan_files(stickers_dir: str, *, db_path: Optional[str] = None) -> int:
         fp = os.path.join(files_dir, name)
         if os.path.isfile(fp):
             try:
+                if grace > 0 and (now - os.path.getmtime(fp)) < grace:
+                    continue
                 os.unlink(fp)
                 removed += 1
             except OSError:

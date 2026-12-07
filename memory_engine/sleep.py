@@ -27,49 +27,63 @@ import uuid
 from typing import Any, Callable
 
 if __package__:
-    from . import anti_feedback, db, embedder, quality_gate, tokenizer
+    from . import db, embedder, firewall, ledger, normalize, quality_gate, tokenizer
 else:
     _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _ROOT not in sys.path:
         sys.path.insert(0, _ROOT)
-    from memory_engine import anti_feedback, db, embedder, quality_gate, tokenizer
+    from memory_engine import db, embedder, firewall, ledger, normalize, quality_gate, tokenizer
 
 
-_PHASE1_DELETE_CHUNK = 500
-_DISCLOSURE_STRICTNESS: dict[str, int] = {
-    "normal": 0,
-    "implicit_only": 1,
-    "on_request_only": 2,
-}
+_PHASE1_DELETE_CHUNK = 25
 _PROVENANCE_TRUST: dict[str, int] = {
     "model_inferred": 0,
     "user_stated": 1,
     "tool_verified": 2,
 }
+_KIND_MERGE_PRIORITY: dict[str, int] = {
+    "stable": 3,
+    "joke": 2,
+    "group_event": 1,
+    "episodic": 0,
+}
+_LOW_TRUST_ORIGINS: frozenset[str] = frozenset(
+    {"group_observed", "model_inferred", "reactive_to_bot"}
+)
+_SCOPE_CLASS_ORDER: tuple[str, ...] = ("user_public", "group", "dm")
 
-
-def _strictest_disclosure(a: str, b: str) -> str:
-    na = str(a or "normal").strip().lower()
-    nb = str(b or "normal").strip().lower()
-    if na not in _DISCLOSURE_STRICTNESS:
-        na = "normal"
-    if nb not in _DISCLOSURE_STRICTNESS:
-        nb = "normal"
-    return na if _DISCLOSURE_STRICTNESS[na] >= _DISCLOSURE_STRICTNESS[nb] else nb
-
-
-def _highest_trust_origin(a: str, b: str) -> str:
-    oa = str(a or "legacy_v3").strip().lower() or "legacy_v3"
-    ob = str(b or "legacy_v3").strip().lower() or "legacy_v3"
-    ca = anti_feedback.TIER_CAPS.get(oa, 0.70)
-    cb = anti_feedback.TIER_CAPS.get(ob, 0.70)
-    return oa if ca >= cb else ob
+# V3 Foundation single-source-of-truth helpers (MEM-H8)
+_strictest_disclosure = ledger.strictest_disclosure_policy
+_highest_trust_origin = ledger.highest_trust_origin
 
 
 def _highest_trust_provenance(a: str, b: str) -> str:
     pa = str(a or "user_stated").strip().lower() or "user_stated"
     pb = str(b or "user_stated").strip().lower() or "user_stated"
     return pa if _PROVENANCE_TRUST.get(pa, 1) >= _PROVENANCE_TRUST.get(pb, 1) else pb
+
+
+def _is_high_trust_origin(origin: Any, provenance: Any = "") -> bool:
+    """Return True iff origin/provenance is trusted enough to boost proof_count across sessions."""
+    prov = str(provenance or "user_stated").strip().lower() or "user_stated"
+    if prov == "model_inferred":
+        return False
+    orig = str(origin or "legacy_v3").strip().lower() or "legacy_v3"
+    if orig in _LOW_TRUST_ORIGINS:
+        return False
+    return ledger.trust_rank(orig) > ledger.trust_rank("group_observed")
+
+
+def _scope_class(scope: str) -> str:
+    """Bucket scope into ('user_public', 'group', 'dm') for fair round-robin scheduling (MEM-H7)."""
+    sc = str(scope or "").strip()
+    if sc == "user_public":
+        return "user_public"
+    if sc.startswith("group:"):
+        return "group"
+    if sc.startswith("dm:"):
+        return "dm"
+    return "user_public"
 
 
 # ---------------------------------------------------------------------------
@@ -126,17 +140,17 @@ PROFILE_REFRESH_SCHEMA: dict[str, Any] = {
     "required": ["summary", "relationship"],
 }
 
-_NEG_POLARITY_RE = re.compile(
-    r"(?:不|没|无(?!论)|(?<!特)别|非(?!常)|未(?!来)|莫|勿|讨厌|厌恶|过敏|忌口|戒了?|辞职|离职|分手|退坑|卸载|放弃|"
-    r"(?<![a-zA-Z])(?:not|no|never|don't|doesn't|didn't|won't|can't|cannot|hate|dislike|quit)(?![a-zA-Z]))",
-    re.IGNORECASE,
-)
+# Shared negation/polarity regex from V3 tokenizer (MEM-M6: avoids false conflicts on "无线鼠标"/"别人推荐")
+_NEG_POLARITY_RE = tokenizer.NEGATION_RE
 
 _ANTONYM_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("喜欢", "爱吃", "爱喝", "偏好", "常玩"), ("讨厌", "厌恶", "忌口", "过敏", "反感", "退坑")),
     (("早睡", "早起"), ("熬夜", "晚睡", "晚起")),
     (("单身",), ("恋爱", "结婚", "有对象", "男朋友", "女朋友")),
     (("在读", "上学"), ("毕业", "入职", "工作", "上班")),
+    (("在职", "入职", "上班", "工作"), ("辞职", "离职")),
+    (("恋爱", "交往", "结婚", "有对象"), ("分手", "离婚")),
+    (("抽烟", "喝酒", "喝咖啡", "常玩"), ("戒烟", "戒酒", "戒了", "退坑", "卸载", "放弃")),
 )
 
 _NUMBER_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
@@ -176,12 +190,257 @@ def is_sleep_window(now_dt: datetime.datetime | None = None) -> bool:
     return hour >= start or hour < end
 
 
+_CHAT_INBOUND_META_PREFIX = "last_inbound_ts:"
+_CHAT_SLEEP_DATE_PREFIX = "last_sleep_date:"
+_GLOBAL_SLEEP_DATE_KEY = "last_sleep_global_date"
+
+
+def _chat_key_for_scope(scope: str, group_id: str = "", owner_uid: str = "") -> str:
+    """Derive canonical chat_key (``g:<gid>`` / ``dm:<uid>`` / ``u:<uid>``) from a memory/profile scope."""
+    sc = str(scope or "").strip()
+    if sc.startswith("group:"):
+        gid = db.sanitize_uid(sc[6:])
+        return f"g:{gid}" if gid else ""
+    if sc.startswith("dm:"):
+        uid = db.sanitize_uid(sc[3:])
+        return f"dm:{uid}" if uid else ""
+    if sc == "user_public":
+        ouid = db.sanitize_uid(owner_uid)
+        return f"u:{ouid}" if ouid else ""
+    gid = db.sanitize_uid(group_id)
+    if gid:
+        return f"g:{gid}"
+    return ""
+
+
+def _load_active_chat_state(
+    conn: sqlite3.Connection,
+    *,
+    now: int,
+    quiet_secs: int,
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Identify chats, scopes, group IDs, and speakers with inbound user activity inside ``quiet_secs``.
+
+    Uses O(num_chats) ``meta_kv`` per-chat watermarks PLUS a strictly bounded scan of the latest 200
+    ``raw_messages`` rows (covering direct-SQL test fixtures) so one night-owl chat never blocks idle chats.
+    """
+    cutoff = int(now) - max(0, int(quiet_secs))
+    active_chats: set[str] = set()
+    active_scopes: set[str] = set()
+    active_gids: set[str] = set()
+    active_uids: set[str] = set()
+
+    def _mark_chat(ck: str, gid_hint: str = "", uid_hint: str = "") -> None:
+        ck_s = str(ck or "").strip()
+        if ck_s:
+            active_chats.add(ck_s)
+            if ck_s.startswith("g:"):
+                g = db.sanitize_uid(ck_s[2:])
+                if g:
+                    active_gids.add(g)
+                    active_scopes.add(f"group:{g}")
+            elif ck_s.startswith("dm:"):
+                u = db.sanitize_uid(ck_s[3:])
+                if u:
+                    active_uids.add(u)
+                    active_scopes.add(f"dm:{u}")
+                    active_chats.add(f"u:{u}")
+            elif ck_s.startswith("u:"):
+                u = db.sanitize_uid(ck_s[2:])
+                if u:
+                    active_uids.add(u)
+        g2 = db.sanitize_uid(gid_hint)
+        if g2:
+            active_gids.add(g2)
+            active_scopes.add(f"group:{g2}")
+            active_chats.add(f"g:{g2}")
+        u2 = db.sanitize_uid(uid_hint)
+        if u2:
+            active_uids.add(u2)
+            active_chats.add(f"u:{u2}")
+
+    try:
+        for row in conn.execute(
+            "SELECT key, value FROM meta_kv WHERE key GLOB 'last_inbound_ts:*'"
+        ).fetchall():
+            k = str(row[0] or "")
+            ts_val = int(db.parse_ts(row[1], 0) or 0)
+            if ts_val > cutoff and k.startswith(_CHAT_INBOUND_META_PREFIX):
+                _mark_chat(k[len(_CHAT_INBOUND_META_PREFIX) :])
+    except sqlite3.Error:
+        pass
+
+    try:
+        for row in conn.execute(
+            "SELECT chat_key, group_id, sender_uid, role, ts "
+            "FROM raw_messages ORDER BY id DESC LIMIT 200"
+        ).fetchall():
+            if str(row[3] or "user").strip().lower() != "user":
+                continue
+            ts_val = int(db.parse_ts(row[4], 0) or 0)
+            if ts_val > cutoff:
+                _mark_chat(str(row[0] or ""), str(row[1] or ""), str(row[2] or ""))
+    except sqlite3.Error:
+        pass
+
+    return active_chats, active_scopes, active_gids, active_uids
+
+
+def _load_slept_chats_today(conn: sqlite3.Connection, today: str) -> set[str]:
+    slept: set[str] = set()
+    if not today:
+        return slept
+    try:
+        for row in conn.execute(
+            "SELECT key, value FROM meta_kv WHERE key GLOB 'last_sleep_date:*'"
+        ).fetchall():
+            k = str(row[0] or "")
+            if str(row[1] or "").strip() == today and k.startswith(_CHAT_SLEEP_DATE_PREFIX):
+                ck = k[len(_CHAT_SLEEP_DATE_PREFIX) :].strip()
+                if ck:
+                    slept.add(ck)
+    except sqlite3.Error:
+        pass
+    return slept
+
+
+def _discover_known_chats_and_scopes(
+    conn: sqlite3.Connection,
+) -> tuple[set[str], set[tuple[str, str, str]]]:
+    """Bounded discovery of known chat keys and active memory/profile scopes."""
+    chats: set[str] = set()
+    scopes: set[tuple[str, str, str]] = set()
+    try:
+        for row in conn.execute(
+            "SELECT key FROM meta_kv WHERE key GLOB 'last_inbound_ts:*'"
+        ).fetchall():
+            k = str(row[0] or "")
+            if k.startswith(_CHAT_INBOUND_META_PREFIX):
+                ck = k[len(_CHAT_INBOUND_META_PREFIX) :].strip()
+                if ck:
+                    chats.add(ck)
+    except sqlite3.Error:
+        pass
+    try:
+        for row in conn.execute(
+            "SELECT DISTINCT chat_key FROM session_handoffs WHERE chat_key != '' LIMIT 200"
+        ).fetchall():
+            ck = str(row[0] or "").strip()
+            if ck:
+                chats.add(ck)
+    except sqlite3.Error:
+        pass
+    try:
+        for row in conn.execute(
+            "SELECT DISTINCT scope, owner_uid, group_id FROM memories WHERE status = 'active' LIMIT 200"
+        ).fetchall():
+            sc = str(row[0] or "").strip()
+            ouid = db.sanitize_uid(row[1])
+            gid = db.sanitize_uid(row[2])
+            if sc:
+                scopes.add((sc, ouid, gid))
+                ck = _chat_key_for_scope(sc, gid, ouid)
+                if ck:
+                    chats.add(ck)
+    except sqlite3.Error:
+        pass
+    try:
+        for row in conn.execute(
+            "SELECT DISTINCT scope, entity_id FROM profiles LIMIT 200"
+        ).fetchall():
+            sc = str(row[0] or "").strip()
+            eid = db.sanitize_uid(row[1])
+            if sc:
+                if sc.startswith("group:"):
+                    gid = eid or db.sanitize_uid(sc[6:])
+                    scopes.add((sc, "", gid))
+                    if gid:
+                        chats.add(f"g:{gid}")
+                elif sc.startswith("dm:"):
+                    uid = eid or db.sanitize_uid(sc[3:])
+                    scopes.add((sc, uid, ""))
+                    if uid:
+                        chats.add(f"dm:{uid}")
+                else:
+                    scopes.add((sc, eid, ""))
+                    ck = _chat_key_for_scope(sc, "", eid)
+                    if ck:
+                        chats.add(ck)
+    except sqlite3.Error:
+        pass
+    try:
+        for row in conn.execute(
+            "SELECT chat_key FROM raw_messages ORDER BY id DESC LIMIT 200"
+        ).fetchall():
+            ck = str(row[0] or "").strip()
+            if ck:
+                chats.add(ck)
+    except sqlite3.Error:
+        pass
+    return chats, scopes
+
+
+def _is_scope_active(
+    scope: str,
+    owner_uid: str = "",
+    group_id: str = "",
+    *,
+    active_scopes: set[str],
+    active_gids: set[str],
+    active_uids: set[str],
+) -> bool:
+    sc = str(scope or "").strip()
+    if sc and sc in active_scopes:
+        return True
+    gid = db.sanitize_uid(group_id) or (db.sanitize_uid(sc[6:]) if sc.startswith("group:") else "")
+    if gid and gid in active_gids:
+        return True
+    if sc.startswith("dm:"):
+        duid = db.sanitize_uid(owner_uid or sc[3:])
+        if duid and duid in active_uids:
+            return True
+    elif sc == "user_public":
+        ouid = db.sanitize_uid(owner_uid)
+        if ouid and ouid in active_uids:
+            return True
+    return False
+
+
+def _has_any_unslept_idle_work(
+    conn: sqlite3.Connection,
+    *,
+    active_chats: set[str],
+    active_scopes: set[str],
+    active_gids: set[str],
+    active_uids: set[str],
+    slept_today: set[str],
+) -> bool:
+    known_chats, known_scopes = _discover_known_chats_and_scopes(conn)
+    for ck in known_chats:
+        if ck not in active_chats and ck not in slept_today:
+            return True
+    for sc, ouid, gid in known_scopes:
+        ck = _chat_key_for_scope(sc, gid, ouid)
+        if not ck or ck in slept_today:
+            continue
+        if not _is_scope_active(
+            sc,
+            ouid,
+            gid,
+            active_scopes=active_scopes,
+            active_gids=active_gids,
+            active_uids=active_uids,
+        ):
+            return True
+    return False
+
+
 def should_run_sleep(
     db_path: str | None = None,
     now_ts: int | None = None,
     min_quiet_mins: int = DEFAULT_MIN_QUIET_MINS,
 ) -> tuple[bool, str]:
-    """Check whether the overnight sleep cycle should run right now.
+    """Check whether the overnight sleep cycle should run right now (per-chat idle aware — Carbon P1-1f).
 
     Returns (ready, reason) where reason is one of:
       'disabled', 'outside_window', 'already_ran_today', 'not_quiet_enough', 'ready'.
@@ -203,12 +462,43 @@ def should_run_sleep(
         if last_sleep_date == today:
             return (False, "already_ran_today")
 
+        global_done_today = db.get_meta(conn, _GLOBAL_SLEEP_DATE_KEY, "").strip() == today
+        slept_today = _load_slept_chats_today(conn, today)
+        active_chats, active_scopes, active_gids, active_uids = _load_active_chat_state(
+            conn, now=now, quiet_secs=quiet_secs
+        )
+
         last_inbound_raw = db.get_meta(conn, "last_inbound_ts", "0")
         last_inbound_ts = int(db.parse_ts(last_inbound_raw, 0) or 0)
-        if last_inbound_ts > 0 and (now - last_inbound_ts) < quiet_secs:
+        globally_quiet = (last_inbound_ts <= 0) or ((now - last_inbound_ts) >= quiet_secs)
+
+        if not global_done_today:
+            if globally_quiet:
+                return (True, "ready")
+            if _has_any_unslept_idle_work(
+                conn,
+                active_chats=active_chats,
+                active_scopes=active_scopes,
+                active_gids=active_gids,
+                active_uids=active_uids,
+                slept_today=slept_today,
+            ):
+                return (True, "ready")
             return (False, "not_quiet_enough")
 
-    return (True, "ready")
+        # Global maintenance already ran today: only run again if a previously active chat is now idle
+        if _has_any_unslept_idle_work(
+            conn,
+            active_chats=active_chats,
+            active_scopes=active_scopes,
+            active_gids=active_gids,
+            active_uids=active_uids,
+            slept_today=slept_today,
+        ):
+            return (True, "ready")
+        if active_chats - slept_today:
+            return (False, "not_quiet_enough")
+        return (False, "already_ran_today")
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +623,7 @@ def _precompute_sim_features(text: str) -> tuple[str, set[str], int]:
     s = tokenizer._normalize_nfkc(str(text or ""))
     norm = tokenizer._strip_non_content_chars(s).lower()
     toks = tokenizer._similarity_token_set(norm) if norm else set()
-    neg_cnt = len(tokenizer._NEGATION_RE.findall(s))
+    neg_cnt = tokenizer.count_negation_cues(s)
     return (norm, toks, neg_cnt)
 
 
@@ -385,12 +675,12 @@ def _merge_keywords(kw_a: list[str], kw_b: list[str], fallback_text: str = "") -
 
 
 def _has_opposite_polarity(text_a: str, text_b: str) -> bool:
-    a = str(text_a or "")
-    b = str(text_b or "")
+    a = normalize.strip_invisible_and_nfkc(text_a)
+    b = normalize.strip_invisible_and_nfkc(text_b)
     if not a or not b:
         return False
-    neg_a = bool(_NEG_POLARITY_RE.search(a))
-    neg_b = bool(_NEG_POLARITY_RE.search(b))
+    neg_a = tokenizer.has_negation_cue(a)
+    neg_b = tokenizer.has_negation_cue(b)
     if neg_a != neg_b:
         return True
     for pos_words, neg_words in _ANTONYM_GROUPS:
@@ -520,30 +810,40 @@ def _invoke_llm(
     return None
 
 
+def _effective_trust_rank(mem: dict[str, Any]) -> int:
+    prov = str(mem.get("provenance") or "user_stated").strip().lower()
+    if prov == "model_inferred":
+        origin = "model_inferred"
+    else:
+        origin = str(mem.get("evidence_origin") or "legacy_v3").strip().lower() or "legacy_v3"
+    return ledger.trust_rank(origin)
+
+
 def _pick_duplicate_winner(
     mem_a: dict[str, Any],
     mem_b: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Choose winner between two near-duplicate memories.
+    """Choose winner between two near-duplicate memories (MEM-H8, B-P0-4).
 
-    Higher proof_count wins; tie-break by newer updated_at, richer text length,
-    higher importance, then deterministic id.
+    Trust-tier supremacy ALWAYS comes FIRST (a low-trust ``group_observed`` /
+    ``model_inferred`` row MUST NEVER beat ``user_spontaneous`` / ``user_direct_answer``).
+    Within the same trust tier, ``stable`` beats ``episodic``/``joke``/``group_event``,
+    then tie-breaks by ``proof_count``, newer ``updated_at``, richer text length,
+    higher importance, and deterministic id.
     """
-    key_a = (
-        int(mem_a.get("proof_count") or 0),
-        int(mem_a.get("updated_at") or 0),
-        len(str(mem_a.get("text") or "").strip()),
-        int(mem_a.get("importance") or 0),
-        str(mem_a.get("id") or ""),
-    )
-    key_b = (
-        int(mem_b.get("proof_count") or 0),
-        int(mem_b.get("updated_at") or 0),
-        len(str(mem_b.get("text") or "").strip()),
-        int(mem_b.get("importance") or 0),
-        str(mem_b.get("id") or ""),
-    )
-    if key_a >= key_b:
+    def _sort_key(mem: dict[str, Any]) -> tuple[int, int, int, int, int, int, str]:
+        kind = str(mem.get("kind") or "stable").strip().lower()
+        return (
+            _effective_trust_rank(mem),
+            _KIND_MERGE_PRIORITY.get(kind, 0),
+            int(mem.get("proof_count") or 0),
+            int(mem.get("updated_at") or 0),
+            len(str(mem.get("text") or "").strip()),
+            int(mem.get("importance") or 0),
+            str(mem.get("id") or ""),
+        )
+
+    if _sort_key(mem_a) >= _sort_key(mem_b):
         return mem_a, mem_b
     return mem_b, mem_a
 
@@ -585,9 +885,9 @@ def _build_conflict_prompt(
             "id": str(older["id"]),
             "category": _sanitize_untrusted_field(older.get("category", ""), max_len=32),
             "kind": _sanitize_untrusted_field(older.get("kind", ""), max_len=24),
-            "text": _sanitize_untrusted_field(older["text"], max_len=300),
+            "text": _sanitize_untrusted_field(normalize.strip_spoofed_role_tags(older["text"]), max_len=300),
             "proof_count": int(older.get("proof_count", 1) or 1),
-            "confidence": round(float(older.get("confidence") if older.get("confidence") is not None else 0.8), 3),
+            "confidence": round(normalize.clamp_confidence(older.get("confidence"), default=0.8), 3),
             "evidence_origin": _sanitize_untrusted_field(older.get("evidence_origin", "legacy_v3"), max_len=32),
             "provenance": _sanitize_untrusted_field(older.get("provenance", "user_stated"), max_len=32),
             "occurred_at": _sanitize_untrusted_field(older.get("occurred_at", ""), max_len=32),
@@ -597,9 +897,9 @@ def _build_conflict_prompt(
             "id": str(newer["id"]),
             "category": _sanitize_untrusted_field(newer.get("category", ""), max_len=32),
             "kind": _sanitize_untrusted_field(newer.get("kind", ""), max_len=24),
-            "text": _sanitize_untrusted_field(newer["text"], max_len=300),
+            "text": _sanitize_untrusted_field(normalize.strip_spoofed_role_tags(newer["text"]), max_len=300),
             "proof_count": int(newer.get("proof_count", 1) or 1),
-            "confidence": round(float(newer.get("confidence") if newer.get("confidence") is not None else 0.8), 3),
+            "confidence": round(normalize.clamp_confidence(newer.get("confidence"), default=0.8), 3),
             "evidence_origin": _sanitize_untrusted_field(newer.get("evidence_origin", "legacy_v3"), max_len=32),
             "provenance": _sanitize_untrusted_field(newer.get("provenance", "user_stated"), max_len=32),
             "occurred_at": _sanitize_untrusted_field(newer.get("occurred_at", ""), max_len=32),
@@ -629,21 +929,21 @@ def _build_profile_refresh_prompt(
     memories: list[dict[str, Any]],
 ) -> str:
     clean_nicks = [
-        _sanitize_untrusted_field(n, max_len=40)
+        _sanitize_untrusted_field(normalize.strip_spoofed_role_tags(n), max_len=40)
         for n in (nicknames or [])
-        if _sanitize_untrusted_field(n, max_len=40)
+        if _sanitize_untrusted_field(normalize.strip_spoofed_role_tags(n), max_len=40)
     ][:8]
     payload = {
         "scope": _sanitize_untrusted_field(scope, max_len=48),
         "entity_id": db.sanitize_uid(entity_id),
         "nicknames": clean_nicks,
-        "current_summary": _sanitize_untrusted_field(cur_summary, max_len=160),
-        "current_relationship": _sanitize_untrusted_field(cur_relationship, max_len=40),
+        "current_summary": _sanitize_untrusted_field(normalize.strip_spoofed_role_tags(cur_summary), max_len=160),
+        "current_relationship": _sanitize_untrusted_field(normalize.strip_spoofed_role_tags(cur_relationship), max_len=40),
         "active_memories": [
             {
                 "kind": _sanitize_untrusted_field(m.get("kind", ""), max_len=24),
                 "category": _sanitize_untrusted_field(m.get("category", ""), max_len=32),
-                "text": _sanitize_untrusted_field(m.get("text", ""), max_len=240),
+                "text": _sanitize_untrusted_field(normalize.strip_spoofed_role_tags(m.get("text", "")), max_len=240),
                 "proof_count": int(m.get("proof_count", 1) or 1),
                 "importance": int(m.get("importance", 3) or 3),
             }
@@ -681,9 +981,20 @@ def _resolve_profile_key(scope: str, owner_uid: str, group_id: str) -> tuple[str
 def _phase1_expiry_and_cleanup(
     db_path: str | None,
     now: int,
+    is_interrupted: Callable[[], bool] | None = None,
+    renew_lease: Callable[[], bool] | None = None,
+    *,
+    _state: dict[str, bool] | None = None,
+    get_active_state: Callable[[], tuple[set[str], set[str], set[str], set[str]]] | None = None,
+    skipped_active_chats: set[str] | None = None,
+    slept_chats_today: set[str] | None = None,
+    skip_global_cleanup: bool = False,
 ) -> tuple[int, int, int, int, int]:
-    """Phase 1: Rule-based expiry & cleanup (zero LLM).
+    """Phase 1: Rule-based expiry & cleanup (zero LLM, <=500-row chunked tx, per-chat idle aware).
 
+    Checks ``is_interrupted()`` and renews lease on EVERY chunk across ALL sub-phases (1a..1e),
+    skipping ONLY chats/scopes that have active inbound traffic within the quiet window while
+    completing maintenance for all idle chats and global tables (Carbon P1-1f).
     Returns (archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs).
     """
     archive_days = max(1, db.get_env_int("MEMORY_EPISODIC_ARCHIVE_DAYS", DEFAULT_EPISODIC_ARCHIVE_DAYS))
@@ -700,128 +1011,211 @@ def _phase1_expiry_and_cleanup(
     pruned_traces = 0
     pruned_audits = 0
     pruned_handoffs = 0
+    slept_set = slept_chats_today or set()
 
-    # 1a. Archive stale episodic & group_event memories in <=500-row chunked transactions
-    # (NEVER archives stable/joke or importance >= 5; passive last_recalled_ts NEVER extends lifespan).
+    def _active_now() -> tuple[set[str], set[str], set[str], set[str]]:
+        if callable(get_active_state):
+            return get_active_state()
+        return set(), set(), set(), set()
+
+    def _should_abort() -> bool:
+        if callable(is_interrupted) and is_interrupted():
+            if _state is not None:
+                _state["interrupted"] = True
+            return True
+        if callable(renew_lease) and not renew_lease():
+            if _state is not None:
+                _state["interrupted"] = True
+            return True
+        return False
+
+    # 1a. Archive stale episodic & group_event memories via ledger.archive_aged_episodic
+    # in chunked transactions, skipping active-chat scopes via cursor pagination on id.
+    last_mem_id = ""
     while True:
+        if _should_abort():
+            return archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs
+        _act_chats, act_scopes, act_gids, act_uids = _active_now()
         with db.write_tx(db_path) as conn:
             stale_rows = conn.execute(
-                "SELECT id, history_json FROM memories "
+                "SELECT id, scope, owner_uid, group_id FROM memories "
                 "WHERE status = 'active' "
                 "AND kind IN ('episodic', 'group_event') "
                 "AND COALESCE(importance, 3) < 5 "
                 "AND MAX(COALESCE(last_mentioned_ts, 0), COALESCE(created_at, 0)) < ? "
+                "AND id > ? "
+                "ORDER BY id ASC "
                 "LIMIT ?",
-                (archive_cutoff, _PHASE1_DELETE_CHUNK),
+                (archive_cutoff, last_mem_id, _PHASE1_DELETE_CHUNK),
             ).fetchall()
             if not stale_rows:
                 break
+            batch_ids: list[str] = []
             for row in stale_rows:
-                mem_id = str(row["id"])
-                new_hist = _append_history(
-                    str(row["history_json"] or "[]"),
-                    {"action": "sleep_archive", "ts": now},
+                mid = str(row["id"] or "")
+                if not mid:
+                    continue
+                last_mem_id = mid
+                sc = str(row["scope"] or "")
+                ouid = str(row["owner_uid"] or "")
+                gid = str(row["group_id"] or "")
+                ck = _chat_key_for_scope(sc, gid, ouid)
+                if ck and ck in slept_set:
+                    continue
+                if _is_scope_active(
+                    sc,
+                    ouid,
+                    gid,
+                    active_scopes=act_scopes,
+                    active_gids=act_gids,
+                    active_uids=act_uids,
+                ):
+                    if skipped_active_chats is not None and ck:
+                        skipped_active_chats.add(ck)
+                    continue
+                batch_ids.append(mid)
+            if batch_ids:
+                arch_res = ledger.archive_aged_episodic(
+                    conn,
+                    batch_ids,
+                    now_ts=now,
+                    actor="sleep",
                 )
-                conn.execute(
-                    "UPDATE memories SET status = 'archived', history_json = ?, updated_at = ? "
-                    "WHERE id = ? AND status = 'active'",
-                    (new_hist, now, mem_id),
-                )
-                archived_count += 1
+                archived_count += max(0, int(arch_res.get("archived_count") or 0))
             if len(stale_rows) < _PHASE1_DELETE_CHUNK:
                 break
 
-    # 1b. Delete expired raw_messages ONLY when raw_retention_days > 0, in <=500-row chunks,
-    # and STRICTLY limited to distilled IN (1, 2) so pending (0) and DLQ (3) rows are NEVER deleted!
+    # 1b. Delete expired raw_messages ONLY when raw_retention_days > 0, in chunked transactions,
+    # skipping active chats and STRICTLY limited to distilled IN (1, 2).
     if raw_retention_days > 0:
+        last_raw_id = 0
         while True:
+            if _should_abort():
+                return archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs
+            act_chats, _act_scopes, _act_gids, _act_uids = _active_now()
             with db.write_tx(db_path) as conn:
-                cur_raw = conn.execute(
-                    "DELETE FROM raw_messages WHERE id IN ("
-                    "SELECT id FROM raw_messages WHERE ts < ? AND distilled IN (1, 2) LIMIT ?"
-                    ")",
-                    (raw_cutoff, _PHASE1_DELETE_CHUNK),
-                )
-                deleted = max(0, int(cur_raw.rowcount or 0))
-                purged_raw_count += deleted
+                raw_rows = conn.execute(
+                    "SELECT id, chat_key FROM raw_messages "
+                    "WHERE ts < ? AND distilled IN (1, 2) AND id > ? "
+                    "ORDER BY id ASC LIMIT ?",
+                    (raw_cutoff, last_raw_id, _PHASE1_DELETE_CHUNK),
+                ).fetchall()
+                if not raw_rows:
+                    break
+                del_ids: list[int] = []
+                for rr in raw_rows:
+                    rid = int(rr["id"] or 0)
+                    if rid > last_raw_id:
+                        last_raw_id = rid
+                    rck = str(rr["chat_key"] or "")
+                    if rck and rck in slept_set:
+                        continue
+                    if rck and rck in act_chats:
+                        if skipped_active_chats is not None:
+                            skipped_active_chats.add(rck)
+                        continue
+                    if rid > 0:
+                        del_ids.append(rid)
+                if del_ids:
+                    ph = ",".join("?" for _ in del_ids)
+                    cur_raw = conn.execute(
+                        f"DELETE FROM raw_messages WHERE id IN ({ph}) AND distilled IN (1, 2)",
+                        del_ids,
+                    )
+                    purged_raw_count += max(0, int(cur_raw.rowcount or 0))
+                if len(raw_rows) < _PHASE1_DELETE_CHUNK:
+                    break
+
+    # 1c & 1d. Global trace/audit pruning (skipped when global maintenance already completed today)
+    if not skip_global_cleanup:
+        # 1c. Prune recall_traces in chunks: keep latest 5000 rows AND within last 30 days
+        if _should_abort():
+            return archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs
+        with db.read_conn(db_path) as rconn:
+            trace_pivot = rconn.execute(
+                "SELECT id FROM recall_traces ORDER BY id DESC LIMIT 1 OFFSET ?",
+                (RECALL_TRACE_KEEP_ROWS,),
+            ).fetchone()
+        trace_pivot_id = int(trace_pivot[0]) if trace_pivot is not None else None
+        while True:
+            if _should_abort():
+                return archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs
+            with db.write_tx(db_path) as conn:
+                if trace_pivot_id is not None:
+                    cur_tr = conn.execute(
+                        "DELETE FROM recall_traces WHERE id IN ("
+                        "SELECT id FROM recall_traces WHERE id <= ? OR created_at < ? LIMIT ?"
+                        ")",
+                        (trace_pivot_id, trace_cutoff, _PHASE1_DELETE_CHUNK),
+                    )
+                else:
+                    cur_tr = conn.execute(
+                        "DELETE FROM recall_traces WHERE id IN ("
+                        "SELECT id FROM recall_traces WHERE created_at < ? LIMIT ?"
+                        ")",
+                        (trace_cutoff, _PHASE1_DELETE_CHUNK),
+                    )
+                deleted = max(0, int(cur_tr.rowcount or 0))
+                pruned_traces += deleted
                 if deleted < _PHASE1_DELETE_CHUNK:
                     break
 
-    # 1c. Prune recall_traces in <=500-row chunks: keep latest 5000 rows AND within last 30 days
-    with db.read_conn(db_path) as rconn:
-        trace_pivot = rconn.execute(
-            "SELECT id FROM recall_traces ORDER BY id DESC LIMIT 1 OFFSET ?",
-            (RECALL_TRACE_KEEP_ROWS,),
-        ).fetchone()
-    trace_pivot_id = int(trace_pivot[0]) if trace_pivot is not None else None
-    while True:
-        with db.write_tx(db_path) as conn:
-            if trace_pivot_id is not None:
-                cur_tr = conn.execute(
-                    "DELETE FROM recall_traces WHERE id IN ("
-                    "SELECT id FROM recall_traces WHERE id <= ? OR created_at < ? LIMIT ?"
-                    ")",
-                    (trace_pivot_id, trace_cutoff, _PHASE1_DELETE_CHUNK),
-                )
-            else:
-                cur_tr = conn.execute(
-                    "DELETE FROM recall_traces WHERE id IN ("
-                    "SELECT id FROM recall_traces WHERE created_at < ? LIMIT ?"
-                    ")",
-                    (trace_cutoff, _PHASE1_DELETE_CHUNK),
-                )
-            deleted = max(0, int(cur_tr.rowcount or 0))
-            pruned_traces += deleted
-            if deleted < _PHASE1_DELETE_CHUNK:
-                break
-
-    # 1d. Prune audit_logs in <=500-row chunks (persisting delete_user_memory watermarks FIRST)
-    with db.read_conn(db_path) as rconn:
-        audit_pivot = rconn.execute(
-            "SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET ?",
-            (AUDIT_LOG_KEEP_ROWS,),
-        ).fetchone()
-    audit_pivot_id = int(audit_pivot[0]) if audit_pivot is not None else None
-    with db.write_tx(db_path) as conn:
-        if audit_pivot_id is not None:
-            del_wm_rows = conn.execute(
-                "SELECT target_id, MAX(created_at) FROM audit_logs "
-                "WHERE action = 'delete_user_memory' AND (id <= ? OR created_at < ?) "
-                "GROUP BY target_id",
-                (audit_pivot_id, audit_cutoff),
-            ).fetchall()
-        else:
-            del_wm_rows = conn.execute(
-                "SELECT target_id, MAX(created_at) FROM audit_logs "
-                "WHERE action = 'delete_user_memory' AND created_at < ? "
-                "GROUP BY target_id",
-                (audit_cutoff,),
-            ).fetchall()
-        for wm_r in del_wm_rows:
-            if wm_r[0] and wm_r[1]:
-                db.record_user_deleted_watermark(conn, str(wm_r[0]), int(wm_r[1]))
-    while True:
-        with db.write_tx(db_path) as conn:
+        # 1d. Prune audit_logs in chunks (persisting delete_user_memory watermarks FIRST)
+        if _should_abort():
+            return archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs
+        with db.read_conn(db_path) as rconn:
+            audit_pivot = rconn.execute(
+                "SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET ?",
+                (AUDIT_LOG_KEEP_ROWS,),
+            ).fetchone()
+            audit_pivot_id = int(audit_pivot[0]) if audit_pivot is not None else None
             if audit_pivot_id is not None:
-                cur_au = conn.execute(
-                    "DELETE FROM audit_logs WHERE id IN ("
-                    "SELECT id FROM audit_logs WHERE id <= ? OR created_at < ? LIMIT ?"
-                    ")",
-                    (audit_pivot_id, audit_cutoff, _PHASE1_DELETE_CHUNK),
-                )
+                del_wm_rows = rconn.execute(
+                    "SELECT target_id, MAX(created_at) FROM audit_logs "
+                    "WHERE action = 'delete_user_memory' AND (id <= ? OR created_at < ?) "
+                    "GROUP BY target_id",
+                    (audit_pivot_id, audit_cutoff),
+                ).fetchall()
             else:
-                cur_au = conn.execute(
-                    "DELETE FROM audit_logs WHERE id IN ("
-                    "SELECT id FROM audit_logs WHERE created_at < ? LIMIT ?"
-                    ")",
-                    (audit_cutoff, _PHASE1_DELETE_CHUNK),
-                )
-            deleted = max(0, int(cur_au.rowcount or 0))
-            pruned_audits += deleted
-            if deleted < _PHASE1_DELETE_CHUNK:
-                break
+                del_wm_rows = rconn.execute(
+                    "SELECT target_id, MAX(created_at) FROM audit_logs "
+                    "WHERE action = 'delete_user_memory' AND created_at < ? "
+                    "GROUP BY target_id",
+                    (audit_cutoff,),
+                ).fetchall()
+        if del_wm_rows:
+            if _should_abort():
+                return archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs
+            with db.write_tx(db_path) as conn:
+                for wm_r in del_wm_rows:
+                    if wm_r[0] and wm_r[1]:
+                        db.record_user_deleted_watermark(conn, str(wm_r[0]), int(wm_r[1]))
+        while True:
+            if _should_abort():
+                return archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs
+            with db.write_tx(db_path) as conn:
+                if audit_pivot_id is not None:
+                    cur_au = conn.execute(
+                        "DELETE FROM audit_logs WHERE id IN ("
+                        "SELECT id FROM audit_logs WHERE id <= ? OR created_at < ? LIMIT ?"
+                        ")",
+                        (audit_pivot_id, audit_cutoff, _PHASE1_DELETE_CHUNK),
+                    )
+                else:
+                    cur_au = conn.execute(
+                        "DELETE FROM audit_logs WHERE id IN ("
+                        "SELECT id FROM audit_logs WHERE created_at < ? LIMIT ?"
+                        ")",
+                        (audit_cutoff, _PHASE1_DELETE_CHUNK),
+                    )
+                deleted = max(0, int(cur_au.rowcount or 0))
+                pruned_audits += deleted
+                if deleted < _PHASE1_DELETE_CHUNK:
+                    break
 
-    # 1e. Prune old session_handoffs per chat_key (short per-chat transactions)
+    # 1e. Prune old session_handoffs per chat_key in chunks, skipping active chats
+    if _should_abort():
+        return archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs
     with db.read_conn(db_path) as rconn:
         handoff_chats = [
             str(r[0] or "")
@@ -831,37 +1225,55 @@ def _phase1_expiry_and_cleanup(
             ).fetchall()
         ]
     for h_ck in handoff_chats:
-        with db.write_tx(db_path) as conn:
-            keep_rows = conn.execute(
-                "SELECT window_id FROM session_handoffs "
-                "WHERE chat_key = ? "
-                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
-                (h_ck, HANDOFF_MIN_KEEP_PER_CHAT),
-            ).fetchall()
-            keep_ids = [str(r[0]) for r in keep_rows if r[0]]
-            if keep_ids:
-                placeholders = ",".join("?" for _ in keep_ids)
-                cur_ho = conn.execute(
-                    f"DELETE FROM session_handoffs "
-                    f"WHERE chat_key = ? AND created_at < ? AND window_id NOT IN ({placeholders})",
-                    [h_ck, handoff_cutoff] + keep_ids,
-                )
-            else:
-                cur_ho = conn.execute(
-                    "DELETE FROM session_handoffs WHERE chat_key = ? AND created_at < ?",
-                    (h_ck, handoff_cutoff),
-                )
-            pruned_handoffs += max(0, int(cur_ho.rowcount or 0))
+        if h_ck in slept_set:
+            continue
+        act_chats, _act_scopes, _act_gids, _act_uids = _active_now()
+        if h_ck in act_chats:
+            if skipped_active_chats is not None:
+                skipped_active_chats.add(h_ck)
+            continue
+        while True:
+            if _should_abort():
+                return archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs
+            with db.write_tx(db_path) as conn:
+                keep_rows = conn.execute(
+                    "SELECT window_id FROM session_handoffs "
+                    "WHERE chat_key = ? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (h_ck, HANDOFF_MIN_KEEP_PER_CHAT),
+                ).fetchall()
+                keep_ids = [str(r[0]) for r in keep_rows if r[0]]
+                if keep_ids:
+                    placeholders = ",".join("?" for _ in keep_ids)
+                    cur_ho = conn.execute(
+                        f"DELETE FROM session_handoffs WHERE rowid IN ("
+                        f"SELECT rowid FROM session_handoffs "
+                        f"WHERE chat_key = ? AND created_at < ? AND window_id NOT IN ({placeholders}) "
+                        f"LIMIT ?)",
+                        [h_ck, handoff_cutoff] + keep_ids + [_PHASE1_DELETE_CHUNK],
+                    )
+                else:
+                    cur_ho = conn.execute(
+                        "DELETE FROM session_handoffs WHERE rowid IN ("
+                        "SELECT rowid FROM session_handoffs "
+                        "WHERE chat_key = ? AND created_at < ? LIMIT ?)",
+                        (h_ck, handoff_cutoff, _PHASE1_DELETE_CHUNK),
+                    )
+                deleted = max(0, int(cur_ho.rowcount or 0))
+                pruned_handoffs += deleted
+                if deleted < _PHASE1_DELETE_CHUNK:
+                    break
 
     return archived_count, purged_raw_count, pruned_traces, pruned_audits, pruned_handoffs
 
 
 _PHASE2_LIVE_SELECT_SQL = (
-    "SELECT id, scope, owner_uid, group_id, text, fact_key, keywords_json, "
-    "importance, proof_count, occurred_at, last_mentioned_ts, last_recalled_ts, "
+    "SELECT id, scope, owner_uid, group_id, kind, category, text, fact_key, keywords_json, "
+    "importance, proof_count, occurred_at, ended_at, last_mentioned_ts, last_recalled_ts, "
     "status, history_json, created_at, updated_at, "
-    "source_event_ids_json, root_lineage_id, "
-    "provenance, confidence, disclosure_policy, evidence_origin, distinct_sessions_json "
+    "source_event_ids_json, root_lineage_id, wiki_version, conflict_group_id, "
+    "provenance, confidence, disclosure_policy, evidence_origin, "
+    "distinct_sessions_json, retracted_at "
     "FROM memories WHERE id IN (?, ?)"
 )
 
@@ -871,24 +1283,39 @@ class _OCCConflict(Exception):
 
 
 def _sync_snap_from_live(snap: dict[str, Any], live: sqlite3.Row) -> None:
-    """Refresh mutable fields on an in-memory memory snapshot from a live DB row."""
+    """Refresh all mutable & Schema v5 fields on an in-memory snapshot from a live DB row (MEM-M6)."""
+    live_keys = set(live.keys()) if hasattr(live, "keys") else set()
     for field in (
         "scope",
         "owner_uid",
         "group_id",
+        "kind",
+        "category",
         "text",
         "fact_key",
         "keywords_json",
         "importance",
         "proof_count",
         "occurred_at",
+        "ended_at",
         "last_mentioned_ts",
         "last_recalled_ts",
         "history_json",
         "created_at",
         "updated_at",
+        "source_event_ids_json",
+        "root_lineage_id",
+        "wiki_version",
+        "conflict_group_id",
+        "provenance",
+        "confidence",
+        "disclosure_policy",
+        "evidence_origin",
+        "distinct_sessions_json",
+        "retracted_at",
     ):
-        snap[field] = live[field]
+        if not live_keys or field in live_keys:
+            snap[field] = live[field]
 
 
 def _fetch_live_pair_occ(
@@ -914,7 +1341,11 @@ def _fetch_live_pair_occ(
 
     ok = True
     for snap, live, mid in ((snap_a, live_a, id_a), (snap_b, live_b, id_b)):
-        if live is None or str(live["status"] or "") != "active":
+        if (
+            live is None
+            or str(live["status"] or "") != "active"
+            or int(live["retracted_at"] or 0) > 0
+        ):
             inactive_ids.add(mid)
             ok = False
             continue
@@ -953,14 +1384,27 @@ def _phase2_dedup_and_conflicts(
     llm_fn: Any,
     is_interrupted: Callable[[], bool],
     renew_lease: Callable[[], bool] | None = None,
+    *,
+    get_active_state: Callable[[], tuple[set[str], set[str], set[str], set[str]]] | None = None,
+    skipped_active_chats: set[str] | None = None,
+    slept_chats_today: set[str] | None = None,
 ) -> tuple[int, int, int, bool]:
-    """Phase 2: Cross-batch near-duplicate auto-merge & conflict arbitration.
+    """Phase 2: Cross-batch near-duplicate auto-merge & conflict arbitration (per-chat idle aware).
 
+    Buckets scopes into ``("user_public", "group", "dm")`` and uses water-filling
+    round-robin scheduling so no scope class starves at the 100k pair cap (MEM-H7).
+    Skips ONLY chats/scopes that have active inbound traffic within the quiet window (Carbon P1-1f).
     Returns (merged_duplicates, conflicts_resolved, conflicts_flagged, interrupted).
     """
     merged_duplicates = 0
     conflicts_resolved = 0
     conflicts_flagged = 0
+    slept_set = slept_chats_today or set()
+
+    def _active_now() -> tuple[set[str], set[str], set[str], set[str]]:
+        if callable(get_active_state):
+            return get_active_state()
+        return set(), set(), set(), set()
 
     def _should_abort() -> bool:
         if is_interrupted():
@@ -972,9 +1416,11 @@ def _phase2_dedup_and_conflicts(
     with db.read_conn(db_path) as conn:
         rows = conn.execute(
             "SELECT id, scope, owner_uid, group_id, kind, category, fact_key, text, "
-            "keywords_json, importance, proof_count, occurred_at, "
+            "keywords_json, importance, proof_count, occurred_at, ended_at, "
             "last_mentioned_ts, last_recalled_ts, history_json, created_at, updated_at, "
-            "provenance, confidence, disclosure_policy, evidence_origin, distinct_sessions_json "
+            "source_event_ids_json, root_lineage_id, wiki_version, conflict_group_id, "
+            "provenance, confidence, disclosure_policy, evidence_origin, "
+            "distinct_sessions_json, retracted_at "
             "FROM memories WHERE status = 'active' "
             "ORDER BY scope, owner_uid, group_id, updated_at DESC, id ASC"
         ).fetchall()
@@ -982,6 +1428,7 @@ def _phase2_dedup_and_conflicts(
     if not rows:
         return 0, 0, 0, False
 
+    _act_chats, act_scopes, act_gids, act_uids = _active_now()
     groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     pre_sim: dict[str, tuple[str, set[str], int]] = {}
     for row in rows:
@@ -991,308 +1438,261 @@ def _phase2_dedup_and_conflicts(
             str(item.get("owner_uid") or ""),
             str(item.get("group_id") or ""),
         )
+        ck = _chat_key_for_scope(gkey[0], gkey[2], gkey[1])
+        if ck and ck in slept_set:
+            continue
+        if _is_scope_active(
+            gkey[0],
+            gkey[1],
+            gkey[2],
+            active_scopes=act_scopes,
+            active_gids=act_gids,
+            active_uids=act_uids,
+        ):
+            if skipped_active_chats is not None and ck:
+                skipped_active_chats.add(ck)
+            continue
         grp_list = groups.setdefault(gkey, [])
         if len(grp_list) >= MAX_GROUP_SCAN_ITEMS:
             continue
         pre_sim[item["id"]] = _precompute_sim_features(str(item.get("text") or ""))
         grp_list.append(item)
 
+    # Bucket groups by scope class ("user_public", "group", "dm") for fair round-robin (MEM-H7)
+    pending_by_class: dict[str, list[dict[str, Any]]] = {
+        cls: [] for cls in _SCOPE_CLASS_ORDER
+    }
+    for gkey, items in groups.items():
+        cls = _scope_class(gkey[0])
+        pending_by_class[cls].append(
+            {
+                "gkey": gkey,
+                "items": items,
+                "stage": "2a",
+                "i": 0,
+                "j": 1,
+                "active_items": None,
+            }
+        )
+
     inactive_ids: set[str] = set()
     conflict_candidates: list[tuple[int, float, dict[str, Any], dict[str, Any], str]] = []
     total_comparisons = 0
-    scan_capped = False
 
-    # Step 2a: Near-duplicate auto-merge within each isolated (scope, owner_uid, group_id) group
-    for gkey, items in groups.items():
-        if _should_abort():
-            return merged_duplicates, conflicts_resolved, conflicts_flagged, True
-        if scan_capped:
-            break
-        if len(items) < 2:
-            continue
+    def _merge_near_dup_pair(
+        mem_a: dict[str, Any],
+        mem_b: dict[str, Any],
+        sim: float,
+    ) -> bool:
+        nonlocal merged_duplicates
+        winner, loser = _pick_duplicate_winner(mem_a, mem_b)
+        applied = False
+        winner_fields: dict[str, Any] = {}
 
-        n = len(items)
-        for i in range(n):
-            if is_interrupted():
-                return merged_duplicates, conflicts_resolved, conflicts_flagged, True
-            if scan_capped:
-                break
-            mem_a = items[i]
-            if mem_a["id"] in inactive_ids:
-                continue
-            for j in range(i + 1, n):
-                if total_comparisons >= MAX_TOTAL_PAIRWISE_COMPARISONS:
-                    scan_capped = True
-                    break
-                total_comparisons += 1
-                mem_b = items[j]
-                if mem_b["id"] in inactive_ids or mem_a["id"] in inactive_ids:
-                    continue
-
-                sim = _fast_similarity(
-                    mem_a["text"],
-                    mem_b["text"],
-                    pre_sim.get(mem_a["id"]),
-                    pre_sim.get(mem_b["id"]),
+        try:
+            with db.write_tx(db_path) as conn:
+                live_pair = _fetch_live_pair_occ(
+                    conn, winner, loser, inactive_ids, pre_sim=pre_sim
                 )
-                if sim >= NEAR_DUP_THRESHOLD:
-                    if (
-                        _has_differing_numbers(mem_a["text"], mem_b["text"])
-                        or _has_opposite_polarity(mem_a["text"], mem_b["text"])
-                        or quality_gate._has_factual_substitution(mem_a["text"], mem_b["text"])
-                        or _pair_kept_both(mem_a, mem_b)
-                    ):
+                if live_pair is not None:
+                    live_w, live_l = live_pair
+                    w_upd = int(live_w["updated_at"] or 0)
+                    l_upd = int(live_l["updated_at"] or 0)
+                    # Route Phase 2a near-duplicate merge strictly through Single Write Gate (ledger.py)
+                    merge_res = ledger.merge_duplicate_memories(
+                        conn,
+                        winner_id=str(winner["id"]),
+                        loser_id=str(loser["id"]),
+                        sim=sim,
+                        now_ts=now,
+                        winner_updated_at=w_upd,
+                        loser_updated_at=l_upd,
+                        actor="sleep",
+                    )
+                    if merge_res.get("ok") and merge_res.get("merged"):
+                        winner_fields = dict(merge_res.get("winner_fields") or {})
+                        applied = True
+        except _OCCConflict:
+            applied = False
+
+        if not applied:
+            return False
+
+        # Refresh all in-memory snapshot fields from ledger result
+        for k, v in winner_fields.items():
+            winner[k] = v
+        inactive_ids.add(loser["id"])
+        merged_duplicates += 1
+        return True
+
+    def _scan_group_with_budget(
+        entry: dict[str, Any],
+        budget: int,
+    ) -> tuple[int, bool, bool]:
+        """Scan Step 2a (near-dup) and Step 2b (conflict) for one group within ``budget`` comparisons.
+
+        Returns ``(comparisons_spent, group_done, interrupted)``.
+        """
+        spent = 0
+
+        # Step 2a: Near-duplicate auto-merge within this isolated (scope, owner_uid, group_id) group
+        if entry["stage"] == "2a":
+            items = entry["items"]
+            n = len(items)
+            if n < 2:
+                entry["stage"] = "done"
+                return 0, True, False
+            i = int(entry["i"])
+            j = int(entry["j"])
+            while i < n:
+                if is_interrupted():
+                    entry["i"] = i
+                    entry["j"] = j
+                    return spent, False, True
+                mem_a = items[i]
+                if mem_a["id"] in inactive_ids:
+                    i += 1
+                    j = i + 1
+                    continue
+                if j <= i:
+                    j = i + 1
+                while j < n:
+                    if spent >= budget:
+                        entry["i"] = i
+                        entry["j"] = j
+                        return spent, False, False
+                    mem_b = items[j]
+                    j += 1
+                    if mem_b["id"] in inactive_ids or mem_a["id"] in inactive_ids:
                         continue
-
-                    winner, loser = _pick_duplicate_winner(mem_a, mem_b)
-                    applied = False
-                    merged_proof = 0
-                    merged_imp = 3
-                    merged_last_mentioned = 0
-                    merged_last_recalled = 0
-                    merged_fk = ""
-                    merged_kws_json = "[]"
-                    winner_hist = "[]"
-
-                    try:
-                        with db.write_tx(db_path) as conn:
-                            live_pair = _fetch_live_pair_occ(
-                                conn, winner, loser, inactive_ids, pre_sim=pre_sim
-                            )
-                            if live_pair is not None:
-                                live_w, live_l = live_pair
-                                w_upd = int(live_w["updated_at"] or 0)
-                                l_upd = int(live_l["updated_at"] or 0)
-                                live_w_text = str(live_w["text"] or "")
-
-                                w_events = [
-                                    str(x).strip()
-                                    for x in db.json_loads_safe(live_w["source_event_ids_json"], [])
-                                    if str(x).strip()
-                                ]
-                                l_events = [
-                                    str(x).strip()
-                                    for x in db.json_loads_safe(live_l["source_event_ids_json"], [])
-                                    if str(x).strip()
-                                ]
-                                w_lin = str(live_w["root_lineage_id"] or "").strip()
-                                l_lin = str(live_l["root_lineage_id"] or "").strip()
-                                w_set, l_set = set(w_events), set(l_events)
-                                same_lineage = bool(w_lin and l_lin and w_lin == l_lin)
-                                overlapping_evts = bool(w_set and l_set and (w_set & l_set))
-                                w_sess = [
-                                    str(x).strip()
-                                    for x in db.json_loads_safe(live_w["distinct_sessions_json"], [])
-                                    if str(x).strip()
-                                ]
-                                l_sess = [
-                                    str(x).strip()
-                                    for x in db.json_loads_safe(live_l["distinct_sessions_json"], [])
-                                    if str(x).strip()
-                                ]
-                                w_sess_set, l_sess_set = set(w_sess), set(l_sess)
-                                merged_sessions: list[str] = []
-                                for s_tok in w_sess + l_sess:
-                                    if s_tok not in merged_sessions:
-                                        merged_sessions.append(s_tok)
-                                merged_sessions = merged_sessions[-20:]
-                                new_independent_sessions = l_sess_set - w_sess_set
-                                if same_lineage or overlapping_evts:
-                                    merged_proof = max(
-                                        int(live_w["proof_count"] or 1),
-                                        int(live_l["proof_count"] or 1),
-                                    )
-                                elif w_sess_set or l_sess_set:
-                                    # Anti-feedback: only increment proof_count when loser adds genuinely new sessions
-                                    if new_independent_sessions:
-                                        merged_proof = max(
-                                            int(live_w["proof_count"] or 1),
-                                            int(live_l["proof_count"] or 1),
-                                        ) + len(new_independent_sessions)
-                                    else:
-                                        merged_proof = max(
-                                            int(live_w["proof_count"] or 1),
-                                            int(live_l["proof_count"] or 1),
-                                        )
-                                else:
-                                    merged_proof = int(live_w["proof_count"] or 1) + int(
-                                        live_l["proof_count"] or 1
-                                    )
-                                merged_origin = _highest_trust_origin(
-                                    str(live_w["evidence_origin"] or "legacy_v3"),
-                                    str(live_l["evidence_origin"] or "legacy_v3"),
-                                )
-                                merged_prov = _highest_trust_provenance(
-                                    str(live_w["provenance"] or "user_stated"),
-                                    str(live_l["provenance"] or "user_stated"),
-                                )
-                                merged_disc = _strictest_disclosure(
-                                    str(live_w["disclosure_policy"] or "normal"),
-                                    str(live_l["disclosure_policy"] or "normal"),
-                                )
-                                merged_conf = anti_feedback.compute_capped_confidence(
-                                    merged_origin, merged_prov, merged_sessions
-                                )
-                                merged_sessions_json = db.json_dumps_compact(merged_sessions)
-                                merged_events_json = db.json_dumps_compact(sorted(w_set | l_set))
-                                merged_lineage = w_lin or l_lin or str(live_w["id"])
-                                merged_imp = max(
-                                    int(live_w["importance"] or 3),
-                                    int(live_l["importance"] or 3),
-                                )
-                                merged_last_mentioned = max(
-                                    int(live_w["last_mentioned_ts"] or 0),
-                                    int(live_l["last_mentioned_ts"] or 0),
-                                )
-                                merged_last_recalled = max(
-                                    int(live_w["last_recalled_ts"] or 0),
-                                    int(live_l["last_recalled_ts"] or 0),
-                                )
-                                merged_fk = str(live_w["fact_key"] or "") or str(
-                                    live_l["fact_key"] or ""
-                                )
-                                kw_w = db.json_loads_safe(live_w["keywords_json"], [])
-                                kw_l = db.json_loads_safe(live_l["keywords_json"], [])
-                                merged_kws = _merge_keywords(kw_w, kw_l, live_w_text)
-                                merged_kws_json = db.json_dumps_compact(merged_kws)
-
-                                winner_hist = _append_history(
-                                    str(live_w["history_json"] or "[]"),
-                                    {
-                                        "action": "sleep_merge",
-                                        "merged_from": str(live_l["id"]),
-                                        "sim": sim,
-                                        "ts": now,
-                                    },
-                                )
-                                loser_hist = _append_history(
-                                    str(live_l["history_json"] or "[]"),
-                                    {
-                                        "action": "sleep_superseded",
-                                        "superseded_by": str(live_w["id"]),
-                                        "sim": sim,
-                                        "ts": now,
-                                    },
-                                )
-
-                                cur_w = conn.execute(
-                                    "UPDATE memories SET proof_count = ?, importance = ?, fact_key = ?, "
-                                    "keywords_json = ?, last_mentioned_ts = ?, last_recalled_ts = ?, "
-                                    "source_event_ids_json = ?, root_lineage_id = ?, "
-                                    "provenance = ?, confidence = ?, disclosure_policy = ?, "
-                                    "evidence_origin = ?, distinct_sessions_json = ?, "
-                                    "history_json = ?, updated_at = ? "
-                                    "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                                    (
-                                        merged_proof,
-                                        merged_imp,
-                                        merged_fk,
-                                        merged_kws_json,
-                                        merged_last_mentioned,
-                                        merged_last_recalled,
-                                        merged_events_json,
-                                        merged_lineage,
-                                        merged_prov,
-                                        merged_conf,
-                                        merged_disc,
-                                        merged_origin,
-                                        merged_sessions_json,
-                                        winner_hist,
-                                        now,
-                                        winner["id"],
-                                        w_upd,
-                                    ),
-                                )
-                                if cur_w.rowcount != 1:
-                                    raise _OCCConflict()
-
-                                cur_l = conn.execute(
-                                    "UPDATE memories SET status = 'superseded', superseded_by = ?, "
-                                    "history_json = ?, updated_at = ? "
-                                    "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                                    (winner["id"], loser_hist, now, loser["id"], l_upd),
-                                )
-                                if cur_l.rowcount != 1:
-                                    raise _OCCConflict()
-
-                                db.sync_memory_fts(
-                                    conn,
-                                    mem_id=winner["id"],
-                                    scope=str(live_w["scope"] or ""),
-                                    owner_uid=str(live_w["owner_uid"] or ""),
-                                    group_id=str(live_w["group_id"] or ""),
-                                    text=live_w_text,
-                                    keywords=merged_kws,
-                                )
-                                db.delete_memory_fts(conn, loser["id"])
-                                applied = True
-                    except _OCCConflict:
-                        applied = False
-
-                    if not applied:
-                        continue
-
-                    # Update in-memory state so subsequent comparisons reflect the merge
-                    winner["proof_count"] = merged_proof
-                    winner["importance"] = merged_imp
-                    winner["fact_key"] = merged_fk
-                    winner["keywords_json"] = merged_kws_json
-                    winner["last_mentioned_ts"] = merged_last_mentioned
-                    winner["last_recalled_ts"] = merged_last_recalled
-                    winner["history_json"] = winner_hist
-                    winner["updated_at"] = now
-                    inactive_ids.add(loser["id"])
-                    merged_duplicates += 1
-
-        if scan_capped:
-            break
+                    spent += 1
+                    sim = _fast_similarity(
+                        mem_a["text"],
+                        mem_b["text"],
+                        pre_sim.get(mem_a["id"]),
+                        pre_sim.get(mem_b["id"]),
+                    )
+                    if sim >= NEAR_DUP_THRESHOLD:
+                        if (
+                            _has_differing_numbers(mem_a["text"], mem_b["text"])
+                            or _has_opposite_polarity(mem_a["text"], mem_b["text"])
+                            or quality_gate._has_factual_substitution(mem_a["text"], mem_b["text"])
+                            or _pair_kept_both(mem_a, mem_b)
+                        ):
+                            continue
+                        _merge_near_dup_pair(mem_a, mem_b, sim)
+                        if mem_a["id"] in inactive_ids:
+                            break
+                i += 1
+                j = i + 1
+            entry["stage"] = "2b"
+            entry["active_items"] = [m for m in items if m["id"] not in inactive_ids]
+            entry["i"] = 0
+            entry["j"] = 1
 
         # Step 2b: Gather conflict candidates among surviving active memories in this group
-        active_items = [m for m in items if m["id"] not in inactive_ids]
-        m_len = len(active_items)
-        for i in range(m_len):
-            if scan_capped:
+        if entry["stage"] == "2b":
+            active_items = entry["active_items"]
+            if active_items is None:
+                active_items = [m for m in entry["items"] if m["id"] not in inactive_ids]
+                entry["active_items"] = active_items
+            m_len = len(active_items)
+            if m_len < 2:
+                entry["stage"] = "done"
+                return spent, True, False
+            i = int(entry["i"])
+            j = int(entry["j"])
+            while i < m_len:
+                if is_interrupted():
+                    entry["i"] = i
+                    entry["j"] = j
+                    return spent, False, True
+                a = active_items[i]
+                # B-P0-3: Exclude disclosure_policy='never' memories from Phase 2b LLM arbitration prompts
+                if str(a.get("disclosure_policy") or "normal").strip().lower() == "never":
+                    i += 1
+                    j = i + 1
+                    continue
+                fk_a = str(a.get("fact_key") or "").strip()
+                pre_a = pre_sim.get(a["id"])
+                if j <= i:
+                    j = i + 1
+                while j < m_len:
+                    if spent >= budget:
+                        entry["i"] = i
+                        entry["j"] = j
+                        return spent, False, False
+                    b = active_items[j]
+                    j += 1
+                    if str(b.get("disclosure_policy") or "normal").strip().lower() == "never":
+                        continue
+                    spent += 1
+                    fk_b = str(b.get("fact_key") or "").strip()
+                    sim = _fast_similarity(
+                        a["text"],
+                        b["text"],
+                        pre_a,
+                        pre_sim.get(b["id"]),
+                    )
+                    signal = ""
+                    prio = 99
+                    if fk_a and fk_a == fk_b:
+                        prio, signal = 0, "same_fact_key"
+                    elif sim >= CONFLICT_SIM_LOW:
+                        if _has_opposite_polarity(a["text"], b["text"]):
+                            prio, signal = 1, "opposite_polarity"
+                        elif _has_differing_numbers(a["text"], b["text"]):
+                            prio, signal = 2, "differing_numbers"
+                        elif (
+                            quality_gate._has_factual_substitution(a["text"], b["text"])
+                            or (
+                                sim < NEAR_DUP_THRESHOLD
+                                and _has_differing_concrete_values(a["text"], b["text"])
+                            )
+                        ):
+                            prio, signal = 3, "differing_values"
+                    if not signal:
+                        continue
+                    if _pair_kept_both(a, b):
+                        continue
+                    conflict_candidates.append((prio, -sim, a, b, signal))
+                i += 1
+                j = i + 1
+            entry["stage"] = "done"
+            return spent, True, False
+
+        return spent, True, False
+
+    # Water-filling fair-share round-robin across ("user_public", "group", "dm") (MEM-H7)
+    while total_comparisons < MAX_TOTAL_PAIRWISE_COMPARISONS:
+        unfinished = [cls for cls in _SCOPE_CLASS_ORDER if pending_by_class[cls]]
+        if not unfinished:
+            break
+        remaining_global = MAX_TOTAL_PAIRWISE_COMPARISONS - total_comparisons
+        per_class_slice = max(1, remaining_global // len(unfinished))
+        made_progress = False
+        for cls in unfinished:
+            if total_comparisons >= MAX_TOTAL_PAIRWISE_COMPARISONS:
                 break
-            a = active_items[i]
-            fk_a = str(a.get("fact_key") or "").strip()
-            pre_a = pre_sim.get(a["id"])
-            for j in range(i + 1, m_len):
-                if total_comparisons >= MAX_TOTAL_PAIRWISE_COMPARISONS:
-                    scan_capped = True
+            cls_budget = min(per_class_slice, MAX_TOTAL_PAIRWISE_COMPARISONS - total_comparisons)
+            cls_spent = 0
+            while pending_by_class[cls] and cls_spent < cls_budget:
+                if _should_abort():
+                    return merged_duplicates, conflicts_resolved, conflicts_flagged, True
+                entry = pending_by_class[cls][0]
+                spent, done, aborted = _scan_group_with_budget(entry, cls_budget - cls_spent)
+                cls_spent += spent
+                total_comparisons += spent
+                if spent > 0 or done:
+                    made_progress = True
+                if aborted:
+                    return merged_duplicates, conflicts_resolved, conflicts_flagged, True
+                if done:
+                    pending_by_class[cls].pop(0)
+                else:
                     break
-                total_comparisons += 1
-                b = active_items[j]
-                fk_b = str(b.get("fact_key") or "").strip()
-                sim = _fast_similarity(
-                    a["text"],
-                    b["text"],
-                    pre_a,
-                    pre_sim.get(b["id"]),
-                )
-
-                signal = ""
-                prio = 99
-                if fk_a and fk_a == fk_b:
-                    prio, signal = 0, "same_fact_key"
-                elif sim >= CONFLICT_SIM_LOW:
-                    if _has_opposite_polarity(a["text"], b["text"]):
-                        prio, signal = 1, "opposite_polarity"
-                    elif _has_differing_numbers(a["text"], b["text"]):
-                        prio, signal = 2, "differing_numbers"
-                    elif (
-                        quality_gate._has_factual_substitution(a["text"], b["text"])
-                        or (sim < NEAR_DUP_THRESHOLD and _has_differing_concrete_values(a["text"], b["text"]))
-                    ):
-                        prio, signal = 3, "differing_values"
-
-                if not signal:
-                    continue
-
-                # Skip pairs already confirmed keep_both with unchanged texts
-                if _pair_kept_both(a, b):
-                    continue
-
-                conflict_candidates.append((prio, -sim, a, b, signal))
+        if not made_progress:
+            break
 
     if not conflict_candidates:
         return merged_duplicates, conflicts_resolved, conflicts_flagged, False
@@ -1308,6 +1708,27 @@ def _phase2_dedup_and_conflicts(
         if _should_abort():
             return merged_duplicates, conflicts_resolved, conflicts_flagged, True
         if mem_a["id"] in inactive_ids or mem_b["id"] in inactive_ids:
+            continue
+        if (
+            str(mem_a.get("disclosure_policy") or "normal").strip().lower() == "never"
+            or str(mem_b.get("disclosure_policy") or "normal").strip().lower() == "never"
+        ):
+            continue
+        _ac2, act_sc2, act_g2, act_u2 = _active_now()
+        pair_sc = str(mem_a.get("scope") or "")
+        pair_ouid = str(mem_a.get("owner_uid") or "")
+        pair_gid = str(mem_a.get("group_id") or "")
+        if _is_scope_active(
+            pair_sc,
+            pair_ouid,
+            pair_gid,
+            active_scopes=act_sc2,
+            active_gids=act_g2,
+            active_uids=act_u2,
+        ):
+            pck = _chat_key_for_scope(pair_sc, pair_gid, pair_ouid)
+            if skipped_active_chats is not None and pck:
+                skipped_active_chats.add(pck)
             continue
 
         processed_pairs += 1
@@ -1356,230 +1777,63 @@ def _phase2_dedup_and_conflicts(
         if _should_abort():
             return merged_duplicates, conflicts_resolved, conflicts_flagged, True
 
-        if decision == "supersede_old":
-            applied = False
-            newer_hist = ""
-            try:
-                with db.write_tx(db_path) as conn:
-                    live_pair = _fetch_live_pair_occ(
-                        conn, older, newer, inactive_ids, pre_sim=pre_sim
-                    )
-                    if live_pair is not None:
-                        live_o, live_n = live_pair
-                        o_upd = int(live_o["updated_at"] or 0)
-                        n_upd = int(live_n["updated_at"] or 0)
-                        older_hist = _append_history(
-                            str(live_o["history_json"] or "[]"),
-                            {
-                                "action": "sleep_conflict_superseded",
-                                "superseded_by": str(live_n["id"]),
-                                "reason": reason,
-                                "ts": now,
-                            },
-                        )
-                        newer_hist = _append_history(
-                            str(live_n["history_json"] or "[]"),
-                            {
-                                "action": "sleep_conflict_won",
-                                "superseded_id": str(live_o["id"]),
-                                "reason": reason,
-                                "ts": now,
-                            },
-                        )
-                        cur_o = conn.execute(
-                            "UPDATE memories SET status = 'superseded', superseded_by = ?, "
-                            "history_json = ?, updated_at = ? "
-                            "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                            (newer["id"], older_hist, now, older["id"], o_upd),
-                        )
-                        if cur_o.rowcount != 1:
-                            raise _OCCConflict()
-                        cur_n = conn.execute(
-                            "UPDATE memories SET history_json = ?, updated_at = ? "
-                            "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                            (newer_hist, now, newer["id"], n_upd),
-                        )
-                        if cur_n.rowcount != 1:
-                            raise _OCCConflict()
-                        db.delete_memory_fts(conn, older["id"])
-                        applied = True
-            except _OCCConflict:
-                applied = False
-            if applied:
-                newer["history_json"] = newer_hist
-                newer["updated_at"] = now
-                inactive_ids.add(older["id"])
-                conflicts_resolved += 1
+        if decision == "keep_both" and not llm_confirmed_keep_both:
+            continue
 
-        elif decision == "supersede_new":
-            applied = False
-            older_hist = ""
-            try:
-                with db.write_tx(db_path) as conn:
-                    live_pair = _fetch_live_pair_occ(
-                        conn, older, newer, inactive_ids, pre_sim=pre_sim
+        # Route ALL Phase 2b conflict mutations through Single Write Gate (ledger.arbitrate_conflict),
+        # enforcing trust-tier supremacy and strictest_disclosure_policy propagation.
+        arb_res: dict[str, Any] | None = None
+        try:
+            with db.write_tx(db_path) as conn:
+                live_pair = _fetch_live_pair_occ(
+                    conn, older, newer, inactive_ids, pre_sim=pre_sim
+                )
+                if live_pair is not None:
+                    live_o, live_n = live_pair
+                    o_upd = int(live_o["updated_at"] or 0)
+                    n_upd = int(live_n["updated_at"] or 0)
+                    arb_res = ledger.arbitrate_conflict(
+                        conn,
+                        older_id=str(older["id"]),
+                        newer_id=str(newer["id"]),
+                        decision=decision,
+                        reason=reason,
+                        now_ts=now,
+                        older_updated_at=o_upd,
+                        newer_updated_at=n_upd,
+                        actor="sleep",
                     )
-                    if live_pair is not None:
-                        live_o, live_n = live_pair
-                        o_upd = int(live_o["updated_at"] or 0)
-                        n_upd = int(live_n["updated_at"] or 0)
-                        newer_hist = _append_history(
-                            str(live_n["history_json"] or "[]"),
-                            {
-                                "action": "sleep_conflict_superseded",
-                                "superseded_by": str(live_o["id"]),
-                                "reason": reason,
-                                "ts": now,
-                            },
-                        )
-                        older_hist = _append_history(
-                            str(live_o["history_json"] or "[]"),
-                            {
-                                "action": "sleep_conflict_won",
-                                "superseded_id": str(live_n["id"]),
-                                "reason": reason,
-                                "ts": now,
-                            },
-                        )
-                        cur_n = conn.execute(
-                            "UPDATE memories SET status = 'superseded', superseded_by = ?, "
-                            "history_json = ?, updated_at = ? "
-                            "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                            (older["id"], newer_hist, now, newer["id"], n_upd),
-                        )
-                        if cur_n.rowcount != 1:
-                            raise _OCCConflict()
-                        cur_o = conn.execute(
-                            "UPDATE memories SET history_json = ?, updated_at = ? "
-                            "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                            (older_hist, now, older["id"], o_upd),
-                        )
-                        if cur_o.rowcount != 1:
-                            raise _OCCConflict()
-                        db.delete_memory_fts(conn, newer["id"])
-                        applied = True
-            except _OCCConflict:
-                applied = False
-            if applied:
-                older["history_json"] = older_hist
-                older["updated_at"] = now
-                inactive_ids.add(newer["id"])
-                conflicts_resolved += 1
+        except _OCCConflict:
+            arb_res = None
 
-        elif decision == "conflict_pending":
-            applied = False
-            older_hist = ""
-            newer_hist = ""
-            try:
-                with db.write_tx(db_path) as conn:
-                    live_pair = _fetch_live_pair_occ(
-                        conn, older, newer, inactive_ids, pre_sim=pre_sim
-                    )
-                    if live_pair is not None:
-                        live_o, live_n = live_pair
-                        o_upd = int(live_o["updated_at"] or 0)
-                        n_upd = int(live_n["updated_at"] or 0)
-                        older_hist = _append_history(
-                            str(live_o["history_json"] or "[]"),
-                            {
-                                "action": "conflict_flagged",
-                                "partner_id": str(live_n["id"]),
-                                "reason": reason,
-                                "ts": now,
-                            },
-                        )
-                        newer_hist = _append_history(
-                            str(live_n["history_json"] or "[]"),
-                            {
-                                "action": "conflict_flagged",
-                                "partner_id": str(live_o["id"]),
-                                "reason": reason,
-                                "ts": now,
-                            },
-                        )
-                        conflict_gid = f"cg_{uuid.uuid4().hex[:12]}"
-                        cur_o = conn.execute(
-                            "UPDATE memories SET status = 'conflict_pending', conflict_group_id = ?, "
-                            "history_json = ?, updated_at = ? "
-                            "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                            (conflict_gid, older_hist, now, older["id"], o_upd),
-                        )
-                        if cur_o.rowcount != 1:
-                            raise _OCCConflict()
-                        cur_n = conn.execute(
-                            "UPDATE memories SET status = 'conflict_pending', conflict_group_id = ?, "
-                            "history_json = ?, updated_at = ? "
-                            "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                            (conflict_gid, newer_hist, now, newer["id"], n_upd),
-                        )
-                        if cur_n.rowcount != 1:
-                            raise _OCCConflict()
-                        db.delete_memory_fts(conn, older["id"])
-                        db.delete_memory_fts(conn, newer["id"])
-                        applied = True
-            except _OCCConflict:
-                applied = False
-            if applied:
-                older["history_json"] = older_hist
-                older["updated_at"] = now
-                newer["history_json"] = newer_hist
-                newer["updated_at"] = now
-                inactive_ids.add(older["id"])
-                inactive_ids.add(newer["id"])
-                conflicts_flagged += 1
+        if not isinstance(arb_res, dict) or not (arb_res.get("ok") and arb_res.get("applied")):
+            continue
 
-        elif decision == "keep_both" and llm_confirmed_keep_both:
-            applied = False
-            older_hist = ""
-            newer_hist = ""
-            try:
-                with db.write_tx(db_path) as conn:
-                    live_pair = _fetch_live_pair_occ(
-                        conn, older, newer, inactive_ids, pre_sim=pre_sim
-                    )
-                    if live_pair is not None:
-                        live_o, live_n = live_pair
-                        o_upd = int(live_o["updated_at"] or 0)
-                        n_upd = int(live_n["updated_at"] or 0)
-                        pair_sig = _conflict_pair_sig(dict(live_o), dict(live_n))
-                        older_hist = _append_history(
-                            str(live_o["history_json"] or "[]"),
-                            {
-                                "action": "sleep_keep_both",
-                                "partner_id": str(live_n["id"]),
-                                "sig": pair_sig,
-                                "ts": now,
-                            },
-                        )
-                        newer_hist = _append_history(
-                            str(live_n["history_json"] or "[]"),
-                            {
-                                "action": "sleep_keep_both",
-                                "partner_id": str(live_o["id"]),
-                                "sig": pair_sig,
-                                "ts": now,
-                            },
-                        )
-                        cur_o = conn.execute(
-                            "UPDATE memories SET history_json = ? "
-                            "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                            (older_hist, older["id"], o_upd),
-                        )
-                        if cur_o.rowcount != 1:
-                            raise _OCCConflict()
-                        cur_n = conn.execute(
-                            "UPDATE memories SET history_json = ? "
-                            "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                            (newer_hist, newer["id"], n_upd),
-                        )
-                        if cur_n.rowcount != 1:
-                            raise _OCCConflict()
-                        applied = True
-            except _OCCConflict:
-                applied = False
-            if applied:
-                older["history_json"] = older_hist
-                newer["history_json"] = newer_hist
+        eff_dec = str(arb_res.get("effective_decision") or decision)
+        if eff_dec == "supersede_old":
+            inactive_ids.add(older["id"])
+            if arb_res.get("propagated_disclosure_policy"):
+                newer["disclosure_policy"] = str(arb_res["propagated_disclosure_policy"])
+            newer["updated_at"] = now
+            conflicts_resolved += 1
+        elif eff_dec == "supersede_new":
+            inactive_ids.add(newer["id"])
+            if arb_res.get("propagated_disclosure_policy"):
+                older["disclosure_policy"] = str(arb_res["propagated_disclosure_policy"])
+            older["updated_at"] = now
+            conflicts_resolved += 1
+        elif eff_dec == "conflict_pending":
+            inactive_ids.add(older["id"])
+            inactive_ids.add(newer["id"])
+            conflicts_flagged += 1
+        elif eff_dec == "keep_both":
+            if arb_res.get("older_history_json"):
+                older["history_json"] = str(arb_res["older_history_json"])
+            if arb_res.get("newer_history_json"):
+                newer["history_json"] = str(arb_res["newer_history_json"])
+            if arb_res.get("updated_at"):
+                older["updated_at"] = int(arb_res["updated_at"])
+                newer["updated_at"] = int(arb_res["updated_at"])
 
     return merged_duplicates, conflicts_resolved, conflicts_flagged, False
 
@@ -1588,12 +1842,15 @@ def _snapshot_phase3_candidates(
     db_path: str | None,
     now: int,
 ) -> list[tuple[str, str, str, str, str, int]]:
-    """Snapshot recently updated entities BEFORE Phase 1/2 mutate memory timestamps."""
+    """Snapshot recently updated eligible entities BEFORE Phase 1/2 mutate memory timestamps (MEM-C1)."""
     recent_cutoff = now - PROFILE_REFRESH_WINDOW_SECS
     with db.read_conn(db_path) as conn:
         changed_rows = conn.execute(
             "SELECT scope, owner_uid, group_id, MAX(updated_at) AS last_upd "
             "FROM memories WHERE status = 'active' AND updated_at >= ? "
+            "AND COALESCE(disclosure_policy, 'normal') = 'normal' "
+            "AND COALESCE(evidence_origin, 'legacy_v3') NOT IN ('model_inferred', 'reactive_to_bot', 'group_observed') "
+            "AND COALESCE(provenance, 'user_stated') != 'model_inferred' "
             "GROUP BY scope, owner_uid, group_id "
             "ORDER BY last_upd DESC "
             "LIMIT ?",
@@ -1625,21 +1882,38 @@ def _sanitize_profile_field(raw_val: Any, max_len: int) -> str:
     raw_str = str(raw_val).strip()
     if not raw_str:
         return ""
+    norm_raw = normalize.strip_invisible_and_nfkc(raw_str)
     synth_re = getattr(quality_gate, "_SYNTHETIC_BLOCK_DETECT_RE", None)
+    # B-R5 P3-3: Reject if redact_sensitive_text mutates raw or stripped text (NEVER persist [REDACTED:SECRET]!)
     if (
         quality_gate.is_sensitive(raw_str)
-        or quality_gate.META_MEMORY_RE.search(raw_str)
-        or (synth_re is not None and synth_re.search(raw_str))
+        or normalize.redact_sensitive_text(raw_str) != raw_str
+        or (norm_raw and normalize.redact_sensitive_text(norm_raw) != norm_raw)
+        or quality_gate.META_MEMORY_RE.search(norm_raw)
+        or (synth_re is not None and synth_re.search(norm_raw))
     ):
         return ""
     stripped = quality_gate.strip_synthetic_blocks(raw_str)
-    cleaned = quality_gate.sanitize_prompt_singleline(stripped, max_len=max_len)
+    stripped = normalize.strip_spoofed_role_tags(stripped)
+    norm_stripped = normalize.strip_invisible_and_nfkc(stripped)
+    if (
+        not stripped
+        or quality_gate.is_sensitive(stripped)
+        or normalize.redact_sensitive_text(stripped) != stripped
+        or (norm_stripped and normalize.redact_sensitive_text(norm_stripped) != norm_stripped)
+    ):
+        return ""
+    cleaned = normalize.sanitize_prompt_singleline(stripped, max_len=max_len)
     if not cleaned:
         return ""
+    norm_clean = normalize.strip_invisible_and_nfkc(cleaned)
     if (
         quality_gate.is_sensitive(cleaned)
-        or quality_gate.META_MEMORY_RE.search(cleaned)
-        or (synth_re is not None and synth_re.search(cleaned))
+        or normalize.redact_sensitive_text(cleaned) != cleaned
+        or (norm_clean and normalize.redact_sensitive_text(norm_clean) != norm_clean)
+        or quality_gate.META_MEMORY_RE.search(norm_clean)
+        or (synth_re is not None and synth_re.search(norm_clean))
+        or firewall.normalize_disclosure_policy("normal", text=cleaned) != "normal"
     ):
         return ""
     return cleaned
@@ -1652,6 +1926,10 @@ def _phase3_profile_refresh(
     is_interrupted: Callable[[], bool],
     candidates: list[tuple[str, str, str, str, str, int]] | None = None,
     renew_lease: Callable[[], bool] | None = None,
+    *,
+    get_active_state: Callable[[], tuple[set[str], set[str], set[str], set[str]]] | None = None,
+    skipped_active_chats: set[str] | None = None,
+    slept_chats_today: set[str] | None = None,
 ) -> tuple[int, bool]:
     """Phase 3: Refresh summary & relationship for up to 10 recently changed profiles.
 
@@ -1659,6 +1937,13 @@ def _phase3_profile_refresh(
     """
     if llm_fn is False:
         return 0, False
+
+    slept_set = slept_chats_today or set()
+
+    def _active_now() -> tuple[set[str], set[str], set[str], set[str]]:
+        if callable(get_active_state):
+            return get_active_state()
+        return set(), set(), set(), set()
 
     def _should_abort() -> bool:
         if is_interrupted():
@@ -1686,18 +1971,35 @@ def _phase3_profile_refresh(
             break
         if _should_abort():
             return profiles_refreshed, True
+        if (not scope.startswith("group:")) and ledger._is_bot_id(eid):
+            continue
+        ck = _chat_key_for_scope(scope, group_id, owner_uid or eid)
+        if ck and ck in slept_set:
+            continue
+        _ac3, act_sc3, act_g3, act_u3 = _active_now()
+        if _is_scope_active(
+            scope,
+            owner_uid or eid,
+            group_id,
+            active_scopes=act_sc3,
+            active_gids=act_g3,
+            active_uids=act_u3,
+        ):
+            if skipped_active_chats is not None:
+                skipped_active_chats.add(ck or pkey)
+            continue
 
         with db.read_conn(db_path) as conn:
             delete_generation = db.get_meta(conn, db.USER_MEMORY_DELETE_GENERATION)
             has_prof_upd_col = _profiles_has_profile_updated_at(conn)
-            # L0 Privacy & Anti-Feedback Guard: NEVER fold implicit_only / on_request_only
-            # or low-trust model_inferred / reactive_to_bot memories into always-injected L0 profiles!
+            # L0 Privacy & Anti-Feedback Guard (MEM-C1): NEVER fold implicit_only / on_request_only / never
+            # or unverified model_inferred / reactive_to_bot / group_observed memories into L0 profiles!
             if scope.startswith("group:"):
                 mem_rows = conn.execute(
                     "SELECT kind, category, text, proof_count, importance "
                     "FROM memories WHERE scope = ? AND group_id = ? AND status = 'active' "
                     "AND COALESCE(disclosure_policy, 'normal') = 'normal' "
-                    "AND COALESCE(evidence_origin, 'legacy_v3') NOT IN ('model_inferred', 'reactive_to_bot') "
+                    "AND COALESCE(evidence_origin, 'legacy_v3') NOT IN ('model_inferred', 'reactive_to_bot', 'group_observed') "
                     "AND COALESCE(provenance, 'user_stated') != 'model_inferred' "
                     "ORDER BY proof_count DESC, importance DESC, updated_at DESC LIMIT 25",
                     (scope, group_id or eid),
@@ -1707,7 +2009,7 @@ def _phase3_profile_refresh(
                     "SELECT kind, category, text, proof_count, importance "
                     "FROM memories WHERE scope = ? AND owner_uid = ? AND status = 'active' "
                     "AND COALESCE(disclosure_policy, 'normal') = 'normal' "
-                    "AND COALESCE(evidence_origin, 'legacy_v3') NOT IN ('model_inferred', 'reactive_to_bot') "
+                    "AND COALESCE(evidence_origin, 'legacy_v3') NOT IN ('model_inferred', 'reactive_to_bot', 'group_observed') "
                     "AND COALESCE(provenance, 'user_stated') != 'model_inferred' "
                     "ORDER BY proof_count DESC, importance DESC, updated_at DESC LIMIT 25",
                     (scope, owner_uid or eid),
@@ -1771,6 +2073,10 @@ def _phase3_profile_refresh(
 
         new_summary = _sanitize_profile_field(raw_summary, max_len=160)
         new_rel = _sanitize_profile_field(raw_rel, max_len=40)
+        if quality_gate.is_polluted_memory_field(new_summary):
+            new_summary = ""
+        if quality_gate.is_polluted_memory_field(new_rel):
+            new_rel = ""
 
         final_summary = new_summary if new_summary else cur_summary
         final_rel = new_rel if new_rel else cur_rel
@@ -1796,33 +2102,35 @@ def _phase3_profile_refresh(
                         concurrent_semantic_update = True
             if not concurrent_semantic_update:
                 if has_col_tx:
-                    conn.execute(
-                        "INSERT INTO profiles("
-                        "profile_key, scope, entity_id, nicknames_json, seen_groups_json, "
-                        "relationship, summary, msg_count, first_seen_ts, last_seen_ts, "
-                        "updated_at, profile_updated_at"
-                        ") VALUES (?, ?, ?, '[]', '[]', ?, ?, 0, ?, ?, ?, ?) "
-                        "ON CONFLICT(profile_key) DO UPDATE SET "
-                        "summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE profiles.summary END, "
-                        "relationship = CASE WHEN excluded.relationship != '' THEN excluded.relationship ELSE profiles.relationship END, "
-                        "updated_at = excluded.updated_at, "
-                        "profile_updated_at = excluded.profile_updated_at",
-                        (pkey, scope, eid, new_rel, new_summary, now, now, now, now),
+                    up_res = ledger.upsert_profile(
+                        conn,
+                        profile_key=pkey,
+                        scope=scope,
+                        entity_id=eid,
+                        summary=(new_summary if new_summary else None),
+                        relationship=(new_rel if new_rel else None),
+                        group_id=(group_id if scope.startswith("group:") else ""),
+                        now_ts=now,
+                        actor="sleep",
                     )
+                    applied_profile = bool(up_res.get("ok"))
                 else:
-                    conn.execute(
-                        "INSERT INTO profiles("
-                        "profile_key, scope, entity_id, nicknames_json, seen_groups_json, "
-                        "relationship, summary, msg_count, first_seen_ts, last_seen_ts, "
-                        "updated_at"
-                        ") VALUES (?, ?, ?, '[]', '[]', ?, ?, 0, ?, ?, ?) "
-                        "ON CONFLICT(profile_key) DO UPDATE SET "
-                        "summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE profiles.summary END, "
-                        "relationship = CASE WHEN excluded.relationship != '' THEN excluded.relationship ELSE profiles.relationship END, "
-                        "updated_at = excluded.updated_at",
-                        (pkey, scope, eid, new_rel, new_summary, now, now, now),
-                    )
-                applied_profile = True
+                    if (not scope.startswith("group:")) and ledger._is_bot_id(eid):
+                        applied_profile = False
+                    else:
+                        conn.execute(
+                            "INSERT INTO profiles("
+                            "profile_key, scope, entity_id, nicknames_json, seen_groups_json, "
+                            "relationship, summary, msg_count, first_seen_ts, last_seen_ts, "
+                            "updated_at"
+                            ") VALUES (?, ?, ?, '[]', '[]', ?, ?, 0, ?, ?, ?) "
+                            "ON CONFLICT(profile_key) DO UPDATE SET "
+                            "summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE profiles.summary END, "
+                            "relationship = CASE WHEN excluded.relationship != '' THEN excluded.relationship ELSE profiles.relationship END, "
+                            "updated_at = excluded.updated_at",
+                            (pkey, scope, eid, new_rel, new_summary, now, now, now),
+                        )
+                        applied_profile = True
         if applied_profile:
             profiles_refreshed += 1
 
@@ -1847,6 +2155,7 @@ def _empty_sleep_report(reason: str) -> dict[str, Any]:
         "conflicts_flagged": 0,
         "profiles_refreshed": 0,
         "embeddings_backfilled": 0,
+        "skipped_active_chats": [],
         "interrupted": False,
     }
 
@@ -1857,8 +2166,9 @@ def run_sleep_cycle(
     llm_fn: Any = None,
     interrupt_check: Callable[[], bool] | None = None,
     now_ts: int | None = None,
+    min_quiet_mins: int = DEFAULT_MIN_QUIET_MINS,
 ) -> dict[str, Any]:
-    """Execute the 4-phase overnight idle sleep maintenance cycle.
+    """Execute the 4-phase overnight idle sleep maintenance cycle (per-chat incremental — Carbon P1-1f).
 
     Args:
         db_path: Optional SQLite DB path override.
@@ -1867,12 +2177,16 @@ def run_sleep_cycle(
                 None lazily delegates to consolidate.call_agy_json.
         interrupt_check: Optional callable() -> bool checked between phases & batches.
         now_ts: Optional epoch timestamp override (for deterministic testing).
+        min_quiet_mins: Per-chat quiet threshold in minutes (default 30).
     """
     now = db.now_ts() if now_ts is None else db.parse_ts(now_ts, db.now_ts())
-    start_ts = now
+    today = db.today_str(now)
+    quiet_secs = max(0, int(min_quiet_mins)) * 60
 
     if not force:
-        ready, reason = should_run_sleep(db_path=db_path, now_ts=now)
+        ready, reason = should_run_sleep(
+            db_path=db_path, now_ts=now, min_quiet_mins=min_quiet_mins
+        )
         if not ready:
             return _empty_sleep_report(reason)
 
@@ -1882,23 +2196,35 @@ def run_sleep_cycle(
 
     try:
         # Double-check daily guard inside the cross-process lease to prevent duplicate runs
+        global_done_today = False
+        slept_chats_today: set[str] = set()
         if not force:
             with db.read_conn(db_path) as conn:
-                if db.get_meta(conn, "last_sleep_date", "").strip() == db.today_str(now):
+                if db.get_meta(conn, "last_sleep_date", "").strip() == today:
                     return _empty_sleep_report("already_ran_today")
-
-        # Capture baseline inbound timestamp to detect any chat activity arriving mid-sleep
-        baseline_inbound = 0
-        if not force:
-            with db.read_conn(db_path) as conn:
-                baseline_inbound = int(
-                    db.parse_ts(db.get_meta(conn, "last_inbound_ts", "0"), 0) or 0
-                )
+                global_done_today = db.get_meta(conn, _GLOBAL_SLEEP_DATE_KEY, "").strip() == today
+                slept_chats_today = _load_slept_chats_today(conn, today)
 
         raw_budget = db.get_env_float("MEMORY_SLEEP_MAX_SECS", DEFAULT_SLEEP_MAX_SECS)
         max_wall_secs = raw_budget if raw_budget > 0.0 else DEFAULT_SLEEP_MAX_SECS
         wall_deadline = time.monotonic() + max_wall_secs
         lease_lost = False
+        skipped_active_chats: set[str] = set()
+
+        def _get_live_active_state() -> tuple[set[str], set[str], set[str], set[str]]:
+            if force:
+                return set(), set(), set(), set()
+            try:
+                with db.read_conn(db_path) as conn:
+                    return _load_active_chat_state(conn, now=now, quiet_secs=quiet_secs)
+            except Exception:
+                return set(), set(), set(), set()
+
+        # Record any chats already active at cycle start
+        init_active_chats, _init_sc, _init_g, _init_u = _get_live_active_state()
+        for ck in init_active_chats:
+            if ck not in slept_chats_today:
+                skipped_active_chats.add(ck)
 
         def _check_and_renew_lease() -> bool:
             nonlocal lease_lost
@@ -1920,16 +2246,6 @@ def run_sleep_cycle(
                         return True
                 except Exception:
                     return True
-            if not force:
-                try:
-                    with db.read_conn(db_path) as conn:
-                        cur_in = int(
-                            db.parse_ts(db.get_meta(conn, "last_inbound_ts", "0"), 0) or 0
-                        )
-                    if cur_in > start_ts or (cur_in > baseline_inbound and cur_in >= start_ts):
-                        return True
-                except Exception:
-                    pass
             return False
 
         # Snapshot Phase 3 candidate entities BEFORE Phase 1 & Phase 2 mutate memories.updated_at
@@ -1952,22 +2268,33 @@ def run_sleep_cycle(
         interrupted = False
         phase1_completed = False
 
-        # Phase 1: Rule-based expiry & cleanup (zero LLM)
-        if _is_interrupted():
+        # Phase 1: Rule-based expiry & cleanup (zero LLM, chunked tx, per-chat idle aware)
+        p1_state: dict[str, bool] = {"interrupted": False}
+        (
+            archived_count,
+            purged_raw_count,
+            pruned_traces,
+            pruned_audits,
+            pruned_handoffs,
+        ) = _phase1_expiry_and_cleanup(
+            db_path=db_path,
+            now=now,
+            is_interrupted=_is_interrupted,
+            renew_lease=_check_and_renew_lease,
+            _state=p1_state,
+            get_active_state=_get_live_active_state,
+            skipped_active_chats=skipped_active_chats,
+            slept_chats_today=slept_chats_today,
+            skip_global_cleanup=global_done_today,
+        )
+        if p1_state["interrupted"] or lease_lost:
             interrupted = True
         else:
-            (
-                archived_count,
-                purged_raw_count,
-                pruned_traces,
-                pruned_audits,
-                pruned_handoffs,
-            ) = _phase1_expiry_and_cleanup(db_path=db_path, now=now)
             phase1_completed = True
             if not _check_and_renew_lease():
                 interrupted = True
 
-        # Phase 2: Cross-batch near-duplicate auto-merge & conflict arbitration
+        # Phase 2: Cross-batch near-duplicate auto-merge & conflict arbitration (per-chat idle aware)
         if not interrupted:
             if _is_interrupted():
                 interrupted = True
@@ -1983,11 +2310,14 @@ def run_sleep_cycle(
                     llm_fn=llm_fn,
                     is_interrupted=_is_interrupted,
                     renew_lease=_check_and_renew_lease,
+                    get_active_state=_get_live_active_state,
+                    skipped_active_chats=skipped_active_chats,
+                    slept_chats_today=slept_chats_today,
                 )
                 if not interrupted and not _check_and_renew_lease():
                     interrupted = True
 
-        # Phase 3: Stable profile refresh (using pre-Phase-1/2 candidate snapshot)
+        # Phase 3: Stable profile refresh (using pre-Phase-1/2 candidate snapshot, per-chat idle aware)
         if not interrupted:
             if _is_interrupted():
                 interrupted = True
@@ -1999,6 +2329,9 @@ def run_sleep_cycle(
                     is_interrupted=_is_interrupted,
                     candidates=phase3_candidates,
                     renew_lease=_check_and_renew_lease,
+                    get_active_state=_get_live_active_state,
+                    skipped_active_chats=skipped_active_chats,
+                    slept_chats_today=slept_chats_today,
                 )
                 if not interrupted and not _check_and_renew_lease():
                     interrupted = True
@@ -2030,6 +2363,12 @@ def run_sleep_cycle(
                 if batch_done < batch_lim:
                     break
 
+        # Capture any chats that became active during the cycle as well
+        final_active_chats, _fin_sc, _fin_g, _fin_u = _get_live_active_state()
+        for ck in final_active_chats:
+            if ck not in slept_chats_today:
+                skipped_active_chats.add(ck)
+
         report: dict[str, Any] = {
             "ran": True,
             "reason": "lease_lost" if lease_lost else ("interrupted" if interrupted else "completed"),
@@ -2043,6 +2382,7 @@ def run_sleep_cycle(
             "conflicts_flagged": conflicts_flagged,
             "profiles_refreshed": profiles_refreshed,
             "embeddings_backfilled": embeddings_backfilled,
+            "skipped_active_chats": sorted(skipped_active_chats),
             "interrupted": interrupted,
         }
 
@@ -2067,7 +2407,13 @@ def run_sleep_cycle(
                 created_at=now,
             )
             if phase1_completed and not interrupted and not lease_lost and not force:
-                db.set_meta(conn, "last_sleep_date", db.today_str(now), updated_at=now)
+                db.set_meta(conn, _GLOBAL_SLEEP_DATE_KEY, today, updated_at=now)
+                known_chats, _ = _discover_known_chats_and_scopes(conn)
+                for ck in known_chats:
+                    if ck not in skipped_active_chats and ck not in final_active_chats:
+                        db.set_meta(conn, f"{_CHAT_SLEEP_DATE_PREFIX}{ck}", today, updated_at=now)
+                if not skipped_active_chats and not final_active_chats:
+                    db.set_meta(conn, "last_sleep_date", today, updated_at=now)
 
         try:
             with db.read_conn(db_path) as conn:

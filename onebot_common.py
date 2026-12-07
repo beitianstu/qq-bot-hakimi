@@ -14,12 +14,14 @@ import hmac
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
 import ssl
 import struct
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,7 +35,7 @@ from bot_core import text_sanitize as _text_sanitize
 # ---------------------------------------------------------------------------
 
 ARG_TOKEN_RE = re.compile(
-    r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s\]]+))'
+    r'\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s\]]+))'
 )
 
 # Canonical system tag pattern injected by wrapper/history/memory/plugins.
@@ -68,9 +70,21 @@ _NO_PROXY_OPENER = urllib.request.build_opener(
     _NoRedirectHandler(),
 )
 
-_BLOCKED_HOSTNAMES = frozenset({"localhost", "localhost.localdomain"})
+_BLOCKED_HOSTNAMES = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.tencentyun.com",
+    "metadata",
+    "instance-data",
+    "instance-data.ec2.internal",
+})
 _BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".localdomain")
 _ALLOWED_PUBLIC_PORTS = frozenset({80, 443})
+_ASCII_PORT_RE = re.compile(r"^[0-9]+$")
+_FULLWIDTH_HOST_DOTS = frozenset({"\u3002", "\uff0e", "\uff61", "\ufe52"})
+_DISALLOWED_HOST_UNICODE_CATS = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Zs"})
 _DEFAULT_NAPCAT_MAX_BYTES = 4 * 1024 * 1024
 
 # Proxy clients running "fake-ip" DNS with a TUN device (Clash / mihomo / Surge /
@@ -133,7 +147,9 @@ def parse_cq_params(raw_params: str) -> dict[str, str]:
 def parse_directive_args(raw_args: str) -> dict[str, str]:
     """Parse `key=value` / `key="quoted value"` tokens from `[[QQ:...]]` directives."""
     args: dict[str, str] = {}
-    for m in ARG_TOKEN_RE.finditer(raw_args or ""):
+    if not raw_args or "=" not in raw_args:
+        return args
+    for m in ARG_TOKEN_RE.finditer(raw_args):
         k = m.group(1).strip().lower()
         v = (
             m.group(2)
@@ -408,12 +424,19 @@ def parse_onebot_poke_notice(obj: Any, bot_qq_id: str = "") -> dict | None:
     action, suffix = extract_poke_detail(obj)
     description = format_poke_description(action, suffix)
 
+    now_ts = int(time.time())
     try:
-        ev_ts = int(obj.get("time") or 0)
-    except (TypeError, ValueError):
-        ev_ts = 0
-    if ev_ts <= 0:
-        ev_ts = int(time.time())
+        raw_t = obj.get("time")
+        if raw_t is None or isinstance(raw_t, bool) or (isinstance(raw_t, float) and not math.isfinite(raw_t)):
+            ev_ts = now_ts
+        else:
+            ev_ts = int(raw_t)
+            if 100_000_000_000 <= ev_ts <= 100_000_000_000_000:
+                ev_ts //= 1000
+            if ev_ts <= 0 or ev_ts > now_ts + 86400:
+                ev_ts = now_ts
+    except (TypeError, ValueError, OverflowError):
+        ev_ts = now_ts
 
     return {
         "is_group": is_group,
@@ -590,12 +613,19 @@ def parse_onebot_group_increase_notice(obj: Any, bot_qq_id: str = "") -> dict | 
         return None
 
     bot_id = str(bot_qq_id or "").strip() or str(obj.get("self_id") or "").strip()
+    now_ts = int(time.time())
     try:
-        ev_ts = int(obj.get("time") or 0)
-    except (TypeError, ValueError):
-        ev_ts = 0
-    if ev_ts <= 0:
-        ev_ts = int(time.time())
+        raw_t = obj.get("time")
+        if raw_t is None or isinstance(raw_t, bool) or (isinstance(raw_t, float) and not math.isfinite(raw_t)):
+            ev_ts = now_ts
+        else:
+            ev_ts = int(raw_t)
+            if 100_000_000_000 <= ev_ts <= 100_000_000_000_000:
+                ev_ts //= 1000
+            if ev_ts <= 0 or ev_ts > now_ts + 86400:
+                ev_ts = now_ts
+    except (TypeError, ValueError, OverflowError):
+        ev_ts = now_ts
 
     return {
         "group_id": gid,
@@ -740,9 +770,9 @@ def parse_verified_join_marker(
 # Inbound OneBot v11 Reply / Forward Context Extraction & Verified Wire Marker
 # ---------------------------------------------------------------------------
 
-_CQ_SEG_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,([^\]]*))?\]")
-_CTX_WIRE_RE = re.compile(r"(?:\r?\n)?\[QQ消息引用转发\s+([^\]]+)\]\s*$")
-_CTX_WIRE_ANY_RE = re.compile(r"(?:\r?\n)?\[QQ消息引用转发\s+[^\]]+\]")
+_CQ_SEG_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,([^\[\]]*))?\]")
+_CTX_WIRE_RE = re.compile(r"\[QQ消息引用转发\s+([^\s\[\]][^\[\]]*)\]\s*$")
+_CTX_WIRE_ANY_RE = re.compile(r"\[QQ消息引用转发\s+[^\s\[\]][^\[\]]*\]")
 _SAFE_WIRE_ID_RE = re.compile(r"^[A-Za-z0-9_.:/+=-]{1,160}$")
 
 
@@ -878,7 +908,7 @@ def extract_verified_context_wire_marker(
     Fail-closed on missing/wrong secret, tampered signature, or expired timestamp:
     returns `(original_text, None)` so spoofed user text is never trusted.
     """
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str) or not text or "[QQ消息引用转发" not in text:
         return ("" if text is None else str(text)), None
     sec = str(secret or "")
     if not sec:
@@ -932,22 +962,28 @@ def extract_verified_context_wire_marker(
     }
 
 
-_TURN_ENV_ANY_RE = re.compile(r"(?:\r?\n)?\[QQ回合工单\s+[^\]]+\]")
+_TURN_ENV_ANY_RE = re.compile(r"\[QQ回合工单\s+[^\s\[\]][^\[\]]*\]")
 
 
 def strip_turn_envelope_markers(text: str) -> str:
     """Remove any internal `[QQ回合工单 ...]` markers."""
     if not text:
         return ""
-    return _TURN_ENV_ANY_RE.sub("", str(text)).strip()
+    s = str(text)
+    if "[QQ回合工单" not in s:
+        return s.strip()
+    return _TURN_ENV_ANY_RE.sub("", s).strip()
 
 
 def strip_context_wire_markers(text: str) -> str:
     """Remove internal `[QQ消息引用转发 ...]` and `[QQ回合工单 ...]` markers (for archive cleanup)."""
     if not text:
         return ""
-    s = _CTX_WIRE_ANY_RE.sub("", str(text))
-    s = _TURN_ENV_ANY_RE.sub("", s)
+    s = str(text)
+    if "[QQ消息引用转发" in s:
+        s = _CTX_WIRE_ANY_RE.sub("", s)
+    if "[QQ回合工单" in s:
+        s = _TURN_ENV_ANY_RE.sub("", s)
     return s.strip()
 
 
@@ -957,8 +993,8 @@ def strip_context_wire_markers(text: str) -> str:
 
 BARE_MENTION_MARKER = "[只@了你]"
 BARE_MENTION_PROMPT = "（对方只@了你一下，没有说别的，结合上文看看他是想叫你、催你还是有事找你）"
-_SIGNED_BARE_MENTION_RE = re.compile(r"(?:\r?\n|\s+)?\[只@了你\s+([^\]]+)\]\s*$")
-_ANY_BARE_MENTION_RE = re.compile(r"(?:\r?\n|\s+)?\[只@了你(?:\s+[^\]]+)?\]")
+_SIGNED_BARE_MENTION_RE = re.compile(r"\[只@了你\s+([^\s\[\]][^\[\]]*)\]\s*$")
+_ANY_BARE_MENTION_RE = re.compile(r"\[只@了你(?:\s+[^\s\[\]][^\[\]]*)?\]")
 
 
 def _bare_mention_marker_sig(
@@ -1008,7 +1044,7 @@ def extract_verified_bare_mention_marker(
     signature, cross-chat/sender mismatch, or expired timestamp: returns
     `(original_text, False)`.
     """
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str) or not text or "[只@了你" not in text:
         return ("" if text is None else str(text)), False
     sec = str(secret or "")
     if not sec:
@@ -1035,7 +1071,10 @@ def strip_bare_mention_markers(text: str) -> str:
     """Remove any signed or legacy `[只@了你...]` markers (for archive cleanup)."""
     if not text:
         return ""
-    return _ANY_BARE_MENTION_RE.sub("", str(text)).strip()
+    s = str(text)
+    if "[只@了你" not in s:
+        return s.strip()
+    return _ANY_BARE_MENTION_RE.sub("", s).strip()
 
 
 def strip_bare_mention_marker(text: str) -> tuple[str, bool]:
@@ -1076,6 +1115,9 @@ def napcat_api_post(
         return False, None, "无效的 NAPCAT_HTTP_URL"
     if (parsed_base.scheme or "").lower() not in ("http", "https") or not parsed_base.hostname:
         return False, None, "无效的 NAPCAT_HTTP_URL 协议或主机"
+    raw_base_host, _base_port = _parse_strict_authority(parsed_base.netloc)
+    if not raw_base_host:
+        return False, None, "无效的 NAPCAT_HTTP_URL 主机或端口"
 
     url = f"{base_url}/{str(endpoint or '').lstrip('/')}"
     data = json.dumps(payload if payload is not None else {}, ensure_ascii=False).encode("utf-8")
@@ -1149,6 +1191,12 @@ def verify_dm_msg_ownership(
 # Strict Public IP / URL Validation & Safe Redirect Download (SSRF Protection)
 # ---------------------------------------------------------------------------
 
+_IPV6_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+_IPV6_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV6_V4_COMPAT_NET = ipaddress.ip_network("::/96")
+_IPV6_V4_TRANSLATED_NET = ipaddress.ip_network("::ffff:0:0:0/96")
+
+
 def _ip_obj_is_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
@@ -1158,6 +1206,18 @@ def _ip_obj_is_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
         if ip.teredo is not None:
             server_ip, client_ip = ip.teredo
             if not _ip_obj_is_public(server_ip) or not _ip_obj_is_public(client_ip):
+                return False
+        if ip in _IPV6_NAT64_LOCAL_NET:
+            if not _ip_obj_is_public(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)):
+                return False
+            return False
+        if ip in _IPV6_NAT64_NET or ip in _IPV6_V4_TRANSLATED_NET:
+            if not _ip_obj_is_public(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)):
+                return False
+        if ip in _IPV6_V4_COMPAT_NET:
+            if ip.is_loopback or ip.is_unspecified:
+                return False
+            if not _ip_obj_is_public(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)):
                 return False
     if (
         not ip.is_global
@@ -1188,6 +1248,69 @@ def is_public_ip(ip_str: str) -> bool:
     return _ip_obj_is_public(ip)
 
 
+def _parse_strict_authority(netloc: str) -> tuple[str | None, int | None]:
+    """Parse URL authority into `(raw_host, port_or_None)` rejecting non-ASCII/invalid ports."""
+    nl = str(netloc or "").strip()
+    if not nl or any(ch in nl for ch in ("@", " ", "\t", "\r", "\n", "\\", "/", "?", "#")):
+        return None, None
+    if nl.startswith("["):
+        end = nl.find("]")
+        if end == -1:
+            return None, None
+        host = nl[1:end].strip()
+        rest = nl[end + 1:]
+        if not host:
+            return None, None
+        if not rest:
+            return host, None
+        if not rest.startswith(":"):
+            return None, None
+        port_s = rest[1:]
+        if not (port_s.isascii() and _ASCII_PORT_RE.match(port_s)):
+            return None, None
+        port = int(port_s)
+        return (host, port) if 1 <= port <= 65535 else (None, None)
+    if ":" in nl:
+        host, port_s = nl.rsplit(":", 1)
+        if not host or ":" in host or not (port_s.isascii() and _ASCII_PORT_RE.match(port_s)):
+            return None, None
+        port = int(port_s)
+        return (host, port) if 1 <= port <= 65535 else (None, None)
+    return nl, None
+
+
+def _normalize_ascii_host(host: str) -> str | None:
+    """Validate and IDNA-normalize a hostname to canonical lowercase ASCII.
+
+    Rejects fullwidth/ideographic dots, non-ASCII digits, halfwidth/fullwidth ASCII forms,
+    control/format/whitespace Unicode characters, and invalid IDNA labels.
+    """
+    h = str(host or "").strip().strip("[]").lower()
+    if not h:
+        return None
+    if not h.isascii():
+        for ch in h:
+            if ch in _FULLWIDTH_HOST_DOTS:
+                return None
+            if not ch.isascii():
+                if ch.isdigit() or ("\uff01" <= ch <= "\uff5e"):
+                    return None
+                if unicodedata.category(ch) in _DISALLOWED_HOST_UNICODE_CATS:
+                    return None
+        try:
+            h = h.encode("idna").decode("ascii").lower()
+        except (UnicodeError, ValueError):
+            return None
+    if ".." in h or h.startswith("."):
+        return None
+    h = h.rstrip(".")
+    if not h or not h.isascii():
+        return None
+    if any(ord(c) <= 32 or ord(c) == 127 for c in h):
+        return None
+    return h
+
+
 def _resolve_and_validate_public_url(
     url: str,
     resolve_dns: bool = True,
@@ -1201,14 +1324,15 @@ def _resolve_and_validate_public_url(
     """
     if not isinstance(url, str):
         return None, "无效的链接格式"
-    u = url.strip()
-    if not u or len(u) > 2048:
+    if not url or len(url) > 2048:
         return None, "链接为空或长度超限"
-    if any(ord(c) < 32 or ord(c) == 127 for c in u):
-        return None, "链接包含非法控制字符"
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F or c.isspace() for c in url):
+        return None, "链接包含非法控制字符或空白"
+    if "\\" in url.split("?", 1)[0].split("#", 1)[0]:
+        return None, "链接包含非法反斜杠"
+    u = url
     try:
         parsed = urllib.parse.urlparse(u)
-        port = parsed.port
     except ValueError:
         return None, "无效的链接端口"
     except Exception:
@@ -1218,16 +1342,22 @@ def _resolve_and_validate_public_url(
     if scheme not in ("http", "https"):
         return None, "仅允许 HTTP/HTTPS 协议"
 
-    if parsed.username is not None or parsed.password is not None:
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
         return None, "禁止在公网链接中携带凭据"
+
+    raw_host, port = _parse_strict_authority(parsed.netloc)
+    if not raw_host:
+        return None, "无效的链接主机名或端口"
 
     eff_port = port if port is not None else (443 if scheme == "https" else 80)
     if eff_port not in allowed_ports:
         return None, f"禁止访问非标准端口 ({eff_port})"
 
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if "%" in raw_host:
+        return None, "链接主机名禁止包含 IPv6 区域标识或百分号字符"
+    host = _normalize_ascii_host(raw_host)
     if not host:
-        return None, "链接缺少主机名"
+        return None, "链接包含无效或非法的非 ASCII 主机名"
     if host in _BLOCKED_HOSTNAMES or any(host.endswith(suf) for suf in _BLOCKED_HOST_SUFFIXES):
         return None, "链接指向禁止访问的本机/内网域名"
 
@@ -1242,19 +1372,23 @@ def _resolve_and_validate_public_url(
             return None, "链接指向非公网 IP 地址"
         resolved_ips.append(str(ip_obj))
     except ValueError:
-        pass
+        if ":" in host:
+            return None, "链接包含无效的 IPv6 地址字面量"
 
-    # 2. Non-standard IPv4 encodings (decimal 2130706433, hex 0x7f000001, octal, shorthand 127.1)
+    # 2. Non-standard IPv4 encodings (decimal 2130706433, hex 0x7f000001, octal 010.0.0.1, shorthand 127.1)
     if not is_ip_literal:
         try:
             packed = socket.inet_aton(host)
+        except OSError:
+            packed = None
+        if packed is not None:
             dotted = socket.inet_ntoa(packed)
+            if dotted != host:
+                return None, "链接禁止使用非标准 IPv4 字面量"
             is_ip_literal = True
             if not is_public_ip(dotted):
                 return None, "链接指向非公网 IP 地址"
             resolved_ips.append(dotted)
-        except OSError:
-            pass
 
     # 3. Single DNS resolution: EVERY returned address MUST be strictly public unicast
     if not is_ip_literal and resolve_dns:
@@ -1403,7 +1537,7 @@ def download_safe_public_bytes(
     total_timeout = max(0.5, float(timeout or 6.0))
     deadline = time.monotonic() + total_timeout
     max_hops = max(0, int(max_redirects))
-    current_url = str(url or "").strip()
+    current_url = url if isinstance(url, str) else ""
     ssl_ctx: ssl.SSLContext | None = None
     initial_origin: tuple[str, str, int] | None = None
 
