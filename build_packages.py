@@ -685,6 +685,9 @@ def _stage_common(stage_root):
         os.path.join(tpl_dir, "README_PACKAGE.md"),
         os.path.join(stage_root, "README.md"),
     )
+    ai_install_md = os.path.join(PROJECT_DIR, "AI_INSTALL.md")
+    if os.path.isfile(ai_install_md):
+        _copy_file(ai_install_md, os.path.join(stage_root, "AI_INSTALL.md"))
     license_file = os.path.join(PROJECT_DIR, "LICENSE")
     if os.path.isfile(license_file):
         _copy_file(license_file, os.path.join(stage_root, "LICENSE"))

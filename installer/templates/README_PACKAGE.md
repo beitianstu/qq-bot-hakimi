@@ -1,4 +1,4 @@
-# QQ 机器人「哈基米」一键部署包（v2.0 原生架构版）
+# QQ 机器人「哈基米」一键部署包（v2.2 原生架构版）
 
 > 基于 **NapCatQQ（OneBot v11）+ 纯原生 Python 3.9+ 异步三进程引擎（Architecture B）+ Antigravity CLI（ACP）** 的高拟真 QQ 群聊与个人助手机器人，彻底移除旧版 Go `cc-connect` 二进制，零第三方运行依赖；自带本地可视化 Web 控制台与一键懒人启动器，支持 **macOS（Apple Silicon / Intel）** 与 **Windows 10/11**。
 
@@ -6,13 +6,14 @@
 
 ## 核心特性
 
-- **纯原生 Python 异步三进程架构**：由 `hakimi-supervisor` 守护 `hakimi-core`（直连 NapCat WS/HTTP + 原生异步 ACP 会话池 + Control API `:9820`）与 `hakimi-worker`（全局单例后台 LLM 执行器），崩溃指数退避自动恢复且互不影响；不再包含 Go 二进制文件，体积更轻量，Windows 不再触发杀毒软件误报。
-- **高拟真自然聊天 & Prompt V4**：内置「哈基米」人设，默认安静潜水、被点名及时响应、自然顺着接梗、口语化断句与口癖去重；Prompt V4 顶部静态规则保 KV Cache，配合 8 张按需技能卡、20 轮无感洗白压缩以及严格 `<reply>` / `<silent/>` / `<lookup>` 结构化出站防泄露守卫。
+- **纯原生 Python 异步三进程架构**：由 `hakimi-supervisor` 守护 `hakimi-core`（直连 NapCat WS/HTTP + 原生异步 ACP 会话池 + Control API `:9820` 与实时告警 SSE）与 `hakimi-worker`（全局单例后台 LLM 执行器），崩溃指数退避自动恢复且互不影响；不再包含 Go 二进制文件，体积更轻量，Windows 不再触发杀毒软件误报。
+- **未读消息窗口、跨人排队合并与多气泡分段回复（v2.2）**：每次唤醒仅带入上次会话水位线后的未读消息（默认最多 10 条，超出给系统省略提示并过滤机器人自身旧发言）；忙碌期间多人连续 `@` 按权限档位自动合批处理并保留各自引用与配图；支持 `[[QQ:split]]` 多气泡分段回复，逐人精准引用发出并共享每轮安全与配额上限。
+- **高拟真自然聊天、只读 MCP 查表与 QQ 语音（v2.1 ~ v2.2）**：内置「哈基米」人设，支持按群定时续聊（60 秒滚动窗）与固定间隔潜水打包；Prompt V4 顶部静态规则保 KV Cache，配合 8 张按需技能卡、本地受限只读 MCP `qq_lookup`（支持聊天记录关键词/发言人/分页/回看原图）、30 轮 / 40k 上下文分段全覆盖换会话摘要，以及 WebUI 本地上传/试听发送 QQ 语音（PTT）。
 - **Memory Engine V3（SQLite Schema v5）& 历史自主翻查**：由 `memory_engine/` 驱动（`data/memory.db`），具备不可变账本、单写入闸门、确定性防反馈污染防火墙、Wiki 知识页、L0/L1/L2 四通道混合召回、群共享记忆、夜间 Sleep 自动整理与 DLQ 死信队列管理，**群聊与私聊记忆严格隔离**；配合 `data/runtime.db` 本地 FTS5 归档与 NapCat 分页回溯，遗忘前文时可自主翻查历史聊天记录。
-- **19 项模块化插件 & 22 项细粒度 QQ 权限（热生效）**：`bot_plugins.py` 管理 19 项可选功能插件与 Token 省流预设（第三方插件隔离在无密钥子进程运行）；`bot_permissions.py` + `hakimi/qq/actions.py` 提供 22 项 QQ 动作权限（撤回、@人、发图、表情包库、戳一戳、贴表情、群管、入群审批、历史/Wiki 查表等）按身份与按群精细控制，三阶段原子出站防越权。
+- **19 项模块化插件、22 项细粒度权限与全量配置热加载**：`bot_plugins.py` 管理 19 项可选功能插件与 Token 省流预设（第三方插件隔离在无密钥子进程运行）；`bot_permissions.py` + `hakimi/qq/actions.py` 提供 22 项 QQ 动作权限按身份与按群精细控制；绝大部分 `bot.env` 配置保存后下一轮立即热生效，仅 13 项启动期连接/路径/进程池配置需要重启。
 - **智能复读与长消息防刷屏**：识别群友连续复读（含表情包与图片）并由模型决定是否原样跟风；长回复自动转为“合并转发聊天记录”卡片发出。
 - **严格的双层沙箱与纵深安全模型**：管理员私聊可读写工作目录、写代码、跑命令（且支持污染追踪防高危出站动作）；群聊与普通人私聊全程隔离在 `chat-sandbox/`，仅允许经严格校验的只读联网搜索。
-- **本地可视化 Web 控制台**：内置纯 Python WebUI（`http://127.0.0.1:8765`，带本地 Token 鉴权与 CSRF 防护），一站式管理运行状态、QQ 扫码、24 小时回复与 Token 统计、会话、入群审批、表情包库、人设编辑、长期记忆/Wiki/DLQ、插件开关、QQ 权限、行为配置与实时日志流。
+- **本地可视化 Web 控制台**：内置纯 Python WebUI（`http://127.0.0.1:8765`，带本地 Token 鉴权与 CSRF 防护），一站式管理运行状态、QQ 扫码、实时告警 SSE、换会话统计、24 小时回复与 Token 用量、会话与语音发送、入群审批、表情包库、人设编辑、长期记忆/Wiki/DLQ、插件开关、QQ 权限、行为配置与实时日志流。
 - **全本地回环监听**：NapCat、Core Control API、Web 控制台全部只监听 `127.0.0.1`，同一 Wi-Fi / 局域网内其他设备无法访问。
 
 ---
@@ -23,12 +24,13 @@
 QQ ⇄ NapCat（Docker 容器或 Windows 原生版；仅绑 127.0.0.1: 3000 HTTP / 3001 WS / 6099 WebUI）
         ⇅ OneBot v11 WebSocket + Keep-Alive HTTP
      hakimi-core（python3 -m hakimi.daemons.core；内嵌 Control API 127.0.0.1:9820 + SSE）
-        ├─ hakimi/qq/    ──▶ 三轨消息解耦、单权威并发调度、潜水退避、复读协同、Prompt V4、只读查表与原子出站
+        ├─ hakimi/qq/    ──▶ 三轨消息解耦、单权威并发调度/定时续聊潜水/跨人合批/复读协同、
+        │                    Prompt V4 未读窗口与媒体 V2、只读 MCP 查表与原子多气泡/语音出站
         ├─ hakimi/acp/   ──▶ 原生异步 ACP 会话池（群聊复用池 + 管理员私聊隔离池）、双层沙箱、按需 Pillow 子进程
         └─ hakimi/infra/ ──▶ 结构化出站信封、静音/CoT/上游报错防泄露、防 SSRF 下载器、第三方插件隔离宿主
 
      hakimi-worker（python3 -m hakimi.daemons.worker；全局单例后台 LLM 执行器）
-        └─ 消费 runtime.db:worker_jobs：窗口记忆提炼 + DLQ、夜间 Sleep、第 20 轮预洗白摘要、表情包自动标注、WAL 维护
+        └─ 消费 runtime.db:worker_jobs：窗口记忆提炼 + DLQ、夜间 Sleep、分段全覆盖换会话摘要、表情包自动标注、WAL 维护
 
 数据存储：data/runtime.db（消息归档/会话/表情包/Token/任务队列）+ data/memory.db（Memory Engine V3 Schema v5）
 Web 控制台：webui/（仅监听 127.0.0.1:8765，Token + CSRF 保护）
@@ -38,6 +40,8 @@ Web 控制台：webui/（仅监听 127.0.0.1:8765，Token + CSRF 保护）
 ---
 
 ## 一键安装与启动
+
+> **想让 AI 编程助手帮你自动部署？** 如果你在电脑上使用 Antigravity / Claude Code / Cursor 等 AI 助手，解压本包后直接让 AI 阅读同目录的 **[AI_INSTALL.md](./AI_INSTALL.md)** 并按步骤执行即可（全流程仅 Google 授权与 QQ 扫码两处需要你本人操作）。
 
 ### macOS（Apple Silicon / Intel）
 
