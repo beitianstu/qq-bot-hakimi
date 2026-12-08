@@ -52,6 +52,32 @@ class QQActionsPlugin(BotPlugin):
 
     settings_schema = (
         {
+            "key": "autonomous_poke_cooldown_secs",
+            "label": "每群自主戳冷却（秒）",
+            "type": "int", "min": 0, "max": 3600, "default": 240,
+        },
+        {
+            "key": "enable_proactive_poke",
+            "label": "后台偶尔戳活跃群友",
+            "type": "bool", "default": True,
+            "description": "仅在北京时间白天运行，直接调用戳一戳接口，无需唤醒模型。",
+        },
+        {
+            "key": "proactive_poke_min_interval_mins",
+            "label": "每群后台主动戳最短间隔（分钟）",
+            "type": "int", "min": 15, "max": 480, "default": 60,
+        },
+        {
+            "key": "proactive_poke_chance",
+            "label": "后台主动戳触发概率",
+            "type": "float", "min": 0.0, "max": 1.0, "default": 0.25,
+        },
+        {
+            "key": "proactive_poke_min_affinity",
+            "label": "后台主动戳的最低好感度",
+            "type": "int", "min": 0, "max": 100, "default": 5,
+        },
+        {
             "key": "include_denied_list",
             "label": "在提示词中列出「本轮已禁止动作」清单",
             "type": "bool",

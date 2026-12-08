@@ -12,6 +12,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
+from hakimi.infra.http import LoopbackHTTPHandler
+
 from hakimi.infra import env as _infra_env
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -38,6 +40,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 _NO_PROXY_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
+    LoopbackHTTPHandler(),
     _NoRedirectHandler(),
 )
 

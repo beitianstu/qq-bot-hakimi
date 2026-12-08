@@ -71,6 +71,8 @@ try:
 except ImportError:
     bot_runner = None
 
+from hakimi.infra.http import LoopbackHTTPHandler, LoopbackHTTPSHandler
+
 PROJECT_DIR = stores.PROJECT_DIR
 DATA_DIR = stores.DATA_DIR
 RUN_DIR = os.path.join(DATA_DIR, "run")
@@ -100,21 +102,16 @@ _docker_cache_lock = threading.Lock()
 _docker_cache = {"ts": 0.0, "data": None}
 _DOCKER_CACHE_TTL = 10.0
 
-# 2.5-second thread-safe cache for Windows PowerShell process queries
-_win_proc_cache_lock = threading.Lock()
-_win_proc_cache = {"ts": 0.0, "procs": {}}
-_WIN_PROC_CACHE_TTL = 2.5
-
-# 3-second thread-safe cache for inspect_processes()
+# Single-flight process enumeration. State locks only protect lookup and publication.
 _proc_cache_lock = threading.Lock()
-_proc_cache = {"ts": 0.0, "data": None}
-_PROC_CACHE_TTL = 3.0
+_proc_compute_lock = threading.Lock()
+_proc_cache = {"ts": 0.0, "data": None, "generation": 0}
+_PROC_CACHE_TTL = 7.0
 
-# 3-second thread-safe cache for get_overview() (+ single-flight compute lock)
 _overview_cache_lock = threading.Lock()
 _overview_compute_lock = threading.Lock()
-_overview_cache = {"ts": 0.0, "data": None}
-_OVERVIEW_CACHE_TTL = 3.0
+_overview_cache = {"ts": 0.0, "data": None, "generation": 0}
+_OVERVIEW_CACHE_TTL = 10.0
 
 # 15-second thread-safe cache for get_analytics() keyed by runtime.db stat + local hour
 _analytics_cache_lock = threading.Lock()
@@ -139,6 +136,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 _LOCAL_HTTP_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
+    LoopbackHTTPHandler(),
+    LoopbackHTTPSHandler(),
     _NoRedirectHandler(),
 )
 
@@ -292,19 +291,14 @@ _extract_url_port = bot_env.port_from_url
 
 
 def _invalidate_proc_cache():
-    with _win_proc_cache_lock:
-        _win_proc_cache["ts"] = 0.0
-        _win_proc_cache["procs"] = {}
     with _proc_cache_lock:
-        _proc_cache["ts"] = 0.0
-        _proc_cache["data"] = None
+        _proc_cache.update(ts=0.0, data=None, generation=_proc_cache["generation"] + 1)
 
 
 def invalidate_overview_cache():
-    """Clear the short-lived server-side /api/overview TTL cache."""
+    """Invalidate /api/overview without blocking on an in-flight refresh."""
     with _overview_cache_lock:
-        _overview_cache["ts"] = 0.0
-        _overview_cache["data"] = None
+        _overview_cache.update(ts=0.0, data=None, generation=_overview_cache["generation"] + 1)
 
 
 def _read_pid_file(path):
@@ -1952,11 +1946,6 @@ def _query_processes_posix():
 
 
 def _query_processes_windows():
-    now = time.monotonic()
-    with _win_proc_cache_lock:
-        if _win_proc_cache["ts"] > 0 and (now - _win_proc_cache["ts"]) < _WIN_PROC_CACHE_TTL:
-            return {pid: dict(info) for pid, info in _win_proc_cache["procs"].items()}
-
     procs = {}
     ps_cmd = (
         "Get-CimInstance Win32_Process | "
@@ -2009,10 +1998,7 @@ def _query_processes_windows():
     except Exception:
         pass
 
-    with _win_proc_cache_lock:
-        _win_proc_cache["ts"] = time.monotonic()
-        _win_proc_cache["procs"] = procs
-    return {pid: dict(info) for pid, info in procs.items()}
+    return procs
 
 
 def _synthetic_proc(pid):
@@ -2046,17 +2032,41 @@ def _find_native_proc(procs, pid_file_name, cmd_marker):
     return None
 
 
-def inspect_processes(force=False):
-    """Inspect native hakimi processes cross-checked against data/run/*.pid (3s TTL cache)."""
-    now_mono = time.monotonic()
-    with _proc_cache_lock:
-        if (
-            not force
-            and _proc_cache["data"] is not None
-            and (now_mono - _proc_cache["ts"]) < _PROC_CACHE_TTL
-        ):
-            return copy.deepcopy(_proc_cache["data"])
+def _cached_status(cache, state_lock, compute_lock, ttl, compute, force):
+    def cached_data():
+        with state_lock:
+            if (time.monotonic() - cache["ts"]) < ttl:
+                return cache["data"]
+        return None
 
+    if not force:
+        cached = cached_data()
+        if cached is not None:
+            return copy.deepcopy(cached)
+    with compute_lock:
+        if not force:
+            cached = cached_data()
+            if cached is not None:
+                return copy.deepcopy(cached)
+        with state_lock:
+            generation = cache["generation"]
+        result = compute()
+        snapshot = copy.deepcopy(result)
+        with state_lock:
+            if cache["generation"] == generation:
+                cache.update(ts=time.monotonic(), data=snapshot)
+        return result
+
+
+def inspect_processes(force=False):
+    """Inspect native daemons using a seven-second cache, or enumerate again on demand."""
+    return _cached_status(
+        _proc_cache, _proc_cache_lock, _proc_compute_lock,
+        _PROC_CACHE_TTL, _inspect_processes_uncached, force,
+    )
+
+
+def _inspect_processes_uncached():
     procs = _query_processes_windows() if os.name == "nt" else _query_processes_posix()
     hakimi_sup = _find_native_proc(procs, "hakimi-supervisor.pid", "hakimi.daemons.runner")
     hakimi_core = _find_native_proc(procs, "hakimi-core.pid", "hakimi.daemons.core")
@@ -2073,9 +2083,6 @@ def inspect_processes(force=False):
         "acp_wrappers": [],
         "acp_total_rss_mb": 0.0,
     }
-    with _proc_cache_lock:
-        _proc_cache["ts"] = time.monotonic()
-        _proc_cache["data"] = copy.deepcopy(result)
     return result
 
 
@@ -3250,33 +3257,23 @@ def _get_overview_silence_judge_summary(env, judge_mode, judge_model):
 
 
 def get_overview(force=False):
-    now_mono = time.monotonic()
-    with _overview_cache_lock:
-        if (
-            not force
-            and _overview_cache["data"] is not None
-            and (now_mono - _overview_cache["ts"]) < _OVERVIEW_CACHE_TTL
-        ):
-            return copy.deepcopy(_overview_cache["data"])
-
-    with _overview_compute_lock:
-        now_mono2 = time.monotonic()
-        with _overview_cache_lock:
-            if (
-                not force
-                and _overview_cache["data"] is not None
-                and (now_mono2 - _overview_cache["ts"]) < _OVERVIEW_CACHE_TTL
-            ):
-                return copy.deepcopy(_overview_cache["data"])
-        return _compute_overview_locked()
+    return _cached_status(
+        _overview_cache, _overview_cache_lock, _overview_compute_lock,
+        _OVERVIEW_CACHE_TTL, _compute_overview, force,
+    )
 
 
-def _compute_overview_locked():
+def _compute_overview():
+    # Process enumeration is independent of NapCat, session and storage reads.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return _build_overview(pool.submit(inspect_processes))
+
+
+def _build_overview(processes):
     env = stores.parse_bot_env()
     core_port = _core_api_port(env)
     webui_meta = stores.get_napcat_webui_meta()
 
-    procs = inspect_processes()
     login_info = napcat_get_login_info()
     nc_status = napcat_get_status()
     nc_groups = napcat_get_group_list()
@@ -3342,6 +3339,7 @@ def _compute_overview_locked():
         "error": login_info.get("error") or nc_status.get("error") or "",
     }
 
+    procs = processes.result()
     sup_proc = procs.get("hakimi_supervisor")
     core_proc = procs.get("hakimi_core")
     worker_proc = procs.get("hakimi_worker")
@@ -3763,9 +3761,6 @@ def _compute_overview_locked():
         },
         "recent_events": recent_tail,
     }
-    with _overview_cache_lock:
-        _overview_cache["ts"] = time.monotonic()
-        _overview_cache["data"] = copy.deepcopy(result)
     return result
 
 
@@ -3844,6 +3839,7 @@ def _run_control_locked(act, action):
 
     if act in ("reload-cc-connect", "reload-core", "restart-ws-guard"):
         ok, data = control_client.reload_core()
+        _invalidate_proc_cache()
         invalidate_overview_cache()
         if ok:
             return {

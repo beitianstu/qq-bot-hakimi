@@ -19,6 +19,7 @@ Subcommands:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
 import json
@@ -77,6 +78,7 @@ if __name__ == "__main__":
         os.environ.setdefault("BOT_ENV_FILE", os.path.join(_cli_project_dir, "bot.env"))
 
 import bot_env  # noqa: E402
+from hakimi.infra.http import loopback_connect_timeout  # noqa: E402
 from bot_core import proc_util as _proc_util  # noqa: E402
 from bot_core import safe_primitives as _safe_primitives  # noqa: E402
 from bot_core import sandbox_sync as _sandbox_sync  # noqa: E402
@@ -469,6 +471,9 @@ def validate_config(project_dir, **_ignored):
         if bad_admins:
             problems.append(f"bot.env 里 ADMIN_QQ_IDS 包含非数字 QQ 号：{','.join(bad_admins)}")
 
+    if str(env.get("ACP_AGENT") or "agy").strip().lower() not in ("agy", "dsh"):
+        problems.append("ACP_AGENT 必须为 agy 或 dsh")
+
     if not str(env.get("NAPCAT_TOKEN") or "").strip():
         problems.append("bot.env 里 NAPCAT_TOKEN 为空")
 
@@ -654,7 +659,9 @@ def _cmdline_matches_role_and_project(cmdline, role="", project_dir=""):
     return True
 
 
-def _verify_pid_identity(pid, expected_meta=None, expected_role="", expected_project_dir="", proc=None):
+def _verify_pid_identity(
+    pid, expected_meta=None, expected_role="", expected_project_dir="", proc=None, *, cmdline_lookup=None,
+):
     """Verify ``pid`` still belongs to the expected managed process (prevents PID reuse kills)."""
     try:
         pid = int(pid)
@@ -677,7 +684,7 @@ def _verify_pid_identity(pid, expected_meta=None, expected_role="", expected_pro
                 return False
             ct_verified = True
 
-    cmdline = _get_process_cmdline(pid)
+    cmdline = (cmdline_lookup or _get_process_cmdline)(pid)
     if cmdline is not None:
         return _cmdline_matches_role_and_project(cmdline, role=role, project_dir=proj)
 
@@ -688,7 +695,7 @@ def _verify_pid_identity(pid, expected_meta=None, expected_role="", expected_pro
     return True
 
 
-def _is_managed_pid_alive(pid_path, role="", project_dir=""):
+def _is_managed_pid_alive(pid_path, role="", project_dir="", *, cmdline_lookup=None):
     """Read ``pid_path`` and return ``(pid, meta)`` iff the live process matches expected identity."""
     meta = _read_pid_meta(pid_path)
     if not meta:
@@ -696,7 +703,9 @@ def _is_managed_pid_alive(pid_path, role="", project_dir=""):
     pid = meta["pid"]
     if not file_lock.is_pid_alive(pid):
         return None, None
-    if not _verify_pid_identity(pid, expected_meta=meta, expected_role=role, expected_project_dir=project_dir):
+    if not _verify_pid_identity(
+        pid, expected_meta=meta, expected_role=role, expected_project_dir=project_dir, cmdline_lookup=cmdline_lookup,
+    ):
         return None, None
     return pid, meta
 
@@ -863,7 +872,50 @@ def terminate_pid(
     return not _is_alive_reaping(pid, proc=proc)
 
 
-def _find_matching_pids(required_substrings, exclude_substrings=(), required_regexes=()):
+def _list_process_command_lines():
+    rows = []
+    if os.name != "nt":
+        for ps_col in ("command=", "args="):
+            try:
+                proc = subprocess.run(
+                    ["ps", "-ww", "-eo", f"pid=,{ps_col}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if proc.returncode != 0:
+                    continue
+                for line in proc.stdout.splitlines():
+                    m = re.match(r"^\s*([0-9]+)\s+(.*)$", line)
+                    if not m:
+                        continue
+                    pid_i = int(m.group(1))
+                    rows.append((pid_i, m.group(2)))
+                return rows
+            except Exception:
+                continue
+        return rows
+
+    try:
+        ps_cmd = (
+            "Get-CimInstance Win32_Process | "
+            "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
+        )
+        res_ps = _proc_util.run_powershell_utf8(ps_cmd, timeout=5.0)
+        if res_ps.returncode == 0:
+            for line in (res_ps.stdout or "").splitlines():
+                if "\t" not in line:
+                    continue
+                pid_s, cmd_s = line.split("\t", 1)
+                if _is_ascii_digits(pid_s):
+                    pid_i = int(pid_s.strip())
+                    rows.append((pid_i, cmd_s))
+    except Exception:
+        pass
+    return rows
+
+
+def _find_matching_pids(required_substrings, exclude_substrings=(), required_regexes=(), *, process_rows=None):
     """Discover running PIDs whose command line matches all required substrings & regexes."""
     me = os.getpid()
     req_norm = [os.path.normcase(str(s)) for s in required_substrings if s]
@@ -883,61 +935,24 @@ def _find_matching_pids(required_substrings, exclude_substrings=(), required_reg
             return False
         return all(rx.search(cmd_raw) for rx in req_res)
 
-    found = []
-    if os.name != "nt":
-        for ps_col in ("command=", "args="):
-            try:
-                proc = subprocess.run(
-                    ["ps", "-ww", "-eo", f"pid=,{ps_col}"],
-                    capture_output=True,
-                    text=True,
-                    timeout=3.0,
-                )
-                if proc.returncode != 0:
-                    continue
-                for line in proc.stdout.splitlines():
-                    m = re.match(r"^\s*([0-9]+)\s+(.*)$", line)
-                    if not m:
-                        continue
-                    pid_i = int(m.group(1))
-                    if pid_i != me and _matches(m.group(2)):
-                        found.append(pid_i)
-                return found
-            except Exception:
-                continue
-        return found
-
-    try:
-        ps_cmd = (
-            "Get-CimInstance Win32_Process | "
-            "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
-        )
-        res_ps = _proc_util.run_powershell_utf8(ps_cmd, timeout=5.0)
-        if res_ps.returncode == 0:
-            for line in (res_ps.stdout or "").splitlines():
-                if "\t" not in line:
-                    continue
-                pid_s, cmd_s = line.split("\t", 1)
-                if _is_ascii_digits(pid_s):
-                    pid_i = int(pid_s.strip())
-                    if pid_i != me and _matches(cmd_s):
-                        found.append(pid_i)
-    except Exception:
-        pass
-    return found
+    rows = _list_process_command_lines() if process_rows is None else process_rows
+    return [pid for pid, cmd in rows if pid != me and _matches(cmd)]
 
 
-def _find_orphan_webui_pids(project_dir, port=None):
+def _find_orphan_webui_pids(project_dir, port=None, *, process_rows=None):
     """Find running webui.server processes belonging to this project/port (word-bounded port match)."""
     p = _paths(project_dir)
     found = []
     seen = set()
+    if process_rows is None:
+        process_rows = _list_process_command_lines()
 
     def _collect(req, regexes=()):
         for pid in _find_matching_pids(
             required_substrings=req,
             exclude_substrings=["bot_runner.py"],
             required_regexes=regexes,
+            process_rows=process_rows,
         ):
             if pid not in seen:
                 seen.add(pid)
@@ -953,7 +968,7 @@ def _find_orphan_webui_pids(project_dir, port=None):
 
 def _tcp_port_open(host, port, timeout=0.5):
     try:
-        with socket.create_connection((host, int(port)), timeout=timeout):
+        with socket.create_connection((host, int(port)), timeout=loopback_connect_timeout(host, timeout)):
             return True
     except OSError:
         return False
@@ -1016,7 +1031,7 @@ def _compile_sandbox_artifacts(project_dir, src_path):
 def sync_sandbox(project_dir, quiet=False, *, builtins_only=True):
     """Atomically compile and sync workspace/GEMINI.md -> chat-sandbox/GEMINI.md & hajimi-chat.md."""
     p = _paths(project_dir)
-    src = p["workspace_gemini"]
+    src, _, _ = bot_env.persona_paths(p["root"], env=parse_bot_env(p["env"]))
     if not os.path.isfile(src):
         if not quiet:
             print(f"提示：找不到 {src}，跳过人设沙箱同步。", file=sys.stderr)
@@ -1035,7 +1050,7 @@ def sync_sandbox(project_dir, quiet=False, *, builtins_only=True):
 
     if not quiet:
         if res.get("changed"):
-            print("已将 workspace/GEMINI.md 按当前插件配置同步到 chat-sandbox/GEMINI.md 与精简 Agent（hajimi-chat.md）")
+            print("已将当前人设与插件配置同步到 chat-sandbox/GEMINI.md 和 hajimi-chat.md")
         else:
             print("chat-sandbox/GEMINI.md 与精简 Agent 已与当前人设及插件配置一致，无需更新。")
     return True
@@ -1692,33 +1707,47 @@ def collect_status(project_dir):
     env_cfg = parse_bot_env(p["env"])
 
     webui_host, webui_port, webui_disp_host, webui_url = _webui_settings(p["root"])
-    webui_pid, _ = _is_managed_pid_alive(p["pid_webui"], role="webui", project_dir=p["root"])
-    if not webui_pid:
-        webui_orphans = _find_orphan_webui_pids(p["root"], port=webui_port)
-        webui_pid = webui_orphans[0] if webui_orphans else None
-    webui_alive = bool(webui_pid)
-
     napcat_http_port, napcat_ws_port, napcat_webui_port = _napcat_ports(p["root"], env_cfg)
     core_api_port = _parse_port_int(env_cfg.get("CORE_API_PORT"), 9820)
-
-    try:
-        from hakimi.daemons import runner as _native_runner
-        nat = _native_runner.native_status(p["root"])
-    except Exception:
-        nat = {
-            "engine": "native",
-            "supervisor": {"running": False, "pid": None},
-            "core": {"running": False, "pid": None, "api_port": core_api_port, "api_reachable": False},
-            "worker": {"running": False, "pid": None},
-        }
-
-    ports = {
-        "napcat_http": {"port": napcat_http_port, "reachable": _tcp_port_open("127.0.0.1", napcat_http_port)},
-        "napcat_ws": {"port": napcat_ws_port, "reachable": _tcp_port_open("127.0.0.1", napcat_ws_port)},
-        "napcat_webui": {"port": napcat_webui_port, "reachable": _tcp_port_open("127.0.0.1", napcat_webui_port)},
-        "core_api": {"port": core_api_port, "reachable": bool((nat.get("core") or {}).get("api_reachable"))},
-        "webui": {"port": webui_port, "reachable": _tcp_port_open(webui_disp_host, webui_port)},
+    endpoints = {
+        "napcat_http": ("127.0.0.1", napcat_http_port),
+        "napcat_ws": ("127.0.0.1", napcat_ws_port),
+        "napcat_webui": ("127.0.0.1", napcat_webui_port),
+        "webui": (webui_disp_host, webui_port),
     }
+
+    # Overlap the independent, bounded TCP probes with process discovery.
+    with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
+        probes = {name: pool.submit(_tcp_port_open, host, port) for name, (host, port) in endpoints.items()}
+        process_rows = None
+
+        def lookup_cmdline(pid):
+            nonlocal process_rows
+            process_rows = _list_process_command_lines()
+            return next((cmd for item_pid, cmd in process_rows if item_pid == pid and cmd.strip()), None)
+
+        webui_pid, _ = _is_managed_pid_alive(
+            p["pid_webui"], role="webui", project_dir=p["root"],
+            cmdline_lookup=lookup_cmdline if os.name == "nt" else None,
+        )
+        if not webui_pid:
+            webui_orphans = _find_orphan_webui_pids(p["root"], port=webui_port, process_rows=process_rows)
+            webui_pid = webui_orphans[0] if webui_orphans else None
+        webui_alive = bool(webui_pid)
+
+        try:
+            from hakimi.daemons import runner as _native_runner
+            nat = _native_runner.native_status(p["root"])
+        except Exception:
+            nat = {
+                "engine": "native",
+                "supervisor": {"running": False, "pid": None},
+                "core": {"running": False, "pid": None, "api_port": core_api_port, "api_reachable": False},
+                "worker": {"running": False, "pid": None},
+            }
+
+        ports = {name: {"port": port, "reachable": probes[name].result()} for name, (_, port) in endpoints.items()}
+        ports["core_api"] = {"port": core_api_port, "reachable": bool((nat.get("core") or {}).get("api_reachable"))}
 
     return {
         "timestamp": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -2247,6 +2276,19 @@ def cmd_doctor(project_dir):
         _line("FAIL", "3. Antigravity CLI (agy)", f"未找到可执行文件（当前解析：{agy_bin}）")
         next_steps.append("请先安装 Antigravity CLI (agy) 并完成登录，然后检查 bot.env 中的 AGY_BIN。")
 
+    if str(env_cfg.get("ACP_AGENT") or "agy").strip().lower() == "dsh" or env_cfg.get("ACP_AGENT_CMD"):
+        from hakimi.acp import backend as _acp_backend
+
+        try:
+            cmd, cwd = _acp_backend.launch_command(env_cfg, agy_bin=agy_bin)
+            cmd_ok = bool(_is_executable(cmd[0]) or shutil.which(cmd[0], path=env.get("PATH", "")))
+            cmd_ok = cmd_ok and (not cwd or os.path.isdir(cwd))
+        except (OSError, ValueError):
+            cmd_ok = False
+        core_ok = core_ok and cmd_ok
+        _line("OK" if cmd_ok else "FAIL", "3a. 聊天 ACP 后端",
+              "启动命令和目录可用" if cmd_ok else "请检查 ACP_AGENT_CMD、ACP_AGENT_CWD 以及后端安装")
+
     # 4. Core engine (pure-native)
     _line("OK", "4. 核心引擎 (CORE_ENGINE)", "原生 Python 引擎模式 (native)")
 
@@ -2266,7 +2308,7 @@ def cmd_doctor(project_dir):
         next_steps.append("运行配置向导生成或修复配置：python setup_wizard.py")
 
     # 6. Persona & chat-sandbox sync
-    ws_md = p["workspace_gemini"]
+    ws_md, _, _ = bot_env.persona_paths(p["root"], env=env_cfg)
     sb_md = p["sandbox_gemini"]
     if not os.path.isfile(ws_md):
         _line("WARN", "6. 人设与沙箱同步", f"缺少 {ws_md}（将无法加载自定义人设）")

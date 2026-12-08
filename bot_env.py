@@ -457,6 +457,11 @@ def env_bool(name, default=False, env=None):
     return bool(default)
 
 
+def persona_paths(project_dir, env=None):
+    from hakimi.infra.env import persona_paths as resolve
+    return resolve(project_dir, env=env)
+
+
 def load(path=None):
     target = ENV_FILE if path is None else path
     try:

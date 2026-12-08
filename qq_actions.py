@@ -15,6 +15,7 @@ Works together with ``bot_permissions.py`` to provide defense-in-depth:
 
 import base64
 from collections.abc import Mapping
+import json
 import os
 import posixpath
 import re
@@ -31,6 +32,7 @@ if _SCRIPT_DIR not in sys.path:
 import bot_env  # noqa: E402,F401
 from bot_core import safe_primitives as _safe_primitives  # noqa: E402
 from bot_core import text_sanitize as _text_sanitize  # noqa: E402
+from hakimi.infra import locks as _locks  # noqa: E402
 import bot_permissions  # noqa: E402
 import onebot_common  # noqa: E402
 
@@ -169,6 +171,92 @@ _last_meme_ts = {}
 def _log(msg):
     sys.stderr.write(f"[qq-actions] {msg}\n")
     sys.stderr.flush()
+
+
+def _group_poke_api(gid, uid, call_api):
+    payload = {"group_id": int(gid), "user_id": int(uid)}
+    result = call_api("group_poke", payload, timeout=4.0)
+    if not result[0]:
+        return call_api("send_poke", payload, timeout=4.0)
+    return result
+
+
+def _poke_state_path(project_dir, group_id):
+    return os.path.join(project_dir, "data", "autonomous_pokes", f"{group_id}.json")
+
+
+def _read_autonomous_poke_state(path):
+    try:
+        with open(path, encoding="utf-8") as state_file:
+            return json.load(state_file)
+    except FileNotFoundError:
+        return {}
+
+
+def _poke_wait_reason(state, now, cooldown_secs, background):
+    last = state.get("last_poke_at")
+    if cooldown_secs > 0 and last is not None and now - last < cooldown_secs:
+        return f"自主戳冷却中（{cooldown_secs}秒）"
+    if background and now < state.get("next_background_at", 0.0):
+        return "后台主动戳冷却中"
+    return ""
+
+
+def autonomous_poke_ready(group_id, *, background=False, project_dir=_SCRIPT_DIR):
+    """Read the shared per-group cooldown; the sender checks again under its lock."""
+    gid = str(group_id).strip()
+    if not gid.isascii() or not bot_permissions.is_valid_group_id(gid) or int(gid) == 0:
+        return False
+    try:
+        state = _read_autonomous_poke_state(_poke_state_path(project_dir, str(int(gid))))
+        cooldown = int(_plugin_setting("qq_actions", "autonomous_poke_cooldown_secs", 240))
+        return not _poke_wait_reason(state, time.time(), cooldown, background)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def send_autonomous_group_poke(group_id, user_id, *, napcat_call=None,
+                               next_background_delay=None, project_dir=_SCRIPT_DIR,
+                               minimum_cooldown_secs=0):
+    """Reserve one group poke across wrapper and guard processes before calling NapCat."""
+    gid, uid = str(group_id).strip(), str(user_id).strip()
+    if (not gid.isascii() or not bot_permissions.is_valid_group_id(gid) or int(gid) == 0
+            or not uid.isascii() or not _QQ_NUM_RE.fullmatch(uid) or int(uid) == 0):
+        return "failed", "无效的群号或目标 QQ"
+    path = _poke_state_path(project_dir, str(int(gid)))
+    try:
+        with _locks.file_lock(path + ".lock", timeout=0.5):
+            state = _read_autonomous_poke_state(path)
+            cooldown = max(minimum_cooldown_secs, int(_plugin_setting(
+                "qq_actions", "autonomous_poke_cooldown_secs", 240
+            )))
+            now = time.time()
+            wait = _poke_wait_reason(state, now, cooldown, next_background_delay is not None)
+            if wait:
+                return "blocked", wait
+
+            # Reserve before I/O so a process interruption cannot immediately repeat an uncertain poke.
+            recorded = {**state, "last_poke_at": now}
+            if next_background_delay is not None:
+                recorded["next_background_at"] = now + next_background_delay
+            _locks.atomic_write_json(path, recorded)
+            ok, _, error = _group_poke_api(gid, uid, napcat_call or _default_napcat_post)
+            if not ok:
+                _locks.atomic_write_json(path, state)
+                return "failed", error
+            finished = time.time()
+            recorded["last_poke_at"] = finished
+            if next_background_delay is not None:
+                recorded["next_background_at"] = finished + next_background_delay
+            try:
+                _locks.atomic_write_json(path, recorded)
+            except OSError as exc:
+                _log(f"Autonomous poke sent; completion time not saved ({type(exc).__name__})")
+            return "sent", ""
+    except TimeoutError:
+        return "blocked", "本群已有自主戳正在处理"
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        return "failed", f"自主戳状态不可用（{type(exc).__name__}）"
 
 
 def neutralize_inbound_directives(text):
@@ -1008,6 +1096,13 @@ def plan_model_output(
                 blocked.append({"action": "poke", "reason": "私聊仅允许戳当前对话对象"})
                 notes.append("blocked:poke_cross_dm")
                 continue
+            if is_group and actor_role == "autonomous":
+                if any(act["action"] == "poke" for act in post_text_actions):
+                    blocked.append({"action": "poke", "reason": "每轮最多自主戳一次"})
+                    continue
+                post_text_actions.append({"action": "poke", "target": target_qq, "poke_cd": poke_cd})
+                planned_side += 1
+                continue
             # Read-only cooldown peek (NEVER mutate _last_poke_ts during Plan)
             now_mono = time.monotonic()
             with _poke_lock:
@@ -1564,6 +1659,19 @@ def execute_planned_actions(
         elif kind == "poke":
             target_qq = str(act.get("target") or "").strip()
             poke_cd = int(act.get("poke_cd", 15))
+            if eff_is_group and eff_role == "autonomous":
+                status, error = send_autonomous_group_poke(
+                    gid, target_qq, napcat_call=call_api, project_dir=eff_proj,
+                    minimum_cooldown_secs=poke_cd,
+                )
+                if status == "sent":
+                    executed.append({"action": "poke", "target": target_qq})
+                elif status == "blocked":
+                    blocked.append({"action": "poke", "reason": error})
+                    notes.append("blocked:autonomous_poke_cooldown")
+                else:
+                    failed.append({"action": "poke", "target": target_qq, "reason": error})
+                continue
             now_mono = time.monotonic()
             with _poke_lock:
                 prev_poke_ts = _last_poke_ts.get(chat_key)
@@ -1575,9 +1683,7 @@ def execute_planned_actions(
                     continue
                 _last_poke_ts[chat_key] = now_mono
             if eff_is_group:
-                ok, _, err = call_api("group_poke", {"group_id": int(gid), "user_id": int(target_qq)}, timeout=4.0)
-                if not ok:
-                    ok, _, err = call_api("send_poke", {"group_id": int(gid), "user_id": int(target_qq)}, timeout=4.0)
+                ok, _, err = _group_poke_api(gid, target_qq, call_api)
             else:
                 ok, _, err = call_api("friend_poke", {"user_id": int(target_qq)}, timeout=4.0)
                 if not ok:

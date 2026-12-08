@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import re
 from typing import Any, List, Optional, Tuple
 
+from hakimi.infra import reply_metadata as _metadata
 from hakimi.infra import reply_guard as _rg
 
 _WHITELISTED_LOOKUP_NAMES = frozenset({"wiki", "history", "skill"})
@@ -94,6 +95,7 @@ class OutboundDecision:
     envelope_used: bool
     reason: str
     is_quota_error: bool = False
+    hidden_metadata: str = ""
 
 
 def _has_any_envelope_kw(s: str) -> bool:
@@ -1080,6 +1082,9 @@ def parse_model_output(
             cleaned_blocks.append(rb_inner)
 
         inner = cleaned_blocks[-1] if (len(cleaned_blocks) > 1 or has_non_ws_outside) else cleaned_blocks[0]
+        inner, moods, images, _ = _metadata.split_hidden_meta(inner)
+        hidden_metadata = "".join(f"[[MOOD:{tag}]]" for tag in moods)
+        hidden_metadata += "".join(f"[[IMG_MEM:{tag}]]" for tag in images)
 
         if (
             not inner
@@ -1127,14 +1132,14 @@ def parse_model_output(
             inner_clean = _strip_non_silent_envelope_tags_outside_fences(inner_clean).strip()
             if not inner_clean or _rg.is_silent_marker_only(inner_clean):
                 return OutboundDecision("silent", "", LookupBundle(), True, "silent_inside_reply")
-            return OutboundDecision("reply", inner_clean, LookupBundle(), True, "envelope_reply")
+            return OutboundDecision("reply", inner_clean, LookupBundle(), True, "envelope_reply", hidden_metadata=hidden_metadata)
 
         # rich_md=True inside <reply>: unquoted silent tags already failed closed above
         inner_clean = _strip_non_silent_envelope_tags_outside_fences(inner, preserve_quoted=True).strip()
         inner_clean = _rg.strip_trailing_silent_tokens(inner_clean, privileged=True)
         if not inner_clean or _rg.is_silent_marker_only(inner_clean):
             return OutboundDecision("silent", "", LookupBundle(), True, "silent_inside_reply")
-        return OutboundDecision("reply", inner_clean, LookupBundle(), True, "envelope_reply")
+        return OutboundDecision("reply", inner_clean, LookupBundle(), True, "envelope_reply", hidden_metadata=hidden_metadata)
 
     # Stage 4: No valid <reply>...</reply> block present
     if malformed_lookup:
@@ -1148,6 +1153,10 @@ def parse_model_output(
 
     if unclosed_reply and not (rich_md and unclosed_reply_quoted):
         return OutboundDecision("silent", "", LookupBundle(), True, "unclosed_reply_envelope")
+
+    cur, moods, images, _ = _metadata.split_hidden_meta(cur)
+    stage4_hidden = "".join(f"[[MOOD:{tag}]]" for tag in moods)
+    stage4_hidden += "".join(f"[[IMG_MEM:{tag}]]" for tag in images)
 
     if rich_md:
         cur = _strip_non_silent_envelope_tags_outside_fences(cur, preserve_quoted=True).strip()
@@ -1164,7 +1173,7 @@ def parse_model_output(
             or _rg.is_silent_marker_only(cur)
         ):
             return OutboundDecision("silent", "", LookupBundle(), False, "silent_marker" if cur else "empty")
-        return OutboundDecision("reply", cur, LookupBundle(), False, "privileged_passthrough")
+        return OutboundDecision("reply", cur, LookupBundle(), False, "privileged_passthrough", hidden_metadata=stage4_hidden)
 
     # Legacy non-privileged fallback via reply_guard
     insp = _rg.inspect_model_reply(cur, privileged=False, allow_follow_repeat=allow_follow_repeat)
@@ -1184,4 +1193,4 @@ def parse_model_output(
     out_text = str(insp.get("text") or "").strip()
     if allow_follow_repeat and _rg.is_follow_repeat_only(out_text):
         return OutboundDecision("follow_repeat", out_text, LookupBundle(), False, "follow_repeat")
-    return OutboundDecision("reply", out_text, LookupBundle(), False, insp.get("reason") or "legacy_reply")
+    return OutboundDecision("reply", out_text, LookupBundle(), False, insp.get("reason") or "legacy_reply", hidden_metadata=stage4_hidden)

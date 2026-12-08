@@ -375,9 +375,10 @@ class TestRuntimeAndChatIntegration(unittest.TestCase, IsolatedProjectMixin):
         self.assertEqual(len(bot_permissions.CAPABILITY_CATALOG), 22)
         self.assertIn("group_requests.py", build_packages.CORE_PY_FILES)
 
-        # Plugin count is 19 (including poke_wakeup, group_join_welcome, forward_msg_read & sticker_library) and qq_actions exposes group_join_approve + requests view
+        # Group requests are still provided by the built-in QQ actions plugin.
         plugins = bot_plugins.discover_plugins(force=True)
-        self.assertEqual(len(plugins), 19)
+        for name in ("poke_wakeup", "group_join_welcome", "forward_msg_read", "sticker_library"):
+            self.assertIn(name, plugins)
         qa = plugins["qq_actions"]
         self.assertIn("group_join_approve", qa.capabilities)
         self.assertIn("requests", qa.related_views)

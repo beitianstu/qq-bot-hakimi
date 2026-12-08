@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 import re
+import sqlite3
 import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -24,10 +25,12 @@ from hakimi.infra import plugins as _plugins
 from hakimi.infra import sanitize as _san
 from hakimi.store import messages as _store_msgs
 from hakimi.store import sessions as _store_sess
+import emotion_state as _emotion
 import prompt_diet as _prompt_diet
 import prompt_spec as _prompt_spec
 import qq_actions as _qq_actions
 import skill_cards as _skill_cards
+import social_ml as _social_ml
 import user_memory as _user_memory
 
 from . import onebot as _onebot
@@ -60,6 +63,11 @@ class PreparedTurn:
     history_watermark_ts: float = 0.0
     history_watermark_msg_id: str = ""
     status_header_params: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    emotion_settings: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    mood_before: str = ""
+    affinity_before: Optional[int] = None
+    image_fingerprints: List[str] = dataclasses.field(default_factory=list)
 
     @property
     def untrusted_taint(self) -> List[str]:
@@ -468,6 +476,42 @@ async def _fetch_and_normalize_images(
     return blocks, raw_list
 
 
+def _prepare_emotion(
+    chat_key: str, group_id: str, user_id: str, sender_name: str, plain_text: str,
+    *, is_group: bool, is_ambient: bool, is_poke: bool, actor_role: str,
+    settings: Dict[str, Any], downloaded_images: List[bytes], db_path: Optional[str],
+    ml_settings: Dict[str, Any], ml_db_path: Optional[str], trigger_observed: bool,
+) -> Tuple[str, str, str, int, List[str], List[str]]:
+    mood_disabled = not settings.get("enable_mood_state", True)
+    before = "" if mood_disabled else _emotion.format_mood_snapshot(
+        _emotion.get_effective_mood(chat_key, db_path=db_path)
+    )
+    affinity = _emotion.get_user_affinity(is_group=is_group, sender_uid=user_id, db_path=db_path)
+    if not trigger_observed and not mood_disabled and settings.get("enable_inbound_triggers", True):
+        _emotion.apply_inbound_emotion_trigger(
+            chat_key=chat_key, is_group=is_group, sender_uid=user_id, user_text=plain_text,
+            is_poke=is_poke, expressiveness=settings.get("emotion_expressiveness", 2),
+            affinity_gain_mult=settings.get("member_affinity_mult", 1.5)
+            if is_group and actor_role != "admin" else 1.0,
+            db_path=db_path, enable_ml_emotion=ml_settings.get("enable_ml_emotion", False),
+            ml_min_conf=ml_settings.get("ml_emotion_min_conf", 0.62), ml_db_path=ml_db_path,
+        )
+    guide, state = _emotion.build_emotion_prompt_sections(
+        {"is_group": is_group, "group_id": group_id, "sender_id": user_id, "is_lurking": is_ambient},
+        settings, poke_desc="戳一戳" if is_poke else "", db_path=db_path,
+    )
+    image_memory: Dict[str, Any] = {}
+    if downloaded_images and settings.get("enable_image_memory", True):
+        image_memory = _emotion.observe_inbound_images(
+            is_group=is_group, group_id=group_id, sender_uid=user_id, sender_name=sender_name,
+            image_items=[{"fp": _emotion.compute_image_fingerprint(img)} for img in downloaded_images],
+            db_path=db_path,
+        )
+        if image_memory.get("pending_fps"):
+            state += "\n若图片特征值得记忆，可在 </reply> 前写 [[IMG_MEM:desc=简短描述]]。"
+    return guide, state, before, affinity, image_memory.get("notes", []), image_memory.get("pending_fps", [])
+
+
 async def build_turn_prompt(
     *,
     event: Dict[str, Any],
@@ -499,6 +543,9 @@ async def build_turn_prompt(
     mem_db_path: Optional[str] = None,
     normalize_image_fn: Optional[NormalizeImageFn] = None,
     trace_id: str = "",
+    apply_emotion: bool = False,
+    social_settings: Optional[Dict[str, Any]] = None,
+    social_db_path: Optional[str] = None,
 ) -> PreparedTurn:
     """Concurrently pre-process history, images, forwards & Memory v2.1 recall into ACP prompt blocks."""
     timer = _san.StageTimer()
@@ -880,6 +927,45 @@ async def build_turn_prompt(
         skill_block = ""
 
     parts: List[str] = [status_header]
+    if is_group and (is_ambient or texts.get("replied_to_bot")) and "poke" in allowed_caps:
+        sender_qq = _safe_attr_id(user_id)
+        if sender_qq:
+            parts.append(
+                f"[本轮状态补充] 觉得有趣、对方立 flag 或熟人冒泡时，可偶尔只输出 "
+                f"<reply>[[QQ:poke qq={sender_qq}]]</reply> 默默戳对方一下，无需正文，也别同时写 <silent/>。"
+            )
+
+    emotion_on = apply_emotion and not is_join and bool(enabled_flags.get("emotion_engine"))
+    emotion_settings: Dict[str, Any] = {}
+    mood_before, affinity_before, image_fingerprints = "", None, []
+    if emotion_on:
+        emotion_settings = dict(plugin_settings.get("emotion_engine") or {})
+        guide, state, mood_before, affinity_before, image_notes, image_fingerprints = await asyncio.to_thread(
+            _prepare_emotion, chat_key, group_id, user_id, sender_name, plain_text,
+            is_group=is_group, is_ambient=is_ambient, is_poke=is_poke, actor_role=actor_role,
+            settings=emotion_settings, downloaded_images=downloaded_images, db_path=mem_db_path,
+            ml_settings=social_settings or {}, ml_db_path=social_db_path,
+            trigger_observed=bool(is_poke and event.get("_emotion_poke_observed")),
+        )
+        if guide and session_is_fresh:
+            parts.append(guide)
+        if state:
+            parts.append(state)
+        if image_notes:
+            parts.append("<data src=image_memory>\n" +
+                         _san.neutralize_untrusted_delimiters("\n".join(image_notes)) + "\n</data>")
+    if (is_group and not is_ambient and not is_poke and not is_join
+            and social_settings and social_settings.get("enable_style_fewshot", True) and plain_text):
+        try:
+            fewshot = await asyncio.to_thread(
+                _social_ml.build_style_fewshot_block, chat_key, plain_text,
+                limit=social_settings.get("max_style_exemplars", 2), db_path=social_db_path,
+            )
+        except (OSError, sqlite3.Error):
+            fewshot = ""
+        if fewshot:
+            parts.append("<data src=style_fewshot>\n"
+                         + _san.neutralize_untrusted_delimiters(fewshot) + "\n</data>")
     if action_block:
         parts.append(action_block)
     if skill_block:
@@ -926,6 +1012,24 @@ async def build_turn_prompt(
             + _san.neutralize_untrusted_delimiters(forward_text)
             + "\n</data>"
         )
+
+    reply_id = str(texts.get("reply_to_id") or "")
+    if reply_id and reply_id not in excl_ids:
+        quote_rows = _filter_history_rows(
+            list(cached_recent_raw) + list(raw_history_rows),
+            session_is_fresh=True, since_ts=0, since_msg_id="",
+            cutoff_ts=eff_cutoff_ts, exclude_msg_ids=excl_ids, max_items=500,
+        )
+        quoted = next((row for row in reversed(quote_rows)
+                       if str(row.get("message_id") or "") == reply_id), None)
+        if quoted:
+            replied_sender = _safe_attr_sender(quoted.get("sender_name") or quoted.get("user_id"))
+            replied_text = _san.sanitize_untrusted_text(
+                str(quoted.get("text") or quoted.get("plain_text") or quoted.get("rendered_text") or ""),
+                single_line=True, max_len=220,
+            )
+            if replied_text:
+                parts.append(f"<data src=quote sender={replied_sender}>\n{replied_text}\n</data>")
 
     cur_msg_body = plain_text
     if is_join:
@@ -993,4 +1097,8 @@ async def build_turn_prompt(
         history_watermark_ts=wm_ts,
         history_watermark_msg_id=wm_mid,
         status_header_params=status_header_params,
+        emotion_settings=emotion_settings,
+        mood_before=mood_before,
+        affinity_before=affinity_before,
+        image_fingerprints=image_fingerprints,
     )

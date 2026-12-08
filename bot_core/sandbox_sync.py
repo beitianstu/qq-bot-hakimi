@@ -320,7 +320,11 @@ def sync_chat_sandbox(
     ``bot_plugins.load_config()`` / ``discover_plugins()`` / ``exec_module`` on custom plugins!
     """
     proj_root = os.path.abspath(project_dir)
-    src = os.path.abspath(workspace_gemini_path) if workspace_gemini_path else os.path.join(proj_root, "workspace", "GEMINI.md")
+    from hakimi.infra.env import parse_file
+
+    disk_env = parse_file(_resolve_bot_env_path(proj_root))
+    active_source, _, _ = bot_env.persona_paths(proj_root, env=disk_env)
+    src = os.path.abspath(workspace_gemini_path) if workspace_gemini_path else active_source
     sdir = os.path.abspath(sandbox_dir) if sandbox_dir else os.path.join(proj_root, "chat-sandbox")
     lpath = lock_path or os.path.join(proj_root, "data", ".webui_persona.lock")
 

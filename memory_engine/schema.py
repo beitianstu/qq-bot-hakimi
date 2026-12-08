@@ -48,6 +48,41 @@ _FAST_PATH_REQUIRED_META: tuple[tuple[str, str], ...] = (
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
+    CREATE TABLE IF NOT EXISTS chat_moods (
+        chat_key TEXT PRIMARY KEY,
+        mood TEXT NOT NULL DEFAULT '平静',
+        intensity INTEGER NOT NULL DEFAULT 1,
+        reason TEXT NOT NULL DEFAULT '',
+        valence REAL NOT NULL DEFAULT 0.10,
+        anger_mode TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_affinities (
+        scope TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        score INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope, user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS image_memories (
+        scope TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT '图片',
+        description TEXT NOT NULL DEFAULT '',
+        sender_uid TEXT NOT NULL DEFAULT '',
+        sender_name TEXT NOT NULL DEFAULT '',
+        seen_count INTEGER NOT NULL DEFAULT 1,
+        first_seen_at INTEGER NOT NULL DEFAULT 0,
+        last_seen_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope, fingerprint)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_image_memories_scope_seen ON image_memories(scope, last_seen_at DESC)",
+    """
     CREATE TABLE IF NOT EXISTS raw_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         chat_key TEXT NOT NULL,
@@ -572,7 +607,14 @@ def is_schema_ready_fast_path(conn: sqlite3.Connection) -> bool:
         for k, expected in _FAST_PATH_REQUIRED_META:
             if found.get(k) != expected:
                 return False
-        return True
+        mood_cols = _table_columns(conn, "chat_moods")
+        if not {"valence", "anger_mode"} <= mood_cols:
+            return False
+        emotion_tables = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            "AND name IN ('user_affinities', 'image_memories')"
+        ).fetchone()
+        return bool(emotion_tables and emotion_tables[0] == 2)
     except sqlite3.Error:
         return False
 
@@ -741,6 +783,11 @@ def ensure_schema(
                 conn.execute(stmt)
 
             # 2. Additive columns for v2/v3/v4/v5 live DBs (strictly guarded via PRAGMA table_info)
+            mood_cols = _table_columns(conn, "chat_moods")
+            if "valence" not in mood_cols:
+                conn.execute("ALTER TABLE chat_moods ADD COLUMN valence REAL NOT NULL DEFAULT 0.10")
+            if "anger_mode" not in mood_cols:
+                conn.execute("ALTER TABLE chat_moods ADD COLUMN anger_mode TEXT NOT NULL DEFAULT ''")
             prof_cols = _table_columns(conn, "profiles")
             added_profile_updated_at = False
             if "profile_updated_at" not in prof_cols:

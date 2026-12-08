@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import gc
 import http.server
 import json
 import os
@@ -231,13 +232,19 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
                     """
                 )
             )
-        self.mock_bin = os.path.join(self._tmp.name, "agy-mock")
+        filename = "agy-mock.cmd" if os.name == "nt" else "agy-mock"
+        self.mock_bin = os.path.join(self._tmp.name, filename)
         with open(self.mock_bin, "w", encoding="utf-8") as f:
-            f.write(f'#!/bin/sh\nexec {sys.executable} {self.mock_script} "$@"\n')
+            if os.name == "nt":
+                f.write(f'@echo off\n"{sys.executable}" -X utf8 "{self.mock_script}" %*\n')
+            else:
+                f.write(f'#!/bin/sh\nexec "{sys.executable}" "{self.mock_script}" "$@"\n')
         os.chmod(self.mock_bin, 0o755)
 
     def tearDown(self):
         self.napcat.stop()
+        mem_db.close_connections(self.mem_db)
+        gc.collect()
         self._tmp.cleanup()
 
     def _api_call(self, port: int, token: str, method: str, path: str, body=None):
@@ -688,6 +695,7 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
                 await daemon.acp_pool.stop_all()
                 await daemon.media_helper.stop()
                 await daemon.plugin_host.stop()
+                await daemon.stop()
                 daemon.napcat_http.close()
 
         asyncio.run(_test_compact_and_turn21_failure())
@@ -914,6 +922,7 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
                 await daemon.acp_pool.stop_all()
                 await daemon.media_helper.stop()
                 await daemon.plugin_host.stop()
+                await daemon.stop()
                 daemon.napcat_http.close()
 
         asyncio.run(_run())

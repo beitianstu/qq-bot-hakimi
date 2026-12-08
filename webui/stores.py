@@ -566,7 +566,10 @@ def _strip_secret_env(env):
 
 
 def _posix_relpath(path, start):
-    return os.path.relpath(path, start).replace(os.sep, "/").replace("\\", "/")
+    try:
+        return os.path.relpath(path, start).replace(os.sep, "/").replace("\\", "/")
+    except ValueError:
+        return os.path.abspath(path).replace(os.sep, "/").replace("\\", "/")
 
 
 def _is_confined(target_path, allowed_root):
@@ -2154,11 +2157,17 @@ def _compile_persona_sync(gem_text, gem_exists, sb_text, sb_exists, env, plugin_
     }
 
 
+def _active_persona_path(env):
+    source, workspace, _ = bot_env.persona_paths(PROJECT_DIR, env=env)
+    return GEMINI_PATH if source == os.path.join(workspace, "GEMINI.md") else source
+
+
 def get_persona_sync_status(plugin_config=None):
     """Lightweight persona/sandbox sync check without walking backup/ or reading CHARACTER_CARD.md."""
-    gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
+    env = parse_bot_env()
+    gem_text, gem_exists = _read_text_optional(_active_persona_path(env))
     sb_text, sb_exists = _read_text_optional(SANDBOX_GEMINI_PATH)
-    cs = _compile_persona_sync(gem_text, gem_exists, sb_text, sb_exists, parse_bot_env(), plugin_config=plugin_config)
+    cs = _compile_persona_sync(gem_text, gem_exists, sb_text, sb_exists, env, plugin_config=plugin_config)
     saved_tokens = (
         max(0, bot_plugins.estimate_tokens(gem_text) - bot_plugins.estimate_tokens(cs["compiled_text"]))
         if gem_exists
@@ -2178,10 +2187,11 @@ def get_persona_sync_status(plugin_config=None):
 
 
 def get_persona():
-    gem_text, gem_exists = _read_text_optional(GEMINI_PATH)
+    env = parse_bot_env()
+    source = _active_persona_path(env)
+    gem_text, gem_exists = _read_text_optional(source)
     sb_text, sb_exists = _read_text_optional(SANDBOX_GEMINI_PATH)
     card_text, card_exists = _read_text_optional(CHARACTER_CARD_PATH)
-    env = parse_bot_env()
     cs = _compile_persona_sync(gem_text, gem_exists, sb_text, sb_exists, env)
     compiled_text = cs["compiled_text"]
     expected_agent_text = cs["expected_agent_text"]
@@ -2207,7 +2217,7 @@ def get_persona():
         "lean_agent_enabled": _bool_flag(env.get("BOT_LEAN_AGENT", "0"), False),
         "lean_agent_in_sync": lean_agent_in_sync,
     }
-    gem_mtime = _mtime_iso(GEMINI_PATH)
+    gem_mtime = _mtime_iso(source)
     sb_mtime = _mtime_iso(SANDBOX_GEMINI_PATH)
     card_mtime = _mtime_iso(CHARACTER_CARD_PATH)
 
@@ -2236,7 +2246,7 @@ def get_persona():
         "active_rules": active_rules,
         "gemini": {
             "exists": gem_exists,
-            "path": "workspace/GEMINI.md",
+            "path": _posix_relpath(source, PROJECT_DIR),
             "content": gem_text,
             "chars": len(gem_text),
             "lines": gem_text.count("\n") + (1 if gem_text else 0),
@@ -2300,7 +2310,7 @@ def _sync_sandbox_with_plugins() -> Tuple[bool, str]:
         with _persona_tx_lock:
             res = _sandbox_sync.sync_chat_sandbox(
                 PROJECT_DIR,
-                workspace_gemini_path=GEMINI_PATH,
+                workspace_gemini_path=_active_persona_path(parse_bot_env()),
                 sandbox_dir=SANDBOX_DIR,
                 prompt_mode=_resolve_prompt_mode(parse_bot_env()),
                 include_follow_repeat=False,
@@ -2321,7 +2331,7 @@ def sync_sandbox():
         try:
             res = _sandbox_sync.sync_chat_sandbox(
                 PROJECT_DIR,
-                workspace_gemini_path=GEMINI_PATH,
+                workspace_gemini_path=_active_persona_path(parse_bot_env()),
                 sandbox_dir=SANDBOX_DIR,
                 prompt_mode=prompt_mode,
                 include_follow_repeat=False,
@@ -2353,8 +2363,14 @@ def save_gemini(content, create_backup=True, sync_to_sandbox=True):
         raise StoreError("GEMINI.md 内容不能为空")
 
     with _file_tx_lock(_persona_tx_lock, _persona_lock_path(), exclusive=True):
-        backup_id = _backup_persona_file(GEMINI_PATH, "webui-persona", "GEMINI.md") if create_backup else ""
-        _atomic_write_text(GEMINI_PATH, content)
+        source = _active_persona_path(parse_bot_env())
+        backup_id = ""
+        if create_backup:
+            prefix = "webui-persona"
+            if source != GEMINI_PATH:
+                prefix += "-gpt" if "GPT" in os.path.basename(source) else "-deepseek"
+            backup_id = _backup_persona_file(source, prefix, "GEMINI.md")
+        _atomic_write_text(source, content)
         synced = False
         if sync_to_sandbox:
             artifacts = _sandbox_sync.compile_sandbox_artifacts(
@@ -2414,6 +2430,10 @@ def get_persona_backup_diff(backup_id, target="gemini"):
     else:
         bfile = gem_bfile or card_bfile
         cur_path = GEMINI_PATH if gem_bfile else CHARACTER_CARD_PATH
+        if gem_bfile and bid.startswith("webui-persona-gpt-"):
+            cur_path = os.path.join(PROJECT_DIR, "docs", "GEMINI_GPT龙娘.md")
+        elif gem_bfile and bid.startswith("webui-persona-deepseek-"):
+            cur_path = os.path.join(PROJECT_DIR, "docs", "GEMINI_DeepSeek鲸鱼娘.md")
         fname = "GEMINI.md" if gem_bfile else "CHARACTER_CARD.md"
 
     if not bfile or not _is_confined(bfile, BACKUP_DIR) or not os.path.isfile(bfile):
@@ -3025,7 +3045,7 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
         admins = bot_permissions.get_group_admins(gid, policy=pol)
         limits_ov = dict(pg.get("limits") or {}) if isinstance(pg.get("limits"), dict) else {}
         listening_res = bot_permissions.resolve_group_listening(
-            gid, policy=pol, env_overrides=env, plugin_cfg=plugin_cfg
+            gid, policy=pol, baseline=global_listening_res
         )
         listening_ov = listening_res["overrides"]
         custom_count = (

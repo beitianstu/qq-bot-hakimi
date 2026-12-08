@@ -22,10 +22,12 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import secrets
 import signal
 import socketserver
+import sqlite3
 import sys
 import threading
 import time
@@ -54,6 +56,10 @@ from hakimi.store import sessions as _store_sess
 from hakimi.store import tokens as _store_tokens
 from memory_engine import db as _mem_db
 from memory_engine import ingest as _mem_ingest
+import emotion_state as _emotion
+import qq_actions as _qq_actions
+import social_ml as _social_ml
+import turn_diagnostics as _turn_diag
 import user_memory as _user_memory
 
 try:
@@ -423,6 +429,9 @@ class HakimiCoreDaemon:
         self.chat_cwd = os.path.join(self.project_dir, "chat-sandbox")
         self.admin_cwd = os.path.join(self.project_dir, "workspace")
         self.agy_bin = agy_bin or _env.resolve_agy_bin(env=env)
+        self._chat_backend_env = {
+            k: env[k] for k in ("ACP_AGENT", "ACP_AGENT_CMD", "ACP_AGENT_CWD", "ACP_THOUGHT_CONFIG_ID") if k in env
+        }
         explicit_gdir = str(gemini_dir or "").strip()
         self.chat_gemini_dir = (
             _env.sanitize_chat_gemini_dir(explicit_gdir, env=env)
@@ -462,14 +471,20 @@ class HakimiCoreDaemon:
             bot_qq_id=self.bot_qq_id,
             bot_msg_ids=self.bot_msg_ids,
             runtime_db_path=self.runtime_db_path,
+            project_dir=self.project_dir,
         )
         self.coordinator = _qq_sched.ChatTurnCoordinator()
+        self._recent_poke_speakers: Dict[str, Dict[str, float]] = {}
+        self._diagnostics_path = os.path.join(self.data_dir, "turn_diagnostics.db")
+        self._social_ml_path = os.path.join(self.data_dir, "social_ml.db")
+        self._social_feedback_tasks: Dict[str, asyncio.Task] = {}
         self.media_helper = _media_helper.MediaHelperClient(project_dir=self.project_dir)
         self.plugin_host = _plugin_host.PluginHostClient(project_dir=self.project_dir)
         self.acp_pool = _acp_pool.ACPSessionPool(
             chat_cwd=self.chat_cwd,
             admin_cwd=self.admin_cwd,
             agy_bin=self.agy_bin,
+            backend_env=self._chat_backend_env,
             chat_agent="hajimi-chat",
             gemini_dir="",
             chat_gemini_dir=self.chat_gemini_dir,
@@ -602,6 +617,10 @@ class HakimiCoreDaemon:
     async def stop(self) -> None:
         """Gracefully stop background tasks and cleanly shut down the archival thread pool."""
         self.request_shutdown("stop")
+        feedback_tasks = list(self._social_feedback_tasks.values())
+        for task in feedback_tasks:
+            task.cancel()
+        await asyncio.gather(*feedback_tasks, return_exceptions=True)
         all_futs = [f for flist in self._archive_futures.values() for f in flist if not f.done()]
         self._archive_futures.clear()
         if all_futs:
@@ -1132,6 +1151,47 @@ class HakimiCoreDaemon:
     # Admin Slash Commands (/compact, /new, /status, /model, /stop)
     # ------------------------------------------------------------------
 
+    async def _handle_information(
+        self, args: str, *, chat_key: str, is_group: bool, group_id: str, user_id: str,
+    ) -> None:
+        parsed = _turn_diag.parse_information_args(
+            args, is_group=is_group, current_chat_key=chat_key, is_admin_dm=not is_group,
+        )
+        error = parsed["error"]
+        if not error:
+            try:
+                record, silent_since = await asyncio.to_thread(
+                    _turn_diag.query_turn_diagnostic, parsed["target_chat_key"],
+                    include_silent=parsed["include_silent"], offset=parsed["offset"],
+                    db_path=self._diagnostics_path,
+                )
+            except (OSError, sqlite3.Error):
+                record, silent_since = None, 0
+            if record:
+                lines = _turn_diag.format_diagnostic_nodes(record, silent_since=silent_since)
+                action = "send_group_forward_msg" if is_group else "send_private_forward_msg"
+                key, ident = ("group_id", group_id) if is_group else ("user_id", user_id)
+                nodes = [
+                    {"type": "node", "data": {"name": "哈基米诊断", "uin": self.bot_qq_id or "0",
+                                             "content": [{"type": "text", "data": {"text": line}}]}}
+                    for line in lines
+                ]
+                ok, _, _ = await asyncio.to_thread(
+                    self.actions.napcat_tuple_call, action, {key: int(ident), "messages": nodes},
+                )
+                if ok:
+                    return
+                error = _turn_diag.format_diagnostic_plain_fallback(record, silent_since=silent_since)
+            else:
+                error = "该会话还没有对应的回合诊断。"
+        # Send literal diagnostic text without interpreting its content as CQ/actions.
+        action = "send_group_msg" if is_group else "send_private_msg"
+        key, ident = ("group_id", group_id) if is_group else ("user_id", user_id)
+        await asyncio.to_thread(
+            self.actions.napcat_tuple_call, action,
+            {key: int(ident), "message": [{"type": "text", "data": {"text": error}}]},
+        )
+
     async def _try_handle_admin_command(
         self,
         *,
@@ -1366,6 +1426,18 @@ class HakimiCoreDaemon:
         )
         sender_name = _onebot.extract_sender_name(event)
         plain = texts["plain_text"]
+        info_cmd = _turn_diag.INFORMATION_COMMAND.fullmatch(plain.strip())
+        if info_cmd:
+            if is_global_admin:
+                await self._handle_information(
+                    info_cmd.group(1) or "", chat_key=chat_key, is_group=is_group,
+                    group_id=group_id, user_id=user_id,
+                )
+            return
+        if is_group and texts["is_meaningful"] and chat_key in self._social_feedback_tasks:
+            await self._observe_social_message(chat_key, plain, texts)
+        if is_group and texts["is_meaningful"] and not event.get("anonymous") and event.get("sub_type") != "anonymous":
+            self._remember_poke_speaker(group_id, user_id, event.get("time"))
 
         # 2. Prepare inbound DB archival closure (runs on isolated _archive_executor, NEVER default pool)
         mid = str(event.get("message_id") or f"in:{int(time.time() * 1000)}")
@@ -1498,6 +1570,7 @@ class HakimiCoreDaemon:
                 return
             is_ambient = action == "ambient"
             is_soft_call = dispatch_reason == "soft_call_wakeup"
+            texts["dispatch_reason"] = dispatch_reason
             priority = 2 if is_ambient else 1
         else:
             if not texts["is_meaningful"]:
@@ -1648,6 +1721,24 @@ class HakimiCoreDaemon:
                     return
                 if not bool(_plugins.get_setting("poke_wakeup", "allow_dm", True)):
                     return
+            emotion_settings = (
+                _plugins.builtin_settings_snapshot().get("emotion_engine", {})
+                if _plugins.is_enabled("emotion_engine") else {}
+            )
+            poke_observed = bool(
+                emotion_settings and emotion_settings.get("enable_mood_state", True)
+                and emotion_settings.get("enable_inbound_triggers", True)
+            )
+            if poke_observed:
+                is_admin = self._is_admin_sender(user_id) or (is_group and user_id in _perm.get_group_admins(gid))
+                await asyncio.to_thread(
+                    _emotion.apply_inbound_emotion_trigger,
+                    chat_key=ck, is_group=is_group, sender_uid=user_id, is_poke=True,
+                    expressiveness=emotion_settings.get("emotion_expressiveness", 2),
+                    affinity_gain_mult=emotion_settings.get("member_affinity_mult", 1.5)
+                    if is_group and not is_admin else 1.0,
+                    db_path=self.mem_db_path,
+                )
             if not self.coordinator.can_accept_poke(ck, user_id, cooldown_secs=cooldown):
                 return
             fake_ev = {
@@ -1656,6 +1747,7 @@ class HakimiCoreDaemon:
                 "group_id": gid,
                 "user_id": user_id,
                 "message": "[戳了戳你]",
+                "_emotion_poke_observed": poke_observed,
                 "time": _onebot.sanitize_event_timestamp(event.get("time"), int(time.time())),
             }
             if self.coordinator.try_claim_loop(ck):
@@ -1824,8 +1916,22 @@ class HakimiCoreDaemon:
             soft_calling=is_soft_call,
         )
 
+        social_settings = self._social_settings() if is_group else {}
+        room_features: Dict[str, float] = {}
+        if (social_settings.get("enable_room_classifier", False) and is_ambient
+                and not is_poke and not is_join and not is_soft_call):
+            room_features, probability = await asyncio.to_thread(
+                self._predict_room_turn, chat_key, user_id, texts,
+            )
+            if probability < float(social_settings.get("room_speak_threshold", 0.32)):
+                self.coordinator.record_turn_outcome(group_id, is_ambient=True, is_silent=True)
+                await asyncio.to_thread(
+                    _store_tokens.increment_counter, "social_ml_ambient_skipped", db_path=self.runtime_db_path,
+                )
+                return
+
         sess_row = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
-        model = str(sess_row.get("model") or env.get("AGY_CHAT_MODEL") or "").strip()
+        model = str(sess_row.get("model") or _env.resolve_chat_model(env) or "").strip()
         thought_level = str(
             sess_row.get("thought_level")
             or (env.get("AGY_TASK_THOUGHT_LEVEL") if is_admin_dm else env.get("AGY_THOUGHT_LEVEL"))
@@ -1860,6 +1966,7 @@ class HakimiCoreDaemon:
             allow_local_tools=allow_local_tools,
             model=model,
             thought_level=thought_level,
+            persist_model=False,
             force_new=has_pending_summary,
         )
         self._sid_to_chat_key[sid] = chat_key
@@ -1937,6 +2044,9 @@ class HakimiCoreDaemon:
             runtime_db_path=self.runtime_db_path,
             mem_db_path=self.mem_db_path,
             normalize_image_fn=self.media_helper.normalize_image,
+            apply_emotion=True,
+            social_settings=social_settings,
+            social_db_path=self._social_ml_path,
             trace_id=trace_id,
         )
 
@@ -2219,6 +2329,14 @@ class HakimiCoreDaemon:
             except Exception:
                 eff_session_tainted = True
 
+        emotion_settings = prepared.emotion_settings
+        if emotion_settings.get("enable_bubble_split", bool(emotion_settings)):
+            max_bubbles = int(emotion_settings.get("max_bubbles", 3))
+            delay_mult = await asyncio.to_thread(
+                _emotion.get_bubble_delay_multiplier, chat_key, db_path=self.mem_db_path,
+            )
+        else:
+            max_bubbles, delay_mult = 1, 1.0
         t_post = time.perf_counter()
         out_res = await self.actions.process_model_reply(
             raw_reply=reply_text,
@@ -2238,12 +2356,65 @@ class HakimiCoreDaemon:
             allow_rich_markdown=allow_rich_markdown,
             preparsed_decision=decision,
             postprocess_hook=postprocess_hook,
+            max_bubbles=max_bubbles,
+            bubble_delay_multiplier=delay_mult,
         )
         post_ms = int((time.perf_counter() - t_post) * 1000)
 
         clean_sent = str(out_res.get("clean_text") or "").strip()
         acted = bool(out_res.get("sent") or ((out_res.get("meta") or {}).get("any_action_executed")))
         is_turn_silent = bool(out_res.get("silent") or (not acted))
+        emotion_meta: Dict[str, Any] = {}
+        if emotion_settings and decision and decision.hidden_metadata and not is_turn_silent:
+            _, emotion_meta = await asyncio.to_thread(
+                _emotion.extract_and_apply_hidden_tags, decision.hidden_metadata,
+                chat_key=chat_key, is_group=is_group, group_id=group_id, sender_uid=user_id,
+                sender_name=prepared.sender_name, pending_img_fps=prepared.image_fingerprints,
+                allow_mood_write=emotion_settings.get("enable_mood_state", True),
+                allow_img_write=emotion_settings.get("enable_image_memory", True),
+                affinity_gain_mult=emotion_settings.get("member_affinity_mult", 1.5)
+                if is_group and actor_role != "admin" else 1.0,
+                db_path=self.mem_db_path,
+            )
+
+        if social_settings and not (out_res.get("meta") or {}).get("upstream_error_fallback"):
+            await self._learn_social_turn(
+                chat_key, prepared.plain_text, clean_sent, room_features,
+                is_ambient=is_ambient, is_silent=is_turn_silent,
+                explicit_silent=bool(decision and decision.reason in ("explicit_silent", "silent_marker")),
+                settings=social_settings, emotion_meta=emotion_meta,
+            )
+
+        # Persist a bounded local snapshot separately from the message and token databases.
+        mood_after, affinity_info = "", ""
+        if prepared.affinity_before is not None:
+            affinity_after = await asyncio.to_thread(
+                _emotion.get_user_affinity, is_group=is_group, sender_uid=user_id, db_path=self.mem_db_path,
+            )
+            affinity_info = f"{prepared.affinity_before:+d} → {affinity_after:+d}"
+        if prepared.mood_before:
+            mood_after = _emotion.format_mood_snapshot(await asyncio.to_thread(
+                _emotion.get_effective_mood, chat_key, db_path=self.mem_db_path,
+            ))
+        try:
+            await asyncio.to_thread(_turn_diag.record_turn_diagnostic, {
+                "chat_key": chat_key, "is_group": is_group, "group_id": group_id,
+                "sender_id": user_id, "sender_name": prepared.sender_name, "actor_role": actor_role,
+                "wakeup_reason": "poke" if is_poke else "join" if is_join else
+                                 texts.get("dispatch_reason") or ("ambient" if is_ambient else
+                                 "soft_call" if is_soft_call else "direct" if is_group else "dm"),
+                "scene_label": prepared.status_header_params.get("mode_label", ""),
+                "user_text": prepared.plain_text, "image_count": len(prepared.downloaded_images),
+                "backend": env.get("ACP_AGENT") or "agy", "model": model, "thought_level": thought_level,
+                "mood_before": prepared.mood_before, "mood_after": mood_after, "affinity_info": affinity_info,
+                "prompt_text": "\n\n".join(str(block.get("text") or "") for block in blocks if block.get("type") == "text"),
+                "raw_output": _turn_diag.sanitize_diag_text(reply_text),
+                "final_output": clean_sent, "actions_json": out_res.get("meta"),
+                "usage_json": usage or {}, "is_silent": is_turn_silent,
+                "duration_ms": e2e_timer.elapsed_ms(),
+            }, db_path=self._diagnostics_path)
+        except Exception as exc:
+            _log(f"turn diagnostic unavailable: {type(exc).__name__}")
         if is_group:
             self.coordinator.record_turn_outcome(group_id, is_ambient=is_ambient, is_silent=is_turn_silent)
 
@@ -2357,6 +2528,190 @@ class HakimiCoreDaemon:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _social_settings() -> Dict[str, Any]:
+        if not _plugins.is_enabled("social_ml_engine"):
+            return {}
+        return dict(_plugins.builtin_settings_snapshot().get("social_ml_engine") or {})
+
+    def _predict_room_turn(self, chat_key: str, user_id: str, texts: Dict[str, Any]):
+        try:
+            now = time.time()
+            recent = _store_msgs.get_recent(chat_key, limit=20, db_path=self.runtime_db_path)
+            last_bot = next((r["ts"] for r in reversed(recent) if r.get("is_bot")), None)
+            affinity = _emotion.get_user_affinity(is_group=True, sender_uid=user_id, db_path=self.mem_db_path)
+            features = _social_ml.extract_room_features(
+                texts.get("plain_text") or "", is_image=texts.get("has_image", False),
+                recent_msg_count=sum(not r.get("is_bot") and now - 120 <= r["ts"] <= now for r in recent),
+                secs_since_bot_spoke=(max(0.0, now - last_bot) if last_bot is not None else 600.0),
+                sender_affinity=affinity,
+                hour_cn=datetime.datetime.fromtimestamp(now, _turn_diag.TZ_CN).hour,
+            )
+            pred = _social_ml.predict_speak_willingness(chat_key, features, db_path=self._social_ml_path)
+            return features, float(pred["prob"])
+        except (OSError, sqlite3.Error) as exc:
+            _log(f"social ML prediction unavailable: {type(exc).__name__}")
+            return {}, 1.0
+
+    async def _observe_social_message(self, chat_key: str, plain: str, texts: Dict[str, Any]) -> None:
+        settings = self._social_settings()
+        if not settings:
+            return
+        task = self._social_feedback_tasks.get(chat_key)
+        try:
+            accepted = await asyncio.to_thread(
+                _social_ml.observe_inbound_interaction, chat_key, plain,
+                is_followup=False, replied_to_bot=bool(texts.get("replied_to_bot")),
+                mentioned_bot=bool(texts.get("mentioned_bot")),
+                learn_style=settings.get("enable_style_fewshot", True),
+                learn_room=settings.get("enable_room_classifier", True), db_path=self._social_ml_path,
+            )
+            if accepted and task is self._social_feedback_tasks.get(chat_key) and task is not None:
+                task.cancel()
+        except (OSError, sqlite3.Error) as exc:
+            _log(f"social ML feedback unavailable: {type(exc).__name__}")
+
+    async def _expire_social_feedback(self, chat_key: str) -> None:
+        await asyncio.sleep(_social_ml.PENDING_FEEDBACK_SECS + 1)
+        settings = self._social_settings()
+        if settings.get("enable_room_classifier", False):
+            try:
+                await asyncio.to_thread(
+                    _social_ml.observe_inbound_interaction, chat_key, is_followup=False,
+                    learn_style=False, db_path=self._social_ml_path,
+                )
+            except (OSError, sqlite3.Error) as exc:
+                _log(f"social ML feedback expiry unavailable: {type(exc).__name__}")
+
+    def _schedule_social_feedback(self, chat_key: str) -> None:
+        previous = self._social_feedback_tasks.get(chat_key)
+        if previous is not None:
+            previous.cancel()
+        task = asyncio.create_task(self._expire_social_feedback(chat_key))
+        self._social_feedback_tasks[chat_key] = task
+        def done(completed):
+            if self._social_feedback_tasks.get(chat_key) is completed:
+                self._social_feedback_tasks.pop(chat_key, None)
+
+        task.add_done_callback(done)
+
+    async def _learn_social_turn(
+        self, chat_key: str, user_text: str, sent_text: str, features: Dict[str, float],
+        *, is_ambient: bool, is_silent: bool, explicit_silent: bool,
+        settings: Dict[str, Any], emotion_meta: Dict[str, Any],
+    ) -> None:
+        learn_room = bool(features and settings.get("enable_room_classifier", True))
+        try:
+            if is_ambient and is_silent and explicit_silent and learn_room:
+                await asyncio.to_thread(
+                    _social_ml.update_room_classifier, chat_key, features, 0.0,
+                    sample_weight=0.5, db_path=self._social_ml_path,
+                )
+            if sent_text and not is_silent:
+                registered = await asyncio.to_thread(
+                    _social_ml.register_pending_bot_turn, chat_key, user_text, sent_text, features,
+                    is_ambient=is_ambient, affinity_delta=emotion_meta.get("affinity_delta", 0),
+                    learn_style=settings.get("enable_style_fewshot", True), learn_room=learn_room,
+                    db_path=self._social_ml_path,
+                )
+                if registered:
+                    self._schedule_social_feedback(chat_key)
+            if settings.get("enable_ml_emotion", True) and emotion_meta.get("llm_mood"):
+                await asyncio.to_thread(
+                    _social_ml.learn_emotion_from_llm, user_text, emotion_meta["llm_mood"],
+                    affinity_delta=emotion_meta.get("affinity_delta", 0), scope=chat_key,
+                    db_path=self._social_ml_path,
+                )
+        except (OSError, sqlite3.Error) as exc:
+            _log(f"social ML update unavailable: {type(exc).__name__}")
+
+    def _remember_poke_speaker(self, gid: str, uid: str, raw_time: Any) -> None:
+        now = time.time()
+        spoken_at = min(now, _onebot.sanitize_event_timestamp(raw_time, int(now)))
+        if now - spoken_at > 1500:
+            return
+        speakers = self._recent_poke_speakers
+        if gid not in speakers and len(speakers) >= 512:
+            oldest_group = min(speakers, key=lambda g: max(speakers[g].values()))
+            del speakers[oldest_group]
+        group = speakers.setdefault(gid, {})
+        group[uid] = max(spoken_at, group.get(uid, 0))
+        if len(group) > 64:
+            del group[min(group, key=group.__getitem__)]
+
+    def _proactive_poke_allowed(self, gid: str, timestamp: float, env: Dict[str, str]) -> bool:
+        return (
+            not self.stopping
+            and 10 <= datetime.datetime.fromtimestamp(timestamp, _turn_diag.TZ_CN).hour < 23
+            and not self.coordinator.is_busy(f"g:{gid}")
+            and self._is_group_whitelisted(gid, env)
+            and _perm.is_group_enabled(gid)
+            and _plugins.is_enabled("qq_actions")
+            and _plugins.get_setting("qq_actions", "enable_proactive_poke", True)
+            and _perm.is_allowed("poke", actor_role="autonomous", group_id=gid, is_dm=False)
+        )
+
+    async def _proactive_poke_tick(self, *, now: Optional[float] = None, rng=random) -> None:
+        timestamp = time.time() if now is None else now
+        env = self._get_env()
+        ignored = set(_env.split_csv(env.get("IGNORED_BOT_QQ_IDS", ""))) | {self.bot_qq_id}
+        chance = float(_plugins.get_setting("qq_actions", "proactive_poke_chance", 0.25))
+        interval = int(_plugins.get_setting("qq_actions", "proactive_poke_min_interval_mins", 60)) * 60
+        min_affinity = int(_plugins.get_setting("qq_actions", "proactive_poke_min_affinity", 5))
+        for gid, speakers in list(self._recent_poke_speakers.items()):
+            for uid, at in list(speakers.items()):
+                if timestamp - at > 1500:
+                    del speakers[uid]
+            if not speakers:
+                del self._recent_poke_speakers[gid]
+                continue
+            candidates = [uid for uid, at in speakers.items() if 180 <= timestamp - at <= 1500 and uid not in ignored]
+            if (not candidates or chance <= 0 or not self._proactive_poke_allowed(gid, timestamp, env)
+                    or not await asyncio.to_thread(
+                        _qq_actions.autonomous_poke_ready, gid, background=True, project_dir=self.project_dir,
+                    )):
+                continue
+
+            def read_targets():
+                mood = _emotion.get_effective_mood(f"g:{gid}", db_path=self.mem_db_path)
+                if mood["mood"] in ("委屈", "困倦") or (
+                    mood["mood"] == "炸毛" and mood.get("anger_mode") == "serious"
+                ):
+                    return [], [], False
+                targets, weights = [], []
+                for uid in candidates:
+                    affinity = _emotion.get_user_affinity(is_group=True, sender_uid=uid, db_path=self.mem_db_path)
+                    if affinity >= min_affinity:
+                        targets.append(uid)
+                        weights.append(1 + affinity)
+                return targets, weights, mood["mood"] in ("开心", "好奇", "得意", "害羞")
+
+            targets, weights, warm = await asyncio.to_thread(read_targets)
+            if not targets or rng.random() >= min(1.0, chance * (1.15 if warm else 1.0)):
+                continue
+            uid = rng.choices(targets, weights=weights, k=1)[0]
+            send_time = time.time() if now is None else now
+            if (not self._proactive_poke_allowed(gid, send_time, self._get_env())
+                    or not 180 <= send_time - speakers.get(uid, 0) <= 1500):
+                continue
+            status, _ = await asyncio.to_thread(
+                _qq_actions.send_autonomous_group_poke, gid, uid,
+                napcat_call=self.actions.napcat_tuple_call, project_dir=self.project_dir,
+                next_background_delay=rng.uniform(interval, 2 * interval),
+            )
+            if status == "sent":
+                _log(f"Proactive poke sent to {uid} in group {gid}")
+
+    async def _proactive_poke_loop(self) -> None:
+        while not self.stopping:
+            await asyncio.sleep(random.uniform(300, 600))
+            if self.stopping:
+                return
+            try:
+                await self._proactive_poke_tick()
+            except Exception as exc:
+                _log(f"Proactive poke check failed: {type(exc).__name__}")
+
     async def run(self) -> None:
         self.loop = asyncio.get_running_loop()
         self._stop_ev = asyncio.Event()
@@ -2366,12 +2721,23 @@ class HakimiCoreDaemon:
             _rdb.init_db(self.runtime_db_path)
             _mem_db.init_db(self.mem_db_path)
             await asyncio.to_thread(self._sync_sandbox_files)
+            if self._social_settings():
+                try:
+                    await asyncio.to_thread(
+                        _social_ml.bootstrap_from_diagnostics, self._diagnostics_path,
+                        runtime_db_path=self.runtime_db_path, db_path=self._social_ml_path,
+                    )
+                except (OSError, sqlite3.Error) as exc:
+                    _log(f"social ML cold start unavailable: {type(exc).__name__}")
 
             self._refresh_loop_status_cache()
             if self.enable_control_api:
                 self.start_control_api()
 
-            tasks: List[asyncio.Task] = [asyncio.create_task(self._health_loop(), name="core-health")]
+            tasks: List[asyncio.Task] = [
+                asyncio.create_task(self._health_loop(), name="core-health"),
+                asyncio.create_task(self._proactive_poke_loop(), name="core-proactive-poke"),
+            ]
             if self.enable_ws:
                 tasks.append(asyncio.create_task(self.ws_client.run_forever(), name="core-napcat-ws"))
 
@@ -2382,10 +2748,11 @@ class HakimiCoreDaemon:
                 self._stopping = True
                 self.event_bus.close()
                 await self.ws_client.stop()
-                for t in list(tasks) + list(self._turn_tasks):
+                stopping_tasks = list(tasks) + list(self._turn_tasks) + list(self._social_feedback_tasks.values())
+                for t in stopping_tasks:
                     if not t.done():
                         t.cancel()
-                await asyncio.gather(*tasks, *self._turn_tasks, return_exceptions=True)
+                await asyncio.gather(*stopping_tasks, return_exceptions=True)
                 await self.acp_pool.stop_all()
                 await self.media_helper.stop()
                 await self.plugin_host.stop()

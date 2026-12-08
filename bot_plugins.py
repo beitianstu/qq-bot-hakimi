@@ -126,6 +126,8 @@ PLUGIN_PRESETS = [
         "badge": "省流约 80%+",
         "desc": "仅保留核心点名/@/私聊问答与极简上下文，关闭所有被动触发、后台记忆提炼、视觉与冗余提示词，最低 Token 消耗。",
         "plugins": {
+            "emotion_engine": {"enabled": False},
+            "social_ml_engine": {"enabled": False},
             "ambient_listen": {"enabled": False},
             "soft_call_wakeup": {"enabled": False},
             "poke_wakeup": {"enabled": False},
@@ -153,6 +155,8 @@ PLUGIN_PRESETS = [
         "badge": "推荐省流",
         "desc": "仅在被 @/回复/点名时回复，保留直发与引用看图、转发聊天记录文本解析、联网搜索、已有记忆召回与长回复合并转发；关闭主动冒泡、后台自动蒸馏、历史翻查与冗余风格提醒。",
         "plugins": {
+            "emotion_engine": {"enabled": False},
+            "social_ml_engine": {"enabled": False},
             "ambient_listen": {"enabled": False},
             "soft_call_wakeup": {"enabled": False},
             "poke_wakeup": {"enabled": False},
@@ -199,6 +203,8 @@ PLUGIN_PRESETS = [
         "badge": "互动 + 控耗",
         "desc": "保留主动冒泡、复读、QQ 互动、完整记忆提炼、直发/引用看图与转发记录解析；关闭夜间睡眠调用、历史多轮翻查、表情包视觉与每轮风格重复提醒以控制账单。",
         "plugins": {
+            "emotion_engine": {"enabled": True},
+            "social_ml_engine": {"enabled": True},
             "ambient_listen": {"enabled": True},
             "soft_call_wakeup": {"enabled": True},
             "poke_wakeup": {"enabled": True},
@@ -243,8 +249,10 @@ PLUGIN_PRESETS = [
         "id": "full_featured",
         "name": "全功能完整模式",
         "badge": "全部开启",
-        "desc": "开启所有 19 项内置插件与默认参数，获得最完整的记忆、历史翻查、群聊互动、视觉、转发解析与人设体验。",
+        "desc": "开启所有 21 项内置插件与默认参数，获得最完整的记忆、历史翻查、群聊互动、视觉、转发解析与人设体验。",
         "plugins": {
+            "emotion_engine": {"enabled": True},
+            "social_ml_engine": {"enabled": True},
             "ambient_listen": {"enabled": True},
             "soft_call_wakeup": {"enabled": True},
             "poke_wakeup": {"enabled": True},
@@ -542,6 +550,8 @@ _registry_loaded = False
 _PLUGIN_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
 
 _BUILTIN_PLUGIN_FILES = frozenset({
+    "emotion_engine.py",
+    "social_ml_engine.py",
     "ambient_listen.py",
     "chat_history_lookup.py",
     "extended_group_context.py",

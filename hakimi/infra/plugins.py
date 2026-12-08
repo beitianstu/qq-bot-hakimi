@@ -25,6 +25,8 @@ _PLUGIN_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
 
 # Canonical built-in plugin filenames shipped under <PROJECT_DIR>/plugins/
 _BUILTIN_PLUGIN_FILES = frozenset({
+    "emotion_engine.py",
+    "social_ml_engine.py",
     "ambient_listen.py",
     "chat_history_lookup.py",
     "extended_group_context.py",

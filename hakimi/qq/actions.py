@@ -25,6 +25,18 @@ _SILENT_MARKERS = frozenset({"NO_REPLY", "[SILENT]", "[SKIP]", "[NO_REPLY]", "[[
 _DEFAULT_UPSTREAM_ERROR_REPLY = "这个我接不住 换个话题吧"
 
 
+def _split_short_bubbles(text: str, limit: int) -> List[str]:
+    # Keep code, tables, long answers, and inline QQ segments intact.
+    if limit < 2 or len(text) > 240 or "`" in text or "|" not in text:
+        return []
+    if _san._CQ_INLINE_META_RE.search(text) or "\n|" in text or text.startswith("|"):
+        return []
+    parts = [part.strip() for part in text.split("||")]
+    if len(parts) < 2 or not all(parts):
+        return []
+    return parts if len(parts) <= limit else parts[:limit - 1] + [" ".join(parts[limit - 1:])]
+
+
 def _is_ascii_digits(val: Any) -> bool:
     s = str(val or "").strip()
     return bool(s) and s.isascii() and s.isdigit()
@@ -104,6 +116,7 @@ class OutboundActionEngine:
         bot_qq_id: str = "",
         bot_msg_ids: Optional[Union[BotMsgIdRing, Set[str]]] = None,
         runtime_db_path: Optional[str] = None,
+        project_dir: Optional[str] = None,
     ) -> None:
         self.napcat = napcat
         self.bot_qq_id = str(bot_qq_id or "").strip()
@@ -116,6 +129,7 @@ class OutboundActionEngine:
             self.bot_msg_ids = bot_msg_ids
         self._legacy_set_lock = threading.Lock()
         self.runtime_db_path = runtime_db_path
+        self.project_dir = project_dir or _qq_actions._SCRIPT_DIR
 
     def napcat_tuple_call(
         self,
@@ -522,6 +536,7 @@ class OutboundActionEngine:
         allow_rich_markdown: Optional[bool] = None,
         preparsed_decision: Optional[_outbound.OutboundDecision] = None,
         postprocess_hook: Optional[Callable[[str], Tuple[str, bool]]] = None,
+        max_bubbles: int = 1,
     ) -> Dict[str, Any]:
         """Phase 1 (Plan) + Phase 2 (Validate) with ZERO NapCat writes and ZERO cooldown deductions."""
         is_privileged_dm = (not is_group) and bool(is_global_admin)
@@ -628,7 +643,7 @@ class OutboundActionEngine:
             dm_user_id="" if is_group else user_id,
             bot_qq_id=self.bot_qq_id,
             admin_qq_ids=admin_ids,
-            project_dir=_env.PROJECT_DIR,
+            project_dir=self.project_dir,
             policy=policy,
             napcat_call=self.napcat_tuple_call,
             turn_images=inbound_images or [],
@@ -718,9 +733,12 @@ class OutboundActionEngine:
         )
 
         delivery: Optional[Dict[str, Any]] = None
+        followups: List[Tuple[str, Dict[str, Any]]] = []
         if not plugin_dropped and not text_blocked:
+            bubbles = _split_short_bubbles(prose_stripped, max_bubbles)
+            first = f"{reply_cq}{bubbles[0]}" if bubbles else clean_text
             delivery = self._prepare_outbound_delivery(
-                message=clean_text,
+                message=first,
                 is_group=is_group,
                 group_id=group_id,
                 user_id=user_id,
@@ -732,6 +750,17 @@ class OutboundActionEngine:
             )
             if not delivery.get("ok"):
                 text_blocked = True
+            for bubble in bubbles[1:]:
+                candidate = self._prepare_outbound_delivery(
+                    message=bubble, is_group=is_group, group_id=group_id, user_id=user_id,
+                    actor_role=actor_role, is_global_admin=bool(is_global_admin), policy=policy, env=env,
+                )
+                if not candidate.get("ok"):
+                    text_blocked = True
+                    break
+                followups.append((bubble, candidate))
+            if followups:
+                clean_text = first
 
         pre_actions = list(plan.get("pre_text_actions") or ())
         post_actions = list(plan.get("post_text_actions") or ())
@@ -787,6 +816,7 @@ class OutboundActionEngine:
             "plan": plan,
             "clean_text": "" if text_blocked else clean_text,
             "delivery": None if text_blocked else delivery,
+            "followups": followups,
             "pre_actions": pre_actions,
             "post_actions": post_actions,
             "policy": policy,
@@ -959,6 +989,8 @@ class OutboundActionEngine:
         allow_rich_markdown: Optional[bool] = None,
         preparsed_decision: Optional[_outbound.OutboundDecision] = None,
         postprocess_hook: Optional[Callable[[str], Tuple[str, bool]]] = None,
+        max_bubbles: int = 1,
+        bubble_delay_multiplier: float = 1.0,
     ) -> Dict[str, Any]:
         """Async 3-Phase Plan → Validate → Commit using ``await asyncio.sleep(0.4)`` instead of timers."""
         staged = await asyncio.to_thread(
@@ -980,6 +1012,7 @@ class OutboundActionEngine:
             allow_rich_markdown=allow_rich_markdown,
             preparsed_decision=preparsed_decision,
             postprocess_hook=postprocess_hook,
+            max_bubbles=max_bubbles,
         )
         if "early_result" in staged:
             return staged["early_result"]
@@ -1046,6 +1079,23 @@ class OutboundActionEngine:
                     "env": staged["env"],
                 },
             )
+
+        if send_res.get("sent"):
+            for bubble, candidate in staged["followups"]:
+                base_delay = 0.50 + min(0.60, len(bubble) * 0.025)
+                await asyncio.sleep(max(0.50, min(1.60, base_delay * bubble_delay_multiplier)))
+                followup = await asyncio.to_thread(
+                    self._commit_outbound_delivery, candidate,
+                    chat_key=chat_key, is_group=is_group, group_id=group_id, user_id=user_id,
+                    fallback_message=bubble,
+                    fallback_kwargs={
+                        "actor_role": actor_role, "is_global_admin": bool(is_global_admin),
+                        "policy": staged["policy"], "env": staged["env"],
+                    },
+                )
+                if not followup.get("sent"):
+                    break
+                clean_text += "\n" + bubble
 
         # Phase 3c: sequential post_text_actions with await asyncio.sleep(0.4) (NO detached threading.Timer!)
         text_sent = bool(send_res.get("sent"))

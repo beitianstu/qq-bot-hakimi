@@ -26,6 +26,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from hakimi.infra.http import LoopbackHTTPHandler
+
 from . import qrcode_svg, stores
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -48,6 +50,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 _LOCAL_HTTP_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
+    LoopbackHTTPHandler(),
     _NoRedirectHandler(),
 )
 

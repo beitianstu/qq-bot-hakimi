@@ -1811,15 +1811,7 @@ def get_group_listening_overrides(group_id, policy=None):
     return dict(lst) if isinstance(lst, Mapping) else {}
 
 
-def resolve_group_listening(
-    group_id=None,
-    policy=None,
-    env_overrides=None,
-    plugin_cfg=None,
-    enforce_plugin_master=False,
-):
-    """Resolve effective group listening & bubbling parameters with global baseline + overrides."""
-    pol = policy if isinstance(policy, Mapping) else load_policy()
+def _group_listening_baseline(env_overrides, plugin_cfg):
     live_env = env_overrides if isinstance(env_overrides, Mapping) else _load_live_env_map()
 
     def _raw_env(key):
@@ -1845,32 +1837,22 @@ def resolve_group_listening(
 
     try:
         from hakimi.infra import plugins as _hplugins
+
+        flags = _hplugins.builtin_flags_snapshot(config=plugin_cfg)
     except Exception:
-        _hplugins = None
+        flags = {}
 
-    def plug_on(pid, default=False):
-        if _hplugins is None:
-            return bool(default)
-        try:
-            if isinstance(plugin_cfg, dict):
-                return bool(_hplugins.is_enabled(pid, config=plugin_cfg))
-            return bool(_hplugins.is_enabled(pid))
-        except Exception:
-            # Fail-Closed on plugin lookup exception
-            return False
+    try:
+        settings = _hplugins.builtin_settings_snapshot(config=plugin_cfg) if flags else {}
+    except Exception:
+        settings = None
 
-    def plug_setting(pid, key, default=True):
-        if _hplugins is None:
-            return default
-        try:
-            if isinstance(plugin_cfg, dict):
-                return _hplugins.get_setting(pid, key, default, config=plugin_cfg)
-            return _hplugins.get_setting(pid, key, default)
-        except Exception:
-            return False if isinstance(default, bool) else default
+    def plug_setting(pid, key):
+        # A missing setting uses its legacy default. An unavailable snapshot fails closed.
+        return settings is not None and settings.get(pid, {}).get(key, True)
 
     plugin_master = {
-        k: bool(plug_on(pid))
+        k: bool(flags.get(pid))
         for k, pid in TRIGGER_PLUGIN_BY_LISTENING_KEY.items()
     }
 
@@ -1878,22 +1860,22 @@ def resolve_group_listening(
         "ambient_listen": bool(env_bool("GUARD_AMBIENT_LISTEN", True) and plugin_master["ambient_listen"]),
         "active_conv_followup": bool(
             plugin_master["active_conv_followup"]
-            and plug_setting("ambient_listen", "active_conv_followup", True)
+            and plug_setting("ambient_listen", "active_conv_followup")
         ),
         "soft_call_wakeup": bool(plugin_master["soft_call_wakeup"]),
         "poke_listen": bool(
             env_bool("GUARD_POKE_LISTEN", True)
             and plugin_master["poke_listen"]
-            and bool(plug_setting("poke_wakeup", "allow_group", True))
+            and bool(plug_setting("poke_wakeup", "allow_group"))
         ),
         "join_welcome": bool(
             env_bool("GUARD_JOIN_LISTEN", True)
             and plugin_master["join_welcome"]
-            and bool(plug_setting("group_join_welcome", "greet", True))
+            and bool(plug_setting("group_join_welcome", "greet"))
         ),
         "join_mention": bool(
             plugin_master["join_mention"]
-            and plug_setting("group_join_welcome", "mention_newcomer", True)
+            and plug_setting("group_join_welcome", "mention_newcomer")
         ),
     }
     for spec in GROUP_LISTENING_SPECS:
@@ -1906,6 +1888,25 @@ def resolve_group_listening(
         elif spec["type"] == "int":
             global_values[k] = env_int(spec)
 
+    return global_values, plugin_master
+
+
+def resolve_group_listening(
+    group_id=None,
+    policy=None,
+    env_overrides=None,
+    plugin_cfg=None,
+    enforce_plugin_master=False,
+    *,
+    baseline=None,
+):
+    """Resolve group overrides against the current defaults or a request's global result."""
+    pol = policy if isinstance(policy, Mapping) else load_policy()
+    if baseline is None:
+        global_values, plugin_master = _group_listening_baseline(env_overrides, plugin_cfg)
+    else:
+        global_values = dict(baseline["global_values"])
+        plugin_master = dict(baseline["plugin_master"])
     gid = str(group_id or "").strip()
     overrides = get_group_listening_overrides(gid, policy=pol) if gid else {}
     values = dict(global_values)

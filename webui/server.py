@@ -932,7 +932,6 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
 
     def _send_ok(self, data, status_code=HTTPStatus.OK):
         if getattr(self, "_invalidate_overview_before_ok", False):
-            services.invalidate_overview_cache()
             self._invalidate_overview_before_ok = False
             req_path = urllib.parse.urlparse(getattr(self, "path", "") or "").path.rstrip("/")
             if _should_reload_core_for_path(req_path):
@@ -941,6 +940,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                         services.control_client.reload_core()
                 except Exception:
                     pass
+            services.invalidate_overview_cache()
         self._send_json(status_code, {"ok": True, "data": data})
 
     def _send_error_json(self, message, status_code=HTTPStatus.BAD_REQUEST, extra=None):

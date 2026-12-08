@@ -135,9 +135,11 @@ class TestPluginDiscoveryAndPersistence(_PluginTestBase):
         plugins = bot_plugins.list_plugins(force_discover=True)
         errors = bot_plugins.get_load_errors()
         self.assertEqual(errors, [])
-        self.assertEqual(len(plugins), 19)
+        self.assertEqual(len(plugins), 21)
         ids = {p.id for p in plugins}
         for expected in (
+            "emotion_engine",
+            "social_ml_engine",
             "ambient_listen",
             "soft_call_wakeup",
             "poke_wakeup",
@@ -405,7 +407,7 @@ class TestRuntimeTokenGating(_PluginTestBase):
 class TestWebUIBackendAndPackaging(_PluginTestBase):
     def test_webui_store_and_cross_endpoint_fields(self):
         state = webui_stores.get_plugins_state(force=True)
-        self.assertEqual(state["summary"]["total_count"], 19)
+        self.assertEqual(state["summary"]["total_count"], 21)
         self.assertEqual(len(state["presets"]), 4)
         self.assertEqual(state["active_preset"], "full_featured")
 
@@ -430,7 +432,7 @@ class TestWebUIBackendAndPackaging(_PluginTestBase):
 
         ov = webui_services.get_overview()
         self.assertIn("plugins_summary", ov)
-        self.assertEqual(ov["plugins_summary"]["total_count"], 19)
+        self.assertEqual(ov["plugins_summary"]["total_count"], state["summary"]["total_count"])
 
     def test_packaging_allowlist_and_secret_audit(self):
         self.assertIn("bot_plugins.py", build_packages.CORE_PY_FILES)

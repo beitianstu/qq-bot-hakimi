@@ -276,6 +276,31 @@ def resolve_python_bin(project_dir: str = PROJECT_DIR) -> str:
     return sys.executable or ("python" if os.name == "nt" else "python3")
 
 
+def resolve_chat_model(env: Optional[Mapping[str, str]] = None) -> str:
+    source = os.environ if env is None else env
+    return str(source.get("CHAT_MODEL") or source.get("AGY_CHAT_MODEL") or "").strip()
+
+
+def persona_paths(project_dir: str = PROJECT_DIR, *,
+                  env: Optional[Mapping[str, str]] = None) -> tuple[str, str, str]:
+    """Return the active source, workspace and chat sandbox paths."""
+    workspace = os.path.join(project_dir, "workspace")
+    sandbox = os.path.join(project_dir, "chat-sandbox")
+    source = os.environ if env is None else env
+    model = resolve_chat_model(source).lower()
+    if coerce_bool(source.get("PERSONA_AUTO_SWITCH"), False):
+        filename = ""
+        if "deepseek" in model:
+            filename = "GEMINI_DeepSeek鲸鱼娘.md"
+        elif "gpt" in model or "codex" in model:
+            filename = "GEMINI_GPT龙娘.md"
+        if filename:
+            template = os.path.join(project_dir, "docs", filename)
+            if os.path.isfile(template):
+                return template, workspace, sandbox
+    return os.path.join(workspace, "GEMINI.md"), workspace, sandbox
+
+
 def resolve_agy_bin(*, env: Optional[Mapping[str, str]] = None) -> str:
     src = os.environ if env is None else env
     raw = str(src.get("AGY_BIN") or "").strip()

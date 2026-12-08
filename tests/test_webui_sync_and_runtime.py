@@ -5,6 +5,7 @@ compilation, runtime/doctor/prompt-audit/archive endpoints, and frontend navigat
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -22,7 +23,10 @@ if PROJECT_DIR not in sys.path:
 import agy_home  # noqa: E402
 import agy_session_alias  # noqa: E402
 import bot_env  # noqa: E402
+import bot_permissions  # noqa: E402
 import bot_plugins  # noqa: E402
+import bot_runner  # noqa: E402
+from hakimi.infra import http as infra_http  # noqa: E402
 import chat_history  # noqa: E402
 import silence_judge  # noqa: E402
 import sticker_library  # noqa: E402
@@ -507,7 +511,8 @@ class TestWebUIFrontendHierarchyAndCSP(unittest.TestCase):
 
         unmapped_non_memory = []
         for grp in config_schema.CONFIG_SCHEMA:
-            if grp.get("id") == "memory":
+            # These groups are rendered through the settings page's group fallbacks.
+            if grp.get("id") in ("memory", "advanced"):
                 continue
             for item in grp.get("items", []):
                 if item["key"] not in mapped:
@@ -517,6 +522,113 @@ class TestWebUIFrontendHierarchyAndCSP(unittest.TestCase):
             [],
             f"Unmapped non-memory CONFIG_SCHEMA keys: {unmapped_non_memory}",
         )
+
+
+class TestBackendStatusCaches(unittest.TestCase):
+    def setUp(self):
+        webui_services._invalidate_proc_cache()
+        webui_services.invalidate_overview_cache()
+        self.addCleanup(webui_services._invalidate_proc_cache)
+        self.addCleanup(webui_services.invalidate_overview_cache)
+
+    def test_process_cache_single_flight_force_and_invalidation(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def enumerate_processes():
+            entered.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("test process enumeration not released")
+            return {"hakimi_core": {"pid": 123}}
+
+        with mock.patch.object(webui_services, "_inspect_processes_uncached", side_effect=enumerate_processes) as scan:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                calls = [pool.submit(webui_services.inspect_processes) for _ in range(4)]
+                ready = entered.wait(timeout=5)
+                release.set()
+                self.assertTrue(ready)
+                values = [call.result(timeout=5) for call in calls]
+            scan.assert_called_once()
+            values[0]["hakimi_core"]["pid"] = 0
+            self.assertEqual(webui_services.inspect_processes()["hakimi_core"]["pid"], 123)
+            webui_services.inspect_processes(force=True)
+            self.assertEqual(scan.call_count, 2)
+            webui_services._invalidate_proc_cache()
+            webui_services.inspect_processes()
+            self.assertEqual(scan.call_count, 3)
+
+    def test_overview_invalidated_while_computing_is_not_republished(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def old_overview():
+            entered.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("test overview refresh not released")
+            return {"revision": "old"}
+
+        with mock.patch.object(webui_services, "_compute_overview", side_effect=old_overview):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                call = pool.submit(webui_services.get_overview)
+                try:
+                    self.assertTrue(entered.wait(timeout=5))
+                    webui_services.invalidate_overview_cache()
+                finally:
+                    release.set()
+                self.assertEqual(call.result(timeout=5), {"revision": "old"})
+        with mock.patch.object(webui_services, "_compute_overview", return_value={"revision": "new"}) as build:
+            self.assertEqual(webui_services.get_overview(), {"revision": "new"})
+            self.assertEqual(webui_services.get_overview(), {"revision": "new"})
+            build.assert_called_once()
+
+    def test_loopback_connect_timeout_preserves_http_read_timeout(self):
+        self.assertEqual(infra_http.loopback_connect_timeout("::1", 4), 0.25)
+        self.assertEqual(infra_http.loopback_connect_timeout("127.0.0.1", 0.1), 0.1)
+        self.assertEqual(infra_http.loopback_connect_timeout("localhost", 4), 0.125)
+        self.assertEqual(infra_http.loopback_connect_timeout("example.test", 4), 4)
+        sock = mock.Mock()
+        with mock.patch("socket.create_connection", return_value=sock) as connect:
+            conn = infra_http._LoopbackHTTPConnection("127.0.0.1", 9876, timeout=2)
+            conn.connect()
+        self.assertEqual(connect.call_args.args[:2], (("127.0.0.1", 9876), 0.25))
+        sock.settimeout.assert_called_once_with(2)
+
+    def test_webui_orphan_discovery_uses_one_process_list_and_keeps_match_precedence(self):
+        root = webui_services.PROJECT_DIR
+        rows = [
+            (710001, "python -m webui.server --port 8765"),
+            (710002, f'python -m webui.server --project-dir "{root}" --port 87650'),
+            (710003, "python -m webui.server --port 18765"),
+        ]
+        with mock.patch.object(bot_runner, "_list_process_command_lines", return_value=rows) as ps:
+            self.assertEqual(bot_runner._find_orphan_webui_pids(root, port=8765), [710002, 710001])
+        ps.assert_called_once()
+
+
+class TestGroupPermissionSnapshots(IsolatedProjectMixin, unittest.TestCase):
+    def setUp(self):
+        self.start_project_isolation(stub_services=True)
+        self.addCleanup(self.stop_project_isolation)
+
+    def test_all_groups_share_one_fresh_plugin_snapshot_per_request(self):
+        groups = [{"group_id": str(100001 + i), "group_name": "测试群"} for i in range(11)]
+        gid = groups[0]["group_id"]
+        policy = bot_permissions.default_policy()
+        policy["groups"][gid] = {"listening": {"ambient_listen": True}}
+        bot_permissions.save_policy(policy)
+
+        with mock.patch.object(
+            bot_permissions, "_group_listening_baseline", wraps=bot_permissions._group_listening_baseline
+        ) as baseline:
+            first = webui_stores.get_permissions_state(napcat_groups=groups)
+            self.assertEqual(len(first["groups"]), 11)
+            baseline.assert_called_once()
+            bot_plugins.update_plugin("ambient_listen", enabled=False)
+            second = webui_stores.get_permissions_state(napcat_groups=groups)
+            self.assertEqual(baseline.call_count, 2)
+        self.assertTrue(second["groups"][0]["effective_listening"]["ambient_listen"])
+        self.assertFalse(second["groups"][0]["effective_listening_values"]["ambient_listen"])
+        self.assertFalse(second["global_plugin_master"]["ambient_listen"])
 
 
 if __name__ == "__main__":

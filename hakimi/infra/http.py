@@ -13,7 +13,54 @@ import ssl
 import threading
 import time
 import urllib.parse
+import urllib.request
 from typing import Any, Deque, Dict, Optional, Tuple
+
+def loopback_connect_timeout(host: str, timeout: float) -> float:
+    """Bound each local connect attempt while leaving other destinations untouched."""
+    if host.lower().rstrip(".") == "localhost":
+        # create_connection tries the IPv6 and IPv4 loopback addresses in turn.
+        return min(timeout, 0.125)
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return timeout
+    return min(timeout, 0.25) if loopback else timeout
+
+
+class _LoopbackConnectTimeout:
+    def connect(self):
+        original_timeout = self.timeout
+        timeout = original_timeout if isinstance(original_timeout, (int, float)) else socket.getdefaulttimeout()
+        connect_budget = timeout if timeout is not None else float("inf")
+        probe_timeout = loopback_connect_timeout(self.host, connect_budget)
+        if probe_timeout == connect_budget:
+            return super().connect()
+        try:
+            self.timeout = probe_timeout
+            super().connect()
+            self.sock.settimeout(timeout)
+        finally:
+            self.timeout = original_timeout
+
+
+class _LoopbackHTTPConnection(_LoopbackConnectTimeout, http.client.HTTPConnection):
+    pass
+
+
+class _LoopbackHTTPSConnection(_LoopbackConnectTimeout, http.client.HTTPSConnection):
+    pass
+
+
+class LoopbackHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_LoopbackHTTPConnection, req)
+
+
+class LoopbackHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_LoopbackHTTPSConnection, req, context=self._context)
+
 
 _QQ_MEDIA_HOST_SUFFIXES = (
     ".qpic.cn",

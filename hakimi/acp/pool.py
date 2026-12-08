@@ -127,11 +127,13 @@ class ACPSessionPool:
         runtime_db_path: Optional[str] = None,
         on_admin_permission: Optional[_client.PermissionCallback] = None,
         on_privileged_taint: Optional[Any] = None,
+        backend_env: Optional[Dict[str, str]] = None,
     ) -> None:
         self.chat_cwd = os.path.abspath(os.path.expanduser(chat_cwd))
         self.admin_cwd = os.path.abspath(os.path.expanduser(admin_cwd))
         self.agy_bin = str(agy_bin or "").strip() or _env.resolve_agy_bin()
         self.chat_agent = str(chat_agent or "").strip()
+        self.backend_env = dict(backend_env or {})
 
         explicit_gdir = str(gemini_dir or "").strip()
         explicit_chat = str(chat_gemini_dir or "").strip()
@@ -212,6 +214,7 @@ class ACPSessionPool:
             admin_gemini_dir=self.admin_gemini_dir,
             privileged=privileged,
             allow_local_tools_caps=eff_local_caps,
+            backend_env=self.backend_env,
             on_permission=self.on_admin_permission if privileged else None,
             on_privileged_taint=self.on_privileged_taint,
         )
@@ -227,6 +230,7 @@ class ACPSessionPool:
         model: str = "",
         thought_level: str = "",
         force_new: bool = False,
+        persist_model: bool = True,
     ) -> Tuple[_client.ACPClient, str, bool]:
         """Acquire or create/resume the ACP session for ``chat_key``.
 
@@ -396,7 +400,7 @@ class ACPSessionPool:
                             chat_key,
                             active_agy_sid=sid,
                             agent_name="default" if privileged else (self.chat_agent or "default"),
-                            model=model or None,
+                            model=(model or None) if persist_model else None,
                             thought_level=thought_level or None,
                             bump_generation=force_new,
                             clear_pending_summary=False,

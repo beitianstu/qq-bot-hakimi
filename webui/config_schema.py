@@ -41,7 +41,7 @@ _MEMORY_MODEL_OPTIONS = ["gemini-4-neon", "gemini-3-flash", "gemini-2.5-pro", "g
 # Chat model families offered as quick picks (`agy models` lists each with -low/-medium/-high[/-xhigh]).
 _CHAT_MODEL_OPTIONS = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]
 # bot.env keys the running wrapper re-reads on the next turn: saving them needs no restart.
-HOT_RELOAD_ENV_KEYS = frozenset({"AGY_CHAT_MODEL"})
+HOT_RELOAD_ENV_KEYS = frozenset({"AGY_CHAT_MODEL", "CHAT_MODEL", "PERSONA_AUTO_SWITCH"})
 # Architecture/transport switches synced from disk & excluded from portable workbench presets.
 ARCH_SYNC_ENV_KEYS = (
     "CORE_ENGINE",
@@ -1211,6 +1211,31 @@ CONFIG_SCHEMA = [
         "title": "高级",
         "desc": "默认不需要改动的底层选项",
         "fields": [
+            {
+                "key": "ACP_AGENT", "label": "聊天 ACP 后端", "type": "select", "default": "agy",
+                "options": [{"value": "agy", "label": "Antigravity CLI"}, {"value": "dsh", "label": "DeepSeek Harness"}],
+                "restart": "full", "desc": "切换聊天后端。后台记忆任务继续使用 Antigravity CLI。",
+            },
+            {
+                "key": "ACP_AGENT_CMD", "label": "自定义 ACP 启动命令", "type": "text", "default": "", "readonly": True,
+                "restart": "full", "desc": "完整命令及参数。留空使用所选后端的默认命令。",
+            },
+            {
+                "key": "ACP_AGENT_CWD", "label": "ACP 后端启动目录", "type": "text", "default": "", "readonly": True,
+                "restart": "full", "desc": "留空在当前会话沙盒启动。DSH 源码目录中有 dsh 脚本时可使用 pnpm。",
+            },
+            {
+                "key": "CHAT_MODEL", "label": "聊天模型覆盖", "type": "text", "default": "",
+                "restart": "none", "desc": "留空沿用 AGY_CHAT_MODEL。DSH 支持填写 provider/model。",
+            },
+            {
+                "key": "ACP_THOUGHT_CONFIG_ID", "label": "ACP 思考强度配置 ID", "type": "text", "default": "",
+                "restart": "full", "desc": "留空时 agy 使用 thought_level，DSH 使用 reasoning_effort。",
+            },
+            {
+                "key": "PERSONA_AUTO_SWITCH", "label": "按聊天模型自动选用人设", "type": "bool", "default": "0",
+                "restart": "none", "desc": "DeepSeek 选鲸鱼娘，GPT/Codex 选龙娘。缺少对应模板时使用默认人设。",
+            },
             {
                 "key": "BOT_AGY_HOME",
                 "label": "机器人专用 agy 数据目录",

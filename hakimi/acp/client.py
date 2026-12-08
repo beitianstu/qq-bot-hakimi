@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from hakimi.infra import env as _env
 from hakimi.infra import proc as _proc
 from hakimi.infra import sanitize as _san
+from . import backend as _backend
 from . import sandbox as _sandbox
 
 DEFAULT_STDOUT_LIMIT = 16 * 1024 * 1024
@@ -92,6 +93,7 @@ class ACPClient:
         allow_local_tools: Optional[bool] = None,
         env_override: Optional[Dict[str, str]] = None,
         extra_args: Tuple[str, ...] = (),
+        backend_env: Optional[Dict[str, str]] = None,
         on_permission: Optional[PermissionCallback] = None,
         on_privileged_taint: Optional[Callable[[str, str], None]] = None,
     ) -> None:
@@ -110,6 +112,10 @@ class ACPClient:
         self.allow_local_tools_caps = bool(privileged and eff_local_caps)
         self.env_override = dict(env_override) if env_override is not None else None
         self.extra_args = tuple(str(a) for a in (extra_args or ()))
+        self.backend_env = dict(backend_env or {})
+        self.backend = str(self.backend_env.get("ACP_AGENT") or "agy").strip().lower()
+        self._config_options: Dict[str, List[Dict[str, Any]]] = {}
+        self._primed_sids: Set[str] = set()
         self.on_permission = on_permission
         self.on_privileged_taint = on_privileged_taint
 
@@ -204,13 +210,10 @@ class ACPClient:
 
     async def start(self, *, init_timeout: float = 30.0) -> Dict[str, Any]:
         os.makedirs(self.cwd, exist_ok=True)
-        cmd: List[str] = [self.agy_bin, "acp"]
-        if self.gemini_dir:
-            cmd.extend(["--gemini-dir", self.gemini_dir])
-        if self.agent:
-            cmd.extend(["--agent", self.agent])
-        if self.extra_args:
-            cmd.extend(self.extra_args)
+        cmd, launch_cwd = await asyncio.to_thread(
+            _backend.launch_command, self.backend_env, agy_bin=self.agy_bin,
+            gemini_dir=self.gemini_dir, agent=self.agent, extra_args=self.extra_args,
+        )
         cmd = _proc.wrap_windows_batch_cmd(cmd)
 
         if self.env_override is not None:
@@ -233,7 +236,7 @@ class ACPClient:
             )
 
         kwargs: Dict[str, Any] = {
-            "cwd": self.cwd,
+            "cwd": launch_cwd or self.cwd,
             "env": sub_env,
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
@@ -361,7 +364,10 @@ class ACPClient:
             if sid in self._loading_sids or sid in self._tainted_timeout_sids:
                 return
 
-            if ukind == "usage_update":
+            if ukind == "config_option_update" and self.backend == "dsh":
+                if sid in self._owned_sids and isinstance(upd.get("configOptions"), list):
+                    self._config_options[sid] = upd["configOptions"]
+            elif ukind == "usage_update":
                 u = _proc.normalize_usage(upd.get("usage") if isinstance(upd.get("usage"), dict) else upd)
                 if u and sid in self._turn_usage:
                     self._turn_usage[sid] = u
@@ -546,6 +552,7 @@ class ACPClient:
         if not sid:
             raise RuntimeError("missing_session_id")
         self._owned_sids.add(sid)
+        self._remember_config_options(sid, res)
         return sid
 
     async def load_session(self, sid: str, *, cwd: Optional[str] = None, timeout: float = 30.0) -> bool:
@@ -562,9 +569,17 @@ class ACPClient:
             if "error" in res:
                 return False
             self._owned_sids.add(clean_sid)
+            self._remember_config_options(clean_sid, res)
             return True
         finally:
             self._loading_sids.discard(clean_sid)
+
+    def _remember_config_options(self, sid: str, response: Dict[str, Any]) -> None:
+        if self.backend != "dsh":
+            return
+        result = response.get("result")
+        if isinstance(result, dict) and isinstance(result.get("configOptions"), list):
+            self._config_options[sid] = result["configOptions"]
 
     async def configure_session(
         self,
@@ -575,18 +590,32 @@ class ACPClient:
         timeout: float = 15.0,
     ) -> None:
         """Strictly set ``model`` BEFORE ``thought_level`` (ACP protocol invariant)."""
+        async def set_config(config_id: str, value: str) -> None:
+            response = await self.rpc(
+                "session/set_config_option",
+                {"sessionId": sid, "configId": config_id, "value": value.strip()},
+                timeout=timeout,
+            )
+            if self.backend == "dsh" and "error" in response:
+                raise RuntimeError(f"ACP backend rejected {config_id}")
+            self._remember_config_options(sid, response)
+
         if model:
-            await self.rpc(
-                "session/set_config_option",
-                {"sessionId": sid, "configId": "model", "value": str(model).strip()},
-                timeout=timeout,
-            )
+            models = _backend.config_choices(self._config_options.get(sid), "model")
+            if self.backend == "dsh" and models:
+                resolved_model = _backend.match_model_value(model, models)
+                if resolved_model is None:
+                    raise ValueError("Requested DSH model is not advertised")
+                model = resolved_model
+            await set_config("model", model)
         if thought_level:
-            await self.rpc(
-                "session/set_config_option",
-                {"sessionId": sid, "configId": "thought_level", "value": str(thought_level).strip()},
-                timeout=timeout,
-            )
+            effort_id = str(self.backend_env.get("ACP_THOUGHT_CONFIG_ID") or (
+                "reasoning_effort" if self.backend == "dsh" else "thought_level"
+            )).strip()
+            if self.backend == "dsh":
+                available = [value for value, _ in _backend.config_choices(self._config_options.get(sid), effort_id)]
+                thought_level = _backend.pick_effort_value(thought_level, available)
+            await set_config(effort_id, thought_level)
 
     async def cancel_session(self, sid: str) -> None:
         if sid and self.is_alive:
@@ -608,6 +637,9 @@ class ACPClient:
             ok = "error" not in res
         except Exception:
             ok = False
+        if ok:
+            self._config_options.pop(sid, None)
+            self._primed_sids.discard(sid)
         if ok and gc_artifacts and self.gemini_dir and sid in self._owned_sids:
             self._owned_sids.discard(sid)
             await asyncio.to_thread(_sandbox.cleanup_session_artifacts, self.gemini_dir, sid, {sid})
@@ -633,6 +665,19 @@ class ACPClient:
                 process_tainted=self.process_tainted,
                 session_cancelled_cleanly=False,
             )
+        if self.backend == "dsh" and sid not in self._primed_sids:
+            path = os.path.join(self.cwd, "GEMINI.md")
+            try:
+                def read_persona():
+                    with open(path, encoding="utf-8-sig") as source:
+                        return source.read()
+
+                persona = await asyncio.to_thread(read_persona)
+            except OSError:
+                persona = ""
+            if persona.strip():
+                blocks = [{"type": "text", "text": persona}] + blocks
+            self._primed_sids.add(sid)
         abort_ev = asyncio.Event()
         self._active_turn_sids.add(sid)
         self._last_session_cancelled_cleanly.pop(sid, None)
