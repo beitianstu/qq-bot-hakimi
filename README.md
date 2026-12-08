@@ -1,18 +1,56 @@
-# QQ 机器人「哈基米」（纯原生 Python 异步引擎 · NapCat + Antigravity ACP）
+# QQ 机器人「哈基米」二改增强版（`v2-mod`）
 
-> 基于 **NapCatQQ（OneBot v11）+ 纯原生 Python 3.9+ 异步三进程架构（Architecture B）+ Antigravity CLI（ACP）** 的高拟真 QQ 群聊与个人助手机器人。彻底移除旧版 Go `cc-connect` 与双层代理依赖，零第三方运行依赖；内置 **Memory Engine V3（SQLite Schema v5 账本/防反馈防火墙/Wiki 知识页/4 通道混合召回/夜间 Sleep/DLQ）**、**Prompt V4 省流与结构化出站协议**、**19 项模块化插件热重载**、**22 项细粒度 QQ 动作权限**、**本地表情包库**、**双层沙箱与权限隔离**及**本地可视化 Web 控制台**，全面支持 **macOS（Apple Silicon / Intel）** 与 **Windows 10/11**。
+> 本仓库为 **[hlulu123/qq-bot-hakimi](https://github.com/hlulu123/qq-bot-hakimi)**（`v2.0` 纯原生 Python 异步三进程架构）的社区二改分支，遵循原项目 **GNU GPL-3.0** 开源协议（详见 [`LICENSE`](./LICENSE)）。
+>
+> 在上游 **NapCatQQ（OneBot v11）+ 纯原生 Python 3.9+ 异步三进程引擎（零 Go / 零 `cc-connect`）+ Memory Engine V3（Schema v5）+ Prompt V4 + 本地 Web 控制台** 的基础上，重点强化了**拟人化情感与好感度引擎**、**三套零外部依赖的本地社交机器学习模型**、**双向主动戳一戳**、**多 ACP 后端 / 多人设自动切换**以及 **Windows WebUI 响应性能**。
 
-## v2.0 架构升级亮点
+---
 
-- **纯原生 Python 异步三进程引擎（零 Go / 零 `cc-connect` 依赖）**：由 `hakimi-supervisor` 统一守护 `hakimi-core`（直连 NapCat WS/HTTP + 原生异步 ACP 会话池 + Control API `:9820`）与 `hakimi-worker`（全局单例后台 LLM 执行器），单子进程崩溃自动指数退避重启（1s → 30s）互不影响；安装包体积大幅缩减，Windows 彻底告别 Go 二进制杀毒误报。
-- **统一运行态数据库（`data/runtime.db`）**：采用 SQLite WAL + FTS5 统一管理消息归档、会话状态、表情包索引、Token 统计与持久化后台任务队列（`worker_jobs` 快/慢双通道与租约防死锁），替代旧版大量分散 JSON 文件。
-- **Memory Engine V3（`data/memory.db` · Schema v5）**：引入不可变原始消息账本与单写入闸门（`ledger.py`）、确定性防反馈污染防火墙与因果污染追踪（`firewall.py`）、Wiki 知识页暂存/原子晋升/回滚（`wiki.py`）、证据驱动 4 通道混合召回（L0 热画像 / L1 档案 / L2 事实事件）、三阈值窗口整理、夜间 4 阶段 Sleep 维护与死信队列（DLQ）可视化管理；群聊与私聊记忆严格物理隔离。
-- **Prompt V4 与混合结构化出站协议**：顶部静态规则宪法最大化 KV Cache 命中，配合 8 张按需加载技能卡（`skill_cards.py`）、增量历史/记忆游标、20 轮自动净身洗白（预摘要换会话），以及严格 ASCII 信封 `<reply>` / `<silent/>` / `<lookup>` 与统一出站防泄露守卫（拦截 CoT 泄漏、伪控制词与上游报错原文）。
-- **纵深安全边界加固**：独立 `BOT_AGY_HOME` 与可选管理员专属 `BOT_AGY_ADMIN_HOME` 物理隔离；非管理员会话全程锁死 `chat-sandbox/`；新增污染追踪（Tainted Admin DM 拦截危险出站动作）、IP 固定防 SSRF 下载器、第三方插件无密钥隔离子进程、按需自回收 Pillow 媒体子进程，以及 WebUI / Control API Bearer Token + CSRF 防护。
+## 本 Fork 二改新增特性
 
-## Web 控制台实机预览
+### 1. 拟人化情感状态机与好感度引擎（`emotion_state.py` · `plugins/emotion_engine.py`）
+- **连续情绪底色与 8 态心情**：维护 `平静 / 开心 / 得意 / 好奇 / 害羞 / 委屈 / 炸毛 / 困倦` 8 种情绪、1~5 级强度与连续效价底色（`valence`），随时间与互动自然演化与回落。
+- **180 秒戳一戳阶梯反射**：群聊内连续戳机器人会在 180 秒时间窗内触发阶梯情绪反馈（`1~2` 次好奇、`3~4` 次害羞、`5~9` 次假生气炸毛、`10+` 次情绪升级），结合 3 档表达丰富度提示词注入。
+- **按身份好感度倍率与小数结转**：普通群友支持可配置倍率（默认 `1.5x`）并通过精确小数结转累加器（`_AFFINITY_CARRY`）累积成长，群聊与私聊好感度严格分域隔离。
+- **隐藏标签协议与防双回复截断**：支持 `<reply>` 信封及非信封兼容回退路径下的 `[[MOOD:...]]` / `[[IMG_MEM:...]]` 提取（`hakimi/infra/reply_metadata.py`），自动剥离隐藏标签并拦截模型偶发重复生成两段回复的问题；短句多气泡拆分发送间隔受情绪节奏动态调节（`>= 0.50s`）。
 
-内置本地可视化控制台（纯 Python 3.9+ 标准库，仅监听 `127.0.0.1:8765`，带本地 Token 鉴权与 CSRF 防护），通过 Control API 与 `hakimi-core` 实时联动，一站式管理运行状态、插件省流、权限沙盒、Token 统计、长期记忆与人设编辑（点击图片可查看大图）：
+### 2. 三套纯标准库本地社交 ML 引擎（`social_ml.py` · `plugins/social_ml_engine.py`）
+全程仅用 **Python 3.9+ 标准库 + SQLite（`data/social_ml.db`）**，零第三方 ML 依赖，支持从现有 `runtime.db` / `turn_diagnostics.db` 冷启动：
+1. **动态语风 Few-Shot**：从高互动/正反馈历史对话中自动沉淀与检索语风示例，让回复更贴近本群语境。
+2. **在线读空气逻辑回归（Read-the-Room SGD）**：根据文本信号、群聊活跃度、距离上次发言间隔、发言人好感度与北京时间时段实时打分；潜水轮次先做门控过滤，并在发送后开启 90 秒群众反馈闭环在线更新权重。
+3. **本地朴素贝叶斯情绪/反讽分类器 + 自我蒸馏**：识别群聊嘲讽、夸赞、安慰与情绪倾向作为入站兜底，并利用模型自身的 `[[MOOD:...]]` 输出进行按作用域蒸馏强化。
+
+### 3. 双向主动戳一戳 A + B（`qq_actions.py` · `plugins/qq_actions.py` · `hakimi/daemons/core.py`）
+- **对话内自主戳**：模型在合适语境下可通过 `[[QQ:poke]]` 主动戳回群友，跨进程文件锁冷却（默认每群 240 秒）。
+- **白天零模型后台主动戳**：仅在北京时间白天运行后台定时巡检，无需唤醒大模型即可按好感度加权挑选近期活跃的熟悉群友悄悄戳一下。
+
+### 4. 多 ACP 后端与多人设自动切换（`hakimi/acp/backend.py` · `hakimi/infra/env.py`）
+- **双后端支持**：通过 `ACP_AGENT` 在 `agy`（Antigravity CLI）与 `dsh`（DeepSeek Harness）之间切换，支持协议级模型/思考深度协商以及自定义 `ACP_AGENT_CMD` / `ACP_AGENT_CWD`。
+- **三人设模板自动切换**：内置 `docs/GEMINI_哈基米猫娘.md`、`docs/GEMINI_GPT龙娘.md`、`docs/GEMINI_DeepSeek鲸鱼娘.md`，开启 `PERSONA_AUTO_SWITCH=1` 后随当前对话模型自动同步沙箱与 WebUI 人设编辑器。
+
+### 5. 回合诊断 `/information` 与引用发送人感知（`turn_diagnostics.py` · `hakimi/qq/prompt.py`）
+- **管理员 `/information` 诊断指令**：支持查看最近一轮或指定偏移/包含沉默轮次的完整诊断合并转发卡片（唤醒原因、情绪前后快照、好感度变化、模型后端、Token 耗时等）。
+- **引用上下文增强**：自动提取被引用消息的发送人身份与摘要文本注入模型提示词，避免多人群聊接话指代错乱。
+
+### 6. Windows 体验与 WebUI 响应优化（`webui/services.py` · `webui/stores.py`）
+- 修复 Windows 跨盘符场景下 `os.path.relpath` 抛出 `ValueError` 的问题；
+- 优化本地 WebUI 端口探测、进程巡检缓存与按群权限计算逻辑，降低总览页与权限页刷新卡顿。
+
+---
+
+## 原生 `v2.0` 底座亮点（继承自上游）
+
+- **纯原生 Python 异步三进程引擎（零 Go / 零 `cc-connect`）**：由 `hakimi-supervisor` 统一守护 `hakimi-core`（直连 NapCat WS/HTTP + 原生异步 ACP 会话池 + Control API `:9820`）与 `hakimi-worker`（全局单例后台 LLM 执行器），崩溃指数退避自启（1s → 30s）。
+- **统一运行态数据库（`data/runtime.db`）**：SQLite WAL + FTS5 统一管理消息归档、会话状态、表情包索引、Token 统计与持久化快/慢后台任务队列。
+- **Memory Engine V3（`data/memory.db` · Schema v5）**：不可变账本 `ledger.py`、防反馈污染防火墙 `firewall.py`、Wiki 知识页 `wiki.py`、4 通道混合召回、夜间 4 阶段 Sleep 与可视化 DLQ。
+- **Prompt V4 与混合结构化出站协议**：静态规则前缀保 KV Cache、8 张按需加载技能卡、20 轮自动预摘要洗白，以及 `<reply>` / `<silent/>` / `<lookup>` 严格信封防泄露守卫。
+- **纵深安全隔离**：独立 `BOT_AGY_HOME` / `BOT_AGY_ADMIN_HOME`、非管理员全程锁死 `chat-sandbox/`、SSRF 防护下载器、第三方插件无密钥隔离子进程，以及本地 WebUI Bearer Token + CSRF 防护。
+
+---
+
+## Web 控制台预览
+
+纯 Python 3.9+ 标准库实现（仅监听 `127.0.0.1:8765`，带本地令牌鉴权与 CSRF 防护），内置插件热重载、权限沙盒、Token 统计、长期记忆、人设编辑等页面：
 
 <table>
   <tr>
@@ -24,19 +62,19 @@
     <td align="center" width="50%">
       <img src="./docs/screenshots/webui-plugins.png" alt="模块化插件与省流预设" />
       <br />
-      <sub><b>插件管理与省流预设</b> · 一键切换场景模式，实时预估 Token 节省</sub>
+      <sub><b>插件管理与省流预设</b> · 内置情绪引擎与社交 ML 插件热开关</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
       <img src="./docs/screenshots/webui-permissions.png" alt="细粒度 QQ 动作权限与沙盒" />
       <br />
-      <sub><b>权限与沙盒</b> · 按身份分级授权与高危操作二次确认</sub>
+      <sub><b>权限与沙盒</b> · 22 项 QQ 动作按身份与按群细粒度管控</sub>
     </td>
     <td align="center" width="50%">
       <img src="./docs/screenshots/webui-tokens.png" alt="分群 Token 用量统计" />
       <br />
-      <sub><b>Token 用量统计</b> · 24 小时消耗趋势、沉默监听占比与分群明细</sub>
+      <sub><b>Token 用量统计</b> · 24 小时消耗趋势、沉默率与分群明细</sub>
     </td>
   </tr>
   <tr>
@@ -48,149 +86,122 @@
     <td align="center" width="50%">
       <img src="./docs/screenshots/webui-persona.png" alt="人设与角色卡分栏编辑器" />
       <br />
-      <sub><b>人设与指令编辑</b> · 实时 Markdown 分栏预览、历史回滚与沙盒同步</sub>
+      <sub><b>人设与指令编辑</b> · 实时分栏预览、多模型人设自动同步与回滚</sub>
     </td>
   </tr>
 </table>
 
+---
+
 ## 快速开始
 
-### 方式一：直接下载一键懒人包（推荐）
+### 1. 拉取本分支代码
+```bash
+git clone -b v2-mod https://github.com/beitianstu/qq-bot-hakimi.git
+cd qq-bot-hakimi
+```
 
-前往本仓库的 **[Releases](https://github.com/hlulu123/qq-bot-hakimi/releases)** 页面下载对应平台压缩包（纯 Python 轻量化打包，无需 Go 编译，内置双击一键安装向导）：
+### 2. 准备环境与配置
+- **基础依赖**：Python 3.9+（核心零第三方依赖；可选安装 `Pillow>=10.4,<12` 用于识别 GIF 动图表情包）、Antigravity CLI (`agy`)，以及 Docker（macOS/Linux）或 Windows 原生 NapCat。
+- **生成配置**：运行向导生成本地 `bot.env` 并编译沙箱人设（`bot.env` 与 `data/` 已被 `.gitignore` 忽略，不会被误提交）：
+  ```bash
+  python setup_wizard.py
+  ```
+- **可选增强环境变量（写入 `bot.env`）**：
+  - `ACP_AGENT=agy`（或 `dsh` 切换至 DeepSeek Harness）
+  - `AGY_CHAT_MODEL=gemini-4-hydrogen`（聊天模型与 `AGY_THOUGHT_LEVEL=low`）
+  - `PERSONA_AUTO_SWITCH=1`（按聊天模型自动切换三套内置人设模板）
 
-- **macOS（Apple Silicon + Intel 通用版）**：`QQ机器人-哈基米-macOS-通用版.dmg` 或 `.zip`
-  - 详细部署说明见 [installer/macos/部署指南-macOS.md](./installer/macos/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-macOS.md)
-- **Windows 10 / 11（x64 懒人包）**：`QQ机器人-哈基米-Windows-x64懒人包.zip`
-  - 详细部署说明见 [installer/windows/部署指南-Windows.md](./installer/windows/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-Windows.md)
+### 3. 启动与运维命令
+```bash
+# 环境与配置自检
+python bot_runner.py doctor
 
-### 方式二：从源码部署
+# 启动后台机器人（hakimi-supervisor + hakimi-core + hakimi-worker）
+python bot_runner.py start-bg
 
-1. 准备基础环境：Python 3.9+（核心零第三方依赖；可选安装 `Pillow` 以支持动图/GIF 表情包解析）、Antigravity CLI (`agy`)，以及 Docker / OrbStack（或 Windows 原生 NapCat）。
-2. 克隆仓库并运行配置向导自动生成 `bot.env` 与 `docker-compose.napcat.yml`（也可参考根目录的 `*.example` 模板手动配置）：
-   ```bash
-   python3 setup_wizard.py
-   ```
-3. 启动 NapCat 并扫码登录，随后启动原生后台服务与本地 Web 控制台：
-   ```bash
-   python3 bot_runner.py napcat up
-   python3 bot_runner.py start-bg
-   python3 bot_runner.py webui open
-   ```
+# 启动并自动免密打开本地 Web 控制台（http://127.0.0.1:8765）
+python bot_runner.py webui open
+
+# 查看状态 / 热重载 / 停止
+python bot_runner.py status
+python bot_runner.py restart-ws-guard
+python bot_runner.py stop-all
+```
+
+> 更多平台细则可参考 [macOS 部署指南](./installer/macos/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-macOS.md) 与 [Windows 部署指南](./installer/windows/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-Windows.md)。
+
+---
 
 ## 系统架构（Architecture B 原生三进程）
 
 ```text
 QQ ⇄ NapCat（Docker 容器或 Windows 原生版；仅绑 127.0.0.1：3000 HTTP / 3001 WS / 6099 WebUI）
         ⇅ OneBot v11 WebSocket + Keep-Alive HTTP
-     hakimi-core（python3 -m hakimi.daemons.core；内嵌 Control API 127.0.0.1:9820 + SSE）
-        ├─ hakimi/qq/    → 三轨消息解耦、单权威 per-chat 并发调度/潜水退避/复读协同、
-        │                  Prompt V4 并发 4 路预处理、只读查表 (skill/wiki/history) 与三阶段原子出站
-        ├─ hakimi/acp/   → 原生异步 ACP JSON-RPC 2.0 会话池（群聊 K=5 复用池 + 管理员私聊隔离池）、
-        │                  双层沙箱强制隔离、按需自回收 Pillow 媒体子进程
-        └─ hakimi/infra/ → 混合结构化出站信封 (<reply>/<silent/>/<lookup>)、统一防泄露守卫、
-                           Pre-L0 敏感脱敏、IP 固定防 SSRF 下载器、第三方插件无密钥隔离子进程
+     hakimi-core（python -m hakimi.daemons.core；内嵌 Control API 127.0.0.1:9820 + SSE）
+        ├─ hakimi/qq/    → 三轨消息解耦、调度与潜水退避、Prompt V4 组装（情绪/Few-Shot/引用注入）、
+        │                  只读查表 (skill/wiki/history)、三阶段原子出站 + 自主戳协调
+        ├─ hakimi/acp/   → 原生异步 ACP 客户端（agy / dsh 多后端协商）、群聊/私聊隔离池、双层沙箱
+        └─ hakimi/infra/ → 结构化出站协议 + 隐藏元数据提取（reply_metadata.py）、防泄露守卫、插件隔离
+        └─ 扩展引擎       → emotion_state.py（情绪与好感度）、social_ml.py（3 套本地 ML）、turn_diagnostics.py
 
-     hakimi-worker（python3 -m hakimi.daemons.worker；全局单例后台 LLM 执行器）
-        └─ WarmWorkerACPPool + worker_jobs 快/慢双通道消费：
-           三阈值窗口记忆提炼 + DLQ 死信隔离、夜间 4 阶段 Sleep、第 20 轮预洗白摘要、
-           表情包视觉批量标注、入群申请同步、孤儿制品清理与双库 WAL 维护
+     hakimi-worker（python -m hakimi.daemons.worker；全局单例后台 LLM 执行器）
+        └─ worker_jobs 快/慢双通道：窗口记忆提炼 + DLQ、夜间 4 阶段 Sleep、第 20 轮洗白、表情包视觉标注
 
-     数据层（统一 SQLite WAL + FTS5）：
-        ├─ data/runtime.db（hakimi/store/）  → 消息归档、会话状态、表情包索引、Token 统计、后台任务队列
-        └─ data/memory.db （memory_engine/） → Memory Engine V3（Schema v5 账本、防反馈防火墙、Wiki、4 通道召回）
-
-     守护与控制台：
-        ├─ hakimi-supervisor（bot_runner.py / hakimi/daemons/runner.py）→ 崩溃指数退避自启、启停锁、日志轮转、doctor 体检、pin-agy 锁版
-        └─ webui/（纯 Python 标准库，仅监听 127.0.0.1:8765）→ Bearer/Session 鉴权 + CSRF 防护 + Control API 实时联动
+     数据层（SQLite WAL + FTS5）：
+        ├─ data/runtime.db          → 消息归档、会话状态、表情包索引、Token 统计、后台任务队列
+        ├─ data/memory.db           → Memory Engine V3（Schema v5）+ 情绪/好感度/图片记忆表
+        ├─ data/social_ml.db        → 动态语风样本、读空气 SGD 权重、情绪/反讽分类器样本与统计
+        └─ data/turn_diagnostics.db → /information 回合诊断快照
 ```
 
-## 文件结构
+---
+
+## 核心目录与模块说明
 
 | 路径 | 作用 |
 | --- | --- |
-| `hakimi/infra/` | **Layer 0 基础设施**：配置快照（`env.py`）、防 SSRF Keep-Alive HTTP（`http.py`）、跨平台文件锁（`locks.py`）、SQLite WAL 基座（`sqlite.py`）、进程树管理（`proc.py`）、结构化出站协议与防泄露守卫（`outbound_protocol.py` / `reply_guard.py` / `sanitize.py`）、不可变权限快照（`permissions.py`）、内置特性开关与第三方插件无密钥隔离宿主（`plugins.py` / `plugin_host.py`） |
-| `hakimi/store/` | **Layer 1 运行态存储（`data/runtime.db`）**：统一 Schema 与迁移（`runtime_db.py` / `migrate.py`）、消息 FTS5 归档（`messages.py`）、会话状态（`sessions.py`）、表情包索引（`stickers.py`）、Token 统计（`tokens.py`）、持久化快/慢双通道后台任务队列（`jobs.py`） |
-| `hakimi/acp/` | **Layer 2 原生异步 ACP 层**：纯标准库 JSON-RPC 2.0 客户端（`client.py`）、多会话群聊池/管理员隔离池/后台预热池（`pool.py`）、双层沙箱与安全 GC（`sandbox.py`）、按需自回收 Pillow 媒体子进程（`media_helper.py`） |
-| `hakimi/qq/` | **Layer 2B QQ 业务引擎**：NapCat WS/HTTP 协议与三轨文本提取（`onebot.py`）、单权威并发调度/潜水/复读协同（`scheduler.py`）、Prompt V4 并发 4 路组装与污染追踪（`prompt.py`）、只读多轮查表 `skill/wiki/history`（`lookup.py`）、三阶段原子出站动作执行器（`actions.py`） |
-| `hakimi/daemons/` | **Layer 3 原生守护进程**：单进程异步主引擎与 Control API（`core.py`）、全局单例后台执行器（`worker.py`）、崩溃退避监控器与跨平台生命周期管理（`runner.py`） |
-| `memory_engine/` | **Memory Engine V3（`data/memory.db` · Schema v5）**：Schema 迁移（`schema.py`）、单写入闸门（`ledger.py`）、确定性防反馈污染防火墙（`firewall.py`）、Wiki 知识页暂存与原子晋升（`wiki.py`）、实时入库与质量闸门（`ingest.py` / `quality_gate.py` / `normalize.py`）、4 通道混合召回与 L0 热画像（`retrieve.py`）、增量整理与 DLQ（`consolidate.py`）、夜间 4 阶段 Sleep（`sleep.py`）、跨会话续接（`continuity.py`）、零依赖分词与可选向量嵌入（`tokenizer.py` / `embedder.py`） |
-| `bot_runner.py` | 跨平台统一运维 CLI（`start` / `start-bg` / `stop` / `stop-all` / `restart` / `restart-ws-guard` 热重载 / `status` / `webui` / `napcat` / `sync-sandbox` / `doctor` / `pin-agy`）；根目录 `.sh` / `.command` 均转发至此 |
-| `setup_wizard.py` | 交互式/非交互式配置向导，自动生成 `0o600` 权限的 `bot.env`、`napcat/config/` 与 `docker-compose.napcat.yml` 并编译沙箱人设 |
-| `bot.env.example` | 共享配置模板（运行向导生成本地 `bot.env`）：QQ 号、管理员、NapCat Token、点名词、群白名单、Prompt V4、记忆引擎及节流参数 |
-| `prompt_spec.py` & `prompt_diet.py` & `skill_cards.py` | Prompt V4 单一真相源（S 层静态规则宪法、T 层状态向量、字母码权限掩码）、8 张按需加载技能卡与增量历史/记忆去重游标 |
-| `silence_judge.py` & `repeat_chain.py` & `signal_filter.py` | 无状态沉默轮旁路判官（`off` / `shadow` / `active`）、连续复读检测与低信号噪声过滤 |
-| `bot_permissions.py` & `qq_actions.py` | 22 项细粒度 QQ 动作权限策略引擎（`data/bot_permissions.json`，按身份与按群覆写、热重载）与 NapCat 动作解析/执行层 |
-| `bot_plugins.py` & `plugins/` | 模块化插件管理器（`data/bot_plugins.json`）、19 项内置可选插件与自定义扩展模板（`_template.py.example`、`README.md`） |
-| `user_memory.py` & `chat_history.py` & `sticker_library.py` & `group_requests.py` & `token_usage.py` | 领域门面与核心模块：长期记忆门面、本地聊天归档与 NapCat 分页回溯、本地表情包库（dHash 去重 + 视觉自动标注）、入群申请监控审批、Token 用量统计 |
-| `agy_home.py` & `agy_oneshot.py` & `agy_session_alias.py` | 独立 `BOT_AGY_HOME` / `BOT_AGY_ADMIN_HOME` 数据目录管理、一次性 ACP 通道与会话别名映射 |
-| `bot_core/` | 共享底盘工具（`sandbox_sync.py` 原子编译 `chat-sandbox/GEMINI.md` 与 `hajimi-chat.md`、`safe_primitives.py` 及兼容层） |
-| `webui/` | 本地可视化 Web 控制台（纯 Python 3.9+ 标准库，仅监听 `127.0.0.1:8765`，内含总览、表情包库、插件、权限、记忆/Wiki/DLQ、Token 统计、入群审批、会话、按群配置、人设编辑与实时日志） |
-| `workspace/GEMINI.md` | **线上生效的人设与规则（唯一来源）**，启动或保存时自动原子编译同步到 `chat-sandbox/` |
-| `docs/` | 设计与架构文档：[人设设计](docs/CHARACTER_CARD.md)、[提示词瘦身 V2 方案](docs/PROMPT_DIET_V2.md)、[独立 agy 与精简 Agent 规划](docs/AGY_SPLIT_PLAN.md)、[分步实施手册](docs/AGY_SPLIT_RUNBOOK.md) |
-| `tools/` | 离线审计与评测工具：`prompt_audit.py`（支持 V4 剖析真实请求构成）与 `prompt_replay_eval.py`（回放与红队评测） |
-| `installer/` & `build_packages.py` | macOS / Windows 一键懒人包脚本、脱敏模板与打包安全审计工具（自动扫描防密钥/隐私泄露） |
-| `tests/` | 全隔离单元测试与回归套件（650+ 项用例，覆盖原生三进程引擎、Prompt V4、出站防泄露、Memory Engine V3、权限安全、WebUI 鉴权与打包审计） |
+| `emotion_state.py` & `plugins/emotion_engine.py` | 情感状态机、8 态心情与连续效价衰减、180 秒戳一戳阶梯反射、小数结转好感度与表情记忆 |
+| `social_ml.py` & `plugins/social_ml_engine.py` | 纯标准库三套本地 ML 引擎（动态语风 Few-Shot / 在线读空气 SGD / 情绪反讽分类与自我蒸馏） |
+| `turn_diagnostics.py` | 管理员 `/information` 合集诊断卡片查询与渲染 |
+| `hakimi/acp/backend.py` & `hakimi/infra/reply_metadata.py` | `agy` / `dsh` 多后端命令与模型协商、`[[MOOD:...]]`/`[[IMG_MEM:...]]` 提取与双回复截断 |
+| `hakimi/daemons/` | 原生三进程引擎：`core.py`（主控、主动戳调度、ML 反馈闭环）、`worker.py`、`runner.py` |
+| `hakimi/qq/` & `hakimi/infra/` | OneBot 协议、并发调度、Prompt V4 组装、只读查表、三阶段原子出站与安全基础设施 |
+| `hakimi/store/` & `memory_engine/` | 运行态数据库（`runtime.db`）与 Memory Engine V3（`memory.db`，Schema v5） |
+| `bot_permissions.py` & `qq_actions.py` | 22 项细粒度 QQ 权限策略与 NapCat 动作执行（含跨进程文件锁自主戳冷却） |
+| `bot_plugins.py` & `plugins/` | 21 项内置插件热重载与第三方无密钥隔离子进程模板（详见 [`plugins/README.md`](./plugins/README.md)） |
+| `workspace/GEMINI.md` & `docs/GEMINI_*.md` | 线上人设主文件与多模型人设模板（启动/保存时原子编译同步到 `chat-sandbox/`） |
+| `webui/` | 本地 Web 控制台（纯标准库 HTTP 服务，含跨盘符路径修复与性能优化） |
+| `docs/` & `tools/` | 架构说明（[人设设计](./docs/CHARACTER_CARD.md)、[Prompt 瘦身](./docs/PROMPT_DIET_V2.md)、[独立 agy 规划](./docs/AGY_SPLIT_PLAN.md)）与审计工具 |
+| `tests/` | 隔离单元测试与回归套件（覆盖核心引擎、情绪系统、社交 ML、多后端与 WebUI） |
+
+---
 
 ## 安全与权限模型
 
 | 会话 | 工作目录 | 本地文件 / 命令 | 工具与出站安全策略 |
 | --- | --- | --- | --- |
-| 管理员自己的私聊 | `workspace/`（可选独立 `BOT_AGY_ADMIN_HOME`） | 允许 | 默认 Turbo 自动放行（`bot.env` 设 `ADMIN_DM_TURBO=0` 可改为逐条确认）；如上下文含不可信群聊/转发污染（Tainted Admin DM），自动拦截高危出站动作 |
-| 群聊（管理员在群内也算） | `chat-sandbox/` | **完全禁止**（触发本地工具立即中止本轮） | 仅放行严格校验后的只读联网搜索（拦截本地路径、回环地址与 SSRF），其余工具静默拒绝 |
-| 其他人私聊 | `chat-sandbox/` | **完全禁止**（同上） | 同上 |
+| 管理员私聊 | `workspace/`（可选独立 `BOT_AGY_ADMIN_HOME`） | 允许 | 默认自动放行；含不可信转发/群聊污染时自动拦截高危出站动作 |
+| 群聊（含管理员发言） | `chat-sandbox/` | **完全禁止** | 仅允许严格校验后的只读联网搜索，其余工具触发即中止本轮 |
+| 非管理员私聊 | `chat-sandbox/` | **完全禁止** | 同上 |
 
-- 管理员要让机器人干本地任务（改文件、写代码、跑脚本），请务必**私聊机器人**。
-- 所有本地端口（NapCat `3000` / `3001` / `6099`、WebUI `8765`、Core Control API `9820`）默认**仅绑定 `127.0.0.1`**，局域网设备无法访问。
-- WebUI 与 Control API 均启用本地随机 Bearer Token 鉴权（`data/run/webui.token`、`data/run/core.token`，`0o600` 权限）与 CSRF 防护；第三方扩展插件在剥离敏感环境变量的独立子进程（`plugin_host.py`）中按需运行。
+- 所有本地端口默认仅绑定 `127.0.0.1`，WebUI 与 Control API 均开启随机 Token 鉴权与 CSRF 防护。
 
-### 插件化管理与 Token 省流（热生效）
-
-在本地 Web UI（`http://127.0.0.1:8765` →「插件管理」）中可按需开关全部 **19 项内置非核心功能插件**以及放入 `plugins/` 目录的自定义扩展插件，状态保存在 `data/bot_plugins.json`，保存后通过 Control API 立即热重载并重新编译 `chat-sandbox/GEMINI.md`（不修改 `workspace/GEMINI.md` 原稿）：
-
-- **四大分类**：
-  - 群聊触发与互动：主动潜水冒泡 / 模糊昵称唤醒 / 戳一戳感知与唤醒 / 新人进群感知与欢迎 / 跟风复读 / QQ 互动与群管动作 / 本地表情包库（WebUI 导入 + 视觉自动标注 + 语义挑图 + 聊天中收藏）
-  - 记忆与历史检索：长期记忆检索注入 / 跨会话对话续接 / 后台记忆自动提炼 / 夜间记忆整理 Sleep / 聊天记录自助翻查
-  - 多模态与联网能力：图片与表情包视觉理解（含引用消息原图）/ 转发聊天记录解析 / 只读联网搜索
-  - 提示词与体验增强：每轮风格强化与口癖防重 / 扩展群聊上下文窗口 / 人设少样本对话示例 / 长回复合并转发卡片
-- **一键场景预设**：内置「极简省流模式」「日常省流均衡」「活跃群聊均衡」「全功能完整模式」，直观对比 Token 节省量。
-- **扩展规范**：复制 `plugins/_template.py.example` 到 `plugins/<插件名>.py` 并继承 `bot_plugins.BotPlugin`（详见 [plugins/README.md](plugins/README.md)），在「插件管理」点击重新扫描即可启用（第三方插件自动隔离在无密钥子进程运行）。
-
-### Prompt V4、独立 agy 目录与记忆引擎 V3
-
-- **Prompt V4（`BOT_PROMPT_MODE=v4`，默认开启）**：顶部静态宪法稳定保 KV Cache，8 张技能卡（`meme` / `poke` / `react` / `reply_at` / `history` / `wiki` / `image` / `admin_mod`）按需通过 `<lookup>` 查表加载，群聊每 20 轮自动由 `hakimi-worker` 预先生成摘要完成无感换会话洗白（`BOT_ROLLOVER_TURNS=20`），配合统一 `AGY_THOUGHT_LEVEL` 防止频繁切档撕裂缓存。
-- **独立 `BOT_AGY_HOME` 与管理员隔离 `BOT_AGY_ADMIN_HOME`**：将机器人会话与宿主 `~/.gemini` 完全解耦，配合 `python3 bot_runner.py pin-agy` 锁定已验证的 `agy` 二进制版本；群聊自动使用裁剪后的精简 `hajimi-chat` Agent（`BOT_LEAN_AGENT=1`）。
-- **Memory Engine V3（Schema v5）**：所有记忆写入均通过单写入闸门 `ledger.py` 与确定性防反馈防火墙 `firewall.py`，杜绝模型幻觉自强化和敏感信息写入；支持在 WebUI「长期记忆」页管理群友画像、私聊隔离记忆、Wiki 知识页、冲突消解与死信队列（DLQ）重试。
-
-### 细粒度 QQ 动作权限管理（热生效）
-
-在本地 Web UI（`http://127.0.0.1:8765` →「权限管理」）中可按全局、身份（管理员 / 普通群友 / 机器人自主）与单个 QQ 群精细管控 **22 项 QQ 能力**：
-
-- **覆盖能力**：消息撤回（撤回自己 / 群管撤回他人）、@提及（@指定群友 / @全体成员）、图片与表情包（网络图片 / 工作区本地图片 / 群内表情包跟图 / 本地表情包库发送与收藏）、QQ 互动（引用回复 / 戳一戳 / 消息贴表情回应）、群管高危操作（禁言 / 踢人 / 改群名片 / 设群精华，默认全部关闭）、入群审批、历史与 Wiki 查表、以及已有能力收口（复读 / 合并转发 / 只读联网搜索 / 管理员私聊本地工具）。
-- **纵深防越权**：模型层仅注入本轮允许的能力掩码；`hakimi/qq/actions.py` 在三阶段原子出站前二次校验权限、消息归属、管理员/自身免禁言踢人保护、SSRF 与本地路径白名单，并统一执行 CQ 码出站硬拦截。
-
-## 启动与停止
-
-根目录的 `.sh` 与 `.command` 快捷脚本均统一转发至 `bot_runner.py`（自动探测 `.venv`、独立 `bot.lock`/`webui.lock` 锁保护、10MB×3 日志自动轮转）：
-
-- **后台运行（推荐）**：在 Finder 里双击 `start-background.command`，或在终端执行 `python3 bot_runner.py start-bg`。日志分别写到 `data/hakimi-supervisor.log`、`data/hakimi-core.log` 与 `data/hakimi-worker.log`。
-- **前台运行**：在 Terminal.app / iTerm 里执行 `./start.sh`（等价于 `python3 bot_runner.py start`），`Ctrl+C` 优雅停止。
-- **停止全部**：`./stop.sh` 或 `python3 bot_runner.py stop-all`（仅停机器人保留 WebUI 可用 `python3 bot_runner.py stop`）。
-- **热重载配置与策略**：双击 `restart-ws-guard.command` 或运行 `python3 bot_runner.py restart-ws-guard`（通过 Control API 热重载 `hakimi-core` 配置与权限，不中断在线连接）。
-- **状态与体检**：`python3 bot_runner.py status` 查看进程与端口，`python3 bot_runner.py doctor` 运行全链路自检，`python3 bot_runner.py pin-agy` 锁版 `agy` 到 `BOT_AGY_HOME/bin/`。
-- **可视化 Web UI**：双击 `start-webui.command`，或执行 `./webui.sh start`（支持 `start | stop | restart | status | fg | open`），自动附带一次性登录码打开 `http://127.0.0.1:8765`。
-- ⚠️ 不要从 Claude 桌面应用（含其内置终端）中直接启动：受沙箱网络限制可能无法连接 `127.0.0.1`。
-
-## 构建懒人安装包
-
-如需构建脱敏后的 macOS 通用版（`.zip` / `.dmg`）与 Windows x64 懒人包（纯 Python，不再需要 Go 环境，自动执行防隐私/密钥泄露安全审计并生成 `SHA256SUMS.txt`）：
-
-```bash
-python3 build_packages.py
-```
+---
 
 ## 运行测试
 
 ```bash
-python3 -m unittest discover -s tests -v
+# 运行全部回归测试（建议在无外部 bot.env 干扰下执行）
+python -X utf8 -m unittest discover -s tests -v
+
+# 快速验证本 Fork 核心增强模块
+python -X utf8 -m unittest tests/test_v2_port_phase1.py tests/test_social_ml.py tests/test_v2_port_backend.py -v
 ```
+
+---
+
+## 开源协议与致谢
+
+- 本项目遵循 **GNU General Public License v3.0（GPL-3.0）** 开源协议，详见 [`LICENSE`](./LICENSE)。
+- 架构底座、Memory Engine V3、Prompt V4 与 Web 控制台均源自原作者 **[@hlulu123](https://github.com/hlulu123)** 的优秀开源项目 **[hlulu123/qq-bot-hakimi](https://github.com/hlulu123/qq-bot-hakimi)**，感谢原作者在 [Issue #2](https://github.com/hlulu123/qq-bot-hakimi/issues/2) 中慷慨授权开源二改并补全 GPL-3.0 协议！
