@@ -233,6 +233,201 @@ def get_recent(
     return rows
 
 
+def get_after(
+    chat_key: str,
+    since_ts: float,
+    *,
+    limit: int = 501,
+    until_ts: Optional[float] = None,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch up to ``limit`` newest clean messages for ``chat_key`` with ``ts >= int(since_ts)``.
+
+    Queries in ``ORDER BY ts DESC, id DESC`` via ``_fetch_clean_batches`` so >500 unread messages
+    yield the NEWEST ``limit`` rows (never the oldest), then reverses into chronological order.
+    """
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return []
+    lim = max(1, min(2000, int(limit or 501)))
+    priv = _is_admin_dm_chat_key(ck)
+    clauses = ["chat_key = ?", "ts >= ?"]
+    params: List[Any] = [ck, int(since_ts or 0)]
+    if until_ts is not None:
+        clauses.append("ts <= ?")
+        params.append(int(until_ts))
+    sql = f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY ts DESC, id DESC"
+    with _rdb.read_conn(db_path) as conn:
+        rows = _fetch_clean_batches(
+            conn,
+            sql,
+            tuple(params),
+            lim,
+            privileged=priv,
+            max_scan=max(2000, lim * 4),
+        )
+    rows.reverse()
+    return rows
+
+
+def get_after_row_id(
+    chat_key: str,
+    after_row_id: int,
+    *,
+    until_row_id: Optional[int] = None,
+    limit: int = 241,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch up to ``limit`` newest clean messages with ``id > after_row_id`` (and ``<= until_row_id``).
+
+    Queries in ``ORDER BY id DESC`` via ``_fetch_clean_batches``, then reverses to chronological ``id ASC``.
+    """
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return []
+    after_id_i = max(0, int(after_row_id or 0))
+    until_id_i = int(until_row_id) if (until_row_id is not None and int(until_row_id) > 0) else 0
+    if until_id_i > 0 and until_id_i <= after_id_i:
+        return []
+    lim = max(1, min(2000, int(limit or 241)))
+    priv = _is_admin_dm_chat_key(ck)
+    clauses = ["chat_key = ?", "id > ?"]
+    params: List[Any] = [ck, after_id_i]
+    if until_id_i > 0:
+        clauses.append("id <= ?")
+        params.append(until_id_i)
+    sql = f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY id DESC"
+    with _rdb.read_conn(db_path) as conn:
+        rows = _fetch_clean_batches(
+            conn,
+            sql,
+            tuple(params),
+            lim,
+            privileged=priv,
+            max_scan=max(2000, lim * 4),
+        )
+    rows.reverse()
+    return rows
+
+
+def count_after_row_id(
+    chat_key: str,
+    after_row_id: int,
+    *,
+    until_row_id: Optional[int] = None,
+    db_path: Optional[str] = None,
+) -> int:
+    """Count clean (non-bot-control) rows for ``chat_key`` with ``id > after_row_id`` (and ``<= until_row_id``)."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return 0
+    after_id_i = max(0, int(after_row_id or 0))
+    until_id_i = int(until_row_id) if (until_row_id is not None and int(until_row_id) > 0) else 0
+    if until_id_i > 0 and until_id_i <= after_id_i:
+        return 0
+    priv = _is_admin_dm_chat_key(ck)
+    clauses = ["chat_key = ?", "id > ?"]
+    params: List[Any] = [ck, after_id_i]
+    if until_id_i > 0:
+        clauses.append("id <= ?")
+        params.append(until_id_i)
+    where_sql = " AND ".join(clauses)
+    with _rdb.read_conn(db_path) as conn:
+        non_bot_row = conn.execute(
+            f"SELECT COUNT(*) FROM messages WHERE {where_sql} AND is_bot = 0",
+            tuple(params),
+        ).fetchone()
+        total = int(non_bot_row[0] or 0) if non_bot_row else 0
+        bot_rows = conn.execute(
+            f"SELECT text FROM messages WHERE {where_sql} AND is_bot != 0",
+            tuple(params),
+        ).fetchall()
+        for r in bot_rows:
+            if not _san.is_history_control_text(r["text"], privileged=priv):
+                total += 1
+    return total
+
+
+def get_recent_images(
+    chat_key: str,
+    *,
+    since_ts: float,
+    until_ts: Optional[float] = None,
+    reset_cutoff_ts: float = 0.0,
+    limit: int = 20,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch recent image-bearing rows for ``chat_key`` in chronological order, respecting reset & until bounds."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return []
+    lim = max(1, min(200, int(limit or 20)))
+    priv = _is_admin_dm_chat_key(ck)
+    clauses = ["chat_key = ?", "has_image = 1", "ts >= ?"]
+    params: List[Any] = [ck, int(since_ts or 0)]
+    if reset_cutoff_ts and float(reset_cutoff_ts) > 0.0:
+        clauses.append("ts > ?")
+        params.append(float(reset_cutoff_ts))
+    if until_ts is not None:
+        clauses.append("ts <= ?")
+        params.append(int(until_ts))
+    sql = f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY ts DESC, id DESC"
+    with _rdb.read_conn(db_path) as conn:
+        rows = _fetch_clean_batches(
+            conn,
+            sql,
+            tuple(params),
+            lim,
+            privileged=priv,
+            max_scan=max(2000, lim * 4),
+        )
+    rows.reverse()
+    return rows
+
+
+def get_recent_forwards(
+    chat_key: str,
+    *,
+    user_ids: Iterable[str],
+    since_ts: float,
+    until_ts: Optional[float] = None,
+    reset_cutoff_ts: float = 0.0,
+    limit: int = 10,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch recent merged-forward rows from ``user_ids`` in chronological order using ``idx_msg_chat_user``."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return []
+    uids = list(dict.fromkeys(str(u).strip() for u in (user_ids or ()) if str(u or "").strip()))[:400]
+    if not uids:
+        return []
+    lim = max(1, min(100, int(limit or 10)))
+    priv = _is_admin_dm_chat_key(ck)
+    ph = ",".join("?" for _ in uids)
+    clauses = ["chat_key = ?", f"user_id IN ({ph})", "ts >= ?"]
+    params: List[Any] = [ck, *uids, int(since_ts or 0)]
+    if reset_cutoff_ts and float(reset_cutoff_ts) > 0.0:
+        clauses.append("ts > ?")
+        params.append(float(reset_cutoff_ts))
+    if until_ts is not None:
+        clauses.append("ts <= ?")
+        params.append(int(until_ts))
+    clauses.append("text LIKE '%[合并转发]%'")
+    sql = f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY ts DESC, id DESC"
+    with _rdb.read_conn(db_path) as conn:
+        rows = _fetch_clean_batches(
+            conn,
+            sql,
+            tuple(params),
+            lim,
+            privileged=priv,
+            max_scan=max(2000, lim * 4),
+        )
+    rows.reverse()
+    return rows
+
+
 def search_fts(
     chat_key: str,
     query: str,

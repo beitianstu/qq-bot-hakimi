@@ -228,7 +228,7 @@ class ACPClient:
         elif self.privileged:
             sub_env = _env.build_privileged_acp_env(keep_home=True)
         else:
-            keep_home = not _env.coerce_bool(os.environ.get("SANDBOX_ISOLATE_HOME", "0"), False)
+            keep_home = not _env.env_bool("SANDBOX_ISOLATE_HOME", False)
             sub_env = _env.build_scrubbed_env(keep_home=keep_home)
         sub_env.pop("BOT_AGY_HOME", None)
         sub_env.pop("BOT_AGY_ADMIN_HOME", None)

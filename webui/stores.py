@@ -50,11 +50,14 @@ from .config_schema import (  # noqa: E402,F401
     ARCH_SYNC_ENV_KEYS,
     BUILTIN_PRESETS,
     CONFIG_SCHEMA,
+    DEPRECATED_ENV_KEYS,
     ForbiddenError,
+    HOT_RELOAD_ENV_KEYS,
+    INTERNAL_RUNTIME_ENV_KEYS,
     NotFoundError,
+    PROCESS_ONLY_ENV_DOCS,
     SensitiveMemoryError,
     StoreError,
-    HOT_RELOAD_ENV_KEYS,
     _BUILTIN_PRESET_IDS,
     _CHAT_MODEL_OPTIONS,
     _ENV_DEFAULTS,
@@ -1223,28 +1226,17 @@ def _env_values_equal(cur_val, new_val, schema_item=None):
     return cur_s == new_s
 
 
-_WS_GUARD_PORT_KEYS = frozenset({"GUARD_LISTEN_PORT", "GUARD_UDP_PORT"})
+# Legacy path-override keys removed from CONFIG_SCHEMA that must still be rejected with 403 Forbidden.
+_LEGACY_READONLY_PATH_KEYS = frozenset({"CHAT_SANDBOX_DIR"})
 
 
 def _compute_restart_scope(changed_env_keys, changed_toml_keys=None):
-    # Hot-reloaded keys take effect on the next turn without any restart.
+    # Hot-reloaded keys (restart == "none" in CONFIG_SCHEMA) take effect immediately without restart.
     changed_env_keys = [k for k in (changed_env_keys or []) if k not in HOT_RELOAD_ENV_KEYS]
     has_env = bool(changed_env_keys)
     has_toml = bool(changed_toml_keys)
     if not has_env and not has_toml:
         return "none"
-    if has_toml:
-        return "full"
-    if any(k in _WS_GUARD_PORT_KEYS for k in changed_env_keys):
-        return "full"
-    if all(
-        k.startswith("GUARD_")
-        or k.startswith("FORWARD_")
-        or k.startswith("GROUP_WHITELIST_")
-        or k == "VISION_QUOTED_IMAGES"
-        for k in changed_env_keys
-    ):
-        return "ws-guard"
     return "full"
 
 
@@ -1266,12 +1258,13 @@ def _validate_env_updates(updates, current_env=None):
         if bot_env.is_dangerous_env_key(key):
             raise ForbiddenError(f"安全策略禁止通过 WebUI 修改高危环境变量：{key}")
         schema_item = _SCHEMA_BY_KEY.get(key)
+        if key in _READONLY_ENV_KEYS or key in _LEGACY_READONLY_PATH_KEYS or (schema_item and schema_item.get("readonly")):
+            label = schema_item["label"] if schema_item else key
+            raise ForbiddenError(
+                f"出于安全限制，配置项 {key}（{label}）在 WebUI 中为只读，请直接修改本地 bot.env 文件"
+            )
         if schema_item is None:
             raise StoreError(f"不允许通过 WebUI 修改未在配置白名单中的键：{key}", status_code=400)
-        if schema_item.get("readonly") or key in _READONLY_ENV_KEYS:
-            raise ForbiddenError(
-                f"出于安全限制，配置项 {key}（{schema_item['label']}）在 WebUI 中为只读，请直接修改本地 bot.env 文件"
-            )
 
         # Reject CR / LF / NUL BEFORE stripping whitespace
         if isinstance(raw_val, list):
@@ -1308,16 +1301,7 @@ def _validate_env_updates(updates, current_env=None):
             continue
 
         stype = schema_item.get("type")
-        if key in _WS_GUARD_PORT_KEYS:
-            if not _ASCII_UINT_RE.match(val):
-                raise StoreError(f"{schema_item['label']}（{key}）必须是整数端口", status_code=400)
-            num = int(val)
-            if "min" in schema_item and num < schema_item["min"]:
-                raise StoreError(f"{schema_item['label']}（{key}）不能小于 {schema_item['min']}", status_code=400)
-            if "max" in schema_item and num > schema_item["max"]:
-                raise StoreError(f"{schema_item['label']}（{key}）不能大于 {schema_item['max']}", status_code=400)
-            val = str(num)
-        elif stype == "number" and val != "":
+        if stype == "number" and val != "":
             if not _ASCII_INT_RE.match(val):
                 raise StoreError(f"{schema_item['label']}（{key}）必须是纯 ASCII 整数", status_code=400)
             num = int(val)
@@ -1345,14 +1329,6 @@ def _validate_env_updates(updates, current_env=None):
             _, home_err = bot_env.validate_bot_agy_home(val)
             if home_err:
                 raise StoreError(f"{schema_item['label']}（{key}）无效：{home_err}", status_code=400)
-        elif key == "BOT_LEAN_AGENT_ONLY" and val != "":
-            raw_parts = [p.strip() for p in val.split(",")]
-            if any((not p) or (not p.isascii()) or (not p.isdigit()) for p in raw_parts):
-                raise StoreError(
-                    f"{schema_item['label']}（{key}）仅允许英文逗号分隔的纯数字群号或 QQ 号",
-                    status_code=400,
-                )
-            val = ",".join(raw_parts)
 
         normalized_updates[key] = val
 
@@ -1380,9 +1356,7 @@ def _validate_env_updates(updates, current_env=None):
 
     changed_keys = [
         k for k, v in normalized_updates.items()
-        if not _env_values_equal(
-            effective_env.get(k, ""), v, None if k in _WS_GUARD_PORT_KEYS else _SCHEMA_BY_KEY.get(k)
-        )
+        if not _env_values_equal(effective_env.get(k, ""), v, _SCHEMA_BY_KEY.get(k))
     ]
     return normalized_updates, changed_keys
 
@@ -1481,7 +1455,7 @@ def update_bot_env(updates, sync_toml=True):
             else False
         )
 
-        if any(k in changed_keys for k in ("BOT_PROMPT_MODE", "BOT_LEAN_AGENT")):
+        if any(k in changed_keys for k in ("BOT_PROMPT_MODE", "BOT_MCP_PULL_ENABLED")):
             _sync_sandbox_with_plugins()
 
         return {
@@ -1855,7 +1829,7 @@ def update_workbench(env_updates=None, toml_updates=None):
                 backup_dir=backup_path,
             )
 
-        if any(k in changed_env_keys for k in ("BOT_PROMPT_MODE", "BOT_LEAN_AGENT")):
+        if any(k in changed_env_keys for k in ("BOT_PROMPT_MODE", "BOT_MCP_PULL_ENABLED")):
             _sync_sandbox_with_plugins()
 
         return {
@@ -2208,7 +2182,7 @@ def get_persona():
         "saved_tokens": max(0, workspace_tokens - compiled_tokens),
         "in_sync": in_sync,
         "prompt_mode": prompt_mode,
-        "lean_agent_enabled": _bool_flag(env.get("BOT_LEAN_AGENT", "0"), False),
+        "lean_agent_enabled": True,
         "lean_agent_in_sync": lean_agent_in_sync,
     }
     gem_mtime = _mtime_iso(GEMINI_PATH)
@@ -2218,10 +2192,6 @@ def get_persona():
     active_rules = {
         "call_names": _split_csv(env.get("BOT_CALL_NAMES", "")),
         "soft_cues": _split_csv(env.get("BOT_SOFT_CALL_CUES", "")),
-        "overused_motifs": _split_csv(env.get("BOT_OVERUSED_MOTIFS", "")),
-        "overused_lookback": int(env.get("BOT_OVERUSED_LOOKBACK", "8") or 8),
-        "casual_max_chars": int(env.get("BOT_CASUAL_MAX_CHARS", "30") or 30),
-        "filler_opener_lookback": int(env.get("BOT_FILLER_OPENER_LOOKBACK", "4") or 4),
     }
 
     return {
@@ -2261,7 +2231,7 @@ def get_persona():
         "lean_agent": {
             "exists": cs["agent_exists"],
             "path": "chat-sandbox/.agents/agents/hajimi-chat.md",
-            "enabled": _bool_flag(env.get("BOT_LEAN_AGENT", "0"), False),
+            "enabled": True,
             "in_sync": lean_agent_in_sync,
             "chars": len(expected_agent_text),
             "tokens": bot_plugins.estimate_tokens(expected_agent_text),

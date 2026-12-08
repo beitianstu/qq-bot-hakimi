@@ -535,7 +535,7 @@ class TestFix3SelectiveReloadCoreAllowlist(IsolatedProjectMixin, unittest.TestCa
                 self.assertEqual(m_reload.call_count, 0)
 
             # 4. Config env write -> MUST call reload_core once
-            st, resp = self._req("PUT", "/api/config/env", {"updates": {"BOT_SILENCE_JUDGE_MODEL": "gemini-4-neon"}, "sync_toml": False})
+            st, resp = self._req("PUT", "/api/config/env", {"updates": {"AGY_CHAT_MODEL": "gemini-4-neon"}, "sync_toml": False})
             self.assertEqual(st, 200, resp)
             self.assertEqual(m_reload.call_count, 1)
 
@@ -901,7 +901,7 @@ class TestFix4WebUINativeFirstClassSupport(IsolatedProjectMixin, unittest.TestCa
         self.assertEqual(acp_svc["active_count"], 3)
         self.assertEqual(acp_svc["active_chats"], 3)
         self.assertEqual(len(acp_svc["processes"]), 2)
-        self.assertEqual(ov["services"]["cc_connect"]["acp_processes"], 2)
+        self.assertNotIn("cc_connect", ov["services"])
 
         # active_chats-only & legacy active_sessions fallback & empty/dead cases
         for pool_payload, exp_running, exp_count, exp_active in (

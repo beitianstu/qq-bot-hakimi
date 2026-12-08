@@ -307,15 +307,20 @@ class TestInfraAndPerformanceFixes(IsolatedProjectMixin, unittest.TestCase):
             self.assertEqual(cfg.get("[projects.users.roles.admin]", {}).get("user_ids"), ["12345", "67890"])
 
     def test_webui_guard_ports_reject_invalid_values_and_repair_legacy_values(self) -> None:
-        for key in ("GUARD_LISTEN_PORT", "GUARD_UDP_PORT"):
-            for value in ("3500.5", "3.5e3", "NaN", "", "1023", "65536"):
+        # Section 7.10: dead legacy ws-guard port keys are rejected as non-whitelisted
+        for dead_key in ("GUARD_LISTEN_PORT", "GUARD_UDP_PORT"):
+            with self.subTest(dead_key=dead_key), self.assertRaises(webui_stores.StoreError):
+                webui_stores._validate_env_updates({dead_key: "3500"}, current_env={})
+        # Active integer keys enforce strict integer range and normalize numeric strings
+        for key in ("GROUP_UNSEEN_MAX",):
+            for value in ("10.5", "1.0e1", "NaN", "0", "999"):
                 with self.subTest(key=key, value=value), self.assertRaises(webui_stores.StoreError):
                     webui_stores._validate_env_updates({key: value}, current_env={})
             with self.subTest(key=key):
                 normalized, changed = webui_stores._validate_env_updates(
-                    {key: "03500"}, current_env={key: "3500.0"}
+                    {key: "015"}, current_env={key: "10"}
                 )
-                self.assertEqual(normalized, {key: "3500"})
+                self.assertEqual(normalized, {key: "15"})
                 self.assertEqual(changed, [key])
 
     def test_chat_history_dedup_fast_linear(self) -> None:

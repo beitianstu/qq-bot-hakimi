@@ -73,7 +73,7 @@ SSE_QUEUE_MAXSIZE = 256
 SSE_PING_SECS = 15.0
 DEFAULT_CORE_API_PORT = 9820
 PREWARM_TURN_THRESHOLD = 8
-ROLLOVER_TURN_THRESHOLD = 20
+ROLLOVER_TURN_THRESHOLD = 30
 MAX_CONTROL_API_CONCURRENT = 16
 MAX_MCP_CONCURRENT = 32
 MAX_MCP_BODY_BYTES = 32 * 1024
@@ -94,7 +94,14 @@ _MCP_QQ_LOOKUP_TOOL_SPEC: Dict[str, Any] = {
             "query": {"type": "string", "description": "搜索关键词或问题"},
             "who": {"type": "string", "description": "可选：按发言人昵称或QQ号过滤"},
             "around": {"type": "string", "description": "可选：查看指定消息ID前后的上下文"},
+            "msg_id": {"type": "string", "description": "可选：查看指定消息ID详情（等同 around）"},
+            "before_id": {"type": "string", "description": "可选：翻查某消息ID之前的较早记录"},
             "since": {"type": "string", "description": "可选：时间范围（如 昨天、2小时前）"},
+            "start": {"type": "string", "description": "可选：起始时间（YYYY-MM-DD HH:MM 或时间戳）"},
+            "end": {"type": "string", "description": "可选：结束时间（YYYY-MM-DD HH:MM 或时间戳）"},
+            "hours": {"type": "number", "description": "可选：回看最近 N 小时内的记录"},
+            "days": {"type": "number", "description": "可选：回看最近 N 天内的记录"},
+            "images": {"type": "boolean", "description": "可选：kind=history 时是否附带查看该记录中的图片（最多2张，仅点名回合开放）"},
             "limit": {"type": "integer", "description": "返回条数上限（1..25）"},
             "card_id": {"type": "string", "description": "kind=skill 时的技能卡名"},
         },
@@ -657,8 +664,7 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                         raw_args = {}
 
                     # Execute scoped SQLite/sticker lookup OUTSIDE _mcp_lock so sibling chats never block!
-                    res = _qq_lookup.execute_mcp_qq_lookup(
-                        raw_args,
+                    mcp_lk_kw: Dict[str, Any] = dict(
                         chat_key=tctx_snap["chat_key"],
                         is_group=tctx_snap["is_group"],
                         group_id=tctx_snap["group_id"],
@@ -674,8 +680,29 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                         runtime_db_path=daemon.runtime_db_path,
                         mem_db_path=daemon.mem_db_path,
                     )
+                    try:
+                        lk_params = inspect.signature(_qq_lookup.execute_mcp_qq_lookup).parameters
+                        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in lk_params.values())
+                        if has_var_kw or "allow_images" in lk_params:
+                            mcp_lk_kw["allow_images"] = bool(tctx_snap.get("allow_mcp_images", False))
+                        if has_var_kw or "napcat_http" in lk_params:
+                            mcp_lk_kw["napcat_http"] = daemon.napcat_http
+                        if has_var_kw or "media_helper" in lk_params:
+                            mcp_lk_kw["media_helper"] = daemon.media_helper
+                        if has_var_kw or "event_loop" in lk_params:
+                            mcp_lk_kw["event_loop"] = daemon.loop
+                    except (TypeError, ValueError):
+                        pass
+                    res = _qq_lookup.execute_mcp_qq_lookup(raw_args, **mcp_lk_kw)
+                    mcp_images = [
+                        blk
+                        for blk in (res.get("images") or ())
+                        if isinstance(blk, dict) and blk.get("type") == "image" and blk.get("data")
+                    ][:2]
                     if tctx_snap["is_admin_dm"]:
                         new_taints = list(res.get("taint_reasons") or [])
+                        if mcp_images and "mcp_lookup_image" not in new_taints:
+                            new_taints.append("mcp_lookup_image")
                         if res.get("has_taint") and not new_taints:
                             new_taints = ["mcp_qq_lookup"]
                         if new_taints:
@@ -690,13 +717,15 @@ def _make_control_handler(daemon: "HakimiCoreDaemon", token: str):
                                 )
                             except Exception:
                                 pass
+                    content_blocks: List[Dict[str, Any]] = [{"type": "text", "text": str(res.get("text") or "")}]
+                    content_blocks.extend(mcp_images)
                     return self._send_json(
                         200,
                         {
                             "jsonrpc": "2.0",
                             "id": rid,
                             "result": {
-                                "content": [{"type": "text", "text": str(res.get("text") or "")}],
+                                "content": content_blocks,
                                 "isError": bool(res.get("is_error")),
                             },
                         },
@@ -873,6 +902,16 @@ class HakimiCoreDaemon:
         self._started_at = time.time()
         self._napcat_online: Optional[bool] = None
         self._last_online_alert_ts = 0.0
+        self._status_fail_streak = 0
+        self._ws_disconnected_since: Optional[float] = None
+        self._offline_alert_active = False
+        self._offline_since: Optional[float] = None
+        self._offline_reason: str = ""
+        self._pending_join_users: Dict[str, List[str]] = {}
+        self._join_batch_tasks: Dict[str, asyncio.Task] = {}
+        # P1.5 per-group non-@ (followup / ambient) batching timers
+        self._non_at_timers: Dict[str, asyncio.Task] = {}
+        self._non_at_pending: Dict[str, Dict[str, Any]] = {}
         self._http_server: Optional[_ControlHTTPServer] = None
         self._http_thread: Optional[threading.Thread] = None
         self._status_lock = threading.Lock()
@@ -893,6 +932,16 @@ class HakimiCoreDaemon:
         self._session_seen_image_mids: Dict[str, Tuple[str, Set[str]]] = {}
         # Per-chat seen group member map entries: chat_key -> (sid, bounded set of "uid:name")
         self._session_seen_members: Dict[str, Tuple[str, Set[str]]] = {}
+        # Per-chat bot-sent message IDs in current session (Section 4.3): chat_key -> (sid, bounded list)
+        self._session_turn_sent_mids: Dict[str, Tuple[str, List[str]]] = {}
+        # Per-chat expanded merged-forward message IDs in current session (Section 4.5): chat_key -> (sid, set)
+        self._session_seen_forward_mids: Dict[str, Tuple[str, Set[str]]] = {}
+        # Per-chat one-shot seam rollover deferral marker (Section 7.4): chat_key -> deferred session_generation
+        self._rollover_deferred_gen: Dict[str, int] = {}
+        # Per-chat one-shot initial rollover trigger marker (Section 7.4): chat_key -> triggered session_generation
+        self._rollover_triggered_gen: Dict[str, int] = {}
+        # Per-chat last idle summary refresh epoch (Section 7.4): chat_key -> epoch secs
+        self._last_idle_summary_refresh: Dict[str, float] = {}
         # Per-chat latest context_used tokens: chat_key -> (sid, context_used)
         self._last_context_used: Dict[str, Tuple[str, int]] = {}
         # Per-chat consecutive ambient <silent/> streak for 1/3 turn weighting
@@ -908,7 +957,7 @@ class HakimiCoreDaemon:
         self._api_sem = threading.BoundedSemaphore(MAX_CONTROL_API_CONCURRENT)
 
     def _get_env(self, *, force: bool = False) -> Dict[str, str]:
-        """Load ``bot.env`` cached by ``(st_mtime_ns, st_size)`` to avoid hot-path disk reads."""
+        """Load ``bot.env`` cached by ``(st_mtime_ns, st_size)`` merged with external ``os.environ`` overrides."""
         parse_fn = _env.parse_file
         try:
             st = os.stat(self._env_path)
@@ -922,7 +971,7 @@ class HakimiCoreDaemon:
                 and self._env_cache_fn is parse_fn
                 and self._env_cache_sig == sig
             ):
-                return dict(self._env_cache_data)
+                return _env.overlay_external_env(self._env_cache_data)
         parsed = parse_fn(self._env_path)
         data = dict(parsed) if isinstance(parsed, dict) else {}
         with self._env_cache_lock:
@@ -930,7 +979,7 @@ class HakimiCoreDaemon:
             self._env_cache_fn = parse_fn
             self._env_cache_data = dict(data)
             self._env_cache_loaded = True
-        return data
+        return _env.overlay_external_env(data)
 
     def _invalidate_env_cache(self) -> None:
         with self._env_cache_lock:
@@ -1186,6 +1235,11 @@ class HakimiCoreDaemon:
             self._session_history_watermarks,
             self._session_seen_image_mids,
             self._session_seen_members,
+            self._session_turn_sent_mids,
+            self._session_seen_forward_mids,
+            self._rollover_deferred_gen,
+            self._rollover_triggered_gen,
+            self._last_idle_summary_refresh,
             self._last_context_used,
             self._silent_turn_streaks,
         ):
@@ -1237,6 +1291,43 @@ class HakimiCoreDaemon:
             wj_stats = _store_jobs.queue_stats(db_path=self.runtime_db_path)
         except Exception:
             wj_stats = {"pending": 0, "running": 0, "done": 0, "failed": 0}
+        env_snap = self._get_env()
+        rollover_turns = _env.env_int("ROLLOVER_TURNS", ROLLOVER_TURN_THRESHOLD, min_val=1, env=env_snap)
+        rollover_ctx = _env.env_int("ROLLOVER_CTX", 40000, min_val=0, env=env_snap)
+        rollover_force_turns = _env.env_int("ROLLOVER_FORCE_TURNS", 40, min_val=1, env=env_snap)
+        rollover_force_ctx = _env.env_int("ROLLOVER_FORCE_CTX", 55000, min_val=0, env=env_snap)
+        rollover_idle_secs = _env.env_int("ROLLOVER_IDLE_SECS", 3600, min_val=0, env=env_snap)
+        rollover_summary_max_chars = _env.env_int("ROLLOVER_SUMMARY_MAX_CHARS", 1000, min_val=200, env=env_snap)
+        sessions_runtime: List[Dict[str, Any]] = []
+        try:
+            raw_sessions = _store_sess.list_sessions(limit=50, db_path=self.runtime_db_path)
+            for s in raw_sessions:
+                ck = str(s.get("chat_key") or "")
+                turns = int(s.get("turns_since_rollover") or 0)
+                sid = str(s.get("active_agy_sid") or "")
+                ctx_entry = self._last_context_used.get(ck)
+                ctx_used = int(ctx_entry[1]) if (ctx_entry and ctx_entry[0] == sid) else 0
+                pend_sum = str(s.get("pending_summary") or "")
+                sessions_runtime.append({
+                    "chat_key": ck,
+                    "active_agy_sid": sid,
+                    "turns_since_rollover": turns,
+                    "turns_remaining": max(0, rollover_turns - turns),
+                    "context_used": ctx_used,
+                    "context_pct": round((ctx_used * 100.0 / rollover_ctx), 1) if rollover_ctx > 0 else 0.0,
+                    "rollover_due": bool(s.get("rollover_due")),
+                    "session_generation": int(s.get("session_generation") or 1),
+                    "pending_summary_chars": len(pend_sum),
+                    "summary_cutoff_ts": int(s.get("summary_cutoff_ts") or 0),
+                    "last_active_ts": int(s.get("last_active_ts") or 0),
+                    "updated_at": int(s.get("updated_at") or 0),
+                })
+        except Exception:
+            sessions_runtime = []
+        try:
+            counters_today = _store_tokens.get_daily_counters(db_path=self.runtime_db_path)
+        except Exception:
+            counters_today = {}
         with self._status_lock:
             return {
                 "engine": "native",
@@ -1245,15 +1336,30 @@ class HakimiCoreDaemon:
                 "bot_qq_id": self.bot_qq_id,
                 "napcat_ws_connected": self.ws_client.connected,
                 "napcat_online": self._napcat_online,
+                "offline_alert": self._offline_alert_active,
+                "offline_since": int(self._offline_since) if self._offline_since else 0,
+                "offline_reason": self._offline_reason,
+                "status_fail_streak": self._status_fail_streak,
                 "ws_reconnects": self.ws_client.reconnect_count,
                 "sse_clients": self.event_bus.subscriber_count,
                 "scheduler": sched_stats,
                 "acp_pool": pool_stats,
                 "worker_jobs": wj_stats,
+                "rollover_config": {
+                    "rollover_turns": rollover_turns,
+                    "rollover_ctx": rollover_ctx,
+                    "rollover_force_turns": rollover_force_turns,
+                    "rollover_force_ctx": rollover_force_ctx,
+                    "rollover_idle_secs": rollover_idle_secs,
+                    "rollover_summary_max_chars": rollover_summary_max_chars,
+                },
+                "sessions_runtime": sessions_runtime,
+                "event_counters_today": counters_today,
             }
 
     async def _on_ws_connect(self) -> None:
         _log("NapCat WS connected")
+        self._ws_disconnected_since = None
         if not self.bot_qq_id:
             try:
                 info = await self.napcat_http.acall_api("get_login_info", {}, timeout=4.0)
@@ -1267,7 +1373,192 @@ class HakimiCoreDaemon:
 
     async def _on_ws_disconnect(self, reason: str) -> None:
         _log(f"NapCat WS disconnected ({reason})")
+        if self._ws_disconnected_since is None:
+            self._ws_disconnected_since = time.time()
         self.event_bus.publish("status", {"napcat_ws_connected": False, "reason": reason})
+
+    async def _probe_napcat_health(self, *, now: Optional[float] = None) -> None:
+        """Probe NapCat online state & WS connectivity; emit offline and recovery alerts."""
+        now_ts = float(time.time() if now is None else now)
+        probe_ok = False
+        try:
+            st = await self.napcat_http.acall_api("get_status", {}, timeout=4.0)
+            data = st.get("data") if isinstance(st, dict) else None
+            online = data.get("online") if isinstance(data, dict) else None
+            if online is not None:
+                self._status_fail_streak = 0
+                self._napcat_online = bool(online)
+                probe_ok = True
+            else:
+                self._status_fail_streak += 1
+        except Exception:
+            self._status_fail_streak += 1
+
+        offline_reason = ""
+        if probe_ok and self._napcat_online is False:
+            offline_reason = "napcat_offline"
+        elif self._status_fail_streak >= 3:
+            offline_reason = "get_status_failed"
+            self._napcat_online = False
+        elif (
+            not self.ws_client.connected
+            and self._ws_disconnected_since is not None
+            and (now_ts - self._ws_disconnected_since) >= 300.0
+        ):
+            offline_reason = "ws_disconnected"
+            self._napcat_online = False
+
+        if offline_reason:
+            first_alert = not self._offline_alert_active
+            self._offline_alert_active = True
+            if self._offline_since is None:
+                self._offline_since = now_ts
+            self._offline_reason = offline_reason
+            if first_alert or (now_ts - self._last_online_alert_ts) > 300.0:
+                self._last_online_alert_ts = now_ts
+                down_secs = int(max(0.0, now_ts - self._offline_since))
+                _log(
+                    f"ERROR: NapCat/QQ offline detected (reason={offline_reason}, "
+                    f"fail_streak={self._status_fail_streak}, ws_connected={self.ws_client.connected}, down={down_secs}s)"
+                )
+                self.event_bus.publish(
+                    "alert",
+                    {
+                        "kind": "napcat_offline",
+                        "online": False,
+                        "reason": offline_reason,
+                        "since": int(self._offline_since),
+                        "offline_secs": down_secs,
+                    },
+                )
+        elif (
+            self._offline_alert_active
+            and probe_ok
+            and self._napcat_online is True
+            and self._status_fail_streak == 0
+            and (self.ws_client.connected or self._ws_disconnected_since is None)
+        ):
+            down_secs = int(max(0.0, now_ts - (self._offline_since or now_ts)))
+            prev_reason = self._offline_reason
+            self._offline_alert_active = False
+            self._offline_since = None
+            self._offline_reason = ""
+            _log(f"INFO: NapCat/QQ connection recovered (previous={prev_reason}, down={down_secs}s)")
+            self.event_bus.publish(
+                "alert",
+                {
+                    "kind": "napcat_recovered",
+                    "online": True,
+                    "recovered": True,
+                    "previous_reason": prev_reason,
+                    "down_secs": down_secs,
+                },
+            )
+
+    async def _check_idle_rollover_summaries(self, *, now: Optional[float] = None) -> None:
+        """Background idle rollover summary generator & stale-summary refresher (Section 7.4 #4)."""
+        env = self._get_env()
+        rollover_idle_secs = _env.env_int("ROLLOVER_IDLE_SECS", 3600, min_val=0, env=env)
+        if rollover_idle_secs <= 0:
+            return
+        unseen_max = _env.env_int("GROUP_UNSEEN_MAX", 10, min_val=1, max_val=50, env=env)
+        admin_ids = set(_env.split_csv(env.get("ADMIN_QQ_IDS", "")))
+        try:
+            sessions = await asyncio.to_thread(_store_sess.list_sessions, limit=200, db_path=self.runtime_db_path)
+        except Exception:
+            return
+        now_f = float(time.time() if now is None else now)
+        for s in sessions:
+            ck = str(s.get("chat_key") or "").strip()
+            if not ck:
+                continue
+            if ck.startswith("dm:") and ck[3:] in admin_ids:
+                continue
+            if self.coordinator.is_busy(ck):
+                continue
+            sid = str(s.get("active_agy_sid") or "").strip()
+            last_active = int(s.get("last_active_ts") or 0)
+            if (not sid) or last_active <= 0:
+                continue
+            if (now_f - float(last_active)) < float(rollover_idle_secs):
+                continue
+            turns = max(0, int(s.get("turns_since_rollover") or 0))
+            gen = int(s.get("session_generation") or 1)
+            has_pend = bool(str(s.get("pending_summary") or "").strip())
+            if (not has_pend) and turns >= 12 and self._rollover_triggered_gen.get(ck) != gen:
+                try:
+                    latest_id = await asyncio.to_thread(
+                        _store_msgs.get_latest_row_id, ck, db_path=self.runtime_db_path
+                    )
+                    await asyncio.to_thread(
+                        _store_jobs.enqueue,
+                        "rollover_summary",
+                        {
+                            "chat_key": ck,
+                            "cutoff_row_id": latest_id,
+                            "cutoff_ts": int(now_f),
+                            "session_generation": gen,
+                            "prewarm": False,
+                        },
+                        dedup_key=f"rollover:{ck}:g{gen}",
+                        db_path=self.runtime_db_path,
+                    )
+                    self._rollover_triggered_gen[ck] = gen
+                except Exception:
+                    pass
+            elif has_pend:
+                cut_row_id = int(s.get("summary_cutoff_row_id") or 0)
+                if cut_row_id <= 0:
+                    continue
+                last_ref = max(
+                    self._last_idle_summary_refresh.get(ck, 0.0),
+                    float(s.get("summary_cutoff_ts") or 0),
+                )
+                if (now_f - last_ref) < 1800.0:
+                    continue
+                try:
+                    lag_cnt = await self._count_messages_after_row_id(ck, cut_row_id)
+                    if lag_cnt > unseen_max:
+                        latest_id = await asyncio.to_thread(
+                            _store_msgs.get_latest_row_id, ck, db_path=self.runtime_db_path
+                        )
+                        await asyncio.to_thread(
+                            _store_jobs.enqueue,
+                            "rollover_summary",
+                            {
+                                "chat_key": ck,
+                                "cutoff_row_id": latest_id,
+                                "cutoff_ts": int(now_f),
+                                "session_generation": gen,
+                                "prewarm": False,
+                            },
+                            dedup_key=f"rollover:idle_refresh:{ck}:g{gen}:{int(now_f // 1800)}",
+                            db_path=self.runtime_db_path,
+                        )
+                        self._last_idle_summary_refresh[ck] = now_f
+                except Exception:
+                    pass
+
+    async def _count_messages_after_row_id(self, chat_key: str, after_row_id: int) -> int:
+        if hasattr(_store_msgs, "count_after_row_id"):
+            return int(
+                await asyncio.to_thread(
+                    _store_msgs.count_after_row_id,
+                    chat_key,
+                    int(after_row_id),
+                    db_path=self.runtime_db_path,
+                )
+            )
+        if hasattr(_store_msgs, "get_after_row_id"):
+            rows = await asyncio.to_thread(
+                _store_msgs.get_after_row_id,
+                chat_key,
+                int(after_row_id),
+                limit=241,
+                db_path=self.runtime_db_path,
+            )
+            return len(rows or ())
+        return 0
 
     async def _health_loop(self) -> None:
         assert self._stop_ev is not None
@@ -1281,22 +1572,16 @@ class HakimiCoreDaemon:
                     pass
                 self.request_shutdown("stop_file")
                 return
-            # Periodic NapCat get_status.online probe
+            # Periodic NapCat get_status.online + WS disconnect probe
             if self.enable_ws:
-                try:
-                    st = await self.napcat_http.acall_api("get_status", {}, timeout=4.0)
-                    online = (st.get("data") or {}).get("online") if isinstance(st.get("data"), dict) else None
-                    if online is not None:
-                        self._napcat_online = bool(online)
-                        if not self._napcat_online and (time.time() - self._last_online_alert_ts) > 300:
-                            self._last_online_alert_ts = time.time()
-                            _log("WARNING: NapCat reports QQ account offline (get_status.online=false)")
-                            self.event_bus.publish("alert", {"kind": "napcat_offline", "online": False})
-                except Exception:
-                    pass
+                await self._probe_napcat_health()
             if (time.monotonic() - last_evict) >= 300.0:
                 last_evict = time.monotonic()
                 self._prune_idle_chat_maps()
+                try:
+                    await self._check_idle_rollover_summaries()
+                except Exception:
+                    pass
                 try:
                     await self.acp_pool.evict_idle()
                 except Exception:
@@ -1310,10 +1595,6 @@ class HakimiCoreDaemon:
     async def reload_config(self) -> Dict[str, Any]:
         self._invalidate_env_cache()
         env = self._get_env(force=True)
-        # MEM-H9: refresh process os.environ from bot.env (skipping dangerous loader keys)
-        for k, v in env.items():
-            if k and v is not None and not _env.is_dangerous_env_key(k):
-                os.environ[k] = str(v)
         if env.get("BOT_QQ_ID"):
             self.bot_qq_id = str(env["BOT_QQ_ID"]).strip()
             self.actions.bot_qq_id = self.bot_qq_id
@@ -1368,8 +1649,17 @@ class HakimiCoreDaemon:
         self._session_history_watermarks.pop(chat_key, None)
         self._session_seen_image_mids.pop(chat_key, None)
         self._session_seen_members.pop(chat_key, None)
+        self._session_turn_sent_mids.pop(chat_key, None)
+        self._session_seen_forward_mids.pop(chat_key, None)
+        self._rollover_deferred_gen.pop(chat_key, None)
+        self._rollover_triggered_gen.pop(chat_key, None)
+        self._last_idle_summary_refresh.pop(chat_key, None)
         self._last_context_used.pop(chat_key, None)
         self._silent_turn_streaks.pop(chat_key, None)
+        if chat_key.startswith("g:"):
+            self._cancel_non_at_timer(chat_key[2:])
+            if not compact and hasattr(self.coordinator, "_active_conv_state"):
+                self.coordinator._active_conv_state.pop(chat_key[2:], None)
         try:
             await asyncio.to_thread(
                 _store_sess.clear_watermark,
@@ -1377,6 +1667,10 @@ class HakimiCoreDaemon:
                 reset_cutoff_ts=(None if compact else time.time()),
                 db_path=self.runtime_db_path,
             )
+            if hasattr(_store_sess, "clear_sent_mids"):
+                await asyncio.to_thread(_store_sess.clear_sent_mids, chat_key, db_path=self.runtime_db_path)
+            if (not compact) and hasattr(_store_sess, "clear_summary_base"):
+                await asyncio.to_thread(_store_sess.clear_summary_base, chat_key, db_path=self.runtime_db_path)
         except Exception:
             pass
         self._prune_idle_chat_maps()
@@ -1794,6 +2088,189 @@ class HakimiCoreDaemon:
     # Inbound Event Router
     # ------------------------------------------------------------------
 
+    async def _inc_counter(self, metric: str, group_id: str = "") -> None:
+        """Increment per-group (or global fallback) daily counter in ``runtime.db:event_counters``."""
+        m = str(metric or "").strip()
+        if not m:
+            return
+        gid = str(group_id or "").strip()
+        key = f"{m}:{gid}" if gid else m
+
+        def _do() -> None:
+            _store_tokens.increment_counter(key, 1, db_path=self.runtime_db_path)
+
+        try:
+            await asyncio.to_thread(_do)
+        except Exception:
+            pass
+
+    async def _enqueue_busy(
+        self,
+        chat_key: str,
+        event: Dict[str, Any],
+        *,
+        priority: int,
+        meta: Dict[str, Any],
+    ) -> bool:
+        """Enqueue event while busy, logging & counting any eviction or rejection (Section 5.4)."""
+        drop_info: Optional[Dict[str, Any]] = None
+        if hasattr(self.coordinator, "enqueue_while_busy_ex"):
+            accepted, drop_info = self.coordinator.enqueue_while_busy_ex(
+                chat_key, event, priority=priority, meta=meta
+            )
+        else:
+            accepted = self.coordinator.enqueue_while_busy(
+                chat_key, event, priority=priority, meta=meta
+            )
+        if isinstance(drop_info, dict) and drop_info:
+            _log(
+                f"queue_drop chat={chat_key} mid={drop_info.get('mid') or ''} "
+                f"reason={drop_info.get('reason') or ''} class={drop_info.get('queue_class') or ''}"
+            )
+            gid = chat_key[2:] if chat_key.startswith("g:") else ""
+            await self._inc_counter("queue_drop", gid)
+        return bool(accepted)
+
+    def _cancel_non_at_timer(self, group_id: str) -> None:
+        gid = str(group_id or "").strip()
+        if not gid:
+            return
+        self._non_at_pending.pop(gid, None)
+        t = self._non_at_timers.pop(gid, None)
+        if t is not None and not t.done():
+            t.cancel()
+
+    def _schedule_non_at_timer(
+        self,
+        group_id: str,
+        *,
+        mode: str,
+        event: Dict[str, Any],
+        texts: Dict[str, Any],
+        listening_cfg: Dict[str, Any],
+    ) -> None:
+        """Schedule or upgrade the per-group non-@ (followup / ambient) batching timer (Section 7.7)."""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return
+        ev_uid = str(event.get("user_id") or "").strip()
+        existing = self._non_at_pending.get(gid)
+        existing_task = self._non_at_timers.get(gid)
+        task_alive = existing_task is not None and not existing_task.done()
+
+        if task_alive and existing is not None:
+            ex_mode = str(existing.get("mode") or "ambient")
+            if ex_mode == "followup" and mode == "ambient":
+                # Keep active 10s followup batch intact; bystander message is already archived into unseen window
+                return
+            if ex_mode == mode:
+                # Same mode already ticking: advance latest event snapshot without pushing out the deadline
+                existing["event"] = event
+                existing["texts"] = texts
+                if mode == "followup" and ev_uid:
+                    fu_list = existing.setdefault("followup_senders", [])
+                    if ev_uid not in fu_list:
+                        fu_list.append(ev_uid)
+                return
+            # Upgrade ambient -> followup: cancel the long ambient timer and start 10s followup timer
+            existing_task.cancel()
+
+        delay = self.coordinator.compute_non_at_delay(gid, mode=mode, listening_cfg=listening_cfg)
+        self._non_at_pending[gid] = {
+            "mode": mode,
+            "event": event,
+            "texts": texts,
+            "followup_senders": ([ev_uid] if (mode == "followup" and ev_uid) else []),
+        }
+
+        async def _fire_non_at(_gid: str = gid, _delay: float = delay) -> None:
+            cur_task = asyncio.current_task()
+            try:
+                if _delay > 0.0:
+                    await asyncio.sleep(_delay)
+                if self._is_shutting_down():
+                    return
+                pending = self._non_at_pending.pop(_gid, None)
+                if not pending:
+                    return
+                p_mode = str(pending.get("mode") or "ambient")
+                p_ev = pending["event"]
+                p_tx = pending["texts"]
+                p_fu_senders = [str(u).strip() for u in (pending.get("followup_senders") or ()) if str(u).strip()]
+                ck = f"g:{_gid}"
+
+                env_now = self._get_env()
+                lcfg_now = _qq_sched.resolve_group_listening_config(_gid, env=env_now)
+                raw_dl = lcfg_now.get("ambient_daily_limit")
+                daily_lim = max(0, int(raw_dl)) if raw_dl is not None else 300
+                if not self.coordinator.consume_non_at_quota(_gid, daily_limit=daily_lim):
+                    await self._inc_counter("ambient_daily_limit", _gid)
+                    return
+
+                is_fu = p_mode == "followup"
+                is_amb = not is_fu
+                await self._inc_counter("followup_dispatch" if is_fu else "ambient_check", _gid)
+
+                if self.coordinator.try_claim_loop(ck):
+                    try:
+                        task = asyncio.create_task(
+                            self._run_chat_loop(
+                                ck,
+                                p_ev,
+                                p_tx,
+                                is_ambient=is_amb,
+                                is_poke=False,
+                                is_join=False,
+                                is_soft_call=False,
+                                is_followup=is_fu,
+                                first_coalesced_senders=(p_fu_senders if (is_fu and p_fu_senders) else None),
+                            )
+                        )
+                        self.coordinator.set_active_task(ck, task)
+                        self._turn_tasks.add(task)
+                        task.add_done_callback(self._turn_tasks.discard)
+                    except Exception:
+                        self.coordinator.release_loop(ck)
+                        raise
+                else:
+                    enq_meta_na: Dict[str, Any] = {
+                        "is_ambient": is_amb,
+                        "is_followup": is_fu,
+                        "is_poke": False,
+                        "is_join": False,
+                        "is_soft_call": False,
+                        "role_bucket": "autonomous" if is_fu else "ambient",
+                        "trigger_kind": "followup" if is_fu else "ambient",
+                    }
+                    if is_fu and p_fu_senders:
+                        enq_meta_na["coalesced_sender_ids"] = list(p_fu_senders)
+                    await self._enqueue_busy(
+                        ck,
+                        p_ev,
+                        priority=3 if is_fu else 4,
+                        meta=enq_meta_na,
+                    )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                _log(f"non_at timer error (g:{_gid}): {_san.sanitize_error_text(exc)}")
+            finally:
+                if self._non_at_timers.get(_gid) is cur_task:
+                    self._non_at_timers.pop(_gid, None)
+
+        self._non_at_timers[gid] = asyncio.create_task(_fire_non_at())
+
+    def _pop_pending_batch(self, chat_key: str) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+        fn = self.coordinator.pop_coalesced_pending
+        try:
+            params = inspect.signature(fn).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_var_kw or "env" in params:
+                return fn(chat_key, bot_qq_id=self.bot_qq_id, env=self._get_env())
+        except (TypeError, ValueError):
+            pass
+        return fn(chat_key, bot_qq_id=self.bot_qq_id)
+
     async def handle_onebot_event(self, event: Dict[str, Any]) -> None:
         if not isinstance(event, dict):
             return
@@ -2037,7 +2514,7 @@ class HakimiCoreDaemon:
                     )
                     return
 
-            # 5. Group dispatch decision (direct / ambient / drop) using BOT_CALL_NAMES & BOT_SOFT_CALL_CUES
+            # 5. Group dispatch decision (direct / defer_followup / defer_ambient / drop)
             bot_names = tuple(
                 _env.split_csv(env.get("BOT_CALL_NAMES") or env.get("BOT_NAMES") or "哈基米,hajimi")
                 or ["哈基米", "hajimi"]
@@ -2054,13 +2531,32 @@ class HakimiCoreDaemon:
                 listening_cfg=lcfg,
             )
             if action == "drop":
+                if dispatch_reason == "ambient_daily_limit":
+                    await self._inc_counter("ambient_daily_limit", group_id)
                 # Fire-and-forget low-priority chatter archival on isolated _archive_executor
                 if rendered_text or want_mem_write:
                     self._schedule_archive_fire_and_forget(chat_key, _archive_full_sync)
                 return
+            if action in ("defer_followup", "defer_ambient"):
+                if rendered_text or want_mem_write:
+                    self._schedule_archive_fire_and_forget(chat_key, _archive_full_sync)
+                self._schedule_non_at_timer(
+                    group_id,
+                    mode="followup" if action == "defer_followup" else "ambient",
+                    event=event,
+                    texts=texts,
+                    listening_cfg=lcfg,
+                )
+                return
+            if action == "direct":
+                # Direct / soft-call turn's unseen window already covers buffered non-@ messages -> cancel timer
+                self._cancel_non_at_timer(group_id)
+                if hasattr(self.coordinator, "mark_group_viewed"):
+                    self.coordinator.mark_group_viewed(group_id)
             is_ambient = action == "ambient"
             is_soft_call = dispatch_reason == "soft_call_wakeup"
-            priority = 2 if is_ambient else 1
+            is_followup = False
+            priority = 4 if is_ambient else (3 if is_soft_call else (0 if is_global_admin else 1))
         else:
             if not texts["is_meaningful"]:
                 if rendered_text or want_mem_write:
@@ -2068,6 +2564,7 @@ class HakimiCoreDaemon:
                 return
             is_ambient = False
             is_soft_call = False
+            is_followup = False
             priority = 0 if is_global_admin else 1
 
         # Dispatched message: commit inbound archive on isolated _archive_executor before prompt build
@@ -2076,24 +2573,38 @@ class HakimiCoreDaemon:
 
         # 7. Per-chat authoritative lock & busy coalescing queue (SYS-H7: race-free synchronous claim)
         g_admins_enq = set(_perm.get_group_admins(group_id)) if is_group else set()
-        role_bucket = "admin" if (is_global_admin or (is_group and user_id in g_admins_enq)) else "member"
+        if is_global_admin:
+            role_bucket = "global_admin"
+        elif is_group and user_id in g_admins_enq:
+            role_bucket = "group_admin"
+        else:
+            role_bucket = "member"
         trigger_kind = "ambient" if is_ambient else ("soft_call" if is_soft_call else "direct")
+        enq_meta = {
+            "is_ambient": is_ambient,
+            "is_followup": is_followup,
+            "is_poke": False,
+            "is_join": False,
+            "is_soft_call": is_soft_call,
+            "is_global_admin": is_global_admin,
+            "role_bucket": role_bucket,
+            "trigger_kind": trigger_kind,
+            "priority": priority,
+        }
         if not self.coordinator.try_claim_loop(chat_key):
-            self.coordinator.enqueue_while_busy(
+            await self._enqueue_busy(
                 chat_key,
                 event,
                 priority=priority,
-                meta={
-                    "is_ambient": is_ambient,
-                    "is_poke": False,
-                    "is_join": False,
-                    "is_soft_call": is_soft_call,
-                    "role_bucket": role_bucket,
-                    "trigger_kind": trigger_kind,
-                },
+                meta=enq_meta,
             )
             return
 
+        gather_ms = (
+            _env.env_int("BATCH_GATHER_MS", 0, min_val=0, max_val=5000, env=env)
+            if (is_group and (not is_ambient) and (not is_followup))
+            else 0
+        )
         try:
             task = asyncio.create_task(
                 self._run_chat_loop(
@@ -2103,6 +2614,9 @@ class HakimiCoreDaemon:
                     is_ambient=is_ambient,
                     is_poke=False,
                     is_soft_call=is_soft_call,
+                    is_followup=is_followup,
+                    gather_ms=gather_ms,
+                    first_meta=enq_meta,
                 )
             )
             self.coordinator.set_active_task(chat_key, task)
@@ -2137,46 +2651,61 @@ class HakimiCoreDaemon:
                         )
                     except Exception:
                         pass
+                # Archive join notice regardless of cooldown/welcome toggle
+                ev_ts = _onebot.sanitize_event_timestamp(event.get("time"), int(time.time()))
+                ck = f"g:{gid}"
+                self._schedule_archive_fire_and_forget(
+                    ck,
+                    lambda _ck=ck, _uid=uid, _ts=ev_ts: _store_msgs.upsert_messages(
+                        [{
+                            "chat_key": _ck,
+                            "message_id": f"join:{_uid}:{_ts}",
+                            "ts": _ts,
+                            "user_id": _uid,
+                            "sender_name": f"新人({_uid})",
+                            "is_bot": 0,
+                            "text": "[新成员入群]",
+                            "source": "notice",
+                        }],
+                        db_path=self.runtime_db_path,
+                    ),
+                )
                 # Trigger newcomer welcome turn when group_join_welcome plugin, whitelist & join_listen are enabled
                 if uid != self.bot_qq_id and _plugins.is_enabled("group_join_welcome"):
                     lcfg = _qq_sched.resolve_group_listening_config(gid, env=env_j)
-                    ck = f"g:{gid}"
                     if lcfg.get("join_listen", True):
-                        fake_ev = {
-                            "post_type": "message",
-                            "message_type": "group",
-                            "group_id": gid,
-                            "user_id": uid,
-                            "message": "[新成员入群]",
-                            "time": _onebot.sanitize_event_timestamp(event.get("time"), int(time.time())),
-                        }
-                        if self.coordinator.try_claim_loop(ck):
-                            try:
-                                texts = _onebot.extract_message_texts(fake_ev, bot_qq_id=self.bot_qq_id)
-                                task = asyncio.create_task(
-                                    self._run_chat_loop(
-                                        ck, fake_ev, texts, is_ambient=False, is_poke=False, is_join=True
-                                    )
-                                )
-                                self.coordinator.set_active_task(ck, task)
-                                self._turn_tasks.add(task)
-                                task.add_done_callback(self._turn_tasks.discard)
-                            except Exception:
-                                self.coordinator.release_loop(ck)
-                                raise
+                        join_cd = max(0.0, float(lcfg.get("join_cooldown_secs") if lcfg.get("join_cooldown_secs") is not None else 60.0))
+                        join_batch = max(0.0, float(lcfg.get("join_batch_secs") if lcfg.get("join_batch_secs") is not None else 6.0))
+                        if not self.coordinator.can_accept_join(gid, cooldown_secs=join_cd):
+                            return
+                        if join_batch <= 0.0:
+                            self.coordinator.record_join(gid)
+                            await self._dispatch_join_welcome(gid, [uid], ev_ts)
                         else:
-                            self.coordinator.enqueue_while_busy(
-                                ck,
-                                fake_ev,
-                                priority=1,
-                                meta={
-                                    "is_ambient": False,
-                                    "is_poke": False,
-                                    "is_join": True,
-                                    "is_soft_call": False,
-                                    "trigger_kind": "join",
-                                },
-                            )
+                            pending_list = self._pending_join_users.setdefault(gid, [])
+                            if uid not in pending_list:
+                                pending_list.append(uid)
+                            existing_task = self._join_batch_tasks.get(gid)
+                            if existing_task is None or existing_task.done():
+                                async def _flush_join_batch(_gid: str = gid, _delay: float = join_batch, _cd: float = join_cd) -> None:
+                                    cur_task = asyncio.current_task()
+                                    try:
+                                        await asyncio.sleep(_delay)
+                                        uids = self._pending_join_users.pop(_gid, [])
+                                        if not uids or self._is_shutting_down():
+                                            return
+                                        if not self.coordinator.can_accept_join(_gid, cooldown_secs=_cd):
+                                            return
+                                        self.coordinator.record_join(_gid)
+                                        await self._dispatch_join_welcome(_gid, uids, int(time.time()))
+                                    except asyncio.CancelledError:
+                                        return
+                                    finally:
+                                        if self._join_batch_tasks.get(_gid) is cur_task:
+                                            self._join_batch_tasks.pop(_gid, None)
+
+                                t_join = asyncio.create_task(_flush_join_batch())
+                                self._join_batch_tasks[gid] = t_join
             return
 
         if (ntype == "notify" and sub == "poke") or ntype == "poke":
@@ -2234,7 +2763,7 @@ class HakimiCoreDaemon:
                     raise
                 self.coordinator.record_poke(ck, user_id, cooldown_secs=cooldown)
             else:
-                accepted = self.coordinator.enqueue_while_busy(
+                accepted = await self._enqueue_busy(
                     ck,
                     fake_ev,
                     priority=1,
@@ -2243,11 +2772,60 @@ class HakimiCoreDaemon:
                         "is_poke": True,
                         "is_join": False,
                         "is_soft_call": False,
+                        "is_followup": False,
                         "trigger_kind": "poke",
                     },
                 )
                 if accepted:
                     self.coordinator.record_poke(ck, user_id, cooldown_secs=cooldown)
+
+    async def _dispatch_join_welcome(self, gid: str, uids: List[str], ev_ts: int) -> None:
+        if not gid or not uids:
+            return
+        ck = f"g:{gid}"
+        primary_uid = uids[-1]
+        msg_text = (
+            "[新成员入群]"
+            if len(uids) == 1
+            else f"[{len(uids)}位新成员入群: {', '.join(uids[:8])}]"
+        )
+        fake_ev = {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": gid,
+            "user_id": primary_uid,
+            "join_user_ids": list(uids),
+            "message": msg_text,
+            "time": ev_ts,
+        }
+        if self.coordinator.try_claim_loop(ck):
+            try:
+                texts = _onebot.extract_message_texts(fake_ev, bot_qq_id=self.bot_qq_id)
+                task = asyncio.create_task(
+                    self._run_chat_loop(
+                        ck, fake_ev, texts, is_ambient=False, is_poke=False, is_join=True
+                    )
+                )
+                self.coordinator.set_active_task(ck, task)
+                self._turn_tasks.add(task)
+                task.add_done_callback(self._turn_tasks.discard)
+            except Exception:
+                self.coordinator.release_loop(ck)
+                raise
+        else:
+            await self._enqueue_busy(
+                ck,
+                fake_ev,
+                priority=1,
+                meta={
+                    "is_ambient": False,
+                    "is_poke": False,
+                    "is_join": True,
+                    "is_soft_call": False,
+                    "is_followup": False,
+                    "trigger_kind": "join",
+                },
+            )
 
     # ------------------------------------------------------------------
     # Per-Chat Serialized Turn Loop
@@ -2263,8 +2841,12 @@ class HakimiCoreDaemon:
         is_poke: bool = False,
         is_join: bool = False,
         is_soft_call: bool = False,
+        is_followup: bool = False,
         first_coalesced_senders: Optional[List[str]] = None,
         first_coalesced_mids: Optional[List[str]] = None,
+        first_batch_items: Optional[List[Dict[str, Any]]] = None,
+        gather_ms: int = 0,
+        first_meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         try:
             lock = self.coordinator.get_lock(chat_key)
@@ -2275,9 +2857,63 @@ class HakimiCoreDaemon:
                 cur_poke = is_poke
                 cur_join = is_join
                 cur_soft_call = is_soft_call
+                cur_followup = is_followup
                 cur_coalesced_senders: Optional[List[str]] = first_coalesced_senders
                 cur_coalesced_mids: Optional[List[str]] = first_coalesced_mids
+                cur_batch_items: Optional[List[Dict[str, Any]]] = first_batch_items
+
+                # Optional idle gather window (Section 5.6, default 0 = disabled)
+                if (
+                    gather_ms > 0
+                    and (not cur_ambient)
+                    and (not cur_poke)
+                    and (not cur_join)
+                    and (not cur_followup)
+                    and cur_event is not None
+                    and not self._is_shutting_down()
+                ):
+                    try:
+                        await asyncio.sleep(float(gather_ms) / 1000.0)
+                    except asyncio.CancelledError:
+                        return
+                    if self._is_shutting_down():
+                        return
+                    if self.coordinator.has_queued(chat_key) and hasattr(self.coordinator, "prepend_pending"):
+                        m_first = dict(first_meta or {})
+                        self.coordinator.prepend_pending(
+                            chat_key,
+                            cur_event,
+                            priority=int(m_first.get("priority", 1)),
+                            meta=m_first,
+                        )
+                        gathered = self._pop_pending_batch(chat_key)
+                        if gathered is not None:
+                            cur_event, g_meta = gathered
+                            cur_texts = None
+                            cur_ambient = bool(g_meta.get("is_ambient", False))
+                            cur_poke = bool(g_meta.get("is_poke", False))
+                            cur_join = bool(g_meta.get("is_join", False))
+                            cur_soft_call = bool(g_meta.get("is_soft_call", False))
+                            cur_followup = bool(g_meta.get("is_followup", False))
+                            raw_cs = g_meta.get("coalesced_sender_ids")
+                            cur_coalesced_senders = [str(u) for u in raw_cs if str(u).strip()] if isinstance(raw_cs, list) else None
+                            raw_cm = g_meta.get("coalesced_msg_ids")
+                            cur_coalesced_mids = [str(m) for m in raw_cm if str(m).strip()] if isinstance(raw_cm, list) else None
+                            raw_bi = g_meta.get("batch_items")
+                            cur_batch_items = list(raw_bi) if isinstance(raw_bi, list) and len(raw_bi) >= 2 else None
+                            abs_mids = g_meta.get("absorbed_ambient_mids")
+                            if isinstance(abs_mids, list) and abs_mids:
+                                _log(f"ambient_absorbed chat={chat_key} mids={','.join(str(x) for x in abs_mids)}")
+
                 while cur_event is not None and not self._is_shutting_down():
+                    if cur_batch_items and len(cur_batch_items) >= 2:
+                        b_senders = {
+                            str((it.get("event") or {}).get("user_id") or "").strip()
+                            for it in cur_batch_items
+                            if isinstance(it, dict)
+                        }
+                        b_senders.discard("")
+                        _log(f"batch size={len(cur_batch_items)} senders={len(b_senders)} chat={chat_key}")
                     task = asyncio.current_task()
                     self.coordinator.set_active_task(chat_key, task)
                     try:
@@ -2295,8 +2931,10 @@ class HakimiCoreDaemon:
                             is_poke=cur_poke,
                             is_join=cur_join,
                             is_soft_call=cur_soft_call,
+                            is_followup=cur_followup,
                             coalesced_sender_ids=cur_coalesced_senders,
                             coalesced_msg_ids=cur_coalesced_mids,
+                            batch_items=cur_batch_items,
                         )
                     except asyncio.CancelledError:
                         _log(f"turn cancelled for {chat_key}")
@@ -2306,7 +2944,7 @@ class HakimiCoreDaemon:
                     finally:
                         self.coordinator.set_active_task(chat_key, None)
 
-                    nxt = self.coordinator.pop_coalesced_pending(chat_key, bot_qq_id=self.bot_qq_id)
+                    nxt = self._pop_pending_batch(chat_key)
                     if nxt is None:
                         break
                     cur_event, meta = nxt
@@ -2315,10 +2953,16 @@ class HakimiCoreDaemon:
                     cur_poke = bool(meta.get("is_poke", False))
                     cur_join = bool(meta.get("is_join", False))
                     cur_soft_call = bool(meta.get("is_soft_call", False))
+                    cur_followup = bool(meta.get("is_followup", False))
                     raw_cs = meta.get("coalesced_sender_ids")
                     cur_coalesced_senders = [str(u) for u in raw_cs if str(u).strip()] if isinstance(raw_cs, list) else None
                     raw_cm = meta.get("coalesced_msg_ids")
                     cur_coalesced_mids = [str(m) for m in raw_cm if str(m).strip()] if isinstance(raw_cm, list) else None
+                    raw_bi = meta.get("batch_items")
+                    cur_batch_items = list(raw_bi) if isinstance(raw_bi, list) and len(raw_bi) >= 2 else None
+                    abs_mids = meta.get("absorbed_ambient_mids")
+                    if isinstance(abs_mids, list) and abs_mids:
+                        _log(f"ambient_absorbed chat={chat_key} mids={','.join(str(x) for x in abs_mids)}")
         finally:
             if self.coordinator.get_active_task(chat_key) is asyncio.current_task():
                 self.coordinator.set_active_task(chat_key, None)
@@ -2329,7 +2973,7 @@ class HakimiCoreDaemon:
                 and self.coordinator.try_claim_loop(chat_key)
             ):
                 try:
-                    nxt = self.coordinator.pop_coalesced_pending(chat_key, bot_qq_id=self.bot_qq_id)
+                    nxt = self._pop_pending_batch(chat_key)
                     if nxt is None:
                         self.coordinator.release_loop(chat_key)
                     else:
@@ -2348,6 +2992,11 @@ class HakimiCoreDaemon:
                         nxt_cm = (
                             [str(m) for m in raw_cm if str(m).strip()] if isinstance(raw_cm, list) else None
                         )
+                        raw_bi = nxt_meta.get("batch_items")
+                        nxt_bi = list(raw_bi) if isinstance(raw_bi, list) and len(raw_bi) >= 2 else None
+                        abs_mids = nxt_meta.get("absorbed_ambient_mids")
+                        if isinstance(abs_mids, list) and abs_mids:
+                            _log(f"ambient_absorbed chat={chat_key} mids={','.join(str(x) for x in abs_mids)}")
                         resumed_task = asyncio.create_task(
                             self._run_chat_loop(
                                 chat_key,
@@ -2357,8 +3006,10 @@ class HakimiCoreDaemon:
                                 is_poke=bool(nxt_meta.get("is_poke", False)),
                                 is_join=bool(nxt_meta.get("is_join", False)),
                                 is_soft_call=bool(nxt_meta.get("is_soft_call", False)),
+                                is_followup=bool(nxt_meta.get("is_followup", False)),
                                 first_coalesced_senders=nxt_cs,
                                 first_coalesced_mids=nxt_cm,
+                                first_batch_items=nxt_bi,
                             )
                         )
                         self.coordinator.set_active_task(chat_key, resumed_task)
@@ -2377,8 +3028,10 @@ class HakimiCoreDaemon:
         is_poke: bool = False,
         is_join: bool = False,
         is_soft_call: bool = False,
+        is_followup: bool = False,
         coalesced_sender_ids: Optional[List[str]] = None,
         coalesced_msg_ids: Optional[List[str]] = None,
+        batch_items: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         trace_id = _san.new_trace_id()
         e2e_timer = _san.StageTimer()
@@ -2389,21 +3042,56 @@ class HakimiCoreDaemon:
         if user_id in ignored_bots:
             return
         admin_ids = set(_env.split_csv(env.get("ADMIN_QQ_IDS", "")))
+
+        batch_entries_list: List[Dict[str, Any]] = (
+            list(batch_items) if (isinstance(batch_items, list) and len(batch_items) >= 2) else []
+        )
+        batch_size = len(batch_entries_list) if batch_entries_list else 1
+        cur_ev_mid = str(event.get("message_id") or "").strip()
+
+        distinct_sender_ids: List[str] = []
+        if batch_entries_list:
+            for bi in batch_entries_list:
+                b_ev = bi.get("event") if isinstance(bi, dict) else None
+                b_uid = str((b_ev or {}).get("user_id") or "").strip() if isinstance(b_ev, dict) else ""
+                if b_uid and b_uid not in distinct_sender_ids:
+                    distinct_sender_ids.append(b_uid)
+        for u in (coalesced_sender_ids or ()):
+            us = str(u or "").strip()
+            if us and us not in distinct_sender_ids:
+                distinct_sender_ids.append(us)
+        if user_id and user_id not in distinct_sender_ids:
+            distinct_sender_ids.append(user_id)
+
+        batch_msg_ids: List[str] = []
+        if batch_entries_list:
+            for bi in batch_entries_list:
+                b_ev = bi.get("event") if isinstance(bi, dict) else None
+                b_mid = str((b_ev or {}).get("message_id") or "").strip() if isinstance(b_ev, dict) else ""
+                if b_mid and b_mid not in batch_msg_ids:
+                    batch_msg_ids.append(b_mid)
+        for m in (coalesced_msg_ids or ()):
+            ms = str(m or "").strip()
+            if ms and ms not in batch_msg_ids:
+                batch_msg_ids.append(ms)
+        if cur_ev_mid and cur_ev_mid not in batch_msg_ids:
+            batch_msg_ids.append(cur_ev_mid)
+
         # Cross-user coalescing privilege cap: a merged prompt only retains admin / global-admin
         # privileges if EVERY distinct sender whose text entered the prompt holds that privilege!
-        sender_pool = [u for u in (coalesced_sender_ids or [user_id]) if u]
+        sender_pool = list(distinct_sender_ids) or ([user_id] if user_id else [])
         is_global_admin = bool(sender_pool) and all(u in admin_ids for u in sender_pool)
         is_admin_dm = (not is_group) and is_global_admin
 
         # Resolve canonical actor_role in ("admin", "member", "autonomous") per bot_permissions.py
-        # Ambiguous soft_call_wakeup turns NEVER grant "admin" and are capped at "autonomous".
+        # Ambiguous soft_call_wakeup and followup turns NEVER grant "admin" and are capped at "autonomous".
         g_admins = set(_perm.get_group_admins(group_id)) if is_group else set()
         is_any_admin = bool(sender_pool) and all((u in admin_ids or u in g_admins) for u in sender_pool)
         actor_role = _perm.infer_actor_role(
             is_any_admin,
             is_group,
-            directly_addressed=(not is_ambient and not is_join and not is_soft_call),
-            soft_calling=is_soft_call,
+            directly_addressed=(not is_ambient and not is_join and not is_soft_call and not is_followup),
+            soft_calling=bool(is_soft_call or is_followup),
         )
 
         sess_row = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
@@ -2421,9 +3109,17 @@ class HakimiCoreDaemon:
         idle_gap = max(0, now_sec - last_active_ts) if last_active_ts > 0 else 0
         prev_sid = str(sess_row.get("active_agy_sid") or "").strip()
         prev_turns = max(0, int(sess_row.get("turns_since_rollover") or 0))
+        prev_gen = int(sess_row.get("session_generation") or 1)
+        summary_cutoff_row_id = int(sess_row.get("summary_cutoff_row_id") or 0)
         rollover_due = bool(sess_row.get("rollover_due"))
         ctx_entry = self._last_context_used.get(chat_key)
         prev_ctx = int(ctx_entry[1]) if (ctx_entry and prev_sid and ctx_entry[0] == prev_sid) else 0
+
+        rollover_turns = _env.env_int("ROLLOVER_TURNS", ROLLOVER_TURN_THRESHOLD, min_val=1, env=env)
+        rollover_ctx = _env.env_int("ROLLOVER_CTX", 40000, min_val=0, env=env)
+        rollover_force_turns = _env.env_int("ROLLOVER_FORCE_TURNS", 40, min_val=1, env=env)
+        rollover_force_ctx = _env.env_int("ROLLOVER_FORCE_CTX", 55000, min_val=0, env=env)
+        unseen_max = _env.env_int("GROUP_UNSEEN_MAX", 10, min_val=1, max_val=50, env=env)
 
         if is_admin_dm:
             should_rotate = bool(
@@ -2441,21 +3137,50 @@ class HakimiCoreDaemon:
                 or (prev_turns >= 10 and prev_ctx >= 45000)
             )
         else:
-            should_rotate = bool(
-                (
-                    has_pending_summary
-                    and (
-                        rollover_due
-                        or (not prev_sid)
-                        or prev_turns == 0
-                        or prev_turns >= 16
-                        or prev_ctx >= 22000
-                        or idle_gap >= 900
-                    )
-                )
-                or prev_turns >= 22
-                or (prev_turns >= 8 and prev_ctx >= 28000)
+            # P4 (Section 7.4): summary-ready rollover driven by rollover_due + force fallback + 1-shot seam defer
+            normal_rotate = bool(
+                has_pending_summary and (rollover_due or (not prev_sid) or prev_turns == 0)
             )
+            force_rotate = bool(
+                (prev_turns >= rollover_force_turns)
+                or (rollover_force_ctx > 0 and prev_ctx >= rollover_force_ctx)
+            )
+            should_rotate = bool(normal_rotate or force_rotate)
+            if (
+                should_rotate
+                and has_pending_summary
+                and prev_sid
+                and prev_turns > 0
+                and summary_cutoff_row_id > 0
+                and self._rollover_deferred_gen.get(chat_key) != prev_gen
+            ):
+                lag_count = await self._count_messages_after_row_id(chat_key, summary_cutoff_row_id)
+                if lag_count > unseen_max:
+                    self._rollover_deferred_gen[chat_key] = prev_gen
+                    should_rotate = False
+                    _log(
+                        f"rollover_seam_defer chat={chat_key} gen={prev_gen} "
+                        f"lag={lag_count} unseen_max={unseen_max}"
+                    )
+                    try:
+                        latest_id = await asyncio.to_thread(
+                            _store_msgs.get_latest_row_id, chat_key, db_path=self.runtime_db_path
+                        )
+                        await asyncio.to_thread(
+                            _store_jobs.enqueue,
+                            "rollover_summary",
+                            {
+                                "chat_key": chat_key,
+                                "cutoff_row_id": latest_id,
+                                "cutoff_ts": int(time.time()),
+                                "session_generation": prev_gen,
+                                "prewarm": False,
+                            },
+                            dedup_key=f"rollover:refresh:{chat_key}:g{prev_gen}",
+                            db_path=self.runtime_db_path,
+                        )
+                    except Exception:
+                        pass
 
         # Step 1: Resolve local-tool & privilege policy BEFORE acquiring session
         policy_snap = _perm.load_policy_snapshot()
@@ -2489,6 +3214,10 @@ class HakimiCoreDaemon:
         self._sid_to_chat_key[sid] = chat_key
         if is_admin_dm:
             self._turn_allow_local_tools[sid] = allow_local_tools
+        if is_new:
+            self._rollover_deferred_gen.pop(chat_key, None)
+            self._rollover_triggered_gen.pop(chat_key, None)
+            self._last_idle_summary_refresh.pop(chat_key, None)
 
         # Flush any fire-and-forget chatter archives for this chat before reading incremental delta history
         await self._flush_chat_archives(chat_key)
@@ -2530,39 +3259,62 @@ class HakimiCoreDaemon:
         else:
             cur_seen_members = set(seen_mem_entry[1])
 
-        # Compute causal cutoff & excluded message IDs (current/coalesced triggers + strictly future queued events)
+        # Recover per-session bot-sent message IDs (Section 4.3, persisted in sync_state sent:<chat_key>)
+        sent_entry = self._session_turn_sent_mids.get(chat_key)
+        if (not is_new) and ((not sent_entry) or (sent_entry[0] != sid)) and hasattr(_store_sess, "get_sent_mids"):
+            try:
+                db_sent = await asyncio.to_thread(
+                    _store_sess.get_sent_mids, chat_key, expected_sid=sid, db_path=self.runtime_db_path
+                )
+                if db_sent:
+                    sent_entry = (sid, list(db_sent)[-64:])
+                    self._session_turn_sent_mids[chat_key] = sent_entry
+            except Exception:
+                pass
+        if is_new or (not sent_entry) or (sent_entry[0] != sid):
+            self._session_turn_sent_mids[chat_key] = (sid, [])
+            cur_sent_mids: List[str] = []
+        else:
+            cur_sent_mids = list(sent_entry[1])
+
+        # Per-session expanded merged-forward message IDs (Section 4.5, in-memory)
+        seen_fwd_entry = self._session_seen_forward_mids.get(chat_key)
+        if is_new or (not seen_fwd_entry) or (seen_fwd_entry[0] != sid):
+            self._session_seen_forward_mids.pop(chat_key, None)
+            cur_seen_fwd_mids: Set[str] = set()
+        else:
+            cur_seen_fwd_mids = set(seen_fwd_entry[1])
+
+        # Compute causal cutoff & excluded message IDs (current/batch triggers + ALL still-queued messages per Section 5.1)
         cutoff_ts = (
             float(_onebot.sanitize_event_timestamp(event.get("time"), int(time.time())))
             if event.get("time") is not None
             else 0.0
         )
-        exclude_msg_ids: Set[str] = {str(m).strip() for m in (coalesced_msg_ids or ()) if str(m).strip()}
-        cur_ev_mid = str(event.get("message_id") or "").strip()
-        if cur_ev_mid:
-            exclude_msg_ids.add(cur_ev_mid)
-        pending_q = getattr(self.coordinator, "_queues", {}).get(chat_key)
-        if pending_q:
-            for p_item in list(pending_q):
-                p_ev = getattr(p_item, "event", None)
-                if isinstance(p_ev, dict):
-                    p_mid = str(p_ev.get("message_id") or "").strip()
-                    if not p_mid:
-                        continue
-                    if cutoff_ts > 0.0 and p_ev.get("time") is not None:
-                        p_ts = float(_onebot.sanitize_event_timestamp(p_ev.get("time"), int(cutoff_ts)))
-                        if not _qq_prompt._is_row_after_watermark(p_ts, p_mid, cutoff_ts, cur_ev_mid):
-                            continue
-                    exclude_msg_ids.add(p_mid)
+        exclude_msg_ids: Set[str] = set(batch_msg_ids)
+        if hasattr(self.coordinator, "peek_queued_msg_ids"):
+            exclude_msg_ids.update(self.coordinator.peek_queued_msg_ids(chat_key))
+        else:
+            pending_q = getattr(self.coordinator, "_queues", {}).get(chat_key)
+            if pending_q:
+                for p_item in list(pending_q):
+                    p_ev = getattr(p_item, "event", None)
+                    if isinstance(p_ev, dict):
+                        p_mid = str(p_ev.get("message_id") or "").strip()
+                        if p_mid:
+                            exclude_msg_ids.add(p_mid)
 
-        # Bounded lookup rounds: ambient=1, soft_call=2 (1 lookup + 1 final reply), direct/admin=3
+        # Bounded lookup rounds: ambient=1, soft_call/followup=2 (1 lookup + 1 final reply), direct/admin=3
         if is_ambient:
             max_rounds = 1
-        elif is_soft_call:
+        elif is_soft_call or is_followup:
             max_rounds = 2
         else:
             max_rounds = 3
 
         eff_mcp_pull = self._is_mcp_pull_enabled(env)
+        multi_bubble_on = _env.env_bool("REPLY_MULTI_BUBBLE", True, env=env)
+        ctx_media_v2 = _env.env_bool("CONTEXT_MEDIA_V2", True, env=env)
 
         # Step 3: Build V4 turn prompt with authoritative sid + incremental watermark + future cutoff + allow_lookup
         btp_kw: Dict[str, Any] = dict(
@@ -2596,16 +3348,23 @@ class HakimiCoreDaemon:
             normalize_image_fn=self.media_helper.normalize_image,
             trace_id=trace_id,
         )
+        opt_btp_extras: Dict[str, Any] = {
+            "seen_member_entries": cur_seen_members,
+            "mcp_pull_enabled": eff_mcp_pull,
+            "is_followup": is_followup,
+            "sent_turn_mids": cur_sent_mids,
+            "seen_forward_mids": cur_seen_fwd_mids,
+            "batch_items": batch_entries_list or None,
+            "multi_bubble_enabled": multi_bubble_on,
+        }
         try:
             btp_params = inspect.signature(_qq_prompt.build_turn_prompt).parameters
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in btp_params.values())
-            if has_var_kw or "seen_member_entries" in btp_params:
-                btp_kw["seen_member_entries"] = cur_seen_members
-            if has_var_kw or "mcp_pull_enabled" in btp_params:
-                btp_kw["mcp_pull_enabled"] = eff_mcp_pull
+            for ek, ev_v in opt_btp_extras.items():
+                if has_var_kw or ek in btp_params:
+                    btp_kw[ek] = ev_v
         except (TypeError, ValueError):
-            btp_kw["seen_member_entries"] = cur_seen_members
-            btp_kw["mcp_pull_enabled"] = eff_mcp_pull
+            btp_kw.update(opt_btp_extras)
         prepared = await _qq_prompt.build_turn_prompt(**btp_kw)
 
         # Optional third-party plugin on_prompt_sections hook (always fenced + taints Admin DM)
@@ -2622,9 +3381,10 @@ class HakimiCoreDaemon:
                     "is_admin": is_global_admin,
                     "group_id": group_id,
                     "sender_id": user_id,
+                    "batch_senders": list(distinct_sender_ids),
                     "actor_role": actor_role,
-                    "user_text": str(texts.get("plain_text") or ""),
-                    "directly_addressed": bool(not is_ambient),
+                    "user_text": str(prepared.plain_text or texts.get("plain_text") or ""),
+                    "directly_addressed": bool((not is_ambient) and (not is_soft_call) and (not is_followup)),
                     "is_lurking": bool(is_ambient),
                 },
             )
@@ -2699,6 +3459,15 @@ class HakimiCoreDaemon:
         decision: Optional[_outbound.OutboundDecision] = None
         reply_text = ""
 
+        # Merge all batch senders into MCP peer_uids so lookup queries cover every speaker in the batch
+        mcp_peer_uids: List[str] = list(prepared.peer_uids)
+        for bu in distinct_sender_ids:
+            if bu and bu != user_id and bu not in mcp_peer_uids:
+                mcp_peer_uids.append(bu)
+        allow_mcp_images = bool(
+            ctx_media_v2 and (not is_ambient) and (not is_soft_call) and (not is_followup)
+        )
+
         cur_slot_id = str(getattr(acp_cli, "slot_id", "") or "").strip()
         plugin_settings_snap = dict(_plugins.builtin_settings_snapshot())
         t_llm = time.perf_counter()
@@ -2719,6 +3488,7 @@ class HakimiCoreDaemon:
                     self._active_mcp_turns[sid] = {
                         "slot_id": cur_slot_id,
                         "allow_mcp_lookup": round_allow_mcp,
+                        "allow_mcp_images": allow_mcp_images,
                         "calls": 0,
                         "chat_key": chat_key,
                         "is_group": is_group,
@@ -2728,7 +3498,7 @@ class HakimiCoreDaemon:
                         "is_global_admin": is_global_admin,
                         "is_admin_dm": is_admin_dm,
                         "bot_qq_id": self.bot_qq_id,
-                        "peer_uids": list(prepared.peer_uids),
+                        "peer_uids": list(mcp_peer_uids),
                         "allowed_caps": set(prepared.allowed_caps),
                         "enabled_plugins": dict(prepared.enabled_plugins),
                         "plugin_settings": plugin_settings_snap,
@@ -2775,14 +3545,25 @@ class HakimiCoreDaemon:
             if err:
                 llm_ms = int((time.perf_counter() - t_llm) * 1000)
                 _log(f"trace={trace_id} chat={chat_key} acp_err={err} llm_ms={llm_ms}")
-                if is_group and is_ambient:
-                    self.coordinator.record_turn_outcome(group_id, is_ambient=True, is_silent=True)
+                if is_group and (is_ambient or is_followup):
+                    self._record_coordinator_outcome(
+                        group_id, is_ambient=is_ambient, is_followup=is_followup, is_silent=True
+                    )
                 if err in ("tool_call_aborted", "permission_request_rejected"):
                     self._session_history_watermarks.pop(chat_key, None)
                     self._session_seen_image_mids.pop(chat_key, None)
                     self._session_seen_members.pop(chat_key, None)
+                    self._session_turn_sent_mids.pop(chat_key, None)
+                    self._session_seen_forward_mids.pop(chat_key, None)
+                    self._rollover_deferred_gen.pop(chat_key, None)
+                    self._rollover_triggered_gen.pop(chat_key, None)
                     self._last_context_used.pop(chat_key, None)
                     self._silent_turn_streaks.pop(chat_key, None)
+                    if hasattr(_store_sess, "clear_sent_mids"):
+                        try:
+                            await asyncio.to_thread(_store_sess.clear_sent_mids, chat_key, db_path=self.runtime_db_path)
+                        except Exception:
+                            pass
                     proc_tainted = bool(
                         getattr(prompt_res, "process_tainted", False)
                         or getattr(acp_cli, "process_tainted", False)
@@ -2803,7 +3584,7 @@ class HakimiCoreDaemon:
                 privileged=eff_privileged,
                 allow_rich_markdown=allow_rich_markdown,
                 is_ambient=is_ambient,
-                is_soft_call=is_soft_call,
+                is_soft_call=bool(is_soft_call or is_followup),
                 envelope_expected=envelope_expected,
                 allow_lookup=(round_idx < max_rounds),
                 allow_follow_repeat=False,
@@ -2825,7 +3606,7 @@ class HakimiCoreDaemon:
                     actor_role=actor_role,
                     is_global_admin=is_global_admin,
                     bot_qq_id=self.bot_qq_id,
-                    peer_uids=prepared.peer_uids,
+                    peer_uids=mcp_peer_uids,
                     allowed_caps=prepared.allowed_caps,
                     enabled_plugins=prepared.enabled_plugins,
                     runtime_db_path=self.runtime_db_path,
@@ -2875,7 +3656,7 @@ class HakimiCoreDaemon:
                 break
             break
 
-        # Turn completed without ACP error or upstream error -> advance watermark, seen images & seen members
+        # Turn completed without ACP error or upstream error -> advance watermark, seen images, forwards & members
         is_upstream_err = decision is not None and decision.kind == "upstream_error"
         if prepared.history_watermark_ts > 0.0 and not is_upstream_err:
             wm_val_ts = float(prepared.history_watermark_ts)
@@ -2898,6 +3679,13 @@ class HakimiCoreDaemon:
             if len(updated_seen) > 128:
                 updated_seen = set(list(updated_seen)[-96:])
             self._session_seen_image_mids[chat_key] = (sid, updated_seen)
+        expanded_fwd_mids = list(getattr(prepared, "expanded_forward_mids", None) or ())
+        if expanded_fwd_mids and not is_upstream_err:
+            updated_fwds = set(cur_seen_fwd_mids)
+            updated_fwds.update(expanded_fwd_mids)
+            if len(updated_fwds) > 128:
+                updated_fwds = set(list(updated_fwds)[-96:])
+            self._session_seen_forward_mids[chat_key] = (sid, updated_fwds)
         emitted_members = list(getattr(prepared, "emitted_member_entries", None) or ())
         if emitted_members and not is_upstream_err:
             updated_members = set(cur_seen_members or ())
@@ -2915,7 +3703,7 @@ class HakimiCoreDaemon:
         llm_ms = int((time.perf_counter() - t_llm) * 1000)
         usage: Optional[Dict[str, int]] = total_usage if has_any_usage else None
 
-        # Execute 3-Phase Plan → Validate → Commit outbound reply
+        # Execute 3-Phase Plan → Validate → Commit outbound reply (with multi-bubble & cancel-safe accounting)
         postprocess_hook = None
         if self.plugin_host.active_paths():
             _loop = asyncio.get_running_loop()
@@ -2958,176 +3746,361 @@ class HakimiCoreDaemon:
             except Exception:
                 eff_session_tainted = True
 
+        # Compute max_bubbles per Section 6.1
+        reply_max_bubbles = _env.env_int("REPLY_MAX_BUBBLES", 4, min_val=1, max_val=8, env=env)
+        reply_single_max = _env.env_int("REPLY_SINGLE_MAX_BUBBLES", 1, min_val=1, max_val=4, env=env)
+        bubble_gap_ms = _env.env_int("REPLY_BUBBLE_GAP_MS", 800, min_val=0, max_val=10000, env=env)
+        distinct_cnt = max(1, len(distinct_sender_ids))
+        if is_ambient or (not multi_bubble_on):
+            eff_max_bubbles = 1
+        elif batch_size >= 2 and distinct_cnt >= 2:
+            eff_max_bubbles = max(1, min(distinct_cnt, reply_max_bubbles))
+        else:
+            eff_max_bubbles = max(1, min(reply_single_max, reply_max_bubbles))
+
+        sent_bubble_texts: List[str] = []
+        sent_bubble_mids: List[str] = []
+        any_bubble_sent = False
+
+        def _record_sent_mid_local(mid_val: str) -> None:
+            m_s = str(mid_val or "").strip()
+            if not m_s:
+                return
+            if m_s not in sent_bubble_mids:
+                sent_bubble_mids.append(m_s)
+            try:
+                self.bot_msg_ids.add(m_s)
+            except Exception:
+                pass
+            ent = self._session_turn_sent_mids.get(chat_key)
+            lst = list(ent[1]) if (ent and ent[0] == sid) else []
+            if m_s in lst:
+                lst.remove(m_s)
+            lst.append(m_s)
+            self._session_turn_sent_mids[chat_key] = (sid, lst[-64:])
+
+        def _on_bubble_sent(mid_val: str, text_val: str, kind: str = "text") -> None:
+            nonlocal any_bubble_sent
+            m_s = str(mid_val or "").strip()
+            t_s = str(text_val or "").strip()
+            if m_s:
+                any_bubble_sent = True
+                _record_sent_mid_local(m_s)
+            if kind == "text" and t_s:
+                any_bubble_sent = True
+                sent_bubble_texts.append(t_s)
+
+        async def _shielded(coro: Any) -> Any:
+            try:
+                return await asyncio.shield(coro)
+            except asyncio.CancelledError:
+                return None
+            except Exception:
+                return None
+
         t_post = time.perf_counter()
-        out_res = await self.actions.process_model_reply(
-            raw_reply=reply_text,
-            chat_key=chat_key,
-            is_group=is_group,
-            group_id=group_id,
-            user_id=user_id,
-            actor_role=actor_role,
-            is_global_admin=is_global_admin,
-            reply_to_id=str(event.get("message_id") or "") if (is_group and not is_ambient) else "",
-            inbound_images=prepared.downloaded_images,
-            is_ambient=is_ambient,
-            is_soft_call=is_soft_call,
-            is_join=is_join,
-            has_untrusted_taint=eff_session_tainted,
-            envelope_expected=envelope_expected,
-            allow_rich_markdown=allow_rich_markdown,
-            preparsed_decision=decision,
-            postprocess_hook=postprocess_hook,
-        )
-        post_ms = int((time.perf_counter() - t_post) * 1000)
-
-        clean_sent = str(out_res.get("clean_text") or "").strip()
-        acted = bool(out_res.get("sent") or ((out_res.get("meta") or {}).get("any_action_executed")))
-        is_turn_silent = bool(out_res.get("silent") or (not acted))
-        if is_group:
-            self.coordinator.record_turn_outcome(group_id, is_ambient=is_ambient, is_silent=is_turn_silent)
-
-        # Record exact multi-round token usage with latest context_used populated (SYS-C3)
-        if usage:
+        out_res: Dict[str, Any] = {}
+        cancelled_mid_send = False
+        try:
+            pmr_kw: Dict[str, Any] = dict(
+                raw_reply=reply_text,
+                chat_key=chat_key,
+                is_group=is_group,
+                group_id=group_id,
+                user_id=user_id,
+                actor_role=actor_role,
+                is_global_admin=is_global_admin,
+                reply_to_id=str(event.get("message_id") or "") if (is_group and not is_ambient and batch_size < 2) else "",
+                inbound_images=prepared.downloaded_images,
+                is_ambient=is_ambient,
+                is_soft_call=bool(is_soft_call or is_followup),
+                is_join=is_join,
+                has_untrusted_taint=eff_session_tainted,
+                envelope_expected=envelope_expected,
+                allow_rich_markdown=allow_rich_markdown,
+                preparsed_decision=decision,
+                postprocess_hook=postprocess_hook,
+            )
+            pmr_extras: Dict[str, Any] = {
+                "batch_msg_ids": list(batch_msg_ids),
+                "max_bubbles": eff_max_bubbles,
+                "bubble_gap_ms": bubble_gap_ms,
+                "on_sent": _on_bubble_sent,
+                "is_batch_turn": bool(batch_size >= 2),
+                "multi_bubble_enabled": multi_bubble_on,
+            }
             try:
-                await asyncio.to_thread(
-                    _store_tokens.record_usage,
-                    usage=usage,
-                    session_key=chat_key,
-                    chat_type="group" if is_group else "dm",
-                    group_id=group_id if is_group else "",
-                    sender_id=user_id,
-                    sender_name=prepared.sender_name,
-                    agent_session_id=sid,
-                    source="chat",
-                    model=model,
-                    thought_level=thought_level,
-                    duration_ms=llm_ms,
-                    is_silent=is_turn_silent,
-                    response_len=0 if is_turn_silent else len(clean_sent),
+                pmr_params = inspect.signature(self.actions.process_model_reply).parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in pmr_params.values())
+                for ek, ev_v in pmr_extras.items():
+                    if has_var_kw or ek in pmr_params:
+                        pmr_kw[ek] = ev_v
+            except (TypeError, ValueError):
+                pmr_kw.update(pmr_extras)
+            out_res = await self.actions.process_model_reply(**pmr_kw)
+        except asyncio.CancelledError:
+            cancelled_mid_send = True
+            raise
+        finally:
+            post_ms = int((time.perf_counter() - t_post) * 1000)
+
+            # Merge any returned message_ids/media_message_ids (covers legacy mocks that skip on_sent)
+            for m_cand in list(out_res.get("message_ids") or ()) + list(out_res.get("media_message_ids") or ()):
+                _record_sent_mid_local(str(m_cand or ""))
+            if out_res.get("message_id"):
+                _record_sent_mid_local(str(out_res.get("message_id") or ""))
+
+            # Persist updated sent_mids into runtime.db:sync_state (Section 4.3 & 6.5)
+            if sent_bubble_mids and hasattr(_store_sess, "save_sent_mids"):
+                ent_now = self._session_turn_sent_mids.get(chat_key)
+                mids_to_save = list(ent_now[1]) if (ent_now and ent_now[0] == sid) else list(sent_bubble_mids)
+                await _shielded(
+                    asyncio.to_thread(
+                        _store_sess.save_sent_mids,
+                        chat_key,
+                        sid,
+                        mids_to_save,
+                        max_items=64,
+                        db_path=self.runtime_db_path,
+                    )
+                )
+
+            clean_sent = str(out_res.get("clean_text") or "").strip() or "\n".join(sent_bubble_texts).strip()
+            sent_flag = bool(out_res.get("sent") or any_bubble_sent or sent_bubble_texts)
+            acted = bool(sent_flag or ((out_res.get("meta") or {}).get("any_action_executed")))
+            is_turn_silent = bool((not acted) and (out_res.get("silent") or (not sent_flag)))
+
+            if is_group:
+                self._record_coordinator_outcome(
+                    group_id,
                     is_ambient=is_ambient,
-                    context_used=latest_context_used,
-                    external_key=f"core:{trace_id}",
-                    db_path=self.runtime_db_path,
+                    is_followup=is_followup,
+                    is_silent=is_turn_silent,
+                    replied_user_ids=distinct_sender_ids,
                 )
-            except Exception:
-                pass
+                if (is_ambient or is_followup) and sent_flag:
+                    await _shielded(self._inc_counter("non_mention_reply", group_id))
 
-        # Record assistant reply into memory.db:raw_messages for v2.1 causal anti-feedback tracking
-        # (skip synthetic upstream_error_fallback replies even if UPSTREAM_ERROR_REPLY is customized!)
-        if (
-            out_res.get("sent")
-            and clean_sent
-            and not (out_res.get("meta") or {}).get("upstream_error_fallback")
-            and _env.coerce_bool(env.get("USER_MEMORY_ENABLED", "1"), True)
-            and _plugins.is_enabled("memory_extraction")
-        ):
-            try:
-                await asyncio.to_thread(
-                    _mem_ingest.record_message,
-                    chat_key=chat_key,
-                    role="assistant",
-                    text=clean_sent,
-                    sender_uid=self.bot_qq_id or "bot",
-                    sender_name="哈基米",
-                    is_group=is_group,
-                    group_id=group_id if is_group else "",
-                    ts=int(time.time()),
-                    db_path=self.mem_db_path,
-                    event_uid=f"{chat_key}:out:{out_res.get('message_id') or trace_id}",
-                    privileged=is_admin_dm,
+            # Record exact multi-round token usage with latest context_used & batch_size (Section 5.3 & 6.5)
+            if usage:
+                await _shielded(
+                    asyncio.to_thread(
+                        _store_tokens.record_usage,
+                        usage=usage,
+                        session_key=chat_key,
+                        chat_type="group" if is_group else "dm",
+                        group_id=group_id if is_group else "",
+                        sender_id=user_id,
+                        sender_name=prepared.sender_name,
+                        agent_session_id=sid,
+                        source="chat",
+                        model=model,
+                        thought_level=thought_level,
+                        duration_ms=llm_ms,
+                        is_silent=is_turn_silent,
+                        response_len=0 if is_turn_silent else len(clean_sent),
+                        is_ambient=is_ambient,
+                        context_used=latest_context_used,
+                        batch_size=batch_size,
+                        external_key=f"core:{trace_id}",
+                        db_path=self.runtime_db_path,
+                    )
                 )
-            except Exception:
-                pass
 
-        # Update turn counter (1/3 weight for silent ambient turns), pre-warm capsule at Turn 12,
-        # and guard clear_pending_summary strictly on not is_upstream_err
-        cur_sess = await asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path) or {}
-        base_turns = max(0, int(cur_sess.get("turns_since_rollover") or 0))
-        if is_new:
-            self._silent_turn_streaks[chat_key] = 0
-            next_turns = 1
-        elif is_upstream_err:
-            next_turns = base_turns
-        elif is_ambient and is_turn_silent:
-            streak = self._silent_turn_streaks.get(chat_key, 0) + 1
-            if streak >= 3:
+            # Record assistant reply into memory.db:raw_messages (including partial sends before /stop cancel!)
+            if (
+                sent_flag
+                and clean_sent
+                and not (out_res.get("meta") or {}).get("upstream_error_fallback")
+                and _env.coerce_bool(env.get("USER_MEMORY_ENABLED", "1"), True)
+                and _plugins.is_enabled("memory_extraction")
+            ):
+                first_mid = (
+                    str(out_res.get("message_id") or "")
+                    or (sent_bubble_mids[0] if sent_bubble_mids else "")
+                    or trace_id
+                )
+                await _shielded(
+                    asyncio.to_thread(
+                        _mem_ingest.record_message,
+                        chat_key=chat_key,
+                        role="assistant",
+                        text=clean_sent,
+                        sender_uid=self.bot_qq_id or "bot",
+                        sender_name="哈基米",
+                        is_group=is_group,
+                        group_id=group_id if is_group else "",
+                        ts=int(time.time()),
+                        db_path=self.mem_db_path,
+                        event_uid=f"{chat_key}:out:{first_mid}",
+                        privileged=is_admin_dm,
+                    )
+                )
+
+            # Update turn counter & trigger P4 rollover summary (shielded so /stop preserves turn accounting!)
+            cur_sess = (
+                await _shielded(asyncio.to_thread(_store_sess.get_session, chat_key, db_path=self.runtime_db_path))
+                or {}
+            )
+            base_turns = max(0, int(cur_sess.get("turns_since_rollover") or 0))
+            if is_new:
+                self._silent_turn_streaks[chat_key] = 0
+                next_turns = 1
+            elif is_upstream_err:
+                next_turns = base_turns
+            elif is_ambient and is_turn_silent:
+                streak = self._silent_turn_streaks.get(chat_key, 0) + 1
+                if streak >= 3:
+                    self._silent_turn_streaks[chat_key] = 0
+                    next_turns = base_turns + 1
+                else:
+                    self._silent_turn_streaks[chat_key] = streak
+                    next_turns = base_turns
+            else:
                 self._silent_turn_streaks[chat_key] = 0
                 next_turns = base_turns + 1
+
+            consumed_summary = bool((is_new or session_is_fresh) and has_pending_summary and (not is_upstream_err))
+            unconsumed_summary_remains = bool(
+                str(cur_sess.get("pending_summary") or "").strip() and (not consumed_summary)
+            )
+
+            if is_admin_dm:
+                want_hard_rollover = (next_turns >= 35) or (next_turns >= 10 and latest_context_used >= 45000)
+                want_prewarm = (not want_hard_rollover) and (next_turns >= 18)
+                updated_sess = (
+                    await _shielded(
+                        asyncio.to_thread(
+                            _store_sess.upsert_session,
+                            chat_key,
+                            turns_since_rollover=next_turns,
+                            rollover_due=bool(want_hard_rollover),
+                            clear_pending_summary=consumed_summary,
+                            db_path=self.runtime_db_path,
+                        )
+                    )
+                    or {}
+                )
+                if (want_hard_rollover or want_prewarm) and (not unconsumed_summary_remains):
+                    gen = int(updated_sess.get("session_generation") or 0)
+                    latest_id = (
+                        await _shielded(
+                            asyncio.to_thread(_store_msgs.get_latest_row_id, chat_key, db_path=self.runtime_db_path)
+                        )
+                        or 0
+                    )
+                    is_prewarm_job = bool(want_prewarm and not want_hard_rollover)
+                    dkey = f"rollover:prewarm:{chat_key}:g{gen}" if is_prewarm_job else f"rollover:{chat_key}:g{gen}"
+                    await _shielded(
+                        asyncio.to_thread(
+                            _store_jobs.enqueue,
+                            "rollover_summary",
+                            {
+                                "chat_key": chat_key,
+                                "cutoff_row_id": latest_id,
+                                "cutoff_ts": int(time.time()),
+                                "session_generation": gen,
+                                "prewarm": is_prewarm_job,
+                            },
+                            dedup_key=dkey,
+                            db_path=self.runtime_db_path,
+                        )
+                    )
             else:
-                self._silent_turn_streaks[chat_key] = streak
-                next_turns = base_turns
-        else:
-            self._silent_turn_streaks[chat_key] = 0
-            next_turns = base_turns + 1
+                # P4 (Section 7.4): no prewarm; trigger summary once per generation; worker marks rollover_due=True
+                upsert_kw: Dict[str, Any] = dict(
+                    turns_since_rollover=next_turns,
+                    clear_pending_summary=consumed_summary,
+                    db_path=self.runtime_db_path,
+                )
+                if consumed_summary or is_new:
+                    upsert_kw["rollover_due"] = False
+                updated_sess = (
+                    await _shielded(asyncio.to_thread(_store_sess.upsert_session, chat_key, **upsert_kw))
+                    or {}
+                )
+                want_summary_job = (not is_upstream_err) and (
+                    (next_turns >= rollover_turns)
+                    or (next_turns >= 12 and rollover_ctx > 0 and latest_context_used >= rollover_ctx)
+                )
+                if want_summary_job and (not unconsumed_summary_remains):
+                    gen = int(updated_sess.get("session_generation") or 1)
+                    if self._rollover_triggered_gen.get(chat_key) != gen:
+                        latest_id = (
+                            await _shielded(
+                                asyncio.to_thread(_store_msgs.get_latest_row_id, chat_key, db_path=self.runtime_db_path)
+                            )
+                            or 0
+                        )
+                        await _shielded(
+                            asyncio.to_thread(
+                                _store_jobs.enqueue,
+                                "rollover_summary",
+                                {
+                                    "chat_key": chat_key,
+                                    "cutoff_row_id": latest_id,
+                                    "cutoff_ts": int(time.time()),
+                                    "session_generation": gen,
+                                    "prewarm": False,
+                                },
+                                dedup_key=f"rollover:{chat_key}:g{gen}",
+                                db_path=self.runtime_db_path,
+                            )
+                        )
+                        self._rollover_triggered_gen[chat_key] = gen
 
-        consumed_summary = bool((is_new or session_is_fresh) and has_pending_summary and (not is_upstream_err))
-        unconsumed_summary_remains = bool(
-            str(cur_sess.get("pending_summary") or "").strip() and (not consumed_summary)
-        )
-        if is_admin_dm:
-            want_hard_rollover = (next_turns >= 35) or (next_turns >= 10 and latest_context_used >= 45000)
-            want_prewarm = (not want_hard_rollover) and (next_turns >= 18)
-        else:
-            want_hard_rollover = (next_turns >= ROLLOVER_TURN_THRESHOLD) or (
-                next_turns >= 8 and latest_context_used >= 26000
+            e2e_ms = e2e_timer.elapsed_ms()
+            stage_summary = {
+                **prepared.stage_ms,
+                "llm_ms": llm_ms,
+                "post_ms": post_ms,
+                "e2e_ms": e2e_ms,
+            }
+            sup_reason = str(out_res.get("suppress_reason") or "").strip()
+            sup_tag = f" suppress={sup_reason}" if sup_reason else ""
+            cancel_tag = " cancelled=1" if cancelled_mid_send else ""
+            _log(
+                f"trace={trace_id} chat={chat_key} role={actor_role} sent={sent_flag} "
+                f"silent={is_turn_silent} batch={batch_size}{sup_tag}{cancel_tag} "
+                f"tokens={(usage or {}).get('total_tokens', 0)} stages={stage_summary}"
             )
-            want_prewarm = (not want_hard_rollover) and (
-                next_turns >= PREWARM_TURN_THRESHOLD
-                or (next_turns >= 6 and latest_context_used >= 18000)
-            )
-
-        updated_sess = await asyncio.to_thread(
-            _store_sess.upsert_session,
-            chat_key,
-            turns_since_rollover=next_turns,
-            rollover_due=bool(want_hard_rollover),
-            clear_pending_summary=consumed_summary,
-            db_path=self.runtime_db_path,
-        )
-        if (want_hard_rollover or want_prewarm) and (not unconsumed_summary_remains):
-            gen = int(updated_sess.get("session_generation") or 0)
-            latest_id = await asyncio.to_thread(_store_msgs.get_latest_row_id, chat_key, db_path=self.runtime_db_path)
-            is_prewarm_job = bool(want_prewarm and not want_hard_rollover)
-            dkey = f"rollover:prewarm:{chat_key}:g{gen}" if is_prewarm_job else f"rollover:{chat_key}:g{gen}"
-            await asyncio.to_thread(
-                _store_jobs.enqueue,
-                "rollover_summary",
+            self.event_bus.publish(
+                "turn",
                 {
+                    "trace_id": trace_id,
                     "chat_key": chat_key,
-                    "cutoff_row_id": latest_id,
-                    "cutoff_ts": int(time.time()),
-                    "session_generation": gen,
-                    "prewarm": is_prewarm_job,
+                    "sender_name": prepared.sender_name,
+                    "batch_size": batch_size,
+                    "sent": sent_flag,
+                    "silent": is_turn_silent,
+                    "cancelled": cancelled_mid_send,
+                    "tokens": int((usage or {}).get("total_tokens", 0)),
+                    "stages": stage_summary,
                 },
-                dedup_key=dkey,
-                db_path=self.runtime_db_path,
             )
 
-        e2e_ms = e2e_timer.elapsed_ms()
-        stage_summary = {
-            **prepared.stage_ms,
-            "llm_ms": llm_ms,
-            "post_ms": post_ms,
-            "e2e_ms": e2e_ms,
-        }
-        sup_reason = str(out_res.get("suppress_reason") or "").strip()
-        sup_tag = f" suppress={sup_reason}" if sup_reason else ""
-        _log(
-            f"trace={trace_id} chat={chat_key} role={actor_role} sent={out_res.get('sent')} "
-            f"silent={is_turn_silent}{sup_tag} tokens={(usage or {}).get('total_tokens', 0)} stages={stage_summary}"
-        )
-        self.event_bus.publish(
-            "turn",
-            {
-                "trace_id": trace_id,
-                "chat_key": chat_key,
-                "sender_name": prepared.sender_name,
-                "sent": bool(out_res.get("sent")),
-                "silent": is_turn_silent,
-                "tokens": int((usage or {}).get("total_tokens", 0)),
-                "stages": stage_summary,
-            },
-        )
+    def _record_coordinator_outcome(
+        self,
+        group_id: str,
+        *,
+        is_ambient: bool = False,
+        is_followup: bool = False,
+        is_silent: bool = False,
+        replied_user_ids: Optional[List[str]] = None,
+    ) -> None:
+        fn = self.coordinator.record_turn_outcome
+        kw: Dict[str, Any] = {"is_ambient": is_ambient, "is_silent": is_silent}
+        try:
+            params = inspect.signature(fn).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_var_kw or "is_followup" in params:
+                kw["is_followup"] = is_followup
+            if has_var_kw or "replied_user_ids" in params:
+                kw["replied_user_ids"] = replied_user_ids
+        except (TypeError, ValueError):
+            kw["is_followup"] = is_followup
+            kw["replied_user_ids"] = replied_user_ids
+        fn(group_id, **kw)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -3138,6 +4111,11 @@ class HakimiCoreDaemon:
         self._stop_ev = asyncio.Event()
         self._stopping = False
         os.makedirs(self.run_dir, exist_ok=True)
+        if hasattr(_qq_sched, "warn_deprecated_env_keys"):
+            try:
+                _qq_sched.warn_deprecated_env_keys(self._get_env(), _log)
+            except Exception:
+                pass
         with _locks.file_lock(self.lock_path, exclusive=True, timeout=5.0):
             _rdb.init_db(self.runtime_db_path)
             _mem_db.init_db(self.mem_db_path)
@@ -3158,10 +4136,12 @@ class HakimiCoreDaemon:
                 self._stopping = True
                 self.event_bus.close()
                 await self.ws_client.stop()
-                for t in list(tasks) + list(self._turn_tasks):
+                extra_tasks = list(self._join_batch_tasks.values()) + list(self._non_at_timers.values())
+                self._non_at_pending.clear()
+                for t in list(tasks) + list(self._turn_tasks) + extra_tasks:
                     if not t.done():
                         t.cancel()
-                await asyncio.gather(*tasks, *self._turn_tasks, return_exceptions=True)
+                await asyncio.gather(*tasks, *self._turn_tasks, *extra_tasks, return_exceptions=True)
                 await self.acp_pool.stop_all()
                 await self.media_helper.stop()
                 await self.plugin_host.stop()

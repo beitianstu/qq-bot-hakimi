@@ -673,7 +673,14 @@ _ROUTER_MAX_RESPONSE_BYTES = 256 * 1024
 
 
 def get_router_config(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    src = os.environ if env is None else env
+    if env is None:
+        try:
+            from hakimi.infra import env as _h_env
+            src = _h_env.snapshot_env()
+        except Exception:
+            src = os.environ
+    else:
+        src = env
     return {
         "url": str(src.get(ENV_ROUTER_URL) or "").strip(),
         "model": str(src.get(ENV_ROUTER_MODEL) or "").strip(),

@@ -22,17 +22,22 @@ except Exception:
 
 
 def _flag(name, default):
-    raw = os.environ.get(name)
+    live = _hakimi_env.snapshot_env() if _hakimi_env is not None else bot_env._live_env()
+    raw = live.get(name)
     if raw is None:
         raw = str(default)
-    return raw.strip().lower() not in ("", "0", "false", "no", "off")
+    return str(raw).strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def _words(name, default=""):
-    return [x.strip().lower() for x in os.environ.get(name, default).split(",") if x.strip()]
+    live = _hakimi_env.snapshot_env() if _hakimi_env is not None else bot_env._live_env()
+    raw = live.get(name)
+    if raw is None:
+        raw = default
+    return [x.strip().lower() for x in str(raw).split(",") if x.strip()]
 
 
-ENABLED = _flag("REPEAT_CHAIN_ENABLED", os.environ.get("REPEAT_ENABLED", "1"))
+ENABLED = _flag("REPEAT_CHAIN_ENABLED", "1" if _flag("REPEAT_ENABLED", "1") else "0")
 # Offer the chain to the model once this many identical messages are in a row
 MIN_COUNT = _safe_primitives.env_int(
     "REPEAT_CHAIN_MIN_COUNT",
@@ -46,9 +51,9 @@ WINDOW_SECS = _safe_primitives.env_float(
     min_val=1.0,
 )
 # At most one offer per group in this many seconds
-COOLDOWN_SECS = _safe_primitives.env_float("REPEAT_COOLDOWN_SECS", 60.0, min_val=0.0)
+COOLDOWN_SECS = max(0.0, bot_env.float_env("REPEAT_COOLDOWN_SECS", 60.0))
 # Only text up to this many characters
-MAX_CHARS = _safe_primitives.env_int("REPEAT_MAX_CHARS", 60, min_val=1)
+MAX_CHARS = max(1, bot_env.int_env("REPEAT_MAX_CHARS", 60))
 # Ordinary photos (not stickers) can be repeated too
 PHOTOS = _flag("REPEAT_PHOTOS", "1")
 # Never offer text containing any of these words
@@ -57,6 +62,10 @@ BLOCK_WORDS = _words("REPEAT_BLOCK_WORDS")
 _INIT_ENABLED = ENABLED
 _INIT_MIN_COUNT = MIN_COUNT
 _INIT_WINDOW_SECS = WINDOW_SECS
+_INIT_COOLDOWN_SECS = COOLDOWN_SECS
+_INIT_MAX_CHARS = MAX_CHARS
+_INIT_PHOTOS = PHOTOS
+_INIT_BLOCK_WORDS = list(BLOCK_WORDS)
 _STARTUP_ENV = {
     k: os.environ.get(k)
     for k in (
@@ -66,12 +75,18 @@ _STARTUP_ENV = {
         "REPEAT_MIN_COUNT",
         "REPEAT_CHAIN_WINDOW_SECS",
         "REPEAT_WINDOW_SECS",
+        "REPEAT_COOLDOWN_SECS",
+        "REPEAT_MAX_CHARS",
+        "REPEAT_PHOTOS",
+        "REPEAT_BLOCK_WORDS",
+        "BOT_CALL_NAMES",
+        "BOT_SOFT_CALL_CUES",
     )
 }
 
 
 def _hot_env_raw(*keys):
-    """Hot-read setting from modified os.environ or stat-cached bot.env on disk (SYS-M10)."""
+    """Hot-read setting from live snapshot_env() (bot.env + external env overrides) or modified os.environ."""
     for k in keys:
         v = os.environ.get(k)
         if v is not None and v != _STARTUP_ENV.get(k):
@@ -79,22 +94,18 @@ def _hot_env_raw(*keys):
     try:
         if _hakimi_env is not None:
             env_path = os.environ.get("BOT_ENV_FILE", "").strip() or getattr(bot_env, "ENV_FILE", None)
-            fresh = _hakimi_env.parse_file(env_path)
+            fresh = _hakimi_env.snapshot_env(env_path)
         else:
-            fresh = bot_env.parse_file()
+            fresh = bot_env._live_env()
     except Exception:
         try:
-            fresh = bot_env.parse_file()
+            fresh = bot_env._live_env()
         except Exception:
             fresh = {}
     for k in keys:
         v = fresh.get(k)
         if v is not None and str(v).strip() != "":
             return str(v)
-    for k in keys:
-        v = os.environ.get(k)
-        if v is not None and str(v).strip() != "":
-            return v
     return None
 
 
@@ -103,7 +114,7 @@ def _get_enabled():
         return bool(ENABLED)
     raw = _hot_env_raw("REPEAT_CHAIN_ENABLED", "REPEAT_ENABLED")
     if raw is None:
-        return bool(ENABLED)
+        return True
     return str(raw).strip().lower() not in ("", "0", "false", "no", "off")
 
 
@@ -112,8 +123,8 @@ def _get_min_count():
         return max(2, int(MIN_COUNT))
     raw = _hot_env_raw("REPEAT_CHAIN_MIN_COUNT", "REPEAT_MIN_COUNT")
     if raw is None:
-        return max(2, int(MIN_COUNT))
-    return _safe_primitives.safe_int(raw, int(MIN_COUNT), min_val=2)
+        return 2
+    return _safe_primitives.safe_int(raw, 2, min_val=2)
 
 
 def _get_window_secs():
@@ -121,15 +132,62 @@ def _get_window_secs():
         return max(1.0, float(WINDOW_SECS))
     raw = _hot_env_raw("REPEAT_CHAIN_WINDOW_SECS", "REPEAT_WINDOW_SECS")
     if raw is None:
-        return max(1.0, float(WINDOW_SECS))
-    return _safe_primitives.safe_float(raw, float(WINDOW_SECS), min_val=1.0)
+        return 180.0
+    return _safe_primitives.safe_float(raw, 180.0, min_val=1.0)
+
+
+def _get_max_chars():
+    if MAX_CHARS != _INIT_MAX_CHARS:
+        return max(1, int(MAX_CHARS))
+    raw = _hot_env_raw("REPEAT_MAX_CHARS")
+    if raw is None:
+        return 60
+    return _safe_primitives.safe_int(raw, 60, min_val=1)
+
+
+def _get_photos():
+    if PHOTOS != _INIT_PHOTOS:
+        return bool(PHOTOS)
+    raw = _hot_env_raw("REPEAT_PHOTOS")
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def _get_block_words():
+    if list(BLOCK_WORDS) != _INIT_BLOCK_WORDS:
+        return [str(x).strip().lower() for x in BLOCK_WORDS if str(x).strip()]
+    raw = _hot_env_raw("REPEAT_BLOCK_WORDS")
+    if raw is None:
+        return []
+    return [x.strip().lower() for x in str(raw).split(",") if x.strip()]
+
 
 # The model's whole reply when it decides to join the chain
 FOLLOW_TOKEN = "FOLLOW_REPEAT"
 
-_CALL_WORDS = _words("BOT_CALL_NAMES", "哈基米,及其猫,机器猫,本猫,紫毛猫,紫发猫") + _words(
-    "BOT_SOFT_CALL_CUES", "猫猫,小猫,小紫,紫毛,紫发,那只猫,某猫,咪咪,哈基,及其,猫娘"
+_DEFAULT_CALL_NAMES = "哈基米,及其猫,机器猫,本猫,紫毛猫,紫发猫"
+_DEFAULT_SOFT_CUES = "猫猫,小猫,小紫,紫毛,紫发,那只猫,某猫,咪咪,哈基,及其,猫娘"
+_CALL_WORDS = _words("BOT_CALL_NAMES", _DEFAULT_CALL_NAMES) + _words(
+    "BOT_SOFT_CALL_CUES", _DEFAULT_SOFT_CUES
 )
+_INIT_CALL_WORDS = list(_CALL_WORDS)
+
+
+def _get_call_words():
+    if list(_CALL_WORDS) != _INIT_CALL_WORDS:
+        return [str(x).strip().lower() for x in _CALL_WORDS if str(x).strip()]
+    raw_names = _hot_env_raw("BOT_CALL_NAMES")
+    raw_cues = _hot_env_raw("BOT_SOFT_CALL_CUES")
+    names = raw_names if raw_names is not None else _DEFAULT_CALL_NAMES
+    cues = raw_cues if raw_cues is not None else _DEFAULT_SOFT_CUES
+    return [
+        x.strip().lower()
+        for x in (str(names).split(",") + str(cues).split(","))
+        if x.strip()
+    ]
+
+
 _LOW_SIGNAL_RE = re.compile(r"^[\s\.,。，!！~～\-_+=()（）\[\]【】]*$")
 _UNSAFE_RE = re.compile(r"https?://|www\.|[@＠]", re.IGNORECASE)
 # Long digit runs look like QQ / phone numbers; "666666" style runs are fine
@@ -141,7 +199,7 @@ def _cq_unescape(text):
 
 
 def _text_ok(text):
-    if not text or len(text) > MAX_CHARS or text.startswith("/"):
+    if not text or len(text) > _get_max_chars() or text.startswith("/"):
         return False
     if _LOW_SIGNAL_RE.match(text) or _UNSAFE_RE.search(text):
         return False
@@ -156,9 +214,9 @@ def _text_ok(text):
         return False
     low = text.lower()
     # Calling the bot is a normal turn, not a repeat chain
-    if any(w in low for w in _CALL_WORDS):
+    if any(w in low for w in _get_call_words()):
         return False
-    return not any(w in low for w in BLOCK_WORDS)
+    return not any(w in low for w in _get_block_words())
 
 
 def signature(message):
@@ -205,7 +263,7 @@ def signature(message):
             is_sticker = str(dt.get("sub_type", "")) == "1" or "表情" in summary
             fname = str(dt.get("file") or "").strip().lower()
             url = str(dt.get("url") or "").strip()
-            if not (is_sticker or PHOTOS) or not fname or not url.startswith("http"):
+            if not (is_sticker or _get_photos()) or not fname or not url.startswith("http"):
                 return None
             data = {"file": url, "sub_type": 1 if is_sticker else 0}
             if summary:

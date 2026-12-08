@@ -1,9 +1,12 @@
-"""Single-authority per-chat turn scheduler, ambient gate & repeat-chain coordinator.
+"""Single-authority per-chat turn scheduler, timed non-mention batching, cross-user coalescing & repeat-chain coordinator.
 
-Replaces the split ws-guard + cc-connect busy state machine with ONE in-process
-authority: per-``chat_key`` ``asyncio.Lock`` + native typed pending queue & OneBot
-event coalescing + ambient pacing aligned to ``bot.env`` / ``bot_permissions`` +
-repeat-chain fast path.
+Implements:
+- P1.5 (Section 7.7): Per-group timed non-@ batching (follow-up 10s within 60s rolling window,
+  ambient 120s fixed interval, shared daily limit 300), removing all 6 redundant legacy gates.
+- P3 (Sections 5.1 & 5.4): Cross-user role-tier x trigger-class batching (global_admin direct /
+  group_admin direct / member direct / autonomous soft-call & follow-up), split queue caps
+  (12 direct+soft+followup+poke+join vs 4 ambient) with drop reasons, ambient absorption, and
+  original batch-item preservation.
 """
 from __future__ import annotations
 
@@ -12,9 +15,8 @@ import collections
 from collections.abc import Mapping
 import dataclasses
 import datetime
-import random
 import time
-from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
 
 from hakimi.infra import env as _env
 from hakimi.infra import permissions as _perm
@@ -24,9 +26,36 @@ from . import onebot as _onebot
 
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
 
+_DEPRECATED_AMBIENT_KEYS: Tuple[str, ...] = (
+    "GUARD_AMBIENT_GAP_SECS",
+    "GUARD_AMBIENT_TRAILING",
+    "GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS",
+    "GUARD_AMBIENT_MAX_AGE_SECS",
+    "GUARD_AMBIENT_BACKOFF",
+    "GUARD_AMBIENT_MAX_GAP_SECS",
+    "GUARD_AMBIENT_MAX_PER_HOUR",
+    "GUARD_AMBIENT_MIN_MSGS",
+    "GUARD_AMBIENT_PROB",
+    "AMBIENT_WINDOW_SECS",
+    "AMBIENT_MAX_PER_WINDOW",
+    "ACTIVE_CONV_MAX_PER_WINDOW",
+)
+
 
 def _today_cn() -> str:
     return datetime.datetime.now(TZ_CN).strftime("%Y-%m-%d")
+
+
+def warn_deprecated_env_keys(
+    env: Optional[Mapping[str, Any]] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> List[str]:
+    """Return deprecated env keys present in ``env`` and emit one startup warning line."""
+    src = env if isinstance(env, Mapping) else _env.parse_file()
+    found = [k for k in _DEPRECATED_AMBIENT_KEYS if k in src and str(src.get(k) or "").strip() != ""]
+    if found and callable(log_fn):
+        log_fn(f"WARNING: 检测到已废弃并被忽略的配置项（可从 bot.env 安全移除）：{', '.join(found)}")
+    return found
 
 
 @dataclasses.dataclass
@@ -37,12 +66,62 @@ class _PendingItem:
     meta: Dict[str, Any]
 
 
-def _derive_coalesce_key(event: Dict[str, Any], meta: Dict[str, Any]) -> Tuple[str, str]:
-    """Derive strict ``(user_id, role_bucket)`` coalescing key across normal chat triggers.
+def _is_pure_ambient_meta(meta: Mapping[str, Any]) -> bool:
+    if not isinstance(meta, Mapping):
+        return False
+    if meta.get("is_poke") or meta.get("is_join") or meta.get("is_soft_call") or meta.get("is_followup"):
+        return False
+    tk = str(meta.get("trigger_kind") or "").strip().lower()
+    if tk in ("direct", "soft_call", "followup", "poke", "join"):
+        return False
+    return bool(meta.get("is_ambient")) or tk == "ambient"
 
-    Allows a sender's earlier queued ``ambient`` image/text and follow-up ``direct``/``soft_call``
-    question to merge chronologically while NEVER merging across distinct senders (SYS-C1)
-    and NEVER merging ``poke`` / ``join`` notices.
+
+def _is_soft_or_followup_meta(meta: Mapping[str, Any]) -> bool:
+    if not isinstance(meta, Mapping):
+        return False
+    if meta.get("is_poke") or meta.get("is_join"):
+        return False
+    tk = str(meta.get("trigger_kind") or "").strip().lower()
+    return bool(meta.get("is_soft_call") or meta.get("is_followup") or tk in ("soft_call", "followup"))
+
+
+def _normalize_role_tier(event: Dict[str, Any], meta: Dict[str, Any]) -> str:
+    m = meta if isinstance(meta, dict) else {}
+    ev = event if isinstance(event, dict) else {}
+    raw_bucket = str(m.get("role_bucket") or "").strip().lower()
+    if raw_bucket == "global_admin" or bool(m.get("is_global_admin")):
+        return "global_admin"
+    if raw_bucket in ("group_admin", "admin"):
+        return "group_admin"
+    if raw_bucket == "member":
+        return "member"
+    raw_actor = str(m.get("actor_role") or "").strip().lower()
+    if raw_actor == "admin":
+        return "group_admin"
+    sender = ev.get("sender") if isinstance(ev.get("sender"), dict) else {}
+    s_role = str(sender.get("role") or "").strip().lower()
+    if s_role in ("owner", "admin"):
+        return "group_admin"
+    return "member"
+
+
+def _derive_coalesce_key(
+    event: Dict[str, Any],
+    meta: Dict[str, Any],
+    *,
+    batch_merge_enabled: bool = True,
+) -> Tuple[str, ...]:
+    """Derive batching key.
+
+    - ``poke`` and ``join`` NEVER coalesce (return ``()``).
+    - When ``batch_merge_enabled=True`` (Section 5.1): returns ``(role_tier, trigger_class)``:
+        * ``("global_admin", "direct")``
+        * ``("group_admin", "direct")``
+        * ``("member", "direct")``
+        * ``("autonomous", "soft_or_followup")``
+        * ``("ambient", "ambient")``
+    - When ``batch_merge_enabled=False`` (legacy rollback switch): returns ``(user_id, role_bucket)``.
     """
     m = meta if isinstance(meta, dict) else {}
     ev = event if isinstance(event, dict) else {}
@@ -55,25 +134,54 @@ def _derive_coalesce_key(event: Dict[str, Any], meta: Dict[str, Any]) -> Tuple[s
     if is_poke or is_join or raw_trigger in ("poke", "join"):
         return ()
 
-    existing = m.get("coalesce_key")
-    if isinstance(existing, tuple) and len(existing) in (2, 3):
-        eu = str(existing[0]).strip()
-        er = str(existing[1]).strip().lower()
-        et = str(existing[2]).strip().lower() if len(existing) == 3 else ""
-        if eu and et not in ("poke", "join"):
-            return (eu, er)
-        return ()
+    if not batch_merge_enabled:
+        uid = str(m.get("user_id") or ev.get("user_id") or "").strip()
+        if not uid:
+            return ()
+        sender = ev.get("sender") if isinstance(ev.get("sender"), dict) else {}
+        role_bucket = str(
+            m.get("role_bucket") or m.get("actor_role") or sender.get("role") or "member"
+        ).strip().lower()
+        return (uid, role_bucket)
+
+    if _is_pure_ambient_meta(m):
+        return ("ambient", "ambient")
+    if _is_soft_or_followup_meta(m):
+        return ("autonomous", "soft_or_followup")
 
     uid = str(m.get("user_id") or ev.get("user_id") or "").strip()
     if not uid:
         return ()
+    return (_normalize_role_tier(ev, m), "direct")
 
-    sender = ev.get("sender") if isinstance(ev.get("sender"), dict) else {}
-    role_bucket = str(
-        m.get("role_bucket") or m.get("actor_role") or sender.get("role") or "member"
-    ).strip().lower()
 
-    return (uid, role_bucket)
+def _batch_sort_priority(item: _PendingItem) -> int:
+    """Section 5.1 batch scheduling order (smaller runs first)."""
+    ck = _derive_coalesce_key(item.event, item.meta, batch_merge_enabled=True)
+    if ck == ("global_admin", "direct"):
+        return 0
+    if ck == ("group_admin", "direct"):
+        return 1
+    if ck == ("member", "direct"):
+        return 2
+    if not ck:
+        # poke / join
+        return 3
+    if ck == ("autonomous", "soft_or_followup"):
+        return 4
+    if ck == ("ambient", "ambient"):
+        return 5
+    return max(0, int(item.priority)) + 2
+
+
+def _item_event_ts(it: _PendingItem) -> float:
+    ev = it.event if isinstance(it.event, dict) else {}
+    raw_t = ev.get("time")
+    if raw_t is not None:
+        san = _onebot.sanitize_event_timestamp(raw_t, 0)
+        if san > 0:
+            return float(san)
+    return float(it.ts or 0.0)
 
 
 def coalesce_pending_events(
@@ -81,8 +189,15 @@ def coalesce_pending_events(
     *,
     bot_qq_id: str = "",
     max_images: int = 4,
+    preserve_batch_items: bool = True,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Coalesce queued OneBot v11 events into a single synthetic OneBot v11 event dict."""
+    """Coalesce queued OneBot v11 events.
+
+    When ``len(items) >= 2`` and ``preserve_batch_items=True`` (Section 5.5):
+    - Keeps ``items[-1].event`` as the primary event (without collapsing into a fake concatenated message).
+    - Attaches ``meta["batch_items"]`` with every original event & metadata intact so ``prompt.py``
+      renders per-item quotes, images, forwards, and message IDs cleanly.
+    """
     mids = [
         str(it.event.get("message_id") or "").strip()
         for it in items
@@ -92,14 +207,71 @@ def coalesce_pending_events(
         ev0 = dict(items[0].event)
         m0 = dict(items[0].meta)
         uid0 = str(ev0.get("user_id") or "").strip()
-        m0.setdefault("coalesced_sender_ids", [uid0] if uid0 else [])
+        m0["coalesced_sender_ids"] = [uid0] if uid0 else []
         m0["coalesced_msg_ids"] = mids
         m0["coalesced_count"] = 1
+        m0["batch_distinct_senders"] = 1 if uid0 else 0
         m0["is_poke"] = bool(m0.get("is_poke"))
         m0["is_join"] = bool(m0.get("is_join"))
+        m0["is_followup"] = bool(m0.get("is_followup") or str(m0.get("trigger_kind") or "").lower() == "followup")
+        m0.pop("batch_items", None)
         return ev0, m0
 
+    # Ordered distinct sender IDs (preserving appearance order)
+    ordered_senders: List[str] = []
+    for it in items:
+        uid = str(it.event.get("user_id") or "").strip()
+        if uid and uid not in ordered_senders:
+            ordered_senders.append(uid)
+
+    valid_ts = [
+        _onebot.sanitize_event_timestamp(it.event.get("time"), 0)
+        for it in items
+        if isinstance(it.event, dict) and it.event.get("time") is not None
+    ]
+    valid_ts = [t for t in valid_ts if t > 0]
     latest = dict(items[-1].event)
+    latest["time"] = max(valid_ts) if valid_ts else int(time.time())
+
+    # Derive trigger booleans strictly from batch items:
+    # In role×trigger partitioned mode all items share the same trigger class;
+    # in legacy fallback mode preserve strict non-promotion (soft_call/followup never promoted to direct unless direct present).
+    has_direct = any(
+        (not _is_pure_ambient_meta(it.meta)) and (not _is_soft_or_followup_meta(it.meta))
+        for it in items
+    )
+    has_soft = any(
+        bool(it.meta.get("is_soft_call")) or str(it.meta.get("trigger_kind") or "").lower() == "soft_call"
+        for it in items
+    )
+    has_followup = any(
+        bool(it.meta.get("is_followup")) or str(it.meta.get("trigger_kind") or "").lower() == "followup"
+        for it in items
+    )
+
+    merged_meta = dict(items[-1].meta)
+    merged_meta["coalesced_sender_ids"] = ordered_senders
+    merged_meta["coalesced_msg_ids"] = mids
+    merged_meta["coalesced_count"] = len(items)
+    merged_meta["batch_distinct_senders"] = len(ordered_senders)
+    merged_meta["is_ambient"] = not (has_direct or has_soft or has_followup)
+    merged_meta["is_soft_call"] = (not has_direct) and has_soft
+    merged_meta["is_followup"] = (not has_direct) and (not has_soft) and has_followup
+    merged_meta["is_poke"] = any(bool(it.meta.get("is_poke")) for it in items)
+    merged_meta["is_join"] = any(bool(it.meta.get("is_join")) for it in items)
+
+    if preserve_batch_items:
+        merged_meta["batch_items"] = [
+            {
+                "event": dict(it.event),
+                "meta": dict(it.meta),
+                "ts": _item_event_ts(it),
+            }
+            for it in items
+        ]
+        return latest, merged_meta
+
+    # Legacy synthetic-message merge path (when BATCH_MERGE_ENABLED=0)
     merged_segs: List[Dict[str, Any]] = []
     seen_reply = False
     seen_at_bot = False
@@ -155,64 +327,51 @@ def coalesce_pending_events(
             merged_segs.append({"type": "text", "data": {"text": "[只@了你]"}})
 
     latest["message"] = merged_segs
-    valid_ts = [
-        _onebot.sanitize_event_timestamp(it.event.get("time"), 0)
-        for it in items
-        if isinstance(it.event, dict) and it.event.get("time") is not None
-    ]
-    valid_ts = [t for t in valid_ts if t > 0]
-    latest["time"] = max(valid_ts) if valid_ts else int(time.time())
-    merged_meta = dict(items[-1].meta)
-    sender_ids = sorted(
-        {str(it.event.get("user_id") or "").strip() for it in items if str(it.event.get("user_id") or "").strip()}
-    )
-    merged_meta["coalesced_sender_ids"] = sender_ids
-    merged_meta["coalesced_msg_ids"] = mids
-    # Derive is_ambient & is_soft_call explicitly across ALL coalesced items:
-    # - True direct beats soft_call and ambient.
-    # - soft_call + ambient stays soft_call (NEVER silently promoted to direct!).
-    has_direct = any(
-        (not bool(it.meta.get("is_ambient", False))) and (not bool(it.meta.get("is_soft_call", False)))
-        for it in items
-    )
-    has_soft = any(
-        (not bool(it.meta.get("is_ambient", False))) and bool(it.meta.get("is_soft_call", False))
-        for it in items
-    )
-    merged_meta["is_ambient"] = not (has_direct or has_soft)
-    merged_meta["is_soft_call"] = (not has_direct) and has_soft
-    merged_meta["is_poke"] = any(bool(it.meta.get("is_poke")) for it in items)
-    merged_meta["is_join"] = any(bool(it.meta.get("is_join")) for it in items)
-    merged_meta["coalesced_count"] = len(items)
+    merged_meta.pop("batch_items", None)
     return latest, merged_meta
 
 
 class ChatTurnCoordinator:
-    """Authoritative concurrency, ambient gate, coalescing & cancellation manager."""
+    """Authoritative concurrency, timed non-@ pacing, role×trigger batching & cancellation manager."""
 
-    def __init__(self, *, max_queue_per_chat: int = 8, max_tracked_chats: int = 512) -> None:
+    def __init__(
+        self,
+        *,
+        max_queue_per_chat: Optional[int] = None,
+        max_direct_queue: int = 12,
+        max_ambient_queue: int = 4,
+        max_tracked_chats: int = 512,
+    ) -> None:
         self._locks: Dict[str, asyncio.Lock] = {}
         self._active_tasks: Dict[str, asyncio.Task] = {}
         self._active_loops: Set[str] = set()
         self._queues: Dict[str, Deque[_PendingItem]] = {}
-        self._max_queue = max(2, int(max_queue_per_chat))
+        if max_queue_per_chat is not None:
+            cap = max(2, int(max_queue_per_chat))
+            self._max_direct_queue = cap
+            self._max_ambient_queue = cap
+            self._max_queue = cap
+            self._legacy_single_cap = True
+        else:
+            self._max_direct_queue = max(2, int(max_direct_queue))
+            self._max_ambient_queue = max(1, int(max_ambient_queue))
+            self._max_queue = self._max_direct_queue + self._max_ambient_queue
+            self._legacy_single_cap = False
         self._max_tracked_chats = max(32, int(max_tracked_chats))
 
-        # Ambient pacing & repeat-chain state (per group_id)
+        # Timed non-@ batching & follow-up state (per group_id)
         self._ambient_last_ts: Dict[str, float] = {}
-        self._ambient_gap_msgs: Dict[str, int] = {}
-        self._ambient_silent_streak: Dict[str, int] = {}
-        self._ambient_window_ts: Dict[str, Deque[float]] = {}
+        self._active_conv_state: Dict[str, Tuple[Set[str], float]] = {}
         self._ambient_daily: Dict[Tuple[str, str], int] = {}
         self._repeat_windows: Dict[str, Deque[Tuple[float, str, Tuple[Any, ...]]]] = {}
         self._repeat_last_sent: Dict[Tuple[str, Tuple[Any, ...]], float] = {}
 
-        # Poke burst coalescing
+        # Poke burst coalescing & group join welcome cooldown
         self._poke_counts: Dict[Tuple[str, str], Tuple[float, int]] = {}
+        self._join_last_ts: Dict[str, float] = {}
 
     def _evict_idle_state(self) -> None:
         """Bounded eviction of idle per-chat lock/queue entries (SYS-M10)."""
-        # Always drop empty queues when over budget
         if len(self._queues) > self._max_tracked_chats:
             empty_keys = [
                 k for k, q in list(self._queues.items())
@@ -235,12 +394,9 @@ class ChatTurnCoordinator:
                 self._queues.pop(k, None)
                 if len(self._locks) <= self._max_tracked_chats:
                     break
-        # Bound per-group auxiliary maps as well
         for mp in (
-            self._ambient_gap_msgs,
             self._ambient_last_ts,
-            self._ambient_silent_streak,
-            self._ambient_window_ts,
+            self._active_conv_state,
             self._repeat_windows,
         ):
             if len(mp) > self._max_tracked_chats:
@@ -293,6 +449,19 @@ class ChatTurnCoordinator:
         q = self._queues.get(str(chat_key or "").strip())
         return bool(q)
 
+    def peek_queued_msg_ids(self, chat_key: str) -> Set[str]:
+        """Return message IDs of ALL items currently waiting in ``chat_key``'s queue (Section 5.1)."""
+        q = self._queues.get(str(chat_key or "").strip())
+        if not q:
+            return set()
+        out: Set[str] = set()
+        for it in list(q):
+            ev = it.event if isinstance(it.event, dict) else {}
+            mid = str(ev.get("message_id") or "").strip()
+            if mid:
+                out.add(mid)
+        return out
+
     def clear_queue(self, chat_key: str) -> int:
         q = self._queues.pop(str(chat_key or "").strip(), None)
         return len(q) if q else 0
@@ -305,6 +474,94 @@ class ChatTurnCoordinator:
             return True
         return False
 
+    def enqueue_while_busy_ex(
+        self,
+        chat_key: str,
+        event: Dict[str, Any],
+        *,
+        priority: int = 1,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Queue an inbound event with separate direct (12) vs ambient (4) caps; returns ``(accepted, drop_info)``."""
+        q = self._queues.get(chat_key)
+        if q is None:
+            q = collections.deque()
+            self._queues[chat_key] = q
+            if len(self._queues) > self._max_tracked_chats:
+                self._evict_idle_state()
+
+        ev_copy = dict(event)
+        meta_copy = dict(meta or {})
+        item = _PendingItem(priority=int(priority), ts=time.time(), event=ev_copy, meta=meta_copy)
+        item_is_ambient = _is_pure_ambient_meta(meta_copy)
+        drop_info: Optional[Dict[str, Any]] = None
+
+        if self._legacy_single_cap:
+            if len(q) >= self._max_queue:
+                worst_idx = 0
+                worst_prio = q[0].priority
+                for idx in range(1, len(q)):
+                    if q[idx].priority > worst_prio:
+                        worst_prio = q[idx].priority
+                        worst_idx = idx
+                if worst_prio >= item.priority:
+                    evicted = q[worst_idx]
+                    del q[worst_idx]
+                    drop_info = {
+                        "reason": "evicted",
+                        "chat_key": chat_key,
+                        "mid": str(evicted.event.get("message_id") or ""),
+                        "user_id": str(evicted.event.get("user_id") or ""),
+                        "queue_class": "ambient" if _is_pure_ambient_meta(evicted.meta) else "direct",
+                    }
+                else:
+                    return False, {
+                        "reason": "rejected",
+                        "chat_key": chat_key,
+                        "mid": str(ev_copy.get("message_id") or ""),
+                        "user_id": str(ev_copy.get("user_id") or ""),
+                        "queue_class": "ambient" if item_is_ambient else "direct",
+                    }
+            q.append(item)
+            return True, drop_info
+
+        # Split queue cap: direct+soft+followup+poke+join (12) vs ambient (4)
+        cap = self._max_ambient_queue if item_is_ambient else self._max_direct_queue
+        same_class_indices = [
+            idx for idx, it in enumerate(q)
+            if _is_pure_ambient_meta(it.meta) == item_is_ambient
+        ]
+        if len(same_class_indices) >= cap:
+            item_rank = _batch_sort_priority(item)
+            worst_idx = same_class_indices[0]
+            worst_rank = _batch_sort_priority(q[worst_idx])
+            for idx in same_class_indices[1:]:
+                r = _batch_sort_priority(q[idx])
+                if r > worst_rank:
+                    worst_rank = r
+                    worst_idx = idx
+            if worst_rank >= item_rank:
+                evicted = q[worst_idx]
+                del q[worst_idx]
+                drop_info = {
+                    "reason": "evicted",
+                    "chat_key": chat_key,
+                    "mid": str(evicted.event.get("message_id") or ""),
+                    "user_id": str(evicted.event.get("user_id") or ""),
+                    "queue_class": "ambient" if item_is_ambient else "direct",
+                }
+            else:
+                return False, {
+                    "reason": "rejected",
+                    "chat_key": chat_key,
+                    "mid": str(ev_copy.get("message_id") or ""),
+                    "user_id": str(ev_copy.get("user_id") or ""),
+                    "queue_class": "ambient" if item_is_ambient else "direct",
+                }
+
+        q.append(item)
+        return True, drop_info
+
     def enqueue_while_busy(
         self,
         chat_key: str,
@@ -312,50 +569,85 @@ class ChatTurnCoordinator:
         *,
         priority: int = 1,
         meta: Optional[Dict[str, Any]] = None,
+        drop_out: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Queue an inbound event arriving while ``chat_key`` is busy."""
+        """Backward-compatible boolean wrapper around ``enqueue_while_busy_ex``."""
+        ok, drop_info = self.enqueue_while_busy_ex(chat_key, event, priority=priority, meta=meta)
+        if drop_out is not None and isinstance(drop_info, dict):
+            drop_out.clear()
+            drop_out.update(drop_info)
+        return ok
+
+    def prepend_pending(
+        self,
+        chat_key: str,
+        event: Dict[str, Any],
+        *,
+        priority: int = 1,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Insert an already-claimed trigger event at the head of ``chat_key``'s queue (used by ``BATCH_GATHER_MS``)."""
         q = self._queues.get(chat_key)
         if q is None:
             q = collections.deque()
             self._queues[chat_key] = q
-            if len(self._queues) > self._max_tracked_chats:
-                self._evict_idle_state()
-        ev_copy = dict(event)
-        meta_copy = dict(meta or {})
-        meta_copy["coalesce_key"] = _derive_coalesce_key(ev_copy, meta_copy)
-        item = _PendingItem(priority=int(priority), ts=time.time(), event=ev_copy, meta=meta_copy)
-        if len(q) >= self._max_queue:
-            # SYS-M10: evict lowest-priority (largest numeric priority, oldest tie-break)
-            worst_idx = 0
-            worst_prio = q[0].priority
-            for idx in range(1, len(q)):
-                if q[idx].priority > worst_prio:
-                    worst_prio = q[idx].priority
-                    worst_idx = idx
-            if worst_prio >= item.priority:
-                del q[worst_idx]
-            else:
-                return False
-        q.append(item)
-        return True
+        q.appendleft(_PendingItem(priority=int(priority), ts=time.time(), event=dict(event), meta=dict(meta or {})))
 
     def pop_coalesced_pending(
-        self, chat_key: str, *, bot_qq_id: str = ""
+        self,
+        chat_key: str,
+        *,
+        bot_qq_id: str = "",
+        batch_merge_enabled: Optional[bool] = None,
+        max_batch_items: Optional[int] = None,
+        max_bubbles: Optional[int] = None,
+        multi_bubble_enabled: Optional[bool] = None,
+        is_group: Optional[bool] = None,
+        env: Optional[Mapping[str, Any]] = None,
     ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
-        """Pop highest-priority item + all queued same-(sender,role) items in chronological order (SYS-C1)."""
+        """Pop the next batch of queued events obeying role-tier × trigger-class partitioning (Section 5.1)."""
         q = self._queues.get(chat_key)
         if not q:
             return None
-        # Pick highest-priority (smallest numeric priority, FIFO tie-break)
+
+        eff_env = env if isinstance(env, Mapping) else _env.snapshot_env()
+        eff_is_group = bool(chat_key.startswith("g:")) if is_group is None else bool(is_group)
+        eff_batch_merge = (
+            _env.env_bool("BATCH_MERGE_ENABLED", True, env=eff_env)
+            if batch_merge_enabled is None
+            else bool(batch_merge_enabled)
+        )
+        eff_max_items = (
+            _env.env_int("BATCH_MAX_ITEMS", 4, min_val=1, max_val=8, env=eff_env)
+            if max_batch_items is None
+            else max(1, int(max_batch_items))
+        )
+        eff_multi_bubble = (
+            _env.env_bool("REPLY_MULTI_BUBBLE", True, env=eff_env)
+            if multi_bubble_enabled is None
+            else bool(multi_bubble_enabled)
+        )
+        eff_max_bubbles = (
+            _env.env_int("REPLY_MAX_BUBBLES", 4, min_val=1, max_val=8, env=eff_env)
+            if max_bubbles is None
+            else max(1, int(max_bubbles))
+        )
+        if eff_multi_bubble:
+            eff_max_items = max(1, min(eff_max_items, eff_max_bubbles))
+
+        use_role_partition = bool(eff_batch_merge and eff_is_group)
+
+        # Pick highest-priority item (FIFO tie-break)
         best_idx = 0
-        best_prio = q[0].priority
+        best_rank = _batch_sort_priority(q[0]) if use_role_partition else q[0].priority
         for idx in range(1, len(q)):
-            if q[idx].priority < best_prio:
-                best_prio = q[idx].priority
+            r = _batch_sort_priority(q[idx]) if use_role_partition else q[idx].priority
+            if r < best_rank:
+                best_rank = r
                 best_idx = idx
 
         first = q[best_idx]
-        ck = _derive_coalesce_key(first.event, first.meta)
+        ck = _derive_coalesce_key(first.event, first.meta, batch_merge_enabled=use_role_partition)
         if not ck:
             # Poke / join / missing-sender: NEVER coalesce (1-item batch only)
             batch = [first]
@@ -363,17 +655,45 @@ class ChatTurnCoordinator:
         else:
             matched_indices = [
                 i for i in range(len(q))
-                if _derive_coalesce_key(q[i].event, q[i].meta) == ck
+                if _derive_coalesce_key(q[i].event, q[i].meta, batch_merge_enabled=use_role_partition) == ck
             ]
+            if use_role_partition:
+                # Cap batch size; excess stays in queue for the next batch
+                matched_indices = matched_indices[:eff_max_items]
             matched_set = set(matched_indices)
             batch = [q[i] for i in matched_indices]
             remaining = [q[i] for i in range(len(q)) if i not in matched_set]
             q.clear()
             q.extend(remaining)
 
+        # Section 5.1: When popping a non-ambient group batch, absorb queued pure-ambient items
+        # whose trigger timestamp <= batch max timestamp (they are already in runtime.db and will
+        # appear in this batch's unread window). Follow-up items are NEVER absorbed!
+        absorbed_ambient_mids: List[str] = []
+        picked_is_ambient = bool(batch) and all(_is_pure_ambient_meta(it.meta) for it in batch)
+        if use_role_partition and (not picked_is_ambient) and q:
+            batch_max_ts = max(_item_event_ts(it) for it in batch)
+            kept: List[_PendingItem] = []
+            for rem_it in list(q):
+                if _is_pure_ambient_meta(rem_it.meta) and _item_event_ts(rem_it) <= batch_max_ts:
+                    rmid = str(rem_it.event.get("message_id") or "").strip()
+                    absorbed_ambient_mids.append(rmid or "unknown")
+                else:
+                    kept.append(rem_it)
+            q.clear()
+            q.extend(kept)
+
         if not q:
             self._queues.pop(chat_key, None)
-        return coalesce_pending_events(batch, bot_qq_id=bot_qq_id)
+
+        ev_out, meta_out = coalesce_pending_events(
+            batch,
+            bot_qq_id=bot_qq_id,
+            preserve_batch_items=use_role_partition,
+        )
+        if absorbed_ambient_mids:
+            meta_out["absorbed_ambient_mids"] = absorbed_ambient_mids
+        return ev_out, meta_out
 
     def check_repeat_chain(
         self,
@@ -392,7 +712,6 @@ class ChatTurnCoordinator:
             return None
         sig = _rc.signature(message)
         if sig is None:
-            # Break consecutive repeat streak on any unrepeatable message (URL, @, control token, etc.)
             self._repeat_windows.pop(group_id, None)
             return None
         sig_key, seg_payload = sig
@@ -420,6 +739,95 @@ class ChatTurnCoordinator:
             self._repeat_last_sent = {k: v for k, v in self._repeat_last_sent.items() if v >= cutoff}
         return seg_payload
 
+    def has_active_conv(
+        self,
+        group_id: str,
+        user_id: str,
+        *,
+        window_secs: float = 60.0,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Return True if ``user_id`` was replied to by the bot in ``group_id`` within ``window_secs``."""
+        gid = str(group_id or "").strip()
+        uid = str(user_id or "").strip()
+        if not gid or not uid or float(window_secs) <= 0.0:
+            return False
+        entry = self._active_conv_state.get(gid)
+        if not entry:
+            return False
+        speakers, last_ts = entry
+        now_f = float(time.time() if now is None else now)
+        if (now_f - last_ts) > float(window_secs):
+            self._active_conv_state.pop(gid, None)
+            return False
+        return uid in speakers
+
+    def is_non_at_daily_limit_reached(
+        self,
+        group_id: str,
+        *,
+        daily_limit: int = 300,
+        day_key: Optional[str] = None,
+    ) -> bool:
+        lim = max(0, int(daily_limit))
+        if lim <= 0:
+            return False
+        dk = str(day_key or "").strip() or _today_cn()
+        return self._ambient_daily.get((str(group_id or "").strip(), dk), 0) >= lim
+
+    def consume_non_at_quota(
+        self,
+        group_id: str,
+        *,
+        daily_limit: int = 300,
+        now: Optional[float] = None,
+        day_key: Optional[str] = None,
+    ) -> bool:
+        """Consume 1 unit of the shared daily non-@ quota (followup + ambient) and stamp check timestamp."""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return False
+        dk = str(day_key or "").strip() or _today_cn()
+        if self.is_non_at_daily_limit_reached(gid, daily_limit=daily_limit, day_key=dk):
+            return False
+        now_f = float(time.time() if now is None else now)
+        self._ambient_daily[(gid, dk)] = self._ambient_daily.get((gid, dk), 0) + 1
+        if len(self._ambient_daily) > 128:
+            self._ambient_daily = {k: v for k, v in self._ambient_daily.items() if k[1] == dk}
+        self._ambient_last_ts[gid] = now_f
+        return True
+
+    def mark_group_viewed(self, group_id: str, *, now: Optional[float] = None) -> None:
+        """Record that a direct/@ turn just observed ``group_id``'s unread window."""
+        gid = str(group_id or "").strip()
+        if gid:
+            self._ambient_last_ts[gid] = float(time.time() if now is None else now)
+
+    def compute_non_at_delay(
+        self,
+        group_id: str,
+        *,
+        mode: str,
+        listening_cfg: Optional[Mapping[str, Any]] = None,
+        now: Optional[float] = None,
+    ) -> float:
+        """Return seconds to wait before firing the timed non-@ batch for ``group_id``."""
+        gid = str(group_id or "").strip()
+        cfg = listening_cfg or {}
+        now_f = float(time.time() if now is None else now)
+        if mode == "followup":
+            raw_gap = cfg.get("active_conv_min_gap_secs")
+            return max(0.0, float(10.0 if raw_gap is None else raw_gap))
+        # Ambient fixed interval (no silent backoff doubling!)
+        raw_amb = cfg.get("ambient_min_gap_secs")
+        gap = max(1.0, float(120.0 if raw_amb is None else raw_amb))
+        last_ts = self._ambient_last_ts.get(gid, 0.0)
+        if last_ts <= 0.0:
+            self._ambient_last_ts[gid] = now_f
+            return gap
+        rem = (last_ts + gap) - now_f
+        return max(0.0, rem)
+
     def decide_group_dispatch(
         self,
         *,
@@ -429,8 +837,14 @@ class ChatTurnCoordinator:
         bot_names: Tuple[str, ...] = ("哈基米", "hajimi"),
         soft_call_cues: Tuple[str, ...] = (),
         listening_cfg: Optional[Dict[str, Any]] = None,
+        now: Optional[float] = None,
     ) -> Tuple[str, str]:
-        """Decide whether a group message should trigger a turn (``direct`` / ``ambient`` / ``drop``)."""
+        """Decide how a group message should be handled:
+        - ``("direct", reason)``: immediate mention / reply / name_wakeup / soft_call_wakeup
+        - ``("defer_followup", "active_conv_defer")``: batch for ``ACTIVE_CONV_MIN_GAP_SECS`` (default 10s)
+        - ``("defer_ambient", "ambient_defer")``: batch until ``AMBIENT_MIN_GAP_SECS`` (default 120s)
+        - ``("drop", reason)``: not meaningful, disabled, mentioned other, or daily limit reached
+        """
         cfg = listening_cfg or {}
         plain = str(texts.get("plain_text") or "").strip()
         mentioned_bot = bool(texts.get("mentioned_bot"))
@@ -442,12 +856,8 @@ class ChatTurnCoordinator:
             return "drop", "not_meaningful"
 
         if mentioned_bot:
-            self._ambient_gap_msgs[group_id] = 0
-            self._ambient_silent_streak[group_id] = 0
             return "direct", "mention"
         if replied_to_bot:
-            self._ambient_gap_msgs[group_id] = 0
-            self._ambient_silent_streak[group_id] = 0
             return "direct", "reply_to_bot"
 
         name_wake = bool(cfg.get("name_wakeup", True))
@@ -456,8 +866,6 @@ class ChatTurnCoordinator:
             for nm in bot_names:
                 n_clean = str(nm or "").strip().lower()
                 if n_clean and n_clean in low:
-                    self._ambient_gap_msgs[group_id] = 0
-                    self._ambient_silent_streak[group_id] = 0
                     return "direct", "name_wakeup"
 
         soft_wake = bool(cfg.get("soft_call_wakeup", True))
@@ -465,77 +873,57 @@ class ChatTurnCoordinator:
             for cue in soft_call_cues:
                 c_clean = str(cue or "").strip().lower()
                 if c_clean and c_clean in low:
-                    self._ambient_gap_msgs[group_id] = 0
-                    self._ambient_silent_streak[group_id] = 0
                     return "direct", "soft_call_wakeup"
 
-        ambient_on = bool(cfg.get("ambient_listen", True))
-        if not ambient_on:
-            return "drop", "ambient_disabled"
+        # Non-@ message: check shared daily limit first
+        _raw_daily = cfg.get("ambient_daily_limit")
+        daily_limit = max(0, int(_raw_daily)) if _raw_daily is not None else 300
+        if self.is_non_at_daily_limit_reached(group_id, daily_limit=daily_limit):
+            return "drop", "ambient_daily_limit"
+
         if mentioned_other:
             return "drop", "mentioned_other"
 
-        gap = self._ambient_gap_msgs.get(group_id, 0) + 1
-        self._ambient_gap_msgs[group_id] = gap
-        _raw_min_gap = cfg.get("ambient_min_gap_msgs")
-        min_gap = max(1, int(_raw_min_gap)) if _raw_min_gap is not None else 3
-        if gap < min_gap:
-            return "drop", "ambient_min_gap"
+        # 1) Active follow-up window (续聊): speaker was just replied to by bot within ACTIVE_CONV_WINDOW_SECS
+        now_f = float(time.time() if now is None else now)
+        _raw_ac_win = cfg.get("active_conv_window_secs")
+        ac_win = max(0.0, float(_raw_ac_win)) if _raw_ac_win is not None else 60.0
+        ac_enabled = bool(cfg.get("active_conv_followup", True)) and ac_win > 0.0
+        if ac_enabled and self.has_active_conv(group_id, user_id, window_secs=ac_win, now=now_f):
+            return "defer_followup", "active_conv_defer"
 
-        now = time.time()
-        _raw_base_cd = cfg.get("ambient_min_gap_secs")
-        base_cooldown = max(5.0, float(_raw_base_cd)) if _raw_base_cd is not None else 45.0
-        backoff_on = bool(cfg.get("ambient_backoff", True))
-        _raw_max_gap = cfg.get("ambient_max_gap_secs")
-        max_gap_secs = max(base_cooldown, float(_raw_max_gap)) if _raw_max_gap is not None else max(base_cooldown, 300.0)
-        streak = self._ambient_silent_streak.get(group_id, 0) if backoff_on else 0
-        cooldown = min(max_gap_secs, base_cooldown * (2 ** min(streak, 8))) if streak > 0 else base_cooldown
-        if (now - self._ambient_last_ts.get(group_id, 0.0)) < cooldown:
-            return "drop", "ambient_cooldown"
+        # 2) Ambient fixed-interval batching (潜水)
+        ambient_on = bool(cfg.get("ambient_listen", True))
+        if not ambient_on:
+            return "drop", "ambient_disabled"
 
-        # Rolling window budget (0 = unlimited; never clobber 0 with `or default`!)
-        _raw_max_win = cfg.get("ambient_max_per_window")
-        max_per_win = max(0, int(_raw_max_win)) if _raw_max_win is not None else 4
-        _raw_win_secs = cfg.get("ambient_window_secs")
-        win_secs = max(60.0, float(_raw_win_secs)) if _raw_win_secs is not None else 600.0
-        if max_per_win > 0:
-            w_dq = self._ambient_window_ts.setdefault(group_id, collections.deque(maxlen=32))
-            while w_dq and (now - w_dq[0]) > win_secs:
-                w_dq.popleft()
-            if len(w_dq) >= max_per_win:
-                return "drop", "ambient_window_limit"
+        return "defer_ambient", "ambient_defer"
 
-        _raw_daily = cfg.get("ambient_daily_limit")
-        daily_limit = max(0, int(_raw_daily)) if _raw_daily is not None else 60
-        day_key = _today_cn()
-        if daily_limit > 0 and self._ambient_daily.get((group_id, day_key), 0) >= daily_limit:
-            return "drop", "ambient_daily_limit"
-
-        if len(plain) < 4 and not texts.get("has_image") and not texts.get("has_forward"):
-            return "drop", "ambient_too_short"
-
-        _raw_prob = cfg.get("ambient_prob")
-        prob = max(0.0, min(1.0, float(_raw_prob))) if _raw_prob is not None else 0.35
-        if prob <= 0.0 or random.random() > prob:
-            return "drop", "ambient_prob_skip"
-
-        self._ambient_last_ts[group_id] = now
-        self._ambient_gap_msgs[group_id] = 0
-        self._ambient_window_ts.setdefault(group_id, collections.deque(maxlen=32)).append(now)
-        self._ambient_daily[(group_id, day_key)] = self._ambient_daily.get((group_id, day_key), 0) + 1
-        if len(self._ambient_daily) > 128:
-            self._ambient_daily = {k: v for k, v in self._ambient_daily.items() if k[1] == day_key}
-        return "ambient", "ambient_pass"
-
-    def record_turn_outcome(self, group_id: str, *, is_ambient: bool, is_silent: bool) -> None:
-        """Update consecutive-NO_REPLY ambient backoff streak for ``group_id``."""
+    def record_turn_outcome(
+        self,
+        group_id: str,
+        *,
+        is_ambient: bool = False,
+        is_followup: bool = False,
+        is_silent: bool = False,
+        replied_user_ids: Optional[Iterable[str]] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        """Update per-group follow-up window state after a turn completes (no silent backoff doubling)."""
         gid = str(group_id or "").strip()
         if not gid:
             return
-        if is_ambient and is_silent:
-            self._ambient_silent_streak[gid] = min(10, self._ambient_silent_streak.get(gid, 0) + 1)
-        elif not is_silent:
-            self._ambient_silent_streak[gid] = 0
+        now_f = float(time.time() if now is None else now)
+        if is_silent:
+            # Model chose <silent/> -> immediately close active follow-up window
+            if is_followup or is_ambient:
+                self._active_conv_state.pop(gid, None)
+            return
+        # Bot spoke! Open/extend the rolling 60s follow-up window for everyone in the replied batch.
+        speakers = {str(u).strip() for u in (replied_user_ids or ()) if str(u or "").strip()}
+        if speakers:
+            self._active_conv_state[gid] = (speakers, now_f)
+        self._ambient_last_ts[gid] = now_f
 
     def can_accept_poke(self, chat_key: str, user_id: str, *, cooldown_secs: float = 15.0) -> bool:
         """Read-only cooldown check before accepting (claiming/enqueueing) a poke event."""
@@ -556,6 +944,29 @@ class ChatTurnCoordinator:
         if len(self._poke_counts) > 256:
             self._poke_counts = {k: v for k, v in self._poke_counts.items() if (now - v[0]) < 300.0}
         return True, 1
+
+    def can_accept_join(self, group_id: str, *, cooldown_secs: float = 60.0) -> bool:
+        """Read-only cooldown check before waking LLM for a group join welcome."""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return False
+        cd = max(0.0, float(cooldown_secs))
+        if cd <= 0.0:
+            return True
+        now = time.time()
+        last_ts = self._join_last_ts.get(gid, 0.0)
+        return (now - last_ts) >= cd
+
+    def record_join(self, group_id: str) -> None:
+        """Stamp last group-join welcome dispatch timestamp for ``group_id``."""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return
+        now = time.time()
+        self._join_last_ts[gid] = now
+        if len(self._join_last_ts) > 256:
+            cutoff = now - 3600.0
+            self._join_last_ts = {k: v for k, v in self._join_last_ts.items() if v >= cutoff}
 
     def stats(self) -> Dict[str, Any]:
         for _ in range(3):
@@ -590,63 +1001,54 @@ def _unfreeze_mapping(obj: Any) -> Any:
 def resolve_group_listening_config(
     group_id: str,
     *,
-    env: Optional[Dict[str, Any]] = None,
+    env: Optional[Mapping[str, Any]] = None,
     policy: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Resolve effective listening settings for ``group_id`` aligned to ``bot.env`` & ``bot_permissions``."""
-    e = env if isinstance(env, dict) else _env.parse_file()
+    """Resolve effective listening settings for ``group_id`` using ONLY the 5 active non-@ knobs + per-group flags."""
+    e = dict(env) if isinstance(env, Mapping) else dict(_env.snapshot_env())
     defaults: Dict[str, Any] = {
+        # The 5 non-@ config keys (Section 7.7 & Section 8)
         "ambient_listen": _env.coerce_bool(e.get("GUARD_AMBIENT_LISTEN", "1"), True),
-        "ambient_min_gap_secs": _env.safe_float(e.get("AMBIENT_MIN_GAP_SECS"), 45.0, min_val=5.0),
-        "ambient_backoff": _env.coerce_bool(e.get("GUARD_AMBIENT_BACKOFF", "1"), True),
-        "ambient_max_gap_secs": _env.safe_float(e.get("GUARD_AMBIENT_MAX_GAP_SECS"), 300.0, min_val=10.0),
-        "ambient_window_secs": _env.safe_float(e.get("AMBIENT_WINDOW_SECS"), 600.0, min_val=60.0),
-        "ambient_max_per_window": _env.safe_int(e.get("AMBIENT_MAX_PER_WINDOW"), 4, min_val=0),
-        "ambient_min_gap_msgs": _env.safe_int(e.get("GUARD_AMBIENT_MIN_MSGS"), 3, min_val=1),
-        "ambient_prob": _env.safe_float(e.get("GUARD_AMBIENT_PROB"), 0.35, min_val=0.0, max_val=1.0),
-        "ambient_daily_limit": _env.safe_int(e.get("GUARD_AMBIENT_DAILY_LIMIT"), 60, min_val=0),
+        "ambient_min_gap_secs": _env.safe_float(e.get("AMBIENT_MIN_GAP_SECS"), 120.0, min_val=1.0),
+        "active_conv_window_secs": _env.safe_float(e.get("ACTIVE_CONV_WINDOW_SECS"), 60.0, min_val=0.0),
+        "active_conv_min_gap_secs": _env.safe_float(e.get("ACTIVE_CONV_MIN_GAP_SECS"), 10.0, min_val=0.0),
+        "ambient_daily_limit": _env.safe_int(e.get("GUARD_AMBIENT_DAILY_LIMIT"), 300, min_val=0),
+        "active_conv_followup": True,
+        # Wakeup / poke / join / repeat
         "name_wakeup": True,
         "soft_call_wakeup": _env.coerce_bool(e.get("GUARD_SOFT_CALL_WAKEUP", "1"), True),
         "poke_listen": _env.coerce_bool(e.get("GUARD_POKE_LISTEN", "1"), True),
         "poke_cooldown_secs": _env.safe_float(e.get("GUARD_POKE_COOLDOWN_SECS"), 15.0, min_val=3.0),
         "join_listen": _env.coerce_bool(e.get("GUARD_JOIN_LISTEN", "1"), True),
+        "join_batch_secs": _env.safe_float(e.get("GUARD_JOIN_BATCH_SECS"), 6.0, min_val=0.0, max_val=60.0),
+        "join_cooldown_secs": _env.safe_float(e.get("GUARD_JOIN_COOLDOWN_SECS"), 60.0, min_val=0.0, max_val=600.0),
         "repeat_enabled": _env.coerce_bool(e.get("REPEAT_ENABLED", "1"), True),
         "repeat_min_count": _env.safe_int(e.get("REPEAT_MIN_COUNT"), 2, min_val=2),
-        "repeat_window_secs": _env.safe_float(e.get("REPEAT_WINDOW_SECS"), 60.0, min_val=5.0),
-        "repeat_cooldown_secs": _env.safe_float(e.get("REPEAT_COOLDOWN_SECS"), 120.0, min_val=10.0),
+        "repeat_window_secs": _env.safe_float(e.get("REPEAT_WINDOW_SECS"), 180.0, min_val=5.0),
+        "repeat_cooldown_secs": _env.safe_float(e.get("REPEAT_COOLDOWN_SECS"), 60.0, min_val=10.0),
     }
     try:
         eff_pol_arg = _unfreeze_mapping(policy) if (policy is not None and not isinstance(policy, dict)) else policy
         res = _perm.resolve_group_listening(group_id, policy=eff_pol_arg, env_overrides=e)
         vals = res.get("effective_values") or res.get("values") if isinstance(res, Mapping) else None
         if isinstance(vals, Mapping):
-            for k, v in vals.items():
-                if v is not None:
-                    defaults[k] = v
-            if vals.get("ambient_min_gap_secs") is not None or vals.get("guard_ambient_gap_secs") is not None:
-                a_gap = float(vals.get("ambient_min_gap_secs") if vals.get("ambient_min_gap_secs") is not None else defaults["ambient_min_gap_secs"])
-                g_gap = float(vals.get("guard_ambient_gap_secs") if vals.get("guard_ambient_gap_secs") is not None else 0.0)
-                defaults["ambient_min_gap_secs"] = max(a_gap, g_gap)
-            if vals.get("guard_ambient_backoff") is not None:
-                defaults["ambient_backoff"] = bool(vals["guard_ambient_backoff"])
-            raw_g_max = vals.get("guard_ambient_max_gap_secs")
-            if raw_g_max is None:
-                eff_pol = policy if isinstance(policy, Mapping) else _perm.load_policy_snapshot()
-                groups_map = eff_pol.get("groups") if isinstance(eff_pol, Mapping) else None
-                grp_entry = groups_map.get(str(group_id)) if isinstance(groups_map, Mapping) else None
-                g_listen = grp_entry.get("listening") if isinstance(grp_entry, Mapping) else None
-                if isinstance(g_listen, Mapping):
-                    raw_g_max = g_listen.get("guard_ambient_max_gap_secs")
-            if raw_g_max is not None:
-                defaults["ambient_max_gap_secs"] = max(10.0, float(raw_g_max))
+            for k in (
+                "ambient_listen",
+                "ambient_min_gap_secs",
+                "active_conv_window_secs",
+                "active_conv_min_gap_secs",
+                "ambient_daily_limit",
+                "active_conv_followup",
+                "soft_call_wakeup",
+                "poke_listen",
+                "join_cooldown_secs",
+            ):
+                if vals.get(k) is not None:
+                    defaults[k] = vals[k]
             if vals.get("poke_wakeup_cooldown_secs") is not None:
                 defaults["poke_cooldown_secs"] = float(vals["poke_wakeup_cooldown_secs"])
-            if vals.get("ambient_window_secs") is not None:
-                defaults["ambient_window_secs"] = float(vals["ambient_window_secs"])
             if vals.get("join_welcome") is not None:
                 defaults["join_listen"] = bool(vals["join_welcome"])
-            if vals.get("soft_call_wakeup") is not None:
-                defaults["soft_call_wakeup"] = bool(vals["soft_call_wakeup"])
     except Exception:
         pass
     return defaults

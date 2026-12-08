@@ -102,26 +102,25 @@ class TestWebUISandboxAndSchemaSync(IsolatedProjectMixin, unittest.TestCase):
     def tearDown(self) -> None:
         self.stop_project_isolation()
 
-    def test_silence_judge_model_schema_and_validation(self):
+    def test_rollover_turns_schema_and_validation(self):
         schema_map = {
             item["key"]: item
             for grp in config_schema.CONFIG_SCHEMA
             for item in grp.get("items", [])
         }
-        self.assertIn("BOT_SILENCE_JUDGE_MODEL", schema_map)
-        meta = schema_map["BOT_SILENCE_JUDGE_MODEL"]
-        self.assertEqual(meta["type"], "text")
-        self.assertEqual(meta["restart"], "full")
+        self.assertIn("ROLLOVER_TURNS", schema_map)
+        self.assertNotIn("BOT_SILENCE_JUDGE_MODEL", schema_map)
+        meta = schema_map["ROLLOVER_TURNS"]
+        self.assertEqual(meta["type"], "number")
+        self.assertEqual(meta["restart"], "none")
 
-        res = webui_stores.update_bot_env({"BOT_SILENCE_JUDGE_MODEL": "gemini-4-neon"})
+        res = webui_stores.update_bot_env({"ROLLOVER_TURNS": "28"})
         self.assertIsInstance(res, dict)
-        self.assertEqual(webui_stores.parse_bot_env().get("BOT_SILENCE_JUDGE_MODEL"), "gemini-4-neon")
-
-        webui_stores.update_bot_env({"BOT_SILENCE_JUDGE_MODEL": ""})
-        self.assertEqual(webui_stores.parse_bot_env().get("BOT_SILENCE_JUDGE_MODEL"), "")
+        self.assertEqual(res["restart_scope"], "none")
+        self.assertEqual(webui_stores.parse_bot_env().get("ROLLOVER_TURNS"), "28")
 
         with self.assertRaises(config_schema.StoreError):
-            webui_stores.update_bot_env({"BOT_SILENCE_JUDGE_MODEL": "bad\nmodel"})
+            webui_stores.update_bot_env({"AGY_CHAT_MODEL": "bad\nmodel"})
 
     def test_sync_sandbox_compiles_v2_and_lean_agent_md(self):
         with (
@@ -329,17 +328,21 @@ class TestWebUIRuntimeAndSyncEndpoints(IsolatedProjectMixin, unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(env_resp.get("ok"))
         data = env_resp["data"]
-        for key in ("agy_home", "lean_agent", "silence_judge", "prompt_mode", "memory_agy_transport"):
+        for key in (
+            "agy_home",
+            "rollover",
+            "sessions_runtime",
+            "memory_budget",
+            "event_counters_today",
+            "prompt_mode",
+            "memory_agy_transport",
+        ):
             self.assertIn(key, data)
         self.assertEqual(data["prompt_mode"], "v2")
         self.assertEqual(data["memory_agy_transport"], "acp")
-        self.assertTrue(data["lean_agent"]["enabled"])
-        self.assertEqual(data["lean_agent"]["alias_count"], 1)
-        self.assertEqual(data["lean_agent"]["aliases"][0]["agent"], "hajimi-chat")
-        self.assertEqual(data["lean_agent"]["aliases"][0]["rollover_count"], 2)
-        self.assertEqual(data["silence_judge"]["mode"], "shadow")
-        self.assertEqual(data["silence_judge"]["model"], "gemini-3-flash")
-        self.assertEqual(data["silence_judge"]["summary"]["total"], 0)
+        self.assertEqual(data["rollover"]["rollover_turns"], 30)
+        self.assertIsInstance(data["sessions_runtime"], list)
+        self.assertIn("reset_time_local", data["memory_budget"])
 
         st, doc_resp = self._req("GET", "/api/runtime/doctor?force=1")
         self.assertEqual(st, 200)
@@ -353,13 +356,11 @@ class TestWebUIRuntimeAndSyncEndpoints(IsolatedProjectMixin, unittest.TestCase):
         ov = ov_resp["data"]
         rt = ov.get("runtime", {})
         self.assertEqual(rt.get("prompt_mode"), "v2")
-        self.assertTrue(rt.get("lean_agent_enabled"))
-        self.assertEqual(rt.get("session_alias_count"), 1)
         self.assertEqual(rt.get("memory_agy_transport"), "acp")
-        self.assertEqual(rt.get("silence_judge_mode"), "shadow")
-        self.assertEqual(rt.get("silence_judge_model"), "gemini-3-flash")
         self.assertIn("stickers_summary", ov)
-        self.assertIn("silence_judge_summary", ov)
+        self.assertIn("memory_budget", ov)
+        self.assertIn("event_counters_today", ov)
+        self.assertIn("alerts", ov)
 
     def test_runtime_mutating_endpoints_auth_csrf_and_safety(self):
         st, _ = self._req("POST", "/api/runtime/agy-home/ensure", body={}, auth=False)

@@ -45,7 +45,7 @@ MAX_V1_FILE_BYTES = 5 * 1024 * 1024
 
 def default_v1_dir() -> str:
     """Return the v1 JSON user memory directory (respecting USER_MEMORY_DIR)."""
-    raw = os.environ.get("USER_MEMORY_DIR", "").strip()
+    raw = db.get_env_str("USER_MEMORY_DIR", "")
     if raw:
         return os.path.expanduser(raw)
     return os.path.join(db.PROJECT_DIR, "data", "user_memories")
@@ -739,7 +739,7 @@ def migrate_v1_directory(
 
     now = db.now_ts()
     seen_group_profiles: set[str] = set()
-    bot_qq = normalize.sanitize_uid(os.environ.get("BOT_QQ_ID", ""))
+    bot_qq = normalize.sanitize_uid(db.get_env_str("BOT_QQ_ID", ""))
 
     # Dry-run path: zero DB writes, side-effect-free projection
     if dry_run:

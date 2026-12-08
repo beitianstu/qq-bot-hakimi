@@ -769,7 +769,7 @@ def _invoke_llm(
             return None
 
     if llm_fn is None:
-        daily_budget = db.get_env_int("MEMORY_DAILY_TOKEN_BUDGET", 0)
+        daily_budget = db.get_env_int("MEMORY_DAILY_TOKEN_BUDGET", 2_000_000)
         if daily_budget > 0:
             try:
                 import token_usage as _tu

@@ -468,8 +468,34 @@ class TestElasticCapsuleAndReadOnlyMCP(unittest.TestCase):
         self.assertIn("前12条聊了周末去爬山", txt_fresh)
         self.assertNotIn("<data src=continuity>", txt_fresh)
         self.assertNotIn("历史消息第12条", txt_fresh)
-        self.assertIn("历史消息第13条", txt_fresh)
+        # P2+P4 (Section 4.1 & 7.4): unified unseen window cap (10) + omission notice for earlier 8 messages
+        self.assertIn("历史消息第21条", txt_fresh)
         self.assertIn("历史消息第30条", txt_fresh)
+        self.assertIn("更早还有 8 条", txt_fresh)
+        # Rollback switch UNSEEN_WINDOW_ENABLED=0 retains legacy 18-message seam
+        with mock.patch(
+            "hakimi.qq.prompt._user_memory.build_prompt_memory_blocks",
+            return_value={"continuity_block": "", "memory_block": "", "has_untrusted_group_data": False, "taint_reasons": []},
+        ):
+            prep_legacy_seam = asyncio.run(
+                qq_prompt.build_turn_prompt(
+                    event=ev,
+                    texts=tx,
+                    chat_key="g:7001",
+                    is_group=True,
+                    group_id="7001",
+                    user_id="4001",
+                    bot_qq_id="990001",
+                    napcat=nap,
+                    is_first_turn=True,
+                    session_is_fresh=True,
+                    mcp_pull_enabled=True,
+                    env={"BOT_QQ_ID": "990001", "USER_MEMORY_ENABLED": "1", "UNSEEN_WINDOW_ENABLED": "0"},
+                    runtime_db_path=self.rt_db,
+                    mem_db_path=self.mem_db,
+                )
+            )
+        self.assertIn("历史消息第13条", prep_legacy_seam.blocks[0]["text"])
 
         # 3) Normal Admin DM coding turn: zero memory query & zero untrusted taint!
         adm_ev = {
@@ -1124,9 +1150,8 @@ class TestElasticCapsuleAndReadOnlyMCP(unittest.TestCase):
             # Pre-warmed capsule is STILL preserved in DB for when rotation actually happens!
             self.assertEqual(store_sess.get_session("g:9101", db_path=self.rt_db)["pending_summary"], "预压胶囊")
 
-            # After >=15m idle gap, next turn smoothly rotates (force_new=True) and consumes the pre-warmed capsule!
-            with rdb.write_tx(self.rt_db) as wconn:
-                wconn.execute("UPDATE sessions SET last_active_ts = ? WHERE chat_key = 'g:9101'", (int(time.time()) - 950,))
+            # P4 (Section 7.4): worker sets rollover_due=True when summary is ready -> next turn rotates smoothly and consumes capsule!
+            store_sess.upsert_session("g:9101", rollover_due=True, db_path=self.rt_db)
             ev_idle, tx_idle = _make_ev(31, int(time.time()), "哈基米 休息完回来啦")
             asyncio.run(
                 daemon._execute_single_turn(

@@ -90,11 +90,11 @@ function matchesPreset(entry, preset) {
   if (preset === 'repeat') {
     return msg.includes('repeat') || 'repeat' in f || msg.includes('复读');
   }
-  if (preset === 'judge') {
-    return msg.includes('silence_judge') || msg.includes('silence-judge') || msg.includes('judge') || msg.includes('判官');
-  }
   if (preset === 'rollover') {
-    return msg.includes('rollover') || msg.includes('compact') || msg.includes('alias') || msg.includes('换会话');
+    return msg.includes('rollover') || msg.includes('compact') || msg.includes('换会话');
+  }
+  if (preset === 'batch') {
+    return msg.includes('batch size=') || msg.includes('bubble_drop') || msg.includes('queue_drop') || msg.includes('multi_reply_blocks');
   }
   if (preset === 'sticker') {
     return msg.includes('sticker') || msg.includes('meme') || msg.includes('表情包');
@@ -111,8 +111,7 @@ function matchesPreset(entry, preset) {
 }
 
 export async function mount(container, ctx) {
-  const legacySourceMap = { 'cc-connect': 'hakimi-core', 'ws-guard': 'hakimi-core' };
-  const rawInitSource = legacySourceMap[ctx.params?.source] || ctx.params?.source;
+  const rawInitSource = ctx.params?.source;
   const initSource = ['all', 'hakimi-core', 'hakimi-worker', 'supervisor', 'napcat'].includes(rawInitSource)
     ? rawInitSource
     : 'all';
@@ -173,8 +172,8 @@ export async function mount(container, ctx) {
             <option value="all">全部事件</option>
             <option value="replied">只看真实回复</option>
             <option value="silent">只看潜水</option>
-            <option value="judge">沉默判官</option>
-            <option value="rollover">换会话压缩</option>
+            <option value="batch">合并批次 / 排队丢弃</option>
+            <option value="rollover">换会话摘要</option>
             <option value="repeat">复读事件</option>
             <option value="sticker">表情包</option>
             <option value="permission">权限拦截</option>
@@ -315,9 +314,9 @@ export async function mount(container, ctx) {
       }
       consoleEl.innerHTML = visible.map((e) => {
         const lvlCls = e.level === 'ERROR' ? 'lvl-error' : e.level === 'WARN' ? 'lvl-warn' : '';
-        const srcCls = (e.source === 'hakimi-core' || e.source === 'cc-connect')
+        const srcCls = e.source === 'hakimi-core'
           ? 'src-cc'
-          : (e.source === 'hakimi-worker' || e.source === 'ws-guard')
+          : e.source === 'hakimi-worker'
             ? 'src-ws'
             : e.source === 'supervisor'
               ? 'src-sup'

@@ -33,6 +33,7 @@ try:
 except Exception:
     pass
 
+from hakimi.infra import env as _infra_env  # noqa: E402
 from hakimi.infra import locks as _infra_locks  # noqa: E402
 
 from . import normalize, schema  # noqa: E402
@@ -184,42 +185,42 @@ def ts_to_date(ts) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Environment & Config Helpers
+# Environment & Config Helpers (hot-reloaded from bot.env + external overrides)
 # ---------------------------------------------------------------------------
 
 def get_env_str(key: str, default: str = "") -> str:
-    raw = os.environ.get(key)
+    raw = _infra_env.snapshot_env().get(key)
     if raw is None:
         return default
-    val = raw.strip()
+    val = str(raw).strip()
     return val if val else default
 
 
 def get_env_int(key: str, default: int = 0) -> int:
-    raw = os.environ.get(key)
-    if raw is None or not raw.strip():
+    raw = _infra_env.snapshot_env().get(key)
+    if raw is None or not str(raw).strip():
         return default
     try:
-        return int(raw.strip())
+        return int(str(raw).strip())
     except (ValueError, TypeError):
         return default
 
 
 def get_env_float(key: str, default: float = 0.0) -> float:
-    raw = os.environ.get(key)
-    if raw is None or not raw.strip():
+    raw = _infra_env.snapshot_env().get(key)
+    if raw is None or not str(raw).strip():
         return default
     try:
-        return float(raw.strip())
+        return float(str(raw).strip())
     except (ValueError, TypeError):
         return default
 
 
 def get_env_bool(key: str, default: bool = False) -> bool:
-    raw = os.environ.get(key)
-    if raw is None or not raw.strip():
+    raw = _infra_env.snapshot_env().get(key)
+    if raw is None or not str(raw).strip():
         return default
-    val = raw.strip().lower()
+    val = str(raw).strip().lower()
     if val in ("1", "true", "yes", "on", "y"):
         return True
     if val in ("0", "false", "no", "off", "n"):
@@ -1062,7 +1063,7 @@ def _is_bot_uid(uid: str) -> bool:
         return True
     if clean.lower() == "bot":
         return True
-    bot_qq = sanitize_uid(os.environ.get("BOT_QQ_ID", ""))
+    bot_qq = sanitize_uid(get_env_str("BOT_QQ_ID", ""))
     return bool(bot_qq and clean == bot_qq)
 
 

@@ -737,8 +737,9 @@ def resolve_allowed_local_audio(raw_path, project_dir=_SCRIPT_DIR, allowed_dirs=
 
 
 def _default_napcat_post(endpoint, payload, timeout=4.0):
-    base_url = os.environ.get("NAPCAT_HTTP_URL", "http://127.0.0.1:3000").rstrip("/")
-    token = os.environ.get("NAPCAT_TOKEN", "")
+    live = bot_env._live_env()
+    base_url = str(live.get("NAPCAT_HTTP_URL") or "http://127.0.0.1:3000").rstrip("/")
+    token = str(live.get("NAPCAT_TOKEN") or "")
     return onebot_common.napcat_api_post(base_url, token, endpoint, payload, timeout=timeout)
 
 
@@ -902,7 +903,7 @@ def _collapse_extra_blank_lines(text):
 # ---------------------------------------------------------------------------
 
 def _global_admin_ids_from_env():
-    raw = os.environ.get("ADMIN_QQ_IDS", "")
+    raw = str(bot_env._live_env().get("ADMIN_QQ_IDS") or "")
     return {x.strip() for x in re.split(r"[\s,;]+", raw) if x.strip()}
 
 
@@ -995,6 +996,9 @@ def plan_model_output(
     is_global_admin=None,
     block_external_url_and_join=False,
     runtime_db_path=None,
+    shared_budget=None,
+    trusted_reply_msg_ids=None,
+    max_at_total=None,
 ):
     """Pure Phase-1 planner: parses and authorizes ``[[QQ:...]]`` directives with ZERO writes.
 
@@ -1113,11 +1117,22 @@ def plan_model_output(
     poke_cd = int(limits.get("poke_cooldown_secs", 15))
     allowed_dirs = limits.get("allowed_local_image_dirs") or ["workspace"]
 
-    planned_side = 0
-    planned_images = 0
-    planned_memes = 0
+    budget = shared_budget if isinstance(shared_budget, dict) else None
+    planned_side = int(budget.get("actions", 0) or 0) if budget is not None else 0
+    planned_images = int(budget.get("images", 0) or 0) if budget is not None else 0
+    planned_memes = int(budget.get("memes", 0) or 0) if budget is not None else 0
+    planned_faces = int(budget.get("faces", 0) or 0) if budget is not None else 0
+    at_total = int(budget.get("ats", 0) or 0) if budget is not None else 0
+    at_all_used = int(budget.get("at_all", 0) or 0) if budget is not None else 0
     at_count = 0
-    at_all_used = 0
+    eff_max_at_total = (
+        int(max_at_total)
+        if (max_at_total is not None and int(max_at_total) > 0)
+        else max_at
+    )
+    trusted_mids = {
+        _clean_msg_id(m) for m in (trusted_reply_msg_ids or ()) if _clean_msg_id(m)
+    }
     reply_cq = ""
     cq_placeholders = []
     inline_cq_map = {}
@@ -1134,7 +1149,7 @@ def plan_model_output(
         )
 
     def _replace_directive(match):
-        nonlocal at_count, at_all_used, reply_cq
+        nonlocal at_count, at_total, at_all_used, reply_cq
         action = match.group(1).strip().lower()
         args = parse_directive_args(match.group(2) or "")
 
@@ -1153,6 +1168,8 @@ def plan_model_output(
                     _log(f"BLOCKED duplicate at_all ({actor_role}@{gid or 'dm'})")
                     return ""
                 at_all_used += 1
+                if budget is not None:
+                    budget["at_all"] = at_all_used
                 token = "[CQ:at,qq=all]"
                 idx = len(cq_placeholders)
                 cq_placeholders.append(token)
@@ -1173,7 +1190,17 @@ def plan_model_output(
                 notes.append("blocked:max_at")
                 _log(f"BLOCKED at_member qq={target_qq}: exceeded max_at_per_msg={max_at}")
                 return ""
+            if at_total >= eff_max_at_total:
+                blocked.append(
+                    {"action": "at_member", "target": target_qq, "reason": f"超过本轮累计 @ 上限 ({eff_max_at_total})"}
+                )
+                notes.append("blocked:max_at_total")
+                _log(f"BLOCKED at_member qq={target_qq}: exceeded max_at_total={eff_max_at_total}")
+                return ""
             at_count += 1
+            at_total += 1
+            if budget is not None:
+                budget["ats"] = at_total
             token = f"[CQ:at,qq={target_qq}]"
             idx = len(cq_placeholders)
             cq_placeholders.append(token)
@@ -1193,17 +1220,18 @@ def plan_model_output(
                 failed.append({"action": "reply_quote", "reason": f"无效的消息 ID: {mid}"})
                 return ""
             if not reply_cq:
-                ok_msg, _mobj, err = _verify_msg_in_chat(mid, is_group, gid, uid, bot_qq, call_api)
-                if not ok_msg:
-                    failed.append({"action": "reply_quote", "msg_id": mid, "reason": err})
-                    _log(f"FAILED reply_quote msg_id={mid}: {err}")
-                    return ""
+                if mid not in trusted_mids:
+                    ok_msg, _mobj, err = _verify_msg_in_chat(mid, is_group, gid, uid, bot_qq, call_api)
+                    if not ok_msg:
+                        failed.append({"action": "reply_quote", "msg_id": mid, "reason": err})
+                        _log(f"FAILED reply_quote msg_id={mid}: {err}")
+                        return ""
                 reply_cq = f"[CQ:reply,id={mid}]"
                 inline_executed.append({"action": "reply_quote", "msg_id": mid})
             return ""
 
-        if action in ("history", "wiki", "skill"):
-            # Internal read-only lookup directives; never leak to QQ or trigger permission blocks.
+        if action in ("history", "wiki", "skill", "split"):
+            # Internal read-only lookup & structural directives; never leak to QQ or trigger permission blocks.
             return ""
 
         side_effect_queue.append((action, args))
@@ -1307,6 +1335,7 @@ def plan_model_output(
                 failed.append({"action": "emoji_react", "msg_id": mid, "reason": err})
                 continue
             post_text_actions.append({"action": "react", "msg_id": mid, "emoji_id": eid})
+            planned_faces += 1
             planned_side += 1
 
         elif action == "image":
@@ -1763,6 +1792,14 @@ def plan_model_output(
         else:
             blocked.append({"action": action, "reason": f"不支持的 QQ 动作: {action}"})
             notes.append(f"blocked:unsupported:{action}")
+
+    if budget is not None:
+        budget["actions"] = planned_side
+        budget["images"] = planned_images
+        budget["memes"] = planned_memes
+        budget["faces"] = planned_faces
+        budget["ats"] = at_total
+        budget["at_all"] = at_all_used
 
     return {
         "prose": prose,
@@ -2275,7 +2312,7 @@ def _is_confined_local_image_path(fs_path, allowed_dirs=None, project_dir=_SCRIP
     if os.name != "nt" and (_WIN_DRIVE_RE.match(fs_path) or fs_path.startswith("\\")):
         return False
     proj_real = os.path.realpath(project_dir or _SCRIPT_DIR)
-    env_work_dir = os.environ.get("AGY_WORK_DIR", "").strip()
+    env_work_dir = str(bot_env._live_env().get("AGY_WORK_DIR") or "").strip()
     work_dir = os.path.realpath(env_work_dir or os.path.join(proj_real, "workspace"))
     if allowed_dirs is None:
         allowed_roots = [work_dir]

@@ -97,18 +97,24 @@ from memory_engine import (  # noqa: E402
 
 AGY_BIN = bot_env.resolve_agy_bin()
 MEMORY_DIR = (
-    os.environ.get("USER_MEMORY_DIR", "").strip()
+    _db.get_env_str("USER_MEMORY_DIR", "")
     or os.path.join(_SCRIPT_DIR, "data", "user_memories")
 )
 MEMORY_DB_PATH = _db.default_db_path()
 EXTRACTOR_CWD = _db.default_extractor_cwd()
-MEMORY_MODEL = os.environ.get("MEMORY_MODEL", "gemini-4-neon").strip() or "gemini-4-neon"
-MEMORY_EFFORT = os.environ.get("MEMORY_EFFORT", "low").strip() or "low"
 _STARTUP_MEMORY_ENABLED = _db.is_memory_enabled()
-_STARTUP_MEMORY_ENV = os.environ.get("USER_MEMORY_ENABLED")
+_STARTUP_MEMORY_ENV = _db.get_env_str("USER_MEMORY_ENABLED", "") or None
 _SAW_MEMORY_ENABLED_TRUE = bool(_STARTUP_MEMORY_ENABLED)
 MEMORY_ENABLED = _STARTUP_MEMORY_ENABLED
 MEMORY_MAX_CONCURRENT_JOBS = _db.get_env_int("MEMORY_MAX_CONCURRENT_JOBS", 2)
+
+
+def get_memory_model() -> str:
+    return _db.get_env_str("MEMORY_MODEL", "gemini-4-neon") or "gemini-4-neon"
+
+
+def get_memory_effort() -> str:
+    return _db.get_env_str("MEMORY_EFFORT", "low") or "low"
 
 SENSITIVE_MEMORY_RE = _quality_gate.SENSITIVE_MEMORY_RE
 MEMORY_TRIGGER_CUES = _ingest.MEMORY_TRIGGER_CUES
@@ -133,6 +139,10 @@ def __getattr__(name: str):
         mod = importlib.import_module("memory_engine.migrate_v1")
         globals()["migrate_v1"] = mod
         return mod
+    if name == "MEMORY_MODEL":
+        return get_memory_model()
+    if name == "MEMORY_EFFORT":
+        return get_memory_effort()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -171,9 +181,9 @@ def get_db_path(db_path: str | None = None) -> str:
         raise TypeError(f"db_path must be str or PathLike, got {type(db_path).__name__}")
     if db_path:
         return os.fspath(db_path)
-    env_path = os.environ.get("MEMORY_DB_PATH", "").strip()
+    env_path = _db.get_env_str("MEMORY_DB_PATH", "")
     if env_path:
-        return env_path
+        return os.path.expanduser(env_path)
     return MEMORY_DB_PATH or _db.default_db_path()
 
 
@@ -188,7 +198,8 @@ def _is_memory_enabled() -> bool:
     if not MEMORY_ENABLED:
         if _SAW_MEMORY_ENABLED_TRUE:
             return False
-        if os.environ.get("USER_MEMORY_ENABLED") == _STARTUP_MEMORY_ENV:
+        cur_env_val = _db.get_env_str("USER_MEMORY_ENABLED", "") or None
+        if cur_env_val == _STARTUP_MEMORY_ENV:
             return False
     return True
 
@@ -322,6 +333,7 @@ def build_prompt_memory_blocks(
     recent_context: str = "",
     enabled_plugins: Mapping[str, Any] | None = None,
     plugin_settings: Mapping[str, Any] | None = None,
+    batch_senders=None,
 ) -> dict:
     """Assemble continuity (first turn only) + L0 hot profiles + L2 hybrid recall.
 
@@ -436,6 +448,8 @@ def build_prompt_memory_blocks(
                 rec_kwargs["prompt_mode"] = str(prompt_mode or "")
             if recent_context and _fn_accepts_kw(_retrieve.build_recall_blocks, "recent_context"):
                 rec_kwargs["recent_context"] = str(recent_context)
+            if batch_senders is not None and _fn_accepts_kw(_retrieve.build_recall_blocks, "batch_senders"):
+                rec_kwargs["batch_senders"] = batch_senders
             recall = _retrieve.build_recall_blocks(**rec_kwargs)
         except Exception as exc:
             _log_err("build_recall_blocks", exc)

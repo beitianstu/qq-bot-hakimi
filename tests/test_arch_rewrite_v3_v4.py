@@ -1811,7 +1811,7 @@ class TestStage3AcpQqActionsWorkerWebui(IsolatedProjectMixin, unittest.TestCase)
         self.assertTrue(coord.try_claim_loop(ck))
         coord.release_loop(ck)
 
-        # 2. Same sender + role + trigger merges; cross-sender NEVER merges
+        # 2. With BATCH_MERGE_ENABLED=0: same sender + role + trigger merges; cross-sender NEVER merges
         ev_u1_a = {"user_id": "101", "sender": {"nickname": "甲", "role": "member"}, "message": [{"type": "text", "data": {"text": "第一句"}}]}
         ev_u1_b = {"user_id": "101", "sender": {"nickname": "甲", "role": "member"}, "message": [{"type": "text", "data": {"text": "第二句"}}]}
         ev_u2 = {"user_id": "202", "sender": {"nickname": "乙", "role": "member"}, "message": [{"type": "text", "data": {"text": "别人的消息"}}]}
@@ -1820,17 +1820,26 @@ class TestStage3AcpQqActionsWorkerWebui(IsolatedProjectMixin, unittest.TestCase)
         coord.enqueue_while_busy(ck, ev_u1_b, priority=1, meta={"actor_role": "member", "is_ambient": False})
         coord.enqueue_while_busy(ck, ev_u2, priority=1, meta={"actor_role": "member", "is_ambient": False})
 
-        pop1 = coord.pop_coalesced_pending(ck)
+        pop1 = coord.pop_coalesced_pending(ck, batch_merge_enabled=False)
         self.assertIsNotNone(pop1)
         assert pop1 is not None
         self.assertEqual(pop1[1]["coalesced_count"], 2)
         self.assertEqual(pop1[1]["coalesced_sender_ids"], ["101"])
 
-        pop2 = coord.pop_coalesced_pending(ck)
+        pop2 = coord.pop_coalesced_pending(ck, batch_merge_enabled=False)
         self.assertIsNotNone(pop2)
         assert pop2 is not None
         self.assertEqual(pop2[1]["coalesced_count"], 1)
         self.assertEqual(pop2[1]["coalesced_sender_ids"], ["202"])
+
+        # 2b. With BATCH_MERGE_ENABLED=1 (default): same role-tier + trigger-class merges across senders into batch_items
+        coord.enqueue_while_busy(ck, ev_u1_a, priority=1, meta={"role_bucket": "member", "trigger_kind": "direct", "is_ambient": False})
+        coord.enqueue_while_busy(ck, ev_u2, priority=1, meta={"role_bucket": "member", "trigger_kind": "direct", "is_ambient": False})
+        pop_b = coord.pop_coalesced_pending(ck, batch_merge_enabled=True)
+        self.assertIsNotNone(pop_b)
+        assert pop_b is not None
+        self.assertEqual(pop_b[1]["coalesced_count"], 2)
+        self.assertEqual(len(pop_b[1].get("batch_items") or []), 2)
 
         # 3. Poke and join NEVER coalesce even back-to-back from same sender
         ev_poke = {"user_id": "101", "notice_type": "notify", "sub_type": "poke"}

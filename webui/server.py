@@ -23,7 +23,9 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
+import urllib.request
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,9 +34,9 @@ if __package__ in (None, ""):
     _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _PROJECT_ROOT not in sys.path:
         sys.path.insert(0, _PROJECT_ROOT)
-    from webui import napcat_api, services, stores  # noqa: E402
+    from webui import control_client, napcat_api, services, stores  # noqa: E402
 else:
-    from . import napcat_api, services, stores  # noqa: E402
+    from . import control_client, napcat_api, services, stores  # noqa: E402
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB safety limit
@@ -1322,6 +1324,115 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             self._release_sse()
 
     # ------------------------------------------------------------------
+    # Core Alerts Live SSE Proxy (`GET /api/core/alerts/stream`)
+    # ------------------------------------------------------------------
+
+    def _handle_core_alerts_stream(self):
+        if not self._acquire_sse_or_reject():
+            return
+        try:
+            if not self._begin_sse():
+                return
+            self._write_sse_raw(": connected\n\n")
+            opener = control_client._NO_PROXY_OPENER
+            while not _SHUTDOWN_EVENT.is_set():
+                upstream = None
+                try:
+                    env = stores.parse_bot_env()
+                    base_url, token = control_client._resolve_endpoint(env)
+                    if not token:
+                        self._write_sse_raw(": waiting_core_token\n\n")
+                        for _ in range(10):
+                            if _SHUTDOWN_EVENT.is_set():
+                                return
+                            _SHUTDOWN_EVENT.wait(0.3)
+                        continue
+                    req = urllib.request.Request(
+                        f"{base_url}/api/core/events/stream",
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Accept": "text/event-stream",
+                            "Cache-Control": "no-cache",
+                        },
+                        method="GET",
+                    )
+                    upstream = opener.open(req, timeout=15.0)
+                    current_event = "message"
+                    data_lines = []
+
+                    def _flush_frame():
+                        nonlocal current_event, data_lines
+                        if not data_lines:
+                            current_event = "message"
+                            return
+                        payload_raw = "\n".join(data_lines)
+                        ev_name = current_event
+                        current_event = "message"
+                        data_lines = []
+                        if ev_name == "alert":
+                            formatted_lines = "".join(f"data: {ln}\n" for ln in payload_raw.splitlines() or [""])
+                            self._write_sse_raw(f"event: alert\n{formatted_lines}\n")
+                        elif ev_name == "status":
+                            try:
+                                snap = json.loads(payload_raw)
+                                if isinstance(snap, dict) and snap.get("offline_alert"):
+                                    alert_obj = {
+                                        "kind": "napcat_offline",
+                                        "online": False,
+                                        "reason": str(snap.get("offline_reason") or "napcat_offline"),
+                                        "since": int(snap.get("offline_since") or 0),
+                                    }
+                                    self._write_sse_raw(
+                                        f"event: alert\ndata: {json.dumps(alert_obj, ensure_ascii=False, allow_nan=False)}\n\n"
+                                    )
+                            except Exception:
+                                pass
+
+                    while not _SHUTDOWN_EVENT.is_set():
+                        try:
+                            raw_line = upstream.readline(MAX_SSE_LINE_BYTES)
+                        except socket.timeout:
+                            self._write_sse_raw(": ping\n\n")
+                            continue
+                        if not raw_line:
+                            _flush_frame()
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if not line:
+                            _flush_frame()
+                            continue
+                        if line.startswith(":"):
+                            continue
+                        if line.startswith("event:"):
+                            current_event = line[6:].strip() or "message"
+                        elif line.startswith("data:"):
+                            val = line[5:]
+                            if val.startswith(" "):
+                                val = val[1:]
+                            data_lines.append(val)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
+                except Exception:
+                    try:
+                        self._write_sse_raw(": waiting_core\n\n")
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        return
+                    for _ in range(10):
+                        if _SHUTDOWN_EVENT.is_set():
+                            return
+                        _SHUTDOWN_EVENT.wait(0.3)
+                finally:
+                    if upstream is not None:
+                        try:
+                            upstream.close()
+                        except Exception:
+                            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+        finally:
+            self._release_sse()
+
+    # ------------------------------------------------------------------
     # Group Join Requests Live SSE Stream (`GET /api/group-requests/stream`)
     # ------------------------------------------------------------------
 
@@ -1570,6 +1681,9 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 lim = _parse_int_param(qs.get("limit", ["100"])[0], 100, min_val=1, max_val=500)
                 return self._send_ok(services.get_worker_jobs(status=st, job_type=jt, limit=lim))
 
+            if method == "GET" and path == "/api/core/alerts/stream":
+                return self._handle_core_alerts_stream()
+
             if method == "GET" and path == "/api/overview":
                 force = _parse_bool_param(qs.get("refresh", [""])[0], False)
                 return self._send_ok(services.get_overview(force=force))
@@ -1759,12 +1873,12 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                     raise stores.StoreError("无效的群聊白名单更新请求")
                 enabled = body.get("enabled", False)
                 group_ids = body.get("group_ids", [])
-                restart_ws = bool(body.get("restart_ws_guard", False))
+                reload_core = bool(body.get("reload_core", body.get("restart_ws_guard", False)))
                 return self._send_ok(
                     services.update_group_whitelist_action(
                         enabled=enabled,
                         group_ids=group_ids,
-                        restart_ws_guard=restart_ws,
+                        reload_core=reload_core,
                     )
                 )
 
@@ -1792,13 +1906,9 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 res = stores.update_workbench(env_updates=env_updates, toml_updates=toml_updates)
                 control_action = ""
                 if apply_restart == "auto":
-                    if res.get("restart_scope") == "ws-guard":
-                        control_action = "reload-core"
-                    elif res.get("restart_scope") == "full":
+                    if res.get("restart_scope") == "full":
                         control_action = "restart-bot"
-                elif apply_restart in ("core", "reload-core", "ws-guard", "restart-ws-guard"):
-                    control_action = "reload-core"
-                elif apply_restart in ("reload", "reload-cc-connect"):
+                elif apply_restart in ("core", "reload-core"):
                     control_action = "reload-core"
                 elif apply_restart in ("full", "restart-bot"):
                     control_action = "restart-bot"

@@ -377,29 +377,29 @@ class TestOutboundActionEngineAndSharedGuards(unittest.TestCase):
         self.assertNotIn("FOLLOW_REPEAT", rendered)
         self.assertEqual(rendered.count("## 四、说话风格与自然互动"), 1)
 
-        # Scheduler consecutive NO_REPLY backoff doubles cooldown & resets on speech/mention
+        # P1.5 (Section 7.7): Scheduler uses fixed-interval ambient deferral (no silent backoff doubling)
+        # and rolling active-conv follow-up window that exits immediately on <silent/>.
         coord = h_sched.ChatTurnCoordinator()
-        coord._ambient_last_ts["50001"] = time.time() - 50.0  # > 45s base cooldown
-        coord._ambient_gap_msgs["50001"] = 5
-        coord.record_turn_outcome("50001", is_ambient=True, is_silent=True)  # streak=1 -> 90s cooldown
-        act, reason = coord.decide_group_dispatch(
+        coord.record_turn_outcome("50001", is_ambient=False, is_silent=False, replied_user_ids=["70001"], now=1000.0)
+        act_fu, rsn_fu = coord.decide_group_dispatch(
             group_id="50001",
             user_id="70001",
             texts={"plain_text": "这是一条正常闲聊消息", "is_meaningful": True},
-            listening_cfg={"ambient_listen": True, "ambient_min_gap_secs": 45.0, "ambient_backoff": True, "ambient_max_gap_secs": 300.0, "ambient_prob": 1.0},
+            listening_cfg={"ambient_listen": True, "active_conv_followup": True, "active_conv_window_secs": 60.0, "ambient_min_gap_secs": 120.0},
+            now=1010.0,
         )
-        self.assertEqual((act, reason), ("drop", "ambient_cooldown"))
+        self.assertEqual((act_fu, rsn_fu), ("defer_followup", "active_conv_defer"))
 
-        # Speaking resets streak so 50s > 45s passes again
-        coord.record_turn_outcome("50001", is_ambient=True, is_silent=False)
-        coord._ambient_gap_msgs["50001"] = 5
+        # Silent outcome clears active-conv follow-up; subsequent non-@ message falls back to ambient deferral with fixed interval
+        coord.record_turn_outcome("50001", is_followup=True, is_silent=True, now=1015.0)
         act2, reason2 = coord.decide_group_dispatch(
             group_id="50001",
             user_id="70001",
             texts={"plain_text": "这是一条正常闲聊消息", "is_meaningful": True},
-            listening_cfg={"ambient_listen": True, "ambient_min_gap_secs": 45.0, "ambient_backoff": True, "ambient_max_gap_secs": 300.0, "ambient_prob": 1.0},
+            listening_cfg={"ambient_listen": True, "active_conv_followup": True, "active_conv_window_secs": 60.0, "ambient_min_gap_secs": 120.0},
+            now=1020.0,
         )
-        self.assertEqual((act2, reason2), ("ambient", "ambient_pass"))
+        self.assertEqual((act2, reason2), ("defer_ambient", "ambient_defer"))
 
 
 class _MockNapCatHTTP:
@@ -789,10 +789,12 @@ class TestBlindAuditRegressions(unittest.TestCase):
         self.assertTrue(h_san.is_upstream_error_text(long_re))
 
     def test_p1_6_p1_8_scheduler_policy_override_and_prefixed_history_filter(self):
-        # P1-6: guard_ambient_backoff per-group override maps to ambient_backoff
-        pol = {"groups": {"50001": {"enabled": True, "listening": {"guard_ambient_backoff": False}}}}
+        # P1-6 (updated for Section 7.7): active per-group active_conv_followup override is honored
+        # while deprecated guard_ambient_backoff is cleanly ignored
+        pol = {"groups": {"50001": {"enabled": True, "listening": {"active_conv_followup": False, "guard_ambient_backoff": False}}}}
         lcfg = h_sched.resolve_group_listening_config("50001", env={"GUARD_AMBIENT_BACKOFF": "1"}, policy=pol)
-        self.assertFalse(lcfg["ambient_backoff"])
+        self.assertFalse(lcfg["active_conv_followup"])
+        self.assertNotIn("ambient_backoff", lcfg)
 
         # P1-8: Prefixed bot history rows are filtered out & history slicing happens after filtering
         rows = [
@@ -1301,10 +1303,10 @@ class TestRound2BlindAuditRegressions(unittest.TestCase):
         self.assertTrue(h_san.is_upstream_error_text("Error: 429 RESOURCE_EXHAUSTED (配额已用完)"))
         self.assertTrue(h_san.is_upstream_error_text("502 Bad Gateway"))
 
-        # P2-2: Per-group guard_ambient_max_gap_secs override is honored by scheduler
-        pol = {"groups": {"59906": {"enabled": True, "listening": {"guard_ambient_max_gap_secs": 180}}}}
-        lcfg = h_sched.resolve_group_listening_config("59906", env={"GUARD_AMBIENT_MAX_GAP_SECS": "600"}, policy=pol)
-        self.assertEqual(lcfg["ambient_max_gap_secs"], 180.0)
+        # P2-2 (updated for Section 7.7): Per-group ambient_min_gap_secs override is honored by scheduler
+        pol = {"groups": {"59906": {"enabled": True, "listening": {"ambient_min_gap_secs": 180}}}}
+        lcfg = h_sched.resolve_group_listening_config("59906", env={"AMBIENT_MIN_GAP_SECS": "120"}, policy=pol)
+        self.assertEqual(lcfg["ambient_min_gap_secs"], 180.0)
 
         # P2-3: Fallback reply reflects silent=True if outbound delivery drops it
         napcat = _DummyNapCat()
@@ -1524,22 +1526,21 @@ class TestRound3BlindAuditRegressions(unittest.TestCase):
         self.assertEqual(parsed_adm["silent_count"], 0)
         self.assertEqual(parsed_adm["replied_count"], 1)
 
-        # P1-5: Scheduler handles MappingProxyType, zero values (prob=0.0, max_per_window=0), soft_call vs name_wakeup, repeat break
+        # P1-5 (updated for Section 7.7): Scheduler handles MappingProxyType, ambient_min_gap_secs, soft_call vs name_wakeup, repeat break
         from types import MappingProxyType
-        ro_pol = MappingProxyType({"groups": MappingProxyType({"59910": MappingProxyType({"enabled": True, "listening": MappingProxyType({"guard_ambient_max_gap_secs": 150, "soft_call_wakeup": False})})})})
-        lcfg = h_sched.resolve_group_listening_config("59910", env={"GUARD_AMBIENT_MAX_GAP_SECS": "600"}, policy=ro_pol)
-        self.assertEqual(lcfg["ambient_max_gap_secs"], 150.0)
+        ro_pol = MappingProxyType({"groups": MappingProxyType({"59910": MappingProxyType({"enabled": True, "listening": MappingProxyType({"ambient_min_gap_secs": 150, "soft_call_wakeup": False})})})})
+        lcfg = h_sched.resolve_group_listening_config("59910", env={"AMBIENT_MIN_GAP_SECS": "120"}, policy=ro_pol)
+        self.assertEqual(lcfg["ambient_min_gap_secs"], 150.0)
         self.assertTrue(lcfg["name_wakeup"])
         self.assertFalse(lcfg["soft_call_wakeup"])
 
         coord = h_sched.ChatTurnCoordinator()
-        coord._ambient_gap_msgs["59910"] = 10
-        act_zero_prob, rsn_zero = coord.decide_group_dispatch(
+        act_disabled, rsn_dis = coord.decide_group_dispatch(
             group_id="59910", user_id="70001",
             texts={"plain_text": "这是一条正常闲聊消息", "is_meaningful": True},
-            listening_cfg={"ambient_listen": True, "ambient_prob": 0.0, "ambient_min_gap_msgs": 1, "ambient_min_gap_secs": 5.0},
+            listening_cfg={"ambient_listen": False, "active_conv_window_secs": 0.0},
         )
-        self.assertEqual((act_zero_prob, rsn_zero), ("drop", "ambient_prob_skip"))
+        self.assertEqual((act_disabled, rsn_dis), ("drop", "ambient_disabled"))
 
         # Repeat chain breaks on unrepeatable message
         self.assertIsNone(coord.check_repeat_chain("59911", "70001", "好耶", min_count=2))

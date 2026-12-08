@@ -94,6 +94,7 @@ class OutboundDecision:
     envelope_used: bool
     reason: str
     is_quota_error: bool = False
+    multi_reply_count: int = 0
 
 
 def _has_any_envelope_kw(s: str) -> bool:
@@ -932,6 +933,7 @@ def parse_model_output(
     cached_reply_ex = _extract_reply_blocks_with_outside_ex(cur, preserve_quoted=rich_md)
     raw_reply_blocks = cached_reply_ex[0]
     if raw_reply_blocks:
+        raw_multi_n = len(raw_reply_blocks) if len(raw_reply_blocks) > 1 else 0
         for rb in raw_reply_blocks:
             if _rg.has_thought_leak(rb, privileged=rich_md):
                 return OutboundDecision(
@@ -941,6 +943,7 @@ def parse_model_output(
                     True,
                     "bleed_inside_reply",
                     is_quota_error=_rg.is_quota_error_text(rb),
+                    multi_reply_count=raw_multi_n,
                 )
 
     if _rg.has_thought_leak(cur, privileged=rich_md):
@@ -1051,15 +1054,23 @@ def parse_model_output(
     has_non_ws_outside = bool(outside_text.strip())
 
     if blocks:
+        multi_reply_n = len(blocks) if len(blocks) > 1 else 0
         # Contradictory <silent...> outside <reply>...</reply> fails closed across ALL modes
         # (ambient, soft-call, direct, AND Admin DM rich_md=True)!
         if has_non_ws_outside and _has_explicit_silent_tag_outside_fences(outside_text, rich_md=False):
             reason = "ambiguous_envelope_ambient" if ((is_ambient or is_soft_call) and (not rich_md)) else "bleed_silent_mixed"
-            return OutboundDecision("silent", "", LookupBundle(), True, reason)
+            return OutboundDecision("silent", "", LookupBundle(), True, reason, multi_reply_count=multi_reply_n)
 
         # In ambient/soft-call mode, multiple <reply> blocks or any non-whitespace outside text fails closed!
         if (is_ambient or is_soft_call) and (not rich_md) and (len(blocks) > 1 or has_non_ws_outside):
-            return OutboundDecision("silent", "", LookupBundle(), True, "ambiguous_envelope_ambient")
+            return OutboundDecision(
+                "silent",
+                "",
+                LookupBundle(),
+                True,
+                "ambiguous_envelope_ambient",
+                multi_reply_count=multi_reply_n,
+            )
 
         # Across ALL modes, if ANY <reply> block contains a silent tag or thought bleed, fail closed!
         cleaned_blocks: List[str] = []
@@ -1067,7 +1078,14 @@ def parse_model_output(
             rb_inner = _strip_non_silent_envelope_tags_outside_fences(rb, preserve_quoted=rich_md)
             rb_inner = strip_lookup_blocks_outside_fences(rb_inner, preserve_quoted_orphan=rich_md).strip()
             if _has_explicit_silent_tag_outside_fences(rb_inner, rich_md=False) or _rg._has_unclosed_envelope_tag_outside_fences(rb_inner):
-                return OutboundDecision("silent", "", LookupBundle(), True, "bleed_inside_reply")
+                return OutboundDecision(
+                    "silent",
+                    "",
+                    LookupBundle(),
+                    True,
+                    "bleed_inside_reply",
+                    multi_reply_count=multi_reply_n,
+                )
             if _rg.has_thought_leak(rb_inner, privileged=rich_md):
                 return OutboundDecision(
                     "silent",
@@ -1076,6 +1094,7 @@ def parse_model_output(
                     True,
                     "bleed_inside_reply",
                     is_quota_error=_rg.is_quota_error_text(rb_inner),
+                    multi_reply_count=multi_reply_n,
                 )
             cleaned_blocks.append(rb_inner)
 
@@ -1086,12 +1105,18 @@ def parse_model_output(
             or not _rg.strip_invisible_probe_chars(inner, fold_zs=True).strip()
             or _rg.is_silent_marker_only(inner)
         ):
-            return OutboundDecision("silent", "", LookupBundle(), True, "silent_inside_reply")
+            return OutboundDecision(
+                "silent", "", LookupBundle(), True, "silent_inside_reply", multi_reply_count=multi_reply_n
+            )
 
         if _rg.is_follow_repeat_only(inner):
             if allow_follow_repeat:
-                return OutboundDecision("follow_repeat", inner, LookupBundle(), True, "envelope_follow_repeat")
-            return OutboundDecision("silent", "", LookupBundle(), True, "follow_repeat_inside_reply")
+                return OutboundDecision(
+                    "follow_repeat", inner, LookupBundle(), True, "envelope_follow_repeat", multi_reply_count=multi_reply_n
+                )
+            return OutboundDecision(
+                "silent", "", LookupBundle(), True, "follow_repeat_inside_reply", multi_reply_count=multi_reply_n
+            )
 
         if not rich_md:
             if (
@@ -1108,6 +1133,7 @@ def parse_model_output(
                     True,
                     "bleed_inside_reply",
                     is_quota_error=_rg.is_quota_error_text(inner),
+                    multi_reply_count=multi_reply_n,
                 )
             insp_inner = _rg.inspect_model_reply(inner, privileged=False, allow_follow_repeat=allow_follow_repeat)
             if insp_inner.get("silent"):
@@ -1118,6 +1144,7 @@ def parse_model_output(
                     True,
                     "bleed_inside_reply",
                     is_quota_error=bool(insp_inner.get("is_quota_error")),
+                    multi_reply_count=multi_reply_n,
                 )
             inner_clean = _rg.sanitize_outbound_prose(
                 insp_inner.get("text") or inner,
@@ -1126,15 +1153,23 @@ def parse_model_output(
             )
             inner_clean = _strip_non_silent_envelope_tags_outside_fences(inner_clean).strip()
             if not inner_clean or _rg.is_silent_marker_only(inner_clean):
-                return OutboundDecision("silent", "", LookupBundle(), True, "silent_inside_reply")
-            return OutboundDecision("reply", inner_clean, LookupBundle(), True, "envelope_reply")
+                return OutboundDecision(
+                    "silent", "", LookupBundle(), True, "silent_inside_reply", multi_reply_count=multi_reply_n
+                )
+            return OutboundDecision(
+                "reply", inner_clean, LookupBundle(), True, "envelope_reply", multi_reply_count=multi_reply_n
+            )
 
         # rich_md=True inside <reply>: unquoted silent tags already failed closed above
         inner_clean = _strip_non_silent_envelope_tags_outside_fences(inner, preserve_quoted=True).strip()
         inner_clean = _rg.strip_trailing_silent_tokens(inner_clean, privileged=True)
         if not inner_clean or _rg.is_silent_marker_only(inner_clean):
-            return OutboundDecision("silent", "", LookupBundle(), True, "silent_inside_reply")
-        return OutboundDecision("reply", inner_clean, LookupBundle(), True, "envelope_reply")
+            return OutboundDecision(
+                "silent", "", LookupBundle(), True, "silent_inside_reply", multi_reply_count=multi_reply_n
+            )
+        return OutboundDecision(
+            "reply", inner_clean, LookupBundle(), True, "envelope_reply", multi_reply_count=multi_reply_n
+        )
 
     # Stage 4: No valid <reply>...</reply> block present
     if malformed_lookup:

@@ -760,17 +760,17 @@ def get_napcat_docker_status(force=False):
     return dict(result)
 
 
-def update_group_whitelist_action(enabled, group_ids, restart_ws_guard=False):
+def update_group_whitelist_action(enabled, group_ids, restart_ws_guard=False, reload_core=False):
     res = stores.update_group_whitelist(enabled, group_ids)
     control_result = None
-    if restart_ws_guard:
-        control_result = run_control("restart-ws-guard")
+    if restart_ws_guard or reload_core:
+        control_result = run_control("reload-core")
     invalidate_overview_cache()
     return {
         "whitelist": res["whitelist"],
         "changed_keys": res.get("changed_keys", []),
         "backup_dir": res.get("backup_dir", ""),
-        "ws_guard_needs_restart": False,
+        "core_needs_reload": False,
         "control_result": control_result,
     }
 
@@ -917,13 +917,12 @@ def get_napcat_info(force=False):
         "friends": friends,
         "friend_count": len(friends),
         "group_whitelist": stores.get_group_whitelist(),
-        "ws_guard_needs_restart": False,
+        "core_needs_reload": False,
         "ports": {
             "http": http_port,
             "ws": ws_port,
             "webui": webui_out["port"],
-            "ws_guard": guard_port,
-            "cc_connect": mgmt_port,
+            "hakimi_core": mgmt_port,
         },
         "endpoints": {
             "http_url": http_url,
@@ -3568,6 +3567,9 @@ def _compute_overview_locked():
         "listen_port": core_port,
         "uptime_seconds": core_live.get("uptime_secs") if core_ok else (core_proc.get("uptime_seconds") if core_proc else None),
         "napcat_ws_connected": bool(core_live.get("napcat_ws_connected")) if core_ok else False,
+        "offline_alert": bool(core_live.get("offline_alert")) if core_ok else False,
+        "offline_since": int(core_live.get("offline_since") or 0) if core_ok else 0,
+        "offline_reason": str(core_live.get("offline_reason") or "") if core_ok else "",
         "supervisor_pid": sup_proc.get("pid") if sup_proc else None,
         "supervisor_alive": bool(sup_proc is not None and sup_proc.get("pid") is not None),
         "sessions_count": sess_data["total"],
@@ -3590,43 +3592,6 @@ def _compute_overview_locked():
         "jobs": worker_jobs_stats,
     }
 
-    # Backwards-compatible summary cards mirroring live native health for WebUI JS views
-    ws_ok = bool(core_ok and hakimi_core_service["napcat_ws_connected"])
-    ws_service = {
-        "ok": ws_ok,
-        "running": core_running,
-        "status": "running" if ws_ok else ("degraded" if core_running else "stopped"),
-        "pid": hakimi_core_service["pid"],
-        "worker_pid": hakimi_worker_service["pid"],
-        "worker_alive": worker_running,
-        "supervisor_pid": sup_proc.get("pid") if sup_proc else None,
-        "supervisor_alive": bool(sup_proc is not None and sup_proc.get("pid") is not None),
-        "rss_mb": hakimi_core_service["rss_mb"],
-        "started": core_proc.get("started", "") if core_proc else "",
-        "uptime_seconds": hakimi_core_service["uptime_seconds"],
-        "listen_port": core_port,
-        "udp_port": int(env.get("GUARD_UDP_PORT", "3003") or 3003),
-        "last_event": last_event,
-    }
-    cc_service = {
-        "ok": bool(core_ok),
-        "running": core_running,
-        "status": hakimi_core_service["status"],
-        "pid": hakimi_core_service["pid"],
-        "rss_mb": hakimi_core_service["rss_mb"],
-        "started": core_proc.get("started", "") if core_proc else "",
-        "version": "hakimi-core (native)",
-        "uptime_seconds": hakimi_core_service["uptime_seconds"],
-        "connected_platforms": ["qq"] if ws_ok else [],
-        "projects_count": 1 if core_ok else 0,
-        "sessions_count": sess_data["total"],
-        "active_sessions": sess_data["live_count"],
-        "live_sessions": sess_data["live_count"],
-        "acp_processes": acp_count,
-        "management_port": core_port,
-        "start_loop_pid": sup_proc.get("pid") if sup_proc else None,
-        "error": "" if core_ok else str(core_live.get("error") or ""),
-    }
     acp_service = {
         "ok": bool(core_ok or acp_count > 0 or acp_active_count > 0),
         "running": bool(core_ok and (acp_count > 0 or acp_active_count > 0)),
@@ -3650,8 +3615,6 @@ def _compute_overview_locked():
         "napcat": napcat_service,
         "hakimi_core": hakimi_core_service,
         "hakimi_worker": hakimi_worker_service,
-        "ws_guard": ws_service,
-        "cc_connect": cc_service,
         "acp": acp_service,
         "acp_wrappers": acp_service,
     }
@@ -3683,29 +3646,27 @@ def _compute_overview_locked():
     agy_pinned = _is_agy_pinned(str(env.get("AGY_BIN") or "").strip(), valid_agy_home)
 
     prompt_mode = stores._resolve_prompt_mode(env)
-    lean_agent_enabled = stores._bool_flag(env.get("BOT_LEAN_AGENT", "0"), False)
-    lean_agent_only = stores._split_csv(env.get("BOT_LEAN_AGENT_ONLY", ""))
-    mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "print").strip().lower()
+    mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "acp").strip().lower()
     if mem_transport not in ("print", "acp"):
-        mem_transport = "print"
-    judge_mode = (
-        silence_judge.get_judge_mode(env)
-        if silence_judge is not None
-        else (str(env.get("BOT_SILENCE_JUDGE_MODE") or "off").strip().lower())
+        mem_transport = "acp"
+
+    memory_budget = get_memory_budget_status(env)
+    event_counters_today = (
+        dict(core_live.get("event_counters_today") or {})
+        if (core_ok and isinstance(core_live.get("event_counters_today"), dict))
+        else _read_event_counters_today(env)
     )
-    judge_model = (
-        silence_judge.get_judge_model(env)
-        if silence_judge is not None
-        else (str(env.get("BOT_SILENCE_JUDGE_MODEL") or env.get("MEMORY_MODEL") or "gemini-4-neon").strip())
-    )
-    aliases_map = _read_session_aliases_readonly()
+    alerts_info = {
+        "offline_alert": bool(core_live.get("offline_alert")) if core_ok else False,
+        "offline_since": int(core_live.get("offline_since") or 0) if core_ok else 0,
+        "offline_reason": str(core_live.get("offline_reason") or "") if core_ok else "",
+    }
 
     runtime = {
         "core_engine": "native",
         "dlq_count": int(mem_stats.get("dlq_count") or 0),
         "tombstones_count": int(mem_stats.get("tombstones_count") or 0),
         "thought_level": env.get("AGY_THOUGHT_LEVEL", "medium"),
-        "lurk_thought_level": env.get("AGY_LURK_THOUGHT_LEVEL") or env.get("AGY_THOUGHT_LEVEL", "medium"),
         "task_thought_level": env.get("AGY_TASK_THOUGHT_LEVEL", "xhigh"),
         "admin_dm_turbo": stores._bool_flag(env.get("ADMIN_DM_TURBO", "1"), True),
         "repeat_enabled": stores._bool_flag(env.get("REPEAT_ENABLED", "1"), True),
@@ -3715,25 +3676,19 @@ def _compute_overview_locked():
         "memory_model": env.get("MEMORY_MODEL", "gemini-4-neon"),
         "memory_agy_transport": mem_transport,
         "prompt_mode": prompt_mode,
-        "history_delta_enabled": stores._bool_flag(env.get("BOT_HISTORY_DELTA", "1"), True),
+        "unseen_window_enabled": stores._bool_flag(env.get("UNSEEN_WINDOW_ENABLED", "1"), True),
+        "batch_merge_enabled": stores._bool_flag(env.get("BATCH_MERGE_ENABLED", "1"), True),
+        "reply_multi_bubble": stores._bool_flag(env.get("REPLY_MULTI_BUBBLE", "1"), True),
         "bot_agy_home_enabled": bool(raw_agy_home and valid_agy_home and not agy_home_err),
         "bot_agy_home_configured": bool(raw_agy_home),
         "bot_agy_home_valid": bool(not agy_home_err),
         "bot_agy_home_error": str(agy_home_err or ""),
         "agy_pinned": agy_pinned,
-        "lean_agent_enabled": lean_agent_enabled,
-        "lean_agent_only_count": len(lean_agent_only),
-        "session_alias_count": len(aliases_map),
-        "silence_judge_mode": judge_mode,
-        "silence_judge_model": judge_model,
-        "ambient_min_gap_secs": int(float(env.get("AMBIENT_MIN_GAP_SECS", "45") or 45)),
-        "ambient_max_per_window": int(float(env.get("AMBIENT_MAX_PER_WINDOW", "4") or 4)),
         "ambient_listen_enabled": stores._bool_flag(env.get("GUARD_AMBIENT_LISTEN", "1"), True),
-        "guard_ambient_gap_secs": float(env.get("GUARD_AMBIENT_GAP_SECS", "20") or 20),
-        "ambient_trailing_enabled": (
-            stores._bool_flag(env.get("GUARD_AMBIENT_LISTEN", "1"), True)
-            and stores._bool_flag(env.get("GUARD_AMBIENT_TRAILING", "1"), True)
-        ),
+        "ambient_min_gap_secs": _env_int(env, "AMBIENT_MIN_GAP_SECS", 120, minimum=0),
+        "active_conv_window_secs": _env_int(env, "ACTIVE_CONV_WINDOW_SECS", 60, minimum=0),
+        "active_conv_min_gap_secs": _env_int(env, "ACTIVE_CONV_MIN_GAP_SECS", 10, minimum=0),
+        "ambient_daily_limit": _env_int(env, "GUARD_AMBIENT_DAILY_LIMIT", 300, minimum=0),
         "poke_listen_enabled": (
             stores._bool_flag(env.get("GUARD_POKE_LISTEN", "1"), True) and poke_plugin_on
         ),
@@ -3778,14 +3733,14 @@ def _compute_overview_locked():
     sb_saved_tokens = int(persona_sync.get("saved_tokens") or 0)
     sandbox_clean = bool(persona_sync.get("sandbox_clean"))
     sandbox_extra_files = list(persona_sync.get("sandbox_extra_files") or [])
-    effective_sandbox_ok = sandbox_in_sync and (lean_agent_in_sync or not lean_agent_enabled)
+    effective_sandbox_ok = sandbox_in_sync and lean_agent_in_sync
     if effective_sandbox_ok:
         sync_detail = (
             f"chat-sandbox/GEMINI.md 已按当前插件配置同步（已精简约 {sb_saved_tokens} tokens）"
             if sb_saved_tokens > 0
             else "workspace/GEMINI.md 与 chat-sandbox/GEMINI.md 内容一致"
         )
-    elif sandbox_in_sync and lean_agent_enabled and not lean_agent_in_sync:
+    elif sandbox_in_sync and not lean_agent_in_sync:
         sync_detail = "chat-sandbox 精简 Agent（hajimi-chat.md）与当前人设/插件不同步，建议一键同步"
     else:
         sync_detail = "chat-sandbox/GEMINI.md 与当前人设或插件编译结果不一致，建议一键同步"
@@ -3876,8 +3831,6 @@ def _compute_overview_locked():
         except Exception:
             stickers_summary = {}
 
-    silence_judge_summary = _get_overview_silence_judge_summary(env, judge_mode, judge_model)
-
     result = {
         "timestamp": _now_iso(),
         "engine": "native" if control_client.is_native_engine(env) else "legacy",
@@ -3893,7 +3846,6 @@ def _compute_overview_locked():
             "memory_enabled": runtime["memory_enabled"],
             "thought_levels": {
                 "chat": runtime["thought_level"],
-                "lurk": runtime["lurk_thought_level"],
                 "task": runtime["task_thought_level"],
             },
         },
@@ -3901,11 +3853,13 @@ def _compute_overview_locked():
         "components": services_obj,
         "sessions_summary": sessions_summary,
         "memory_summary": memory_summary,
+        "memory_budget": memory_budget,
+        "event_counters_today": event_counters_today,
+        "alerts": alerts_info,
         "plugins_summary": plugins_summary,
         "token_summary": token_summary,
         "group_requests_summary": group_requests_summary,
         "stickers_summary": stickers_summary,
-        "silence_judge_summary": silence_judge_summary,
         "config_health": config_health,
         "runtime": runtime,
         "ports": {
@@ -3913,8 +3867,6 @@ def _compute_overview_locked():
             "napcat_ws": ws_port,
             "napcat_webui": webui_meta["port"],
             "hakimi_core": core_port,
-            "ws_guard": core_port,
-            "cc_connect": core_port,
         },
         "counts": {
             "groups": napcat_service["groups_count"],
@@ -3940,24 +3892,47 @@ def _run_bot_runner(subcommand, timeout=30.0):
         raise ServiceError("找不到 bot_runner.py，无法执行服务控制操作", status_code=500)
     py_bin = bot_env.resolve_python_bin(PROJECT_DIR)
     runner_env = bot_env.build_subprocess_env()
-    # Sync all managed bot.env schema keys from disk so commenting/removing any key
-    # in bot.env never inherits stale values captured when WebUI first started.
+    # Strip all bot.env-managed / deprecated / disk-defined keys inherited from WebUI's
+    # startup env unless they were genuinely provided as external shell/Docker overrides
+    # (recorded in HAKIMI_EXTERNAL_ENV_KEYS before bot.env overlay). Never inject bot.env
+    # values into runner_env so hakimi-core / hakimi-worker / memory_engine hot-reload
+    # directly from bot.env on disk without freezing keys in HAKIMI_EXTERNAL_ENV_KEYS.
     disk_env = stores.parse_bot_env()
-    managed_sync_keys = set(getattr(stores, "_SCHEMA_BY_KEY", {}).keys())
-    if not managed_sync_keys:
+    strip_keys = set(getattr(stores, "_SCHEMA_BY_KEY", {}).keys())
+    if not strip_keys:
         for _grp in getattr(stores, "CONFIG_SCHEMA", ()):
             if isinstance(_grp, dict):
                 for _item in _grp.get("fields") or ():
                     if isinstance(_item, dict) and _item.get("key"):
-                        managed_sync_keys.add(_item["key"])
-    managed_sync_keys.update(getattr(stores, "ARCH_SYNC_ENV_KEYS", ()))
-    for _sync_key in managed_sync_keys:
-        if bot_env.is_dangerous_env_key(_sync_key):
-            continue
-        if _sync_key in disk_env:
-            runner_env[_sync_key] = str(disk_env.get(_sync_key) or "")
-        else:
-            runner_env.pop(_sync_key, None)
+                        strip_keys.add(_item["key"])
+    strip_keys.update(getattr(stores, "ARCH_SYNC_ENV_KEYS", ()))
+    strip_keys.update(getattr(stores, "DEPRECATED_ENV_KEYS", ()))
+    try:
+        from . import config_schema as _cfg_schema
+
+        strip_keys.update(getattr(_cfg_schema, "DEPRECATED_ENV_KEYS", ()))
+    except Exception:
+        pass
+    strip_keys.update(disk_env.keys())
+    strip_keys.difference_update(
+        {
+            "BOT_ENV_FILE",
+            "HAKIMI_EXTERNAL_ENV_KEYS",
+            "HAKIMI_DISABLE_HOST_CUSTOM_PLUGINS",
+            "PYTHONPATH",
+            "PYTHONUTF8",
+            "PYTHONUNBUFFERED",
+        }
+    )
+    ext_raw = runner_env.get("HAKIMI_EXTERNAL_ENV_KEYS")
+    genuine_ext_keys = (
+        {k.strip() for k in str(ext_raw).split(",") if k.strip()}
+        if ext_raw is not None
+        else set()
+    )
+    for _strip_key in strip_keys:
+        if _strip_key not in genuine_ext_keys:
+            runner_env.pop(_strip_key, None)
     try:
         proc = subprocess.run(
             [py_bin, BOT_RUNNER_SCRIPT, subcommand],
@@ -4285,15 +4260,113 @@ def _count_conv_dbs(root_dir):
         return 0
 
 
+_DEFAULT_MEMORY_DAILY_TOKEN_BUDGET = 2_000_000
+
+
+def _read_event_counters_today(env=None, db_path=None):
+    """Read today's runtime.db:event_counters map (fail-soft)."""
+    rt_db = db_path or _resolve_analytics_runtime_db_path(env)
+    try:
+        from hakimi.store import tokens as _rt_tokens
+
+        return _rt_tokens.get_daily_counters(db_path=rt_db) or {}
+    except Exception:
+        return {}
+
+
+def get_memory_budget_status(env=None, *, now_ts=None, db_path=None):
+    """Compute today's memory LLM token budget usage & dynamic host-local midnight reset time.
+
+    Reads ``MEMORY_DAILY_TOKEN_BUDGET`` (default 2,000,000 when unset; ``0`` = unlimited),
+    today's ``("memory_extract", "memory_sleep")`` tokens from ``runtime.db:token_events``,
+    and ``runtime.db:meta_kv[memory_budget_exhausted]``.
+    """
+    live_env = env if isinstance(env, dict) else stores.parse_bot_env()
+    raw_budget = live_env.get("MEMORY_DAILY_TOKEN_BUDGET")
+    if raw_budget is None or str(raw_budget).strip() == "":
+        ext_raw = os.environ.get("HAKIMI_EXTERNAL_ENV_KEYS")
+        if ext_raw is None or "MEMORY_DAILY_TOKEN_BUDGET" in {
+            k.strip() for k in str(ext_raw).split(",") if k.strip()
+        }:
+            raw_budget = os.environ.get("MEMORY_DAILY_TOKEN_BUDGET")
+    if raw_budget is None or str(raw_budget).strip() == "":
+        budget = _DEFAULT_MEMORY_DAILY_TOKEN_BUDGET
+    else:
+        try:
+            budget = max(0, int(str(raw_budget).strip()))
+        except (TypeError, ValueError):
+            budget = _DEFAULT_MEMORY_DAILY_TOKEN_BUDGET
+
+    now_f = float(time.time() if now_ts is None else now_ts)
+    local_dt = datetime.datetime.fromtimestamp(now_f).astimezone()
+    today_key = local_dt.strftime("%Y-%m-%d")
+    next_day = local_dt.date() + datetime.timedelta(days=1)
+    # Construct naive tomorrow 00:01 and convert via host local TZ so DST changes stay exact.
+    reset_dt = datetime.datetime(next_day.year, next_day.month, next_day.day, 0, 1).astimezone()
+    reset_ts = int(reset_dt.timestamp())
+    reset_str = reset_dt.strftime("%H:%M")
+
+    rt_db = db_path or _resolve_analytics_runtime_db_path(live_env)
+    used = 0
+    try:
+        from hakimi.store import tokens as _rt_tokens
+
+        used = int(
+            _rt_tokens.get_daily_source_tokens(
+                ("memory_extract", "memory_sleep"),
+                day_key=today_key,
+                db_path=rt_db,
+            )
+            or 0
+        )
+    except Exception:
+        used = 0
+
+    meta_exhausted = False
+    meta_budget = 0
+    try:
+        from hakimi.store import runtime_db as _rt_db
+
+        raw_meta = _rt_db.get_meta("memory_budget_exhausted", db_path=rt_db)
+        if raw_meta:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, dict) and str(parsed.get("day") or "") == today_key:
+                meta_exhausted = True
+                meta_budget = int(parsed.get("budget") or 0)
+                used = max(used, int(parsed.get("used_today") or 0))
+    except Exception:
+        meta_exhausted = False
+        meta_budget = 0
+
+    enabled = budget > 0
+    # Only honor meta_exhausted if the user hasn't subsequently raised budget above both used and meta_budget
+    meta_still_exhausted = bool(meta_exhausted and (meta_budget <= 0 or meta_budget >= budget))
+    exhausted = bool(enabled and (used >= budget or meta_still_exhausted))
+    remaining = max(0, budget - used) if enabled else None
+    banner_text = f"今日记忆预算已用完，将在 {reset_str} 重置" if exhausted else ""
+
+    return {
+        "enabled": enabled,
+        "budget": budget,
+        "used_today": used,
+        "remaining": remaining,
+        "exhausted": exhausted,
+        "reset_ts": reset_ts,
+        "reset_time_local": reset_str,
+        "banner_text": banner_text,
+    }
+
+
 def get_runtime_status(window_days=7.0):
-    """Unified status for BOT_AGY_HOME, pin-agy, lean agent aliases, Prompt Diet V2 & silence judge."""
+    """Unified live status for rollover config, sessions runtime, memory budget, observability
+    counters, offline alerts, and BOT_AGY_HOME / pin-agy.
+    """
+    _ = window_days
     env = stores.parse_bot_env()
     prompt_mode = stores._resolve_prompt_mode(env)
-    history_delta = stores._bool_flag(env.get("BOT_HISTORY_DELTA", "1"), True)
-    refresh_turns = _env_int(env, "BOT_PROMPT_REFRESH_TURNS", 30, minimum=0)
-    mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "print").strip().lower()
+    mem_transport = str(env.get("MEMORY_AGY_TRANSPORT") or "acp").strip().lower()
     if mem_transport not in ("print", "acp"):
-        mem_transport = "print"
+        mem_transport = "acp"
 
     # 1. BOT_AGY_HOME & pin-agy
     raw_home = str(env.get("BOT_AGY_HOME") or "").strip()
@@ -4342,109 +4415,87 @@ def get_runtime_status(window_days=7.0):
         "restore_error": restore_error,
     }
 
-    # 2. Lean agent & session aliases
-    lean_enabled = stores._bool_flag(env.get("BOT_LEAN_AGENT", "0"), False)
-    lean_only = stores._split_csv(env.get("BOT_LEAN_AGENT_ONLY", ""))
-    persona_sync = stores.get_persona_sync_status()
-    agent_path = stores._sandbox_lean_agent_path()
-    agent_text, agent_exists = stores._read_text_optional(agent_path)
-    agent_mtime = stores._mtime_iso(agent_path)
+    # 2. Real rollover config, sessions runtime, observability counters & offline alert from core / runtime.db
+    core_ok, core_live = control_client.get_status(env)
+    core_live = core_live if isinstance(core_live, dict) else {}
 
-    aliases_raw = _read_session_aliases_readonly()
-    sess_by_agent_sid = {}
-    try:
-        for s in list_sessions().get("sessions") or []:
-            asid = str(s.get("agent_session_id") or "").strip()
-            if asid:
-                sess_by_agent_sid[asid] = s
-    except Exception:
-        pass
-
-    alias_rows = []
-    for cc_sid, ent in aliases_raw.items():
-        if not isinstance(ent, dict):
-            continue
-        meta = _resolve_alias_meta(cc_sid, aliases_raw)
-        s_info = sess_by_agent_sid.get(cc_sid) or {}
-        alias_rows.append({
-            "cc_sid": str(cc_sid),
-            "current_sid": meta["agy_session_id"],
-            "agent": meta["agy_agent"] or str(ent.get("agent") or ""),
-            "rollover_count": meta["rollover_count"],
-            "updated_at": meta["alias_updated_at"],
-            "updated_iso": _ts_to_iso(meta["alias_updated_at"]),
-            "session_key": str(s_info.get("session_key") or ""),
-            "display_name": str(s_info.get("display_name") or ""),
-            "is_group": bool(s_info.get("is_group", False)),
-        })
-    alias_rows.sort(key=lambda r: int(r.get("updated_at") or 0), reverse=True)
-
-    lean_agent_info = {
-        "enabled": lean_enabled,
-        "only_list": lean_only,
-        "file_exists": agent_exists,
-        "file_in_sync": bool(persona_sync.get("lean_agent_in_sync")),
-        "file_chars": len(agent_text),
-        "file_tokens": stores.bot_plugins.estimate_tokens(agent_text) if agent_exists else 0,
-        "file_mtime": agent_mtime,
-        "alias_count": len(alias_rows),
-        "aliases": alias_rows[:100],
+    fallback_rollover = {
+        "rollover_turns": _env_int(env, "ROLLOVER_TURNS", 30, minimum=1),
+        "rollover_ctx": _env_int(env, "ROLLOVER_CTX", 40000, minimum=0),
+        "rollover_force_turns": _env_int(env, "ROLLOVER_FORCE_TURNS", 40, minimum=1),
+        "rollover_force_ctx": _env_int(env, "ROLLOVER_FORCE_CTX", 55000, minimum=0),
+        "rollover_idle_secs": _env_int(env, "ROLLOVER_IDLE_SECS", 3600, minimum=0),
+        "rollover_summary_max_chars": _env_int(env, "ROLLOVER_SUMMARY_MAX_CHARS", 1000, minimum=100),
     }
-
-    # 3. Silence judge
-    try:
-        wd = max(0.0, float(window_days))
-    except (TypeError, ValueError):
-        wd = 7.0
-    judge_mode = silence_judge.get_judge_mode(env) if silence_judge is not None else "off"
-    judge_model = silence_judge.get_judge_model(env) if silence_judge is not None else (env.get("MEMORY_MODEL") or "gemini-4-neon")
-    judge_model_override = str(env.get("BOT_SILENCE_JUDGE_MODEL") or "").strip()
-    judge_timeout = silence_judge.get_judge_timeout_secs(env) if silence_judge is not None else 12.0
-    log_path = _resolve_silence_judge_log_path(env)
-    log_exists = bool(log_path and os.path.isfile(log_path))
-    try:
-        log_bytes = os.path.getsize(log_path) if log_exists else 0
-    except OSError:
-        log_bytes = 0
-    judge_summary = (
-        silence_judge.summarize_shadow_agreement(log_path, window_days=wd)
-        if silence_judge is not None
-        else {
-            "total": 0, "ok_count": 0, "agreed": 0, "agreement_rate": 0.0,
-            "false_silence": 0, "false_silence_rate": 0.0, "false_speak": 0,
-            "active_bypassed": 0, "by_mode": {},
+    if core_ok and isinstance(core_live.get("rollover_config"), dict):
+        rc = core_live["rollover_config"]
+        rollover_cfg = {
+            k: int(rc.get(k, fallback_rollover[k])) for k in fallback_rollover
         }
-    )
+    else:
+        rollover_cfg = fallback_rollover
+
+    rt_db = _resolve_analytics_runtime_db_path(env)
+    if core_ok and isinstance(core_live.get("sessions_runtime"), list):
+        sessions_runtime = list(core_live["sessions_runtime"])
+    else:
+        sessions_runtime = []
+        try:
+            from hakimi.store import sessions as _rt_sess
+
+            raw_sessions = _rt_sess.list_sessions(limit=50, db_path=rt_db)
+            r_turns = int(rollover_cfg["rollover_turns"] or 30)
+            r_ctx = int(rollover_cfg["rollover_ctx"] or 40000)
+            for s in raw_sessions or []:
+                turns = int(s.get("turns_since_rollover") or 0)
+                pend_sum = str(s.get("pending_summary") or "")
+                ctx_used = int(s.get("context_used") or 0)
+                sessions_runtime.append({
+                    "chat_key": str(s.get("chat_key") or ""),
+                    "active_agy_sid": str(s.get("active_agy_sid") or ""),
+                    "turns_since_rollover": turns,
+                    "turns_remaining": max(0, r_turns - turns),
+                    "context_used": ctx_used,
+                    "context_pct": round((ctx_used * 100.0 / r_ctx), 1) if r_ctx > 0 else 0.0,
+                    "rollover_due": bool(s.get("rollover_due")),
+                    "session_generation": int(s.get("session_generation") or 1),
+                    "pending_summary_chars": len(pend_sum),
+                    "summary_cutoff_ts": int(s.get("summary_cutoff_ts") or 0),
+                    "last_active_ts": int(s.get("last_active_ts") or 0),
+                    "updated_at": int(s.get("updated_at") or 0),
+                })
+        except Exception:
+            sessions_runtime = []
+
+    if core_ok and isinstance(core_live.get("event_counters_today"), dict):
+        event_counters_today = dict(core_live["event_counters_today"])
+    else:
+        event_counters_today = _read_event_counters_today(env, db_path=rt_db)
+
+    offline_alert = bool(core_live.get("offline_alert")) if core_ok else False
+    offline_since = int(core_live.get("offline_since") or 0) if core_ok else 0
+    offline_reason = str(core_live.get("offline_reason") or "") if core_ok else ""
+    memory_budget = get_memory_budget_status(env, db_path=rt_db)
 
     router_url = str(env.get("BOT_ROUTER_URL") or "").strip()
     router_model = str(env.get("BOT_ROUTER_MODEL") or "").strip()
 
     return {
         "timestamp": _now_iso(),
+        "core_online": bool(core_ok),
         "prompt_mode": prompt_mode,
-        "history_delta_enabled": history_delta,
-        "prompt_refresh_turns": refresh_turns,
         "memory_agy_transport": mem_transport,
         "memory_model": str(env.get("MEMORY_MODEL") or "gemini-4-neon"),
-        "v4_rollover": {
-            "rollover_turns": _env_int(env, "BOT_ROLLOVER_TURNS", 40, minimum=0),
-            "rollover_keep_recent": _env_int(env, "BOT_ROLLOVER_KEEP_RECENT", 8, minimum=1),
-            "rollover_max_tokens": _env_int(env, "BOT_ROLLOVER_MAX_TOKENS", 100000, minimum=0),
-            "router_configured": bool(router_url and router_model),
-            "router_model": router_model,
-        },
+        "router_configured": bool(router_url and router_model),
+        "router_model": router_model,
+        "rollover": rollover_cfg,
+        "sessions_runtime": sessions_runtime,
+        "memory_budget": memory_budget,
+        "event_counters_today": event_counters_today,
+        "offline_alert": offline_alert,
+        "offline_since": offline_since,
+        "offline_reason": offline_reason,
         "agy_home": agy_home_info,
-        "lean_agent": lean_agent_info,
-        "silence_judge": {
-            "mode": judge_mode,
-            "model": judge_model,
-            "model_override": judge_model_override,
-            "timeout_secs": judge_timeout,
-            "log_exists": log_exists,
-            "log_bytes": log_bytes,
-            "window_days": wd,
-            "summary": judge_summary,
-        },
     }
 
 

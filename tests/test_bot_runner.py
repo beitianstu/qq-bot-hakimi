@@ -45,15 +45,16 @@ class _BotRunnerTestBase(IsolatedProjectMixin, unittest.TestCase):
 
     def setUp(self) -> None:
         self.paths = self.start_project_isolation()
+        self.addCleanup(self.stop_project_isolation)
         self.proj_dir = self.paths["tmp_dir"]
         self._env_file_patch = mock.patch.object(
             bot_env, "ENV_FILE", self.paths["bot_env_file"]
         )
         self._env_file_patch.start()
+        self.addCleanup(self._env_file_patch.stop)
 
     def tearDown(self) -> None:
-        self._env_file_patch.stop()
-        self.stop_project_isolation()
+        pass
 
 
 class TestPidMetadataAndReuseProtection(_BotRunnerTestBase):

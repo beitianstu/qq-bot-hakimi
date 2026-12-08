@@ -15,6 +15,29 @@ import os
 import re
 import unicodedata
 
+try:
+    import bot_env as _bot_env
+except Exception:
+    _bot_env = None
+
+
+def _env_flag(name, default):
+    if _bot_env is not None and hasattr(_bot_env, "_live_env"):
+        raw = _bot_env._live_env().get(name)
+    else:
+        raw = os.environ.get(name)
+    if raw is None:
+        raw = default
+    return str(raw).strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def _env_str(name, default=""):
+    if _bot_env is not None and hasattr(_bot_env, "_live_env"):
+        raw = _bot_env._live_env().get(name)
+    else:
+        raw = os.environ.get(name)
+    return str(default if raw is None else raw).strip()
+
 # Unicode general categories that never carry chat content on their own:
 #   P* punctuation (incl. ? ？ … 「」), S* symbols (emoji are So, skin tones Sk,
 #   ~ ^ are Sm/Sk), Z* separators, Cf format (ZWJ), Mn/Me combining marks
@@ -46,16 +69,36 @@ FILLER_ONLY_RE = re.compile(
 )
 
 
-def _env_flag(name, default):
-    return os.environ.get(name, default).strip().lower() not in ("", "0", "false", "no", "off")
-
-
 FILLER_ENABLED = _env_flag("LOW_SIGNAL_FILLER", "1")
-_extra_src = os.environ.get("LOW_SIGNAL_EXTRA_RE", "").strip()
+_INIT_FILLER_ENABLED = FILLER_ENABLED
+_extra_src = _env_str("LOW_SIGNAL_EXTRA_RE", "")
 try:
     EXTRA_RE = re.compile(_extra_src, re.IGNORECASE) if _extra_src else None
 except re.error:
     EXTRA_RE = None
+_INIT_EXTRA_RE = EXTRA_RE
+_EXTRA_RE_CACHE = (_extra_src, EXTRA_RE)
+
+
+def _get_filler_enabled():
+    if FILLER_ENABLED != _INIT_FILLER_ENABLED:
+        return bool(FILLER_ENABLED)
+    return _env_flag("LOW_SIGNAL_FILLER", "1")
+
+
+def _get_extra_re():
+    global _EXTRA_RE_CACHE
+    if EXTRA_RE is not _INIT_EXTRA_RE:
+        return EXTRA_RE
+    src = _env_str("LOW_SIGNAL_EXTRA_RE", "")
+    if src == _EXTRA_RE_CACHE[0]:
+        return _EXTRA_RE_CACHE[1]
+    try:
+        compiled = re.compile(src, re.IGNORECASE) if src else None
+    except re.error:
+        compiled = None
+    _EXTRA_RE_CACHE = (src, compiled)
+    return compiled
 
 
 def _is_noise_char(ch):
@@ -81,9 +124,10 @@ def is_filler_only(text):
     core = strip_noise_chars(_FACE_PLACEHOLDER_RE.sub("", text or ""))
     if not core:
         return True
-    if FILLER_ENABLED and FILLER_ONLY_RE.match(core):
+    if _get_filler_enabled() and FILLER_ONLY_RE.match(core):
         return True
-    if EXTRA_RE is not None and EXTRA_RE.fullmatch(core):
+    extra_re = _get_extra_re()
+    if extra_re is not None and extra_re.fullmatch(core):
         return True
     return False
 

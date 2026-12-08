@@ -162,6 +162,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         is_ambient INTEGER NOT NULL DEFAULT 0,
         duration_ms INTEGER NOT NULL DEFAULT 0,
         response_len INTEGER NOT NULL DEFAULT 0,
+        batch_size INTEGER NOT NULL DEFAULT 1,
         external_key TEXT UNIQUE
     )
     """,
@@ -310,7 +311,8 @@ def _needs_init(path: str) -> bool:
             has_priority_ready = False
             if uv >= RUNTIME_SCHEMA_VERSION:
                 cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(worker_jobs)").fetchall()}
-                if "priority" in cols:
+                te_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(token_events)").fetchall()}
+                if "priority" in cols and "batch_size" in te_cols:
                     idx_row = conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_worker_jobs_claim'"
                     ).fetchone()
@@ -466,10 +468,13 @@ def _run_v2_migrations(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_worker_jobs_priority(conn: sqlite3.Connection) -> None:
-    """Idempotently ensure ``worker_jobs.priority`` column and ``idx_worker_jobs_claim`` index exist."""
+    """Idempotently ensure ``worker_jobs.priority``, ``token_events.batch_size``, and ``idx_worker_jobs_claim`` exist."""
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(worker_jobs)").fetchall()}
     if cols and "priority" not in cols:
         conn.execute("ALTER TABLE worker_jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 5")
+    te_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(token_events)").fetchall()}
+    if te_cols and "batch_size" not in te_cols:
+        conn.execute("ALTER TABLE token_events ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 1")
     idx_row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_worker_jobs_claim'"
     ).fetchone()
@@ -558,3 +563,23 @@ def write_tx(db_path: Optional[str] = None) -> Iterator[sqlite3.Connection]:
     resolved = init_db(db_path)
     with _sql.write_tx(resolved) as conn:
         yield conn
+
+
+def get_meta(key: str, *, db_path: Optional[str] = None) -> str:
+    k = str(key or "").strip()
+    if not k:
+        return ""
+    with read_conn(db_path) as conn:
+        row = conn.execute("SELECT value FROM meta_kv WHERE key = ?", (k,)).fetchone()
+        return str(row[0] or "") if row else ""
+
+
+def set_meta(key: str, value: str, *, db_path: Optional[str] = None) -> None:
+    k = str(key or "").strip()
+    if not k:
+        return
+    with write_tx(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta_kv(key, value, updated_at) VALUES (?, ?, ?)",
+            (k, str(value or ""), int(time.time())),
+        )

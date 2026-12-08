@@ -51,6 +51,16 @@ _PRIVILEGED_SECRET_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _HOME_ENV_KEYS = frozenset({"HOME", "USER", "LOGNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"})
+EXTERNAL_ENV_KEYS_VAR = "HAKIMI_EXTERNAL_ENV_KEYS"
+_RUNNER_RUNTIME_ENV_KEYS = frozenset({
+    "BOT_ENV_FILE",
+    "RUNTIME_DB_PATH",
+    "HAKIMI_DISABLE_HOST_CUSTOM_PLUGINS",
+    "HAKIMI_EXTERNAL_ENV_KEYS",
+    "PYTHONUTF8",
+    "PYTHONUNBUFFERED",
+    "PYTHONPATH",
+})
 _PARSE_FILE_CACHE_LOCK = threading.Lock()
 _PARSE_FILE_CACHE: Dict[str, tuple[tuple[int, int, int], Dict[str, str]]] = {}
 _PARSE_FILE_CACHE_MAX = 64
@@ -118,23 +128,23 @@ def safe_float(value: Any, default: float = 0.0, *, min_val: Optional[float] = N
 
 
 def env_bool(name: str, default: bool = False, *, env: Optional[Mapping[str, str]] = None) -> bool:
-    src = os.environ if env is None else env
+    src = snapshot_env() if env is None else env
     raw = src.get(name)
     return bool(default) if (raw is None or not str(raw).strip()) else coerce_bool(raw, default)
 
 
 def env_int(name: str, default: int = 0, *, min_val: Optional[int] = None, max_val: Optional[int] = None, env: Optional[Mapping[str, str]] = None) -> int:
-    src = os.environ if env is None else env
+    src = snapshot_env() if env is None else env
     return safe_int(src.get(name), default, min_val=min_val, max_val=max_val)
 
 
 def env_float(name: str, default: float = 0.0, *, min_val: Optional[float] = None, max_val: Optional[float] = None, env: Optional[Mapping[str, str]] = None) -> float:
-    src = os.environ if env is None else env
+    src = snapshot_env() if env is None else env
     return safe_float(src.get(name), default, min_val=min_val, max_val=max_val)
 
 
 def get_str(name: str, default: str = "", *, env: Optional[Mapping[str, str]] = None) -> str:
-    src = os.environ if env is None else env
+    src = snapshot_env() if env is None else env
     raw = src.get(name)
     return str(raw).strip() if (raw is not None and str(raw).strip()) else str(default)
 
@@ -233,15 +243,36 @@ def load_env(path: Optional[str] = None, *, override: bool = False) -> Mapping[s
     return types.MappingProxyType(parsed)
 
 
+def overlay_external_env(
+    file_env: Mapping[str, str],
+    proc_env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """Merge ``bot.env`` values with genuine external process environment overrides.
+
+    When ``HAKIMI_EXTERNAL_ENV_KEYS`` is present in ``proc_env``, ONLY keys recorded as
+    externally inherited (plus runner runtime keys) override ``bot.env`` or remain visible
+    after being deleted from ``bot.env``.
+    """
+    merged = dict(file_env or {})
+    pe = os.environ if proc_env is None else proc_env
+    if EXTERNAL_ENV_KEYS_VAR in pe:
+        allowed = set(split_csv(pe.get(EXTERNAL_ENV_KEYS_VAR, ""))) | _RUNNER_RUNTIME_ENV_KEYS
+        for k, v in pe.items():
+            if k in allowed:
+                merged[k] = v
+    else:
+        merged.update(pe)
+    return merged
+
+
 def snapshot_env(path: Optional[str] = None) -> Mapping[str, str]:
-    """Return an immutable ``MappingProxyType`` merging ``bot.env`` defaults with live ``os.environ``."""
-    merged = parse_file(path)
-    merged.update(os.environ)
+    """Return an immutable ``MappingProxyType`` merging ``bot.env`` with external ``os.environ`` overrides."""
+    merged = overlay_external_env(parse_file(path))
     return types.MappingProxyType(merged)
 
 
 def resolve_internal_ipc_secret(*, fallback_napcat: bool = True, env: Optional[Mapping[str, str]] = None) -> str:
-    src = os.environ if env is None else env
+    src = snapshot_env() if env is None else env
     sec = str(src.get("INTERNAL_IPC_SECRET") or "").strip()
     if sec:
         return sec
@@ -252,13 +283,13 @@ def resolve_internal_ipc_secret(*, fallback_napcat: bool = True, env: Optional[M
 
 def resolve_core_engine(env: Optional[Mapping[str, str]] = None) -> str:
     """Return active engine mode: ``'native'`` or ``'cc_connect'`` (authoritative default: ``'native'``)."""
-    src = os.environ if env is None else env
+    src = snapshot_env() if env is None else env
     raw = str(src.get("CORE_ENGINE") or "native").strip().lower()
     return "cc_connect" if raw in ("cc_connect", "cc-connect", "legacy") else "native"
 
 
 def resolve_runtime_db_path(project_dir: str = PROJECT_DIR, *, env: Optional[Mapping[str, str]] = None) -> str:
-    src = os.environ if env is None else env
+    src = snapshot_env() if env is None else env
     ov = str(src.get("RUNTIME_DB_PATH") or "").strip()
     if ov:
         return os.path.abspath(os.path.expanduser(ov))
@@ -277,7 +308,7 @@ def resolve_python_bin(project_dir: str = PROJECT_DIR) -> str:
 
 
 def resolve_agy_bin(*, env: Optional[Mapping[str, str]] = None) -> str:
-    src = os.environ if env is None else env
+    src = snapshot_env() if env is None else env
     raw = str(src.get("AGY_BIN") or "").strip()
     if raw:
         expanded = os.path.expanduser(raw)
@@ -292,7 +323,7 @@ def resolve_agy_bin(*, env: Optional[Mapping[str, str]] = None) -> str:
 
 
 def resolve_bot_agy_home(*, env: Optional[Mapping[str, str]] = None) -> str:
-    src = os.environ if env is None else env
+    src = snapshot_env() if env is None else env
     raw = str(src.get("BOT_AGY_HOME") or "").strip()
     if not raw:
         return ""

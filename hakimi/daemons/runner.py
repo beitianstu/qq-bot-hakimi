@@ -80,11 +80,7 @@ def native_paths(project_dir: str) -> Dict[str, str]:
 
 
 def resolve_core_engine(project_dir: str) -> str:
-    file_env = _env.parse_file(os.path.join(os.path.abspath(project_dir), "bot.env"))
-    merged = dict(os.environ)
-    for k, v in file_env.items():
-        if k and v is not None and str(v).strip() != "":
-            merged[k] = str(v)
+    merged = _env.snapshot_env(os.path.join(os.path.abspath(project_dir), "bot.env"))
     return _env.resolve_core_engine(merged)
 
 
@@ -239,8 +235,8 @@ def _core_api_request(
     timeout: float = 4.0,
 ) -> Optional[Dict[str, Any]]:
     p = native_paths(project_dir)
-    env = _env.parse_file(p["env"])
-    port = int(env.get("CORE_API_PORT") or os.environ.get("CORE_API_PORT") or 9820)
+    env = _env.snapshot_env(p["env"])
+    port = _env.env_int("CORE_API_PORT", 9820, env=env)
     token = str(env.get("CORE_API_TOKEN") or "").strip()
     if not token and os.path.isfile(p["core_token"]):
         try:
@@ -297,11 +293,16 @@ def _spawn_daemon(
 def _build_daemon_env(project_dir: str) -> Dict[str, str]:
     root = os.path.abspath(project_dir)
     env = dict(os.environ)
-    env_cfg = _env.parse_file(os.path.join(root, "bot.env"))
-    for k, v in env_cfg.items():
-        # SYS-M9: never allow bot.env to inject dangerous loader/interpreter env keys
-        if k and v is not None and not _env.is_dangerous_env_key(k):
-            env[k] = str(v)
+    # Record genuine externally inherited env keys BEFORE adding runner runtime vars.
+    # Never inject bot.env config keys into child os.environ so hot-reloading bot.env
+    # works immediately in core, worker, and memory_engine without restarting.
+    if _env.EXTERNAL_ENV_KEYS_VAR in env:
+        ext_keys = str(env.get(_env.EXTERNAL_ENV_KEYS_VAR) or "")
+    else:
+        ext_keys = ",".join(
+            sorted(k for k in env.keys() if k and k != _env.EXTERNAL_ENV_KEYS_VAR)
+        )
+    env[_env.EXTERNAL_ENV_KEYS_VAR] = ext_keys
     env["BOT_ENV_FILE"] = os.path.join(root, "bot.env")
     env["HAKIMI_DISABLE_HOST_CUSTOM_PLUGINS"] = "1"
     env["PYTHONUTF8"] = "1"
@@ -314,6 +315,29 @@ def _build_daemon_env(project_dir: str) -> Dict[str, str]:
         pp_parts.append(cur_pp)
     env["PYTHONPATH"] = os.pathsep.join(pp_parts)
     return env
+
+
+def _send_system_notification(title: str, message: str, *, timeout: float = 2.0) -> bool:
+    """Best-effort desktop notification on macOS (bounded 2s timeout, swallows errors).
+
+    On Windows / Linux / Docker headless environments this is a safe no-op (logs + WebUI banner handle alerting).
+    """
+    if sys.platform != "darwin":
+        return False
+    safe_title = str(title or "哈基米机器人").replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")[:120]
+    safe_msg = str(message or "").replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")[:240]
+    script = f'display notification "{safe_msg}" with title "{safe_title}"'
+    try:
+        res = subprocess.run(
+            ["osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=max(0.5, float(timeout)),
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def _ensure_legacy_migrated(project_dir: str) -> None:
@@ -426,6 +450,8 @@ def supervise_native_bot(
     worker_cmd: Optional[List[str]] = None,
     core_cmd: Optional[List[str]] = None,
     stop_event: Optional[threading.Event] = None,
+    offline_check_interval: float = 30.0,
+    offline_alert_threshold_secs: float = 600.0,
 ) -> int:
     """Supervise ``hakimi-worker`` + ``hakimi-core`` with per-child crash-restart backoff and graceful shutdown."""
     p = native_paths(project_dir)
@@ -536,6 +562,13 @@ def supervise_native_bot(
             pass
 
     eff_poll = max(0.02, float(poll_interval))
+    last_offline_check = time.monotonic()
+    offline_since: Optional[float] = None
+    offline_notified = False
+    last_offline_notify_at = 0.0
+    offline_reason_last = ""
+    core_api_fail_streak = 0
+    core_child = children[1]
     try:
         for ch in children:
             if stop_ev.is_set() or os.path.isfile(p["stop_supervisor"]):
@@ -601,6 +634,62 @@ def supervise_native_bot(
                             p["supervisor_log"],
                             f"{ch.name} respawn failed ({_san.sanitize_error_text(exc)}); retrying in {delay:.2f}s",
                         )
+
+            # Periodic offline watchdog (checks dead core, hung core API >=3x, OR core API reporting offline >= threshold)
+            if (
+                not stop_ev.is_set()
+                and offline_check_interval > 0
+                and (now - last_offline_check) >= float(offline_check_interval)
+            ):
+                last_offline_check = now
+                core_dead = core_child.proc is None or core_child.proc.poll() is not None
+                cur_offline_reason = ""
+                probe_inconclusive = False
+                if core_dead:
+                    core_api_fail_streak = 0
+                    cur_offline_reason = "core_not_running"
+                else:
+                    snap = _core_api_request(p["root"], "GET", "/api/core/status", timeout=2.0)
+                    if isinstance(snap, dict):
+                        core_api_fail_streak = 0
+                        if snap.get("offline_alert") is True or snap.get("napcat_online") is False:
+                            cur_offline_reason = str(snap.get("offline_reason") or "napcat_offline")
+                    else:
+                        core_api_fail_streak += 1
+                        if core_api_fail_streak >= 3:
+                            cur_offline_reason = "core_api_unreachable"
+                        else:
+                            probe_inconclusive = True
+                if cur_offline_reason:
+                    if offline_since is None:
+                        offline_since = now
+                    offline_reason_last = cur_offline_reason
+                    down_secs = now - offline_since
+                    if down_secs >= float(offline_alert_threshold_secs) and (
+                        (not offline_notified) or (now - last_offline_notify_at) >= 1800.0
+                    ):
+                        offline_notified = True
+                        last_offline_notify_at = now
+                        mins = max(1, int(down_secs // 60))
+                        alert_msg = (
+                            f"ERROR: bot offline watchdog triggered ({cur_offline_reason}, duration={int(down_secs)}s / ~{mins}m)"
+                        )
+                        _append_supervisor_log(p["supervisor_log"], alert_msg)
+                        _send_system_notification(
+                            "哈基米机器人离线提醒",
+                            f"已连续离线约 {mins} 分钟（原因：{cur_offline_reason}），请检查 QQ/NapCat 或核心进程。",
+                        )
+                elif not probe_inconclusive:
+                    if offline_notified:
+                        down_secs = int(max(0.0, now - (offline_since or now)))
+                        _append_supervisor_log(
+                            p["supervisor_log"],
+                            f"INFO: bot offline watchdog recovered (previous={offline_reason_last}, down={down_secs}s)",
+                        )
+                        _send_system_notification("哈基米机器人已恢复在线", f"离线上报已清除（持续约 {max(1, down_secs // 60)} 分钟）。")
+                    offline_since = None
+                    offline_notified = False
+                    offline_reason_last = ""
 
             stop_ev.wait(timeout=eff_poll)
         return 0
@@ -685,7 +774,8 @@ def start_native_bot(
 
     py_bin = _env.resolve_python_bin(p["root"])
     env = _build_daemon_env(p["root"])
-    core_port = int(env.get("CORE_API_PORT") or 9820)
+    snap_env = _env.snapshot_env(p["env"])
+    core_port = _env.env_int("CORE_API_PORT", 9820, env=snap_env)
 
     sproc = _spawn_daemon(
         [py_bin, "-m", "hakimi.daemons.runner", "supervise", "--project-dir", p["root"]],
@@ -857,8 +947,8 @@ def reload_native_core(project_dir: str) -> Tuple[bool, str]:
 
 def native_status(project_dir: str) -> Dict[str, Any]:
     p = native_paths(project_dir)
-    env = _env.parse_file(p["env"])
-    core_port = int(env.get("CORE_API_PORT") or os.environ.get("CORE_API_PORT") or 9820)
+    env = _env.snapshot_env(p["env"])
+    core_port = _env.env_int("CORE_API_PORT", 9820, env=env)
     sup_pid = _is_role_alive(p["pid_supervisor"], role_substr=_SUPERVISOR_ROLE_MARKERS, project_dir=p["root"])
     core_pid = _is_role_alive(p["pid_core"], role_substr="hakimi.daemons.core", project_dir=p["root"])
     worker_pid = _is_role_alive(p["pid_worker"], role_substr="hakimi.daemons.worker", project_dir=p["root"])

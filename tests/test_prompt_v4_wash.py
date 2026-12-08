@@ -377,7 +377,7 @@ class TestGuardrail2V4ConstitutionSkillCardsAndSecurity(IsolatedProjectMixin, un
         self.assertIsNone(res_empty)
         m_open.assert_not_called()
 
-        # setup_wizard preserves V4 rollover & router env keys
+        # setup_wizard preserves rollover & router env keys
         wiz_rendered = setup_wizard.render_bot_env(
             os.path.dirname(self.paths["memory_db"]),
             "10000009",
@@ -387,18 +387,18 @@ class TestGuardrail2V4ConstitutionSkillCardsAndSecurity(IsolatedProjectMixin, un
             "/bin/agy",
             existing_env={
                 "BOT_PROMPT_MODE": "v4",
-                "BOT_ROLLOVER_TURNS": "25",
-                "BOT_ROLLOVER_KEEP_RECENT": "6",
-                "BOT_ROLLOVER_MAX_TOKENS": "32000",
+                "ROLLOVER_TURNS": "25",
+                "ROLLOVER_CTX": "32000",
+                "ROLLOVER_SUMMARY_MAX_CHARS": "900",
                 "BOT_ROUTER_URL": "http://127.0.0.1:8080/v1",
                 "BOT_ROUTER_MODEL": "tiny-router",
                 "BOT_ROUTER_API_KEY": "secret-router-key",
             },
         )
         self.assertIn("BOT_PROMPT_MODE=v4", wiz_rendered)
-        self.assertIn("BOT_ROLLOVER_TURNS=25", wiz_rendered)
-        self.assertIn("BOT_ROLLOVER_KEEP_RECENT=6", wiz_rendered)
-        self.assertIn("BOT_ROLLOVER_MAX_TOKENS=32000", wiz_rendered)
+        self.assertIn("ROLLOVER_TURNS=25", wiz_rendered)
+        self.assertIn("ROLLOVER_CTX=32000", wiz_rendered)
+        self.assertIn("ROLLOVER_SUMMARY_MAX_CHARS=900", wiz_rendered)
         self.assertIn("BOT_ROUTER_URL=http://127.0.0.1:8080/v1", wiz_rendered)
         self.assertIn("BOT_ROUTER_MODEL=tiny-router", wiz_rendered)
         self.assertIn("BOT_ROUTER_API_KEY=secret-router-key", wiz_rendered)
@@ -1992,7 +1992,7 @@ class TestV4PromptAuditOptimizations(IsolatedProjectMixin, unittest.TestCase):
             t1, t2 = f1.read(), f2.read()
         self.assertEqual(t1, t2)
         self.assertIn("BOT_PROMPT_MODE=v4\n", t1)
-        self.assertIn("BOT_LEAN_AGENT=1\n", t1)
+        self.assertIn("ROLLOVER_TURNS=30\n", t1)
         self.assertIn("MEMORY_AGY_TRANSPORT=acp\n", t1)
 
         wiz = setup_wizard.render_bot_env(
@@ -2005,11 +2005,11 @@ class TestV4PromptAuditOptimizations(IsolatedProjectMixin, unittest.TestCase):
             existing_env={},
         )
         self.assertIn("BOT_PROMPT_MODE=v4", wiz)
-        self.assertIn("BOT_LEAN_AGENT=1", wiz)
+        self.assertIn("ROLLOVER_TURNS=30", wiz)
         self.assertIn("MEMORY_AGY_TRANSPORT=acp", wiz)
 
         self.assertEqual(config_schema._SCHEMA_BY_KEY["BOT_PROMPT_MODE"]["default"], "v4")
-        self.assertEqual(config_schema._SCHEMA_BY_KEY["BOT_LEAN_AGENT"]["default"], "1")
+        self.assertEqual(config_schema._SCHEMA_BY_KEY["ROLLOVER_TURNS"]["default"], "30")
         self.assertEqual(config_schema._SCHEMA_BY_KEY["MEMORY_AGY_TRANSPORT"]["default"], "acp")
 
 

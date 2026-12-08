@@ -501,7 +501,7 @@ class TestAuditRegressions(IsolatedProjectMixin, unittest.TestCase):
         self.assertEqual(sec["note"], 'hello "world"\nline2')
         self.assertEqual(sec["raw"], "literal # not comment\n")
 
-        # 2. setup_wizard.render_bot_env preserves BOT_SILENCE_JUDGE_* & new keys
+        # 2. setup_wizard.render_bot_env preserves active keys and drops deprecated dead keys
         rendered = setup_wizard.render_bot_env(
             project_dir=self.tmp_dir,
             bot_qq="100008888",
@@ -511,18 +511,16 @@ class TestAuditRegressions(IsolatedProjectMixin, unittest.TestCase):
             agy_bin="/usr/local/bin/agy",
             existing_env={
                 "BOT_SILENCE_JUDGE_MODE": "shadow",
-                "BOT_SILENCE_JUDGE_MODEL": "gemini-flash",
                 "BOT_AGY_HOME": "/tmp/custom_agy",
                 "BOT_LEAN_AGENT": "1",
-                "BOT_LEAN_AGENT_ONLY": "123456",
+                "ROLLOVER_TURNS": "25",
                 "MEMORY_AGY_TRANSPORT": "acp",
             },
         )
-        self.assertIn("BOT_SILENCE_JUDGE_MODE=shadow", rendered)
-        self.assertIn("BOT_SILENCE_JUDGE_MODEL=gemini-flash", rendered)
+        self.assertNotIn("BOT_SILENCE_JUDGE_MODE=", rendered)
+        self.assertNotIn("BOT_LEAN_AGENT=", rendered)
         self.assertIn("BOT_AGY_HOME=/tmp/custom_agy", rendered)
-        self.assertIn("BOT_LEAN_AGENT=1", rendered)
-        self.assertIn("BOT_LEAN_AGENT_ONLY=123456", rendered)
+        self.assertIn("ROLLOVER_TURNS=25", rendered)
         self.assertIn("MEMORY_AGY_TRANSPORT=acp", rendered)
 
         # 3. build_packages catches secrets even in non-UTF-8 (latin-1) files

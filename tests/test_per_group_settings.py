@@ -153,7 +153,7 @@ class TestBotPermissionsPerGroup(unittest.TestCase, _IsolatedPolicyMixin):
             },
             "listening": {
                 "ambient_listen": False,
-                "guard_ambient_gap_secs": 999,  # clamped to 600
+                "ambient_min_gap_secs": 9999,  # clamped to 3600
                 "unknown_key": 123,
             },
             "overrides": {
@@ -167,7 +167,7 @@ class TestBotPermissionsPerGroup(unittest.TestCase, _IsolatedPolicyMixin):
         self.assertEqual(g1["admins"], ["200001", "300001"])
         self.assertEqual(g1["limits"], {"max_at_per_msg": 10, "max_actions_per_turn": 1})
         self.assertNotIn("allowed_local_image_dirs", g1["limits"])
-        self.assertEqual(g1["listening"], {"ambient_listen": False, "guard_ambient_gap_secs": 600})
+        self.assertEqual(g1["listening"], {"ambient_listen": False, "ambient_min_gap_secs": 3600})
         self.assertNotIn("admin_dm_local_tools", g1["overrides"])
         self.assertEqual(g1["overrides"]["poke"], {"enabled": False})
 
@@ -233,7 +233,7 @@ class TestBotPermissionsPerGroup(unittest.TestCase, _IsolatedPolicyMixin):
         pol["groups"]["100001"] = {
             "listening": {
                 "ambient_listen": False,
-                "guard_ambient_gap_secs": 9999,
+                "ambient_min_gap_secs": 9999,
             }
         }
         pol["groups"]["100002"] = {
@@ -253,7 +253,7 @@ class TestBotPermissionsPerGroup(unittest.TestCase, _IsolatedPolicyMixin):
         )
         self.assertTrue(r1["global_values"]["ambient_listen"])
         self.assertFalse(r1["values"]["ambient_listen"])
-        self.assertEqual(r1["values"]["guard_ambient_gap_secs"], 600)
+        self.assertEqual(r1["values"]["ambient_min_gap_secs"], 3600)
         self.assertEqual(r1["sources"]["ambient_listen"], "group:100001")
 
         # Case 2: global env OFF + plugin OFF, group 100002 explicitly ON
@@ -494,7 +494,7 @@ class TestWebUIPerGroupAPIAndPackaging(unittest.TestCase, _IsolatedPolicyMixin):
             self.assertIn("listening_presets", payload)
             self.assertIn("group_limit_specs", payload)
             self.assertIn("global_listening", payload)
-            self.assertEqual(len(payload["listening_specs"]), 18)
+            self.assertEqual(len(payload["listening_specs"]), 12)
             self.assertEqual(len(payload["group_limit_specs"]), 5)
 
             # PUT full per-group config
@@ -507,7 +507,7 @@ class TestWebUIPerGroupAPIAndPackaging(unittest.TestCase, _IsolatedPolicyMixin):
                     "admins": ["200001", "200002"],
                     "overrides": {"poke": {"enabled": False}},
                     "limits": {"max_at_per_msg": 2},
-                    "listening": {"ambient_listen": False, "guard_ambient_gap_secs": 45},
+                    "listening": {"ambient_listen": False, "ambient_min_gap_secs": 45},
                 },
             )
             self.assertEqual(st2, 200)
@@ -516,7 +516,7 @@ class TestWebUIPerGroupAPIAndPackaging(unittest.TestCase, _IsolatedPolicyMixin):
             self.assertEqual(grp["admins"], ["200001", "200002"])
             self.assertEqual(grp["overrides"], {"poke": {"enabled": False}})
             self.assertEqual(grp["limits"], {"max_at_per_msg": 2})
-            self.assertEqual(grp["listening"], {"ambient_listen": False, "guard_ambient_gap_secs": 45})
+            self.assertEqual(grp["listening"], {"ambient_listen": False, "ambient_min_gap_secs": 45})
 
             # Partial PUT (only overrides) preserves enabled, admins, limits, listening!
             st3, res3 = req(
@@ -529,7 +529,7 @@ class TestWebUIPerGroupAPIAndPackaging(unittest.TestCase, _IsolatedPolicyMixin):
             self.assertFalse(grp3["enabled"])
             self.assertEqual(grp3["admins"], ["200001", "200002"])
             self.assertEqual(grp3["limits"], {"max_at_per_msg": 2})
-            self.assertEqual(grp3["listening"], {"ambient_listen": False, "guard_ambient_gap_secs": 45})
+            self.assertEqual(grp3["listening"], {"ambient_listen": False, "ambient_min_gap_secs": 45})
             self.assertEqual(grp3["overrides"], {"at_member": {"enabled": False}})
 
             # DELETE resets cleanly

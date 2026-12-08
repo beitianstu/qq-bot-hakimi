@@ -723,9 +723,15 @@ def ensure_schema(
 ) -> None:
     """Create Schema v5 tables/indexes and atomically migrate v2/v3/v4 DBs inside ``BEGIN IMMEDIATE``."""
     attempts = max(1, int(retries))
-    eff_bot_qq = normalize.sanitize_uid(
-        os.environ.get("BOT_QQ_ID", "") if bot_qq_id is None else bot_qq_id
-    )
+    if bot_qq_id is None:
+        try:
+            from hakimi.infra import env as _h_env
+            raw_bot_qq = _h_env.snapshot_env().get("BOT_QQ_ID", "")
+        except Exception:
+            raw_bot_qq = os.environ.get("BOT_QQ_ID", "")
+    else:
+        raw_bot_qq = bot_qq_id
+    eff_bot_qq = normalize.sanitize_uid(raw_bot_qq)
 
     for attempt in range(attempts):
         started = False

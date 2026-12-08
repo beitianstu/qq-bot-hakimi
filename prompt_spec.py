@@ -730,11 +730,14 @@ def render_v4_status_header(
     meme_denied: bool = False,
     poke_denied: bool = False,
     allow_lookup: bool = True,
+    batch_size: int = 1,
+    batch_distinct_senders: int = 1,
 ) -> str:
     """Render a clean human-readable V4 status header without cryptic letter codes (<= 60 chars for status line).
 
     When ``allow_lookup=False``, appends an explicit trusted directive forbidding ``<lookup>`` and ``qq_lookup`` for this turn.
     """
+    _ = batch_size
     scene_prefix = "群" if is_group else "私"
     clean_mode = (mode_label or ("潜水" if is_group else "对话")).replace("⟦", "").replace("⟧", "").replace("｜", "")
     if clean_mode == "管理员点名":
@@ -765,6 +768,16 @@ def render_v4_status_header(
         role_short += "+T"
     if deny_tags:
         role_short += deny_tags
+
+    distinct_senders = int(batch_distinct_senders or 1)
+    if is_group and distinct_senders >= 2:
+        header = f"⟦{scene_part}｜{distinct_senders}人·{role_short}⟧"
+        if len(header) > V2_STATUS_HEADER_MAX_CHARS:
+            header = header[: V2_STATUS_HEADER_MAX_CHARS - 1] + "⟧"
+        if not allow_lookup:
+            return f"{header}\n{_V4_NO_LOOKUP_DIRECTIVE}"
+        return header
+
     uid = re.sub(r"[^0-9A-Za-z_-]", "", str(sender_id or ""))[:14] or "?"
 
     fixed_len = len(f"⟦{scene_part}｜({uid})·{role_short}⟧")

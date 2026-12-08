@@ -138,7 +138,6 @@ const TOML_SPECS = [
 ];
 
 const THOUGHT_KEYS = new Set([
-  'AGY_LURK_THOUGHT_LEVEL',
   'AGY_THOUGHT_LEVEL',
   'AGY_TASK_THOUGHT_LEVEL',
   'MEMORY_EFFORT',
@@ -159,11 +158,6 @@ const SEGMENT_SELECT_LABELS = {
     v4: 'v4 · 技能卡与洗白',
     full: 'full · 每轮全量',
   },
-  BOT_SILENCE_JUDGE_MODE: {
-    off: '关闭',
-    shadow: '影子观测',
-    active: '正式启用',
-  },
   MEMORY_AGY_TRANSPORT: {
     print: 'print · 旧版 CLI',
     acp: 'acp · 精简 ACP',
@@ -173,46 +167,41 @@ const SEGMENT_SELECT_LABELS = {
 const MODEL_PICKER_KEYS = new Set([
   'AGY_CHAT_MODEL',
   'MEMORY_MODEL',
-  'BOT_SILENCE_JUDGE_MODEL',
-]);
-
-// Keys the running wrapper re-reads from bot.env on the next turn: no restart needed
-// (mirrors HOT_RELOAD_ENV_KEYS in webui/config_schema.py).
-const HOT_RELOAD_KEYS = new Set([
-  'AGY_CHAT_MODEL',
 ]);
 
 const ENV_TAB_MAP = {
-  // 1. Listening & wakeup
+  // 1. Listening, wakeup, batch merge & multi-bubble reply
   GUARD_AMBIENT_LISTEN: 'listening',
-  GUARD_AMBIENT_GAP_SECS: 'listening',
-  GUARD_AMBIENT_TRAILING: 'listening',
-  GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS: 'listening',
-  GUARD_AMBIENT_MAX_AGE_SECS: 'listening',
-  GUARD_AMBIENT_BACKOFF: 'listening',
-  GUARD_AMBIENT_MAX_GAP_SECS: 'listening',
-  GUARD_AMBIENT_MAX_PER_HOUR: 'listening',
+  GUARD_AMBIENT_DAILY_LIMIT: 'listening',
+  GUARD_SOFT_CALL_WAKEUP: 'listening',
+  AMBIENT_MIN_GAP_SECS: 'listening',
+  ACTIVE_CONV_WINDOW_SECS: 'listening',
+  ACTIVE_CONV_MIN_GAP_SECS: 'listening',
   LOW_SIGNAL_FILLER: 'listening',
   GUARD_POKE_LISTEN: 'listening',
   GUARD_POKE_COOLDOWN_SECS: 'listening',
   GUARD_JOIN_LISTEN: 'listening',
   GUARD_JOIN_BATCH_SECS: 'listening',
   GUARD_JOIN_COOLDOWN_SECS: 'listening',
-  AMBIENT_MAX_PER_WINDOW: 'listening',
-  AMBIENT_WINDOW_SECS: 'listening',
-  AMBIENT_MIN_GAP_SECS: 'listening',
-  ACTIVE_CONV_WINDOW_SECS: 'listening',
-  ACTIVE_CONV_MIN_GAP_SECS: 'listening',
-  ACTIVE_CONV_MAX_PER_WINDOW: 'listening',
-  // 2. Media, image budget, repeat & forward
+  BATCH_MERGE_ENABLED: 'listening',
+  BATCH_MAX_ITEMS: 'listening',
+  BATCH_GATHER_MS: 'listening',
+  REPLY_MULTI_BUBBLE: 'listening',
+  REPLY_MAX_BUBBLES: 'listening',
+  REPLY_SINGLE_MAX_BUBBLES: 'listening',
+  REPLY_BUBBLE_GAP_MS: 'listening',
+  // 2. Media, stickers, repeat & forward
   VISION_QUOTED_IMAGES: 'media',
+  CONTEXT_MEDIA_V2: 'media',
+  UNSEEN_IMAGE_MAX: 'media',
+  CONTEXT_IMAGE_MAX_AGE_SECS: 'media',
   FORWARD_MSG_READ_ENABLED: 'media',
   FORWARD_MSG_READ_IMAGES: 'media',
-  GUARD_IMAGE_BUDGET: 'media',
-  GUARD_IMAGE_DEDUP_SECS: 'media',
-  GUARD_IMAGE_AMBIENT_WINDOW_SECS: 'media',
-  GUARD_IMAGE_AMBIENT_MAX: 'media',
-  LURK_IMAGE_MAX_DIM: 'media',
+  MAX_RAW_IMAGE_BYTES: 'media',
+  STICKER_MAX_TOTAL_BYTES: 'media',
+  STICKER_COLLECT_PER_CHAT_DAILY_LIMIT: 'media',
+  STICKER_COLLECT_PER_USER_DAILY_LIMIT: 'media',
+  STICKER_AUTO_APPROVE_NON_ADMIN: 'media',
   REPEAT_ENABLED: 'media',
   REPEAT_PHOTOS: 'media',
   REPEAT_MIN_COUNT: 'media',
@@ -222,63 +211,56 @@ const ENV_TAB_MAP = {
   REPEAT_BLOCK_WORDS: 'media',
   FORWARD_LONG_MSG_GROUP: 'media',
   FORWARD_LONG_MSG_DM: 'media',
+  FORWARD_LONG_MSG_CHARS: 'media',
   FORWARD_MIN_CHARS: 'media',
   FORWARD_MIN_LINES: 'media',
   FORWARD_NODE_MAX_CHARS: 'media',
   FORWARD_NICKNAME: 'media',
-  // 3. Naming, style & display
+  // 3. Naming & display
   BOT_CALL_NAMES: 'style',
   BOT_SOFT_CALL_CUES: 'style',
-  BOT_OVERUSED_MOTIFS: 'style',
-  BOT_OVERUSED_LOOKBACK: 'style',
-  BOT_CASUAL_MAX_CHARS: 'style',
-  BOT_FILLER_OPENER_LOOKBACK: 'style',
-  CC_SILENT_QUEUE_NOTICE: 'style',
-  CC_SILENT_AUTO_COMPRESS: 'style',
-  CC_SILENT_IDLE_RESET: 'style',
   ADMIN_DM_TURBO: 'style',
-  // 4. Reasoning, Prompt Diet & Silence Judge
+  // 4. Reasoning, unseen window, rollover & router
   AGY_CHAT_MODEL: 'reasoning',
-  AGY_LURK_THOUGHT_LEVEL: 'reasoning',
   AGY_THOUGHT_LEVEL: 'reasoning',
   AGY_TASK_THOUGHT_LEVEL: 'reasoning',
   BOT_PROMPT_MODE: 'reasoning',
-  BOT_ROLLOVER_TURNS: 'reasoning',
-  BOT_ROLLOVER_KEEP_RECENT: 'reasoning',
-  BOT_ROLLOVER_MAX_TOKENS: 'reasoning',
+  GROUP_HISTORY_COUNT: 'reasoning',
+  UNSEEN_WINDOW_ENABLED: 'reasoning',
+  GROUP_UNSEEN_MAX: 'reasoning',
+  ROLLOVER_TURNS: 'reasoning',
+  ROLLOVER_CTX: 'reasoning',
+  ROLLOVER_FORCE_TURNS: 'reasoning',
+  ROLLOVER_FORCE_CTX: 'reasoning',
+  ROLLOVER_IDLE_SECS: 'reasoning',
+  ROLLOVER_SUMMARY_MAX_CHARS: 'reasoning',
   BOT_ROUTER_URL: 'reasoning',
   BOT_ROUTER_MODEL: 'reasoning',
   BOT_ROUTER_API_KEY: 'reasoning',
-  BOT_PROMPT_REFRESH_TURNS: 'reasoning',
-  GROUP_HISTORY_COUNT: 'reasoning',
-  BOT_HISTORY_DELTA: 'reasoning',
-  BOT_SILENCE_JUDGE_MODE: 'reasoning',
-  BOT_SILENCE_JUDGE_MODEL: 'reasoning',
   MEMORY_MODEL: 'reasoning',
   MEMORY_EFFORT: 'reasoning',
   MEMORY_AGY_TRANSPORT: 'reasoning',
-  // 5. Architecture & isolation
+  // 5. Architecture, isolation & ACP pools
   BOT_AGY_HOME: 'architecture',
-  BOT_LEAN_AGENT: 'architecture',
-  BOT_LEAN_AGENT_ONLY: 'architecture',
-  // 6. Identity & system connection
+  BOT_MCP_PULL_ENABLED: 'architecture',
+  SANDBOX_ISOLATE_HOME: 'architecture',
+  WORKER_ACP_POOL_SIZE: 'architecture',
+  ACP_SESSIONS_PER_PROC: 'architecture',
+  // 6. Identity, connection & timeouts
   BOT_QQ_ID: 'system',
   ADMIN_QQ_IDS: 'system',
   GROUP_WHITELIST_ENABLED: 'system',
   GROUP_WHITELIST_IDS: 'system',
   IGNORED_BOT_QQ_IDS: 'system',
-  IGNORED_BOT_NAMES: 'system',
   UPSTREAM_ERROR_REPLY: 'system',
   NAPCAT_HTTP_URL: 'system',
   NAPCAT_WS_URL: 'system',
   NAPCAT_TOKEN: 'system',
-  GUARD_LISTEN_PORT: 'system',
-  GUARD_UDP_PORT: 'system',
-  GUARD_BUSY_TTL_SECS: 'system',
-  GUARD_DM_BUSY_TTL_SECS: 'system',
+  GROUP_TURN_TIMEOUT_SECS: 'system',
+  ADMIN_DM_TIMEOUT_SECS: 'system',
+  TOKEN_USAGE_RETENTION_DAYS: 'system',
   AGY_BIN: 'system',
   AGY_WORK_DIR: 'system',
-  CHAT_SANDBOX_DIR: 'system',
 };
 
 const MEMORY_COMMON_KEYS = new Set([
@@ -372,19 +354,10 @@ function numOr(val, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-const FULL_RESTART_GUARD_KEYS = new Set([
-  'GUARD_UDP_PORT',
-  'GUARD_LISTEN_PORT',
-]);
-
-function isWsGuardOnlyKey(key) {
-  if (FULL_RESTART_GUARD_KEYS.has(key)) return false;
-  return (
-    key.startsWith('GUARD_')
-    || key.startsWith('FORWARD_')
-    || key.startsWith('GROUP_WHITELIST_')
-    || key === 'VISION_QUOTED_IMAGES'
-  );
+function fieldNeedsRestart(field) {
+  if (!field) return true;
+  if (field.source === 'toml') return true;
+  return field.restart !== 'none';
 }
 
 export async function mount(container, ctx) {
@@ -517,11 +490,7 @@ export async function mount(container, ctx) {
             tab = 'system';
           }
         }
-        const zeroFallback = it.key === 'ACTIVE_CONV_MAX_PER_WINDOW'
-          ? { zero_label: '无限制', restore_default: 4 }
-          : null;
         list.push({
-          ...(zeroFallback || {}),
           ...it,
           source: 'env',
           tab,
@@ -570,14 +539,8 @@ export async function mount(container, ctx) {
         items.push({ field: f, from: base, to: cur });
       }
     }
-    const envKeys = Object.keys(envChanged);
-    const tomlKeys = Object.keys(tomlChanged);
-    const restartEnvKeys = envKeys.filter((k) => !HOT_RELOAD_KEYS.has(k));
-    let scope = 'none';
-    if (tomlKeys.length > 0) scope = 'full';
-    else if (restartEnvKeys.length > 0) {
-      scope = restartEnvKeys.every(isWsGuardOnlyKey) ? 'ws-guard' : 'full';
-    }
+    const needsRestart = items.some(({ field }) => fieldNeedsRestart(field));
+    const scope = items.length === 0 ? 'none' : (needsRestart ? 'full' : 'none');
     return { envChanged, tomlChanged, items, total: items.length, scope };
   }
 
@@ -616,11 +579,10 @@ export async function mount(container, ctx) {
     }
 
     const isHotOnly = diff.scope === 'none';
-    const isCoreReloadOnly = diff.scope === 'ws-guard';
-    const primaryLabel = isHotOnly ? '保存并生效' : isCoreReloadOnly ? '保存并热重载 hakimi-core' : '保存并重启机器人';
+    const primaryLabel = isHotOnly ? '保存并生效' : '保存并重启机器人';
     const scopeHint = isHotOnly
-      ? '保存后下一条消息起生效，无需重启'
-      : isCoreReloadOnly ? '保存后热重载 hakimi-core 即可生效' : '需要重启机器人才能完全生效';
+      ? '保存后立即生效，无需重启'
+      : '包含启动期配置，需要重启机器人才能完全生效';
 
     root.innerHTML = `
       <div class="sticky-action-bar">
@@ -660,7 +622,7 @@ export async function mount(container, ctx) {
     });
     root.querySelector('#set-save-only-btn')?.addEventListener('click', () => saveChanges('none'));
     root.querySelector('#set-save-apply-btn')?.addEventListener('click', () => {
-      saveChanges(isHotOnly ? 'none' : isCoreReloadOnly ? 'reload-core' : 'restart-bot');
+      saveChanges(isHotOnly ? 'none' : 'restart-bot');
     });
   }
 
@@ -696,12 +658,14 @@ export async function mount(container, ctx) {
       const ctrl = res?.control_result;
       if (ctrl && ctrl.ok === false) {
         showToast(`配置已保存，但重启失败: ${ctrl.error || ctrl.message}`, 'warning');
-      } else if (applyRestart === 'reload-core' || applyRestart === 'ws-guard') {
+      } else if (applyRestart === 'reload-core') {
         showToast(`已保存 ${totalCount} 项配置并热重载 hakimi-core`, 'success');
       } else if (applyRestart === 'restart-bot') {
         showToast(`已保存 ${totalCount} 项配置并平滑重启机器人`, 'success');
+      } else if (res?.restart_scope === 'none') {
+        showToast(`已保存 ${totalCount} 项配置，已生效`, 'success');
       } else {
-        showToast(`已保存 ${totalCount} 项配置到磁盘`, 'success');
+        showToast(`已保存 ${totalCount} 项配置到磁盘（重启后生效）`, 'success');
       }
       await loadAll({ keepTab: true, wbOverride: res?.state || null });
       ctx.refreshGlobalStatus?.({ silent: true });
@@ -767,11 +731,9 @@ export async function mount(container, ctx) {
           ? wbData.memory_model_options
           : ['gemini-4-neon', 'gemini-3-flash', 'gemini-2.5-pro', 'gemini-2.5-flash']);
       const cur = String(val || '');
-      const inheritLabel = isChatModel ? 'agy 默认'
-        : field.key === 'BOT_SILENCE_JUDGE_MODEL' ? '沿用记忆模型' : '';
+      const inheritLabel = isChatModel ? 'agy 默认' : '';
       const allowInherit = Boolean(inheritLabel);
-      const placeholder = isChatModel ? '留空则用 agy 默认，或输入模型系列 ID'
-        : allowInherit ? '留空则沿用 MEMORY_MODEL，或输入模型 ID' : '或输入自定义模型 ID';
+      const placeholder = isChatModel ? '留空则用 agy 默认，或输入模型系列 ID' : '或输入自定义模型 ID';
       controlHtml = `
         <div class="stack-sm" style="width:100%;">
           <div class="filter-pills">
@@ -858,24 +820,17 @@ export async function mount(container, ctx) {
 
   function renderPacingSummary() {
     const ambientOn = toBool(draftEnv.GUARD_AMBIENT_LISTEN);
-    const trailingOn = toBool(draftEnv.GUARD_AMBIENT_TRAILING ?? '1');
     const pokeOn = toBool(draftEnv.GUARD_POKE_LISTEN ?? '1');
     const pokeCd = numOr(draftEnv.GUARD_POKE_COOLDOWN_SECS, 15);
     const joinOn = toBool(draftEnv.GUARD_JOIN_LISTEN ?? '1');
     const joinCd = numOr(draftEnv.GUARD_JOIN_COOLDOWN_SECS, 60);
     const reqMention = toBool(draftToml.require_mention);
-    const winMin = Math.max(1, Math.round(numOr(draftEnv.AMBIENT_WINDOW_SECS, 600) / 60));
-    const maxBubble = numOr(draftEnv.AMBIENT_MAX_PER_WINDOW, 4);
-    const minGap = numOr(draftEnv.AMBIENT_MIN_GAP_SECS, 45);
+    const minGap = numOr(draftEnv.AMBIENT_MIN_GAP_SECS, 120);
     const acWin = numOr(draftEnv.ACTIVE_CONV_WINDOW_SECS, 60);
-    const acMax = numOr(draftEnv.ACTIVE_CONV_MAX_PER_WINDOW, 4);
-    const bubbleText = maxBubble > 0
-      ? `每 ${winMin} 分钟最多主动冒泡 ${maxBubble} 次`
-      : '主动冒泡次数不限';
-    const acText = acMax > 0
-      ? `热聊 ${acWin}s 内最多追问 ${acMax} 次`
-      : `热聊 ${acWin}s 内追问不限次数`;
-    const trailingText = trailingOn ? '尾沿补看已开' : '尾沿补看已关';
+    const acGap = numOr(draftEnv.ACTIVE_CONV_MIN_GAP_SECS, 10);
+    const dailyCap = numOr(draftEnv.GUARD_AMBIENT_DAILY_LIMIT, 300);
+    const dailyText = dailyCap > 0 ? `每日不 @ 上限 ${dailyCap} 次` : '每日不 @ 次数不限';
+    const acText = acWin > 0 ? `续聊 ${acWin}s 内每 ${acGap}s 打包` : '续聊已关';
     const pokeText = pokeOn
       ? (pokeCd > 0 ? `戳一戳唤醒已开（冷却 ${pokeCd}s）` : '戳一戳唤醒已开（无冷却）')
       : '戳一戳唤醒已关';
@@ -883,10 +838,10 @@ export async function mount(container, ctx) {
       ? (joinCd > 0 ? `进群感知已开（冷却 ${joinCd}s）` : '进群感知已开（无冷却）')
       : '进群感知已关';
     const modeText = reqMention
-      ? `严格仅 @ 模式（被动冒泡已屏蔽）· ${pokeText} · ${joinText}`
+      ? `严格仅 @ 模式（被动潜水已屏蔽）· ${pokeText} · ${joinText}`
       : ambientOn
-        ? `全群被动监听已开 · ${bubbleText}（间隔 ≥${minGap}s）· ${acText} · ${trailingText} · ${pokeText} · ${joinText}`
-        : `被动监听已关闭（仅回复 @机器人 / 点名唤起）· ${pokeText} · ${joinText}`;
+        ? `全群定时潜水已开（每 ${minGap}s）· ${acText} · ${dailyText} · ${pokeText} · ${joinText}`
+        : `被动潜水已关闭 · ${acText} · ${pokeText} · ${joinText}`;
     return `
       <div class="alert-banner ${reqMention ? 'alert-warning' : ''}" id="set-pacing-summary">
         <div class="row-sm">
@@ -909,10 +864,9 @@ export async function mount(container, ctx) {
     const ambientOn = toBool(draftEnv.GUARD_AMBIENT_LISTEN);
     const reqMention = toBool(draftToml.require_mention);
     const repeatOn = toBool(draftEnv.REPEAT_ENABLED);
-    const presetMaxBubble = numOr(draftEnv.AMBIENT_MAX_PER_WINDOW, 4);
-    const presetWinMin = Math.max(1, Math.round(numOr(draftEnv.AMBIENT_WINDOW_SECS, 600) / 60));
+    const ambientGap = numOr(draftEnv.AMBIENT_MIN_GAP_SECS, 120);
+    const dailyLimit = numOr(draftEnv.GUARD_AMBIENT_DAILY_LIMIT, 300);
     const chat = THOUGHT_LABELS[draftEnv.AGY_THOUGHT_LEVEL] || draftEnv.AGY_THOUGHT_LEVEL || '均衡';
-    const lurk = THOUGHT_LABELS[draftEnv.AGY_LURK_THOUGHT_LEVEL] || draftEnv.AGY_LURK_THOUGHT_LEVEL || chat;
     const task = THOUGHT_LABELS[draftEnv.AGY_TASK_THOUGHT_LEVEL] || draftEnv.AGY_TASK_THOUGHT_LEVEL || '深度';
 
     return `
@@ -928,9 +882,9 @@ export async function mount(container, ctx) {
             </button>
           </div>
           <div class="kpi-strip">
-            <div class="kpi"><span class="kpi-label">监听模式</span><span class="kpi-value" style="font-size:20px;">${reqMention ? '仅 @ 回复' : ambientOn ? '全群监听' : '点名模式'}</span></div>
-            <div class="kpi"><span class="kpi-label">主动冒泡</span><span class="kpi-value" style="font-size:20px;">${presetMaxBubble > 0 ? `≤ ${escapeHtml(presetMaxBubble)} 次<span class="kpi-unit">/ ${presetWinMin} 分钟</span>` : '不限次数'}</span></div>
-            <div class="kpi"><span class="kpi-label">思考强度</span><span class="kpi-value" style="font-size:20px;">${escapeHtml(chat)}</span><span class="kpi-sub">潜水 ${escapeHtml(lurk)} · 任务 ${escapeHtml(task)}</span></div>
+            <div class="kpi"><span class="kpi-label">监听模式</span><span class="kpi-value" style="font-size:20px;">${reqMention ? '仅 @ 回复' : ambientOn ? '定时潜水' : '点名模式'}</span></div>
+            <div class="kpi"><span class="kpi-label">潜水与上限</span><span class="kpi-value" style="font-size:20px;">${ambientGap}s <span class="kpi-unit">/ ${dailyLimit > 0 ? `日上限 ${dailyLimit}` : '不限'}</span></span></div>
+            <div class="kpi"><span class="kpi-label">思考强度</span><span class="kpi-value" style="font-size:20px;">${escapeHtml(chat)}</span><span class="kpi-sub">管理员任务 ${escapeHtml(task)}</span></div>
             <div class="kpi"><span class="kpi-label">群聊复读</span><span class="kpi-value" style="font-size:20px;">${repeatOn ? '开启' : '关闭'}</span></div>
           </div>
           ${showPresetForm ? `
@@ -960,13 +914,13 @@ export async function mount(container, ctx) {
             const pToml = p.toml || {};
             const tags = [];
             if (pToml.require_mention) tags.push('严格仅 @');
-            else if (pEnv.GUARD_AMBIENT_LISTEN === '0') tags.push('关闭冒泡');
-            else tags.push('全群监听');
-            if (pEnv.AMBIENT_MAX_PER_WINDOW !== undefined && pEnv.AMBIENT_MAX_PER_WINDOW !== null && String(pEnv.AMBIENT_MAX_PER_WINDOW).trim() !== '') {
-              tags.push(Number(pEnv.AMBIENT_MAX_PER_WINDOW) > 0 ? `冒泡 ≤${pEnv.AMBIENT_MAX_PER_WINDOW}次` : '冒泡不限次');
+            else if (pEnv.GUARD_AMBIENT_LISTEN === '0') tags.push('关闭潜水');
+            else tags.push('定时潜水');
+            if (pEnv.AMBIENT_MIN_GAP_SECS !== undefined && String(pEnv.AMBIENT_MIN_GAP_SECS).trim() !== '') {
+              tags.push(`间隔 ${pEnv.AMBIENT_MIN_GAP_SECS}s`);
             }
-            if (pEnv.ACTIVE_CONV_MAX_PER_WINDOW !== undefined && pEnv.ACTIVE_CONV_MAX_PER_WINDOW !== null && String(pEnv.ACTIVE_CONV_MAX_PER_WINDOW).trim() !== '' && Number(pEnv.ACTIVE_CONV_MAX_PER_WINDOW) === 0) {
-              tags.push('接话不限次');
+            if (pEnv.GUARD_AMBIENT_DAILY_LIMIT !== undefined && String(pEnv.GUARD_AMBIENT_DAILY_LIMIT).trim() !== '') {
+              tags.push(Number(pEnv.GUARD_AMBIENT_DAILY_LIMIT) > 0 ? `日上限 ${pEnv.GUARD_AMBIENT_DAILY_LIMIT}` : '日不限次');
             }
             if (pEnv.AGY_THOUGHT_LEVEL) tags.push(`思考 ${THOUGHT_LABELS[pEnv.AGY_THOUGHT_LEVEL] || pEnv.AGY_THOUGHT_LEVEL}`);
             if (pEnv.REPEAT_ENABLED !== undefined) tags.push(toBool(pEnv.REPEAT_ENABLED) ? '复读开' : '复读关');
@@ -1111,35 +1065,34 @@ export async function mount(container, ctx) {
       const coreListening = pickByKeys([
         'require_mention',
         'GUARD_AMBIENT_LISTEN',
-        'GUARD_AMBIENT_GAP_SECS',
         'AMBIENT_MIN_GAP_SECS',
-        'AMBIENT_WINDOW_SECS',
-        'AMBIENT_MAX_PER_WINDOW',
         'ACTIVE_CONV_WINDOW_SECS',
         'ACTIVE_CONV_MIN_GAP_SECS',
-        'ACTIVE_CONV_MAX_PER_WINDOW',
-      ]);
-      const guardBackoff = pickByKeys([
-        'GUARD_AMBIENT_TRAILING',
-        'GUARD_AMBIENT_TRAILING_MAX_WAIT_SECS',
-        'GUARD_AMBIENT_MAX_AGE_SECS',
-        'GUARD_AMBIENT_BACKOFF',
-        'GUARD_AMBIENT_MAX_GAP_SECS',
-        'GUARD_AMBIENT_MAX_PER_HOUR',
+        'GUARD_AMBIENT_DAILY_LIMIT',
+        'GUARD_SOFT_CALL_WAKEUP',
         'LOW_SIGNAL_FILLER',
+      ]);
+      const batchReplyFields = pickByKeys([
+        'BATCH_MERGE_ENABLED',
+        'BATCH_MAX_ITEMS',
+        'BATCH_GATHER_MS',
+        'REPLY_MULTI_BUBBLE',
+        'REPLY_MAX_BUBBLES',
+        'REPLY_SINGLE_MAX_BUBBLES',
+        'REPLY_BUBBLE_GAP_MS',
       ]);
       const pokeFields = pickByKeys(['GUARD_POKE_LISTEN', 'GUARD_POKE_COOLDOWN_SECS']);
       const joinFields = pickByKeys(['GUARD_JOIN_LISTEN', 'GUARD_JOIN_BATCH_SECS', 'GUARD_JOIN_COOLDOWN_SECS']);
-      const extraListening = remainingForTab('listening', [...coreListening, ...guardBackoff, ...pokeFields, ...joinFields]);
+      const extraListening = remainingForTab('listening', [...coreListening, ...batchReplyFields, ...pokeFields, ...joinFields]);
       html = `
         <div class="stack-lg">
           ${renderPacingSummary()}
           <div class="alert-banner">
-            <div class="text-sm text-secondary">需要让不同 QQ 群使用不同的冒泡开关、唤醒方式或发言频率？</div>
+            <div class="text-sm text-secondary">需要让不同 QQ 群使用不同的潜水开关、唤醒方式或发言节奏？</div>
             <button type="button" class="btn btn-secondary btn-sm" id="set-goto-group-listening">按群独立管理权限与冒泡 →</button>
           </div>
-          ${renderFieldsCard('核心监听与冒泡节流', '控制全群被动监听、主动接话频率与热聊连续追问节奏', [...coreListening, ...extraListening], 'ambient_listen')}
-          ${renderFieldsCard('尾沿补看、退避与噪点过滤', '控制潜水连续沉默自动退避、尾沿末条补看、小时上限与水群叠词过滤', guardBackoff, 'ambient_listen')}
+          ${renderFieldsCard('核心监听、定时潜水与续聊', '控制未点名消息的定时打包间隔、续聊窗口、每日不 @ 总上限与噪点过滤（全部即时热生效）', [...coreListening, ...extraListening], 'ambient_listen')}
+          ${renderFieldsCard('跨人排队合并与多气泡分段回复', '多人同时 @ 排队时自动合并批次，并按人拆分为多个气泡依次回复', batchReplyFields)}
           ${renderFieldsCard('戳一戳感知与唤醒', '控制群聊或私聊中有人戳机器人时是否唤醒回应，以及防连戳冷却时间', pokeFields, 'poke_wakeup')}
           ${renderFieldsCard('新人进群感知与欢迎', '控制群里有新成员进群时是否通知机器人并主动欢迎，以及批量合并与冷却时间', joinFields, 'group_join_welcome')}
         </div>
@@ -1147,15 +1100,18 @@ export async function mount(container, ctx) {
     } else if (activeTab === 'media') {
       const mediaReadFields = pickByKeys([
         'VISION_QUOTED_IMAGES',
+        'CONTEXT_MEDIA_V2',
+        'UNSEEN_IMAGE_MAX',
+        'CONTEXT_IMAGE_MAX_AGE_SECS',
         'FORWARD_MSG_READ_ENABLED',
         'FORWARD_MSG_READ_IMAGES',
+        'MAX_RAW_IMAGE_BYTES',
       ]);
-      const imgBudgetFields = pickByKeys([
-        'GUARD_IMAGE_BUDGET',
-        'GUARD_IMAGE_DEDUP_SECS',
-        'GUARD_IMAGE_AMBIENT_WINDOW_SECS',
-        'GUARD_IMAGE_AMBIENT_MAX',
-        'LURK_IMAGE_MAX_DIM',
+      const stickerLimitFields = pickByKeys([
+        'STICKER_MAX_TOTAL_BYTES',
+        'STICKER_COLLECT_PER_CHAT_DAILY_LIMIT',
+        'STICKER_COLLECT_PER_USER_DAILY_LIMIT',
+        'STICKER_AUTO_APPROVE_NON_ADMIN',
       ]);
       const repeatFields = pickByKeys([
         'REPEAT_ENABLED',
@@ -1169,16 +1125,17 @@ export async function mount(container, ctx) {
       const fwdFields = pickByKeys([
         'FORWARD_LONG_MSG_GROUP',
         'FORWARD_LONG_MSG_DM',
+        'FORWARD_LONG_MSG_CHARS',
         'FORWARD_MIN_CHARS',
         'FORWARD_MIN_LINES',
         'FORWARD_NODE_MAX_CHARS',
         'FORWARD_NICKNAME',
       ]);
-      const extraMedia = remainingForTab('media', [...mediaReadFields, ...imgBudgetFields, ...repeatFields, ...fwdFields]);
+      const extraMedia = remainingForTab('media', [...mediaReadFields, ...stickerLimitFields, ...repeatFields, ...fwdFields]);
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('引用图片与转发聊天记录读取', '控制机器人能否看见被引用消息里的图片，以及展开阅读收到的 QQ 合并转发聊天记录（热生效）', [...mediaReadFields, ...extraMedia], 'forward_msg_read')}
-          ${renderFieldsCard('潜水看图预算与缩放', '未点名纯图/表情包的去重时长、频控上限与视觉缩放分辨率，直接节省视觉 Token', imgBudgetFields, 'multimodal_vision')}
+          ${renderFieldsCard('看图、上下文选图与转发记录读取', '控制引用图片、未读上下文自动补图与合并转发展开规则（全部即时热生效）', [...mediaReadFields, ...extraMedia], 'forward_msg_read')}
+          ${renderFieldsCard('表情包库容量与收藏限额', '控制本地表情包库磁盘上限、群/人每日收藏额度与免审策略', stickerLimitFields, 'sticker_library')}
           ${renderFieldsCard('群聊复读机制', '控制复读阈值、窗口、冷却与屏蔽词', repeatFields, 'repeat_chain')}
           ${renderRepeatTesterCard()}
           ${renderFieldsCard('长消息合并转发', '长回复自动转为 QQ 合并转发卡片，避免刷屏', fwdFields, 'long_msg_forward')}
@@ -1189,54 +1146,54 @@ export async function mount(container, ctx) {
       const dispFields = allFields.filter((f) => f.tab === 'style' && !f.key.startsWith('BOT_'));
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('点名唤起与口癖防重', '配置唤起昵称、软点名提示词以及高频口癖与短句标点规则', cueFields, 'style_hygiene')}
-          ${renderFieldsCard('窗口显示与静默抑制', '控制思考/工具提示显示、队列通知静默与管理员私聊 Turbo', dispFields)}
+          ${renderFieldsCard('点名唤起线索', '配置直接点名昵称与模糊软点名提示词', cueFields)}
+          ${renderFieldsCard('窗口显示与权限行为', '控制思考/工具提示显示与管理员私聊 Turbo', dispFields)}
         </div>
       `;
     } else if (activeTab === 'reasoning') {
       const chatModelFields = pickByKeys(['AGY_CHAT_MODEL']);
       const thoughtFields = pickByKeys([
-        'AGY_LURK_THOUGHT_LEVEL',
         'AGY_THOUGHT_LEVEL',
         'AGY_TASK_THOUGHT_LEVEL',
       ]);
       const promptFields = pickByKeys([
         'BOT_PROMPT_MODE',
-        'BOT_ROLLOVER_TURNS',
-        'BOT_ROLLOVER_KEEP_RECENT',
-        'BOT_ROLLOVER_MAX_TOKENS',
-        'BOT_PROMPT_REFRESH_TURNS',
+        'UNSEEN_WINDOW_ENABLED',
+        'GROUP_UNSEEN_MAX',
         'GROUP_HISTORY_COUNT',
-        'BOT_HISTORY_DELTA',
+      ]);
+      const rolloverFields = pickByKeys([
+        'ROLLOVER_TURNS',
+        'ROLLOVER_CTX',
+        'ROLLOVER_FORCE_TURNS',
+        'ROLLOVER_FORCE_CTX',
+        'ROLLOVER_IDLE_SECS',
+        'ROLLOVER_SUMMARY_MAX_CHARS',
       ]);
       const routerFields = pickByKeys([
         'BOT_ROUTER_URL',
         'BOT_ROUTER_MODEL',
         'BOT_ROUTER_API_KEY',
       ]);
-      const judgeFields = pickByKeys([
-        'BOT_SILENCE_JUDGE_MODE',
-        'BOT_SILENCE_JUDGE_MODEL',
-      ]);
       const memModelFields = pickByKeys([
         'MEMORY_MODEL',
         'MEMORY_EFFORT',
         'MEMORY_AGY_TRANSPORT',
       ]);
-      const extraReasoning = remainingForTab('reasoning', [...chatModelFields, ...thoughtFields, ...promptFields, ...routerFields, ...judgeFields, ...memModelFields]);
+      const extraReasoning = remainingForTab('reasoning', [...chatModelFields, ...thoughtFields, ...promptFields, ...rolloverFields, ...routerFields, ...memModelFields]);
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('聊天模型与分层思考强度', '选择对话用的模型系列，并按场景分层调节思考深度（潜水 / 常规对话 / 管理员复杂任务），平衡智商与响应速度', [...chatModelFields, ...thoughtFields, ...extraReasoning])}
-          ${renderFieldsCard('Prompt Diet 提示词与历史注入', '切换增量规则（lean）/ 宪法省流（v2）/ 技能卡与洗白（v4）/ 每轮全量（full），并控制洗白轮数与群聊历史注入', promptFields)}
-          ${routerFields.length ? renderFieldsCard('V4 前置并发路由小模型（可选）', '留空默认纯本地规则 <5ms 零费用；配置后在 V4 模式下并发调用轻量 OpenAI 兼容端点路由技能卡', routerFields) : ''}
+          ${renderFieldsCard('聊天模型与思考强度', '选择对话模型系列并调节群聊常规对话与管理员复杂任务的思考深度（即时热生效）', [...chatModelFields, ...thoughtFields, ...extraReasoning])}
+          ${renderFieldsCard('提示词模式与未读窗口历史', '控制 V4 提示词模式与每轮注入的未读群聊窗口上限', promptFields)}
           <div class="alert-banner">
             <div class="row-sm text-sm text-secondary">
-              <span class="text-accent">${createIcon('compass', 15)}</span>
-              <span>已启用沉默判官影子/正式模式？可在「引擎与诊断」查看实时一致率、误静默率与旁路拦截统计。</span>
+              <span class="text-accent">${createIcon('cpu', 15)}</span>
+              <span>查看各活跃会话当前轮数、上下文占比与换会话交接摘要实时状态？</span>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" data-goto-runtime="silence_judge">查看判官观测 →</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-goto-runtime="sessions_runtime">查看会话与换会话状态 →</button>
           </div>
-          ${renderFieldsCard('沉默轮旁路判官', '未点名普通群聊先由轻量判官判断是否需要主会话插嘴，减少无意义上下文膨胀', judgeFields)}
+          ${renderFieldsCard('换会话与交接摘要阈值', '决定何时在后台生成交接摘要并在下一轮切换至干净新会话（全部即时热生效）', rolloverFields)}
+          ${routerFields.length ? renderFieldsCard('V4 前置并发路由小模型（可选）', '留空默认纯本地规则 <5ms 零费用；配置后在 V4 模式下并发调用轻量 OpenAI 兼容端点路由技能卡', routerFields) : ''}
           ${renderFieldsCard('后台记忆模型与调用通道', '控制后台记忆提炼与夜间 Sleep 使用的模型、思考深度与调用通道（acp 省流约 13.5K tok/次）', memModelFields)}
         </div>
       `;
@@ -1259,25 +1216,20 @@ export async function mount(container, ctx) {
         </div>
       `;
     } else if (activeTab === 'architecture') {
-      const homeFields = pickByKeys(['BOT_AGY_HOME']);
-      const leanFields = pickByKeys(['BOT_LEAN_AGENT', 'BOT_LEAN_AGENT_ONLY']);
-      const usedArch = new Set([...homeFields, ...leanFields].map((f) => `${f.source}:${f.key}`));
-      const advFields = allFields.filter(
-        (f) => f.tab === 'architecture' && f.schemaGroup === 'advanced' && !usedArch.has(`${f.source}:${f.key}`),
-      );
-      const extraArch = remainingForTab('architecture', [...homeFields, ...leanFields, ...advFields]);
+      const homeFields = pickByKeys(['BOT_AGY_HOME', 'BOT_MCP_PULL_ENABLED', 'SANDBOX_ISOLATE_HOME']);
+      const poolFields = pickByKeys(['ACP_SESSIONS_PER_PROC', 'WORKER_ACP_POOL_SIZE']);
+      const extraArch = remainingForTab('architecture', [...homeFields, ...poolFields]);
       html = `
         <div class="stack-lg">
           <div class="alert-banner">
             <div class="row-sm text-sm text-secondary">
               <span class="text-accent">${createIcon('cpu', 15)}</span>
-              <span>需要初始化独立目录、执行 <code class="mono">pin-agy</code> 锁版、或查看精简 Agent 会话映射与回迁预览？</span>
+              <span>需要初始化独立目录、执行 <code class="mono">pin-agy</code> 锁版、或查看会话换代与回迁预览？</span>
             </div>
             <button type="button" class="btn btn-primary btn-sm" data-goto-runtime="agy_home">前往引擎与诊断 →</button>
           </div>
-          ${renderFieldsCard('机器人独立 agy 数据目录', '将机器人会话与配置和日常 ~/.gemini 隔离，不再混入个人会话列表或继承宿主全局 MCP', homeFields)}
-          ${renderFieldsCard('群聊精简 Agent（hajimi-chat）', '群聊与非管理员私聊使用精简系统前缀的自定义 Agent（仅保留 search_web），并由 hakimi-core 接管换会话压缩', leanFields)}
-          ${renderFieldsCard('高级', '独立数据目录、底层隔离与实验性运行参数', [...advFields, ...extraArch])}
+          ${renderFieldsCard('独立目录、MCP 工具与沙箱隔离', '修改这些启动期隔离选项后需重启机器人才能生效', homeFields)}
+          ${renderFieldsCard('ACP 常驻进程池规模', '控制 hakimi-core 聊天进程复用度与 hakimi-worker 后台进程数（修改后需重启）', [...poolFields, ...extraArch])}
         </div>
       `;
     } else if (activeTab === 'system') {
@@ -1289,19 +1241,17 @@ export async function mount(container, ctx) {
         'GROUP_WHITELIST_ENABLED',
         'GROUP_WHITELIST_IDS',
         'IGNORED_BOT_QQ_IDS',
-        'IGNORED_BOT_NAMES',
         'UPSTREAM_ERROR_REPLY',
       ]);
       const connFields = pickByKeys([
         'NAPCAT_HTTP_URL',
         'NAPCAT_WS_URL',
         'NAPCAT_TOKEN',
-        'GUARD_LISTEN_PORT',
-        'GUARD_UDP_PORT',
-        'GUARD_BUSY_TTL_SECS',
-        'GUARD_DM_BUSY_TTL_SECS',
+        'GROUP_TURN_TIMEOUT_SECS',
+        'ADMIN_DM_TIMEOUT_SECS',
+        'TOKEN_USAGE_RETENTION_DAYS',
       ]);
-      const pathFields = pickByKeys(['AGY_BIN', 'AGY_WORK_DIR', 'CHAT_SANDBOX_DIR']);
+      const pathFields = pickByKeys(['AGY_BIN', 'AGY_WORK_DIR']);
       const extraSys = remainingForTab('system', [...idFields, ...connFields, ...pathFields]);
 
       const consistencyHtml = consistency.valid === false || problems.length > 0
@@ -1425,8 +1375,9 @@ export async function mount(container, ctx) {
         if (!p) return;
         const pEnv = filterWritableEnv(p.env || {});
         const pToml = p.toml || {};
-        const needsFull = Object.keys(pToml).length > 0 || !Object.keys(pEnv).every(isWsGuardOnlyKey);
-        await saveChanges(needsFull ? 'restart-bot' : 'reload-core', { env: pEnv, toml: pToml });
+        const needsFull = Object.keys(pToml).length > 0
+          || Object.keys(pEnv).some((k) => fieldNeedsRestart(fieldMap.get(`env:${k}`)));
+        await saveChanges(needsFull ? 'restart-bot' : 'none', { env: pEnv, toml: pToml });
       });
     });
 
@@ -1569,7 +1520,7 @@ export async function mount(container, ctx) {
       });
     });
 
-    // Model quick pick chips (AGY_CHAT_MODEL, MEMORY_MODEL & BOT_SILENCE_JUDGE_MODEL)
+    // Model quick pick chips (AGY_CHAT_MODEL & MEMORY_MODEL)
     body.querySelectorAll('[data-model-pick]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const fid = btn.dataset.modelFid || 'env:MEMORY_MODEL';

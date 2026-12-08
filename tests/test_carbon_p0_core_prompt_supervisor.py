@@ -294,7 +294,9 @@ class TestFix1IncrementalHistoryAndCutoff(unittest.TestCase):
         self.assertEqual(napcat.history_calls, 1)
         self.assertNotIn("<data src=history", p2)
         self.assertNotIn("<data src=continuity>", p2)
-        self.assertIn("[成员] 小李(20003)", p2)
+        # Section 4.4: under UNSEEN_WINDOW_ENABLED=1, member map comes from recent_pool and always includes current speaker
+        self.assertIn("<data src=members>", p2)
+        self.assertIn("小李(20003)", p2)
 
     def test_core_daemon_watermark_future_queue_cutoff_and_reset(self) -> None:
         proj_dir = os.path.join(self.td, "core_proj")
@@ -1208,7 +1210,8 @@ class TestFix5NativeSupervisorAndLifecycleLock(unittest.TestCase):
                         )
 
         # 2. cmd_start with --background / -b / --bg and CLI `start --background` delegate to cmd_start_bg
-        with mock.patch.object(bot_runner, "cmd_start_bg", return_value=0) as m_bg:
+        with mock.patch.object(bot_runner, "cmd_start_bg", return_value=0) as m_bg, \
+             mock.patch.dict(os.environ, {}, clear=False):
             self.assertEqual(bot_runner.cmd_start(self.proj_dir, extra_args=["--background"]), 0)
             self.assertEqual(bot_runner.cmd_start(self.proj_dir, extra_args=["-b"]), 0)
             self.assertEqual(bot_runner.cmd_start(self.proj_dir, extra_args=["--bg"]), 0)
@@ -1616,7 +1619,8 @@ class TestNativeVisionAndQueueAntiLoss(unittest.TestCase):
             meta={"is_ambient": False, "role_bucket": "member", "trigger_kind": "direct"},
         )
 
-        pop1 = coord.pop_coalesced_pending("g:83004", bot_qq_id="990001")
+        # With BATCH_MERGE_ENABLED=0 (rollback switch): same-sender ambient image merges with direct question
+        pop1 = coord.pop_coalesced_pending("g:83004", bot_qq_id="990001", batch_merge_enabled=False)
         self.assertIsNotNone(pop1)
         assert pop1 is not None
         merged_ev, merged_meta = pop1
@@ -1629,11 +1633,11 @@ class TestNativeVisionAndQueueAntiLoss(unittest.TestCase):
         self.assertIn("看看这张图", merged_tx["plain_text"])
 
         # User B remains untouched in queue
-        pop2 = coord.pop_coalesced_pending("g:83004", bot_qq_id="990001")
+        pop2 = coord.pop_coalesced_pending("g:83004", bot_qq_id="990001", batch_merge_enabled=False)
         self.assertIsNotNone(pop2)
         assert pop2 is not None
         self.assertEqual(pop2[1]["coalesced_sender_ids"], ["50002"])
-        self.assertIsNone(coord.pop_coalesced_pending("g:83004", bot_qq_id="990001"))
+        self.assertIsNone(coord.pop_coalesced_pending("g:83004", bot_qq_id="990001", batch_merge_enabled=False))
 
     def test_transparent_rgba_png_composites_onto_white_background(self) -> None:
         from hakimi.acp import media_helper as mh

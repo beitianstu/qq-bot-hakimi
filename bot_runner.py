@@ -1339,7 +1339,15 @@ def _request_webui_exchange_code(base_url, token, timeout=2.0):
 
 def _webui_env(project_dir):
     p = _paths(project_dir)
+    # Record genuine external env keys BEFORE overlaying bot.env so WebUI can distinguish
+    # real shell/Docker overrides from bot.env keys when spawning bot_runner restart/start-bg.
+    ext_keys = os.environ.get("HAKIMI_EXTERNAL_ENV_KEYS")
+    if ext_keys is None:
+        ext_keys = ",".join(
+            sorted(k for k in os.environ.keys() if k and k != "HAKIMI_EXTERNAL_ENV_KEYS")
+        )
     env = _build_project_env(p["root"])
+    env["HAKIMI_EXTERNAL_ENV_KEYS"] = ext_keys
     if not os.path.isdir(os.path.join(p["root"], "webui")):
         cur_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = _SCRIPT_DIR + (os.pathsep + cur_pp if cur_pp else "")

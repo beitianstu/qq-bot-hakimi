@@ -3067,7 +3067,7 @@ def evaluate_write_firewall(
     """
     clean_op = sanitize_llm_provenance(op or {})
     op_t = str(op_type or clean_op.get("op") or "add").strip().lower()
-    eff_bot_qq = db.sanitize_uid(bot_qq or os.environ.get("BOT_QQ_ID", ""))
+    eff_bot_qq = db.sanitize_uid(bot_qq or db.get_env_str("BOT_QQ_ID", ""))
     norm_owner = db.sanitize_uid(owner_uid)
     norm_gid = db.sanitize_uid(group_id)
     eff_scope = str(target_scope or "").strip()

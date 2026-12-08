@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import runtime_db as _rdb
 
@@ -25,6 +25,14 @@ def _reset_key(chat_key: str) -> str:
 
 def _prior_capsule_key(chat_key: str) -> str:
     return f"prior_capsule:{str(chat_key or '').strip()}"
+
+
+def _sent_mids_key(chat_key: str) -> str:
+    return f"sent:{str(chat_key or '').strip()}"
+
+
+def _summary_base_key(chat_key: str) -> str:
+    return f"summary_base:{str(chat_key or '').strip()}"
 
 
 def get_reset_cutoff(chat_key: str, *, db_path: Optional[str] = None) -> float:
@@ -113,6 +121,136 @@ def set_watermark(
         conn.execute("INSERT OR REPLACE INTO sync_state(key, val) VALUES (?, ?)", (_wm_key(ck), payload))
 
 
+def get_sent_mids(
+    chat_key: str,
+    *,
+    expected_sid: str = "",
+    db_path: Optional[str] = None,
+) -> List[str]:
+    """Return persisted bot-sent message IDs for the current session from ``sync_state`` key ``sent:<chat_key>``."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return []
+    with _rdb.read_conn(db_path) as conn:
+        row = conn.execute("SELECT val FROM sync_state WHERE key = ?", (_sent_mids_key(ck),)).fetchone()
+    if row is None or not row[0]:
+        return []
+    try:
+        obj = json.loads(str(row[0]))
+        if not isinstance(obj, dict):
+            return []
+        exp = str(expected_sid or "").strip()
+        stored_sid = str(obj.get("sid") or "").strip()
+        if exp and stored_sid != exp:
+            return []
+        raw_mids = obj.get("mids")
+        if not isinstance(raw_mids, list):
+            return []
+        return [str(m).strip() for m in raw_mids if str(m or "").strip()]
+    except Exception:
+        return []
+
+
+def save_sent_mids(
+    chat_key: str,
+    sid: str,
+    mids: Iterable[str],
+    *,
+    max_items: int = 64,
+    db_path: Optional[str] = None,
+) -> None:
+    """Persist deduplicated recency-ordered bot-sent message IDs (max ``max_items``) into ``sent:<chat_key>``."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return
+    lim = max(1, int(max_items or 64))
+    ordered: Dict[str, None] = {}
+    for m in (mids or ()):
+        s = str(m or "").strip()
+        if not s:
+            continue
+        if s in ordered:
+            del ordered[s]
+        ordered[s] = None
+    deduped = list(ordered.keys())[-lim:]
+    payload = json.dumps({"sid": str(sid or "").strip(), "mids": deduped}, ensure_ascii=False)
+    with _rdb.write_tx(db_path) as conn:
+        conn.execute("INSERT OR REPLACE INTO sync_state(key, val) VALUES (?, ?)", (_sent_mids_key(ck), payload))
+
+
+def clear_sent_mids(chat_key: str, *, db_path: Optional[str] = None) -> None:
+    """Delete ``sent:<chat_key>`` from ``sync_state``."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return
+    with _rdb.write_tx(db_path) as conn:
+        conn.execute("DELETE FROM sync_state WHERE key = ?", (_sent_mids_key(ck),))
+
+
+def get_summary_base(
+    chat_key: str,
+    *,
+    min_after_ts: float = 0.0,
+    db_path: Optional[str] = None,
+) -> Tuple[str, int, int]:
+    """Return durable rollover summary base ``(summary, cutoff_ts, cutoff_row_id)`` (never expires by age)."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return "", 0, 0
+    with _rdb.read_conn(db_path) as conn:
+        row = conn.execute("SELECT val FROM sync_state WHERE key = ?", (_summary_base_key(ck),)).fetchone()
+    if row is None or not row[0]:
+        return "", 0, 0
+    try:
+        obj = json.loads(str(row[0]))
+        if not isinstance(obj, dict):
+            return "", 0, 0
+        txt = str(obj.get("summary") or "").strip()
+        cut_ts = int(obj.get("cutoff_ts") or 0)
+        cut_id = int(obj.get("cutoff_row_id") or 0)
+        if not txt or (cut_ts <= 0 and cut_id <= 0):
+            return "", 0, 0
+        if min_after_ts > 0.0 and float(cut_ts) <= float(min_after_ts):
+            return "", 0, 0
+        return txt, cut_ts, cut_id
+    except Exception:
+        return "", 0, 0
+
+
+def set_summary_base(
+    chat_key: str,
+    summary: str,
+    cutoff_row_id: int,
+    cutoff_ts: int,
+    *,
+    db_path: Optional[str] = None,
+) -> None:
+    """Persist durable rollover summary base into ``summary_base:<chat_key>``."""
+    ck = str(chat_key or "").strip()
+    txt = str(summary or "").strip()
+    if not ck or not txt:
+        return
+    payload = json.dumps(
+        {
+            "summary": txt,
+            "cutoff_ts": max(0, int(cutoff_ts or 0)),
+            "cutoff_row_id": max(0, int(cutoff_row_id or 0)),
+        },
+        ensure_ascii=False,
+    )
+    with _rdb.write_tx(db_path) as conn:
+        conn.execute("INSERT OR REPLACE INTO sync_state(key, val) VALUES (?, ?)", (_summary_base_key(ck), payload))
+
+
+def clear_summary_base(chat_key: str, *, db_path: Optional[str] = None) -> None:
+    """Delete ``summary_base:<chat_key>`` from ``sync_state``."""
+    ck = str(chat_key or "").strip()
+    if not ck:
+        return
+    with _rdb.write_tx(db_path) as conn:
+        conn.execute("DELETE FROM sync_state WHERE key = ?", (_summary_base_key(ck),))
+
+
 def clear_watermark(
     chat_key: str,
     *,
@@ -124,12 +262,14 @@ def clear_watermark(
     if not ck:
         return
     with _rdb.write_tx(db_path) as conn:
+        conn.execute("DELETE FROM sync_state WHERE key = ?", (_sent_mids_key(ck),))
         if reset_cutoff_ts is not None and reset_cutoff_ts > 0.0:
             cut_f = float(reset_cutoff_ts)
             payload = json.dumps(["__reset__", cut_f, ""], ensure_ascii=False)
             conn.execute("INSERT OR REPLACE INTO sync_state(key, val) VALUES (?, ?)", (_wm_key(ck), payload))
             conn.execute("INSERT OR REPLACE INTO sync_state(key, val) VALUES (?, ?)", (_reset_key(ck), str(cut_f)))
             conn.execute("DELETE FROM sync_state WHERE key = ?", (_prior_capsule_key(ck),))
+            conn.execute("DELETE FROM sync_state WHERE key = ?", (_summary_base_key(ck),))
         else:
             conn.execute("DELETE FROM sync_state WHERE key = ?", (_wm_key(ck),))
 
@@ -350,8 +490,8 @@ def delete_session(chat_key: str, *, db_path: Optional[str] = None) -> bool:
     ck = str(chat_key or "").strip()
     with _rdb.write_tx(db_path) as conn:
         conn.execute(
-            "DELETE FROM sync_state WHERE key IN (?, ?, ?)",
-            (_wm_key(ck), _reset_key(ck), _prior_capsule_key(ck)),
+            "DELETE FROM sync_state WHERE key IN (?, ?, ?, ?, ?)",
+            (_wm_key(ck), _reset_key(ck), _prior_capsule_key(ck), _sent_mids_key(ck), _summary_base_key(ck)),
         )
         cur = conn.execute("DELETE FROM sessions WHERE chat_key = ?", (ck,))
         return cur.rowcount > 0

@@ -1657,7 +1657,7 @@ def render_sandbox_gemini_md(
     effective_mode = (
         str(prompt_mode).strip().lower()
         if prompt_mode is not None
-        else os.environ.get("BOT_PROMPT_MODE", "v4").strip().lower()
+        else str(bot_env._live_env().get("BOT_PROMPT_MODE") or "v4").strip().lower()
     )
     cfg = config if isinstance(config, dict) else load_config()
     plugins = list_plugins()
@@ -1969,7 +1969,7 @@ def run_ws_outbound_hooks(
 # ---------------------------------------------------------------------------
 
 def _read_workspace_gemini_text() -> str:
-    work_dir = os.environ.get("AGY_WORK_DIR", "").strip() or os.path.join(
+    work_dir = str(bot_env._live_env().get("AGY_WORK_DIR") or "").strip() or os.path.join(
         _SCRIPT_DIR, "workspace"
     )
     path = os.path.join(work_dir, "GEMINI.md")
@@ -2140,7 +2140,7 @@ def build_ui_state(
         for ek in inst.env_flags or ():
             val = env_src.get(ek)
             if val is None:
-                val = os.environ.get(ek)
+                val = bot_env._live_env().get(ek)
             if val is not None and str(val).strip().lower() in ("0", "false", "no", "off"):
                 env_disabled_keys.append(ek)
 

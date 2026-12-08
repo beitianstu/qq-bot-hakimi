@@ -479,7 +479,7 @@ def extract_agy_usage(stdout: str) -> tuple[dict[str, Any] | None, int]:
 
 def _resolve_memory_agy_transport(transport: str | None = None) -> str:
     """Resolve ``MEMORY_AGY_TRANSPORT`` ('acp' | 'print'), defaulting to 'acp'."""
-    raw = transport if transport is not None else os.environ.get("MEMORY_AGY_TRANSPORT", "")
+    raw = transport if transport is not None else db.get_env_str("MEMORY_AGY_TRANSPORT", "")
     norm = str(raw or "").strip().lower()
     if norm in ("", "acp"):
         return "acp"
@@ -4166,7 +4166,7 @@ def _snapshot_window_context(
 ) -> dict[str, Any] | None:
     chat_scope = db.chat_scope_for(is_group, group_id, dm_uid)
     need_clean = max(1, int(max_messages))
-    _admin_ids = {s.strip() for s in os.environ.get("ADMIN_QQ_IDS", "").split(",") if s.strip()}
+    _admin_ids = {s.strip() for s in db.get_env_str("ADMIN_QQ_IDS", "").split(",") if s.strip()}
     is_admin_dm_win = (not is_group) and bool(dm_uid) and (str(dm_uid) in _admin_ids)
 
     def _is_polluted_assistant(role_val: Any, text_val: Any) -> bool:

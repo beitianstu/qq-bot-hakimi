@@ -622,7 +622,7 @@ def record_message(
     )
 
     if privileged is None:
-        _admin_ids = {s.strip() for s in os.environ.get("ADMIN_QQ_IDS", "").split(",") if s.strip()}
+        _admin_ids = {s.strip() for s in db.get_env_str("ADMIN_QQ_IDS", "").split(",") if s.strip()}
         eff_privileged = bool((not eff_is_group) and eff_chat_key.startswith("dm:") and (eff_chat_key[3:] in _admin_ids))
     else:
         eff_privileged = bool(privileged)

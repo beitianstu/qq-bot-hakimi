@@ -6,17 +6,19 @@ import {
   createIcon,
   escapeHtml,
   formatBytes,
+  formatDuration,
   formatRelativeTime,
   formatTime,
+  formatTokens,
+  formatTokensExact,
   showToast,
 } from '../api.js';
 
 const TABS = [
   { id: 'doctor', label: '环境体检' },
+  { id: 'sessions_runtime', label: '会话与换会话状态' },
   { id: 'worker_jobs', label: '后台任务队列' },
   { id: 'agy_home', label: '独立目录与锁版' },
-  { id: 'lean_agent', label: '精简 Agent 与映射' },
-  { id: 'silence_judge', label: '沉默判官观测' },
 ];
 
 const JOB_STATUS_FILTERS = [
@@ -32,26 +34,6 @@ const JOB_STATUS_META = {
   running: { label: '执行中', cls: 'badge-accent' },
   done: { label: '已完成', cls: 'badge-success' },
   failed: { label: '失败', cls: 'badge-danger' },
-};
-
-const JUDGE_WINDOWS = [
-  { val: '1', label: '24 小时' },
-  { val: '7', label: '近 7 天' },
-  { val: '30', label: '近 30 天' },
-  { val: '0', label: '全部' },
-];
-
-const PROMPT_MODE_LABELS = {
-  v4: 'v4 · 技能卡与洗白',
-  v2: 'v2 · 宪法省流',
-  lean: 'lean · 增量规则',
-  full: 'full · 每轮全量',
-};
-
-const JUDGE_MODE_META = {
-  off: { label: '已关闭 (off)', cls: 'badge-muted' },
-  shadow: { label: '影子观测 (shadow)', cls: 'badge-info' },
-  active: { label: '正式启用 (active)', cls: 'badge-success' },
 };
 
 const RESTORE_ACTION_META = {
@@ -77,10 +59,32 @@ function statusBadge(status) {
   return `<span class="badge badge-sm ${m.cls}">${m.label}</span>`;
 }
 
+function sumCounterMatches(counters, patterns) {
+  if (!counters || typeof counters !== 'object') return 0;
+  let total = 0;
+  for (const [k, v] of Object.entries(counters)) {
+    const lk = String(k || '').toLowerCase();
+    if (patterns.some((p) => lk === p || lk.startsWith(`${p}:`) || lk.startsWith(`${p}_`) || lk.includes(p))) {
+      total += Number(v || 0);
+    }
+  }
+  return total;
+}
+
+function summarizeObservabilityCounters(counters) {
+  const map = counters && typeof counters === 'object' ? counters : {};
+  return {
+    ambientChecks: sumCounterMatches(map, ['ambient_check', 'ambient_dispatch', 'ambient_look']),
+    followupDispatches: sumCounterMatches(map, ['followup_dispatch', 'active_conv_dispatch', 'followup_turn']),
+    nonMentionReplies: sumCounterMatches(map, ['non_mention_repl', 'ambient_repl', 'unmentioned_repl']),
+    dailyLimitSkips: sumCounterMatches(map, ['daily_limit_skip', 'ambient_daily_limit', 'daily_cap_skip']),
+    queueDrops: sumCounterMatches(map, ['queue_drop']),
+  };
+}
+
 export async function mount(container, ctx) {
   const validTabs = new Set(TABS.map((t) => t.id));
   let activeTab = validTabs.has(ctx.params?.tab) ? ctx.params.tab : 'doctor';
-  let judgeWindow = '7';
   let jobStatusFilter = '';
 
   let doctorData = null;
@@ -110,14 +114,14 @@ export async function mount(container, ctx) {
     const dis = busyOp || loadingDoctor || loadingRuntime ? 'disabled' : '';
     const el = ctx.setActions(`
       <button type="button" class="btn btn-ghost" id="rt-goto-settings">
-        ${createIcon('sliders', 15)}调整架构参数
+        ${createIcon('sliders', 15)}调整运行参数
       </button>
       <button type="button" class="btn btn-secondary" id="rt-rerun-doctor" ${dis}>
         <span class="${loadingDoctor ? 'spin' : ''}">${createIcon('refresh', 14)}</span>重新体检
       </button>
     `);
     el?.querySelector('#rt-goto-settings')?.addEventListener('click', () => {
-      const targetTab = activeTab === 'silence_judge' ? 'reasoning' : 'architecture';
+      const targetTab = activeTab === 'sessions_runtime' ? 'reasoning' : 'architecture';
       ctx.navigate('settings', { tab: targetTab });
     });
     el?.querySelector('#rt-rerun-doctor')?.addEventListener('click', () => {
@@ -131,9 +135,9 @@ export async function mount(container, ctx) {
 
     const failCnt = Number(doctorData?.fail_count || 0);
     const warnCnt = Number(doctorData?.warn_count || 0);
-    const aliasCnt = Number(runtimeData?.lean_agent?.alias_count || 0);
-    const judgeTotal = Number(runtimeData?.silence_judge?.summary?.total || 0);
-    const judgeBypassed = Number(runtimeData?.silence_judge?.summary?.active_bypassed || 0);
+    const sessList = Array.isArray(runtimeData?.sessions_runtime) ? runtimeData.sessions_runtime : [];
+    const dueCnt = sessList.filter((s) => Boolean(s.rollover_due)).length;
+    const budgetExhausted = Boolean(runtimeData?.memory_budget?.exhausted);
     const jobsSum = jobsData?.summary || {};
     const jobsFailed = Number(jobsSum.failed || 0);
     const jobsActive = Number(jobsSum.pending || 0) + Number(jobsSum.running || 0);
@@ -148,6 +152,14 @@ export async function mount(container, ctx) {
               ? `<span class="count text-amber">${warnCnt} 提示</span>`
               : doctorData ? `<span class="count">${doctorData.pass_count}/${doctorData.total_count}</span>` : ''}
         </button>
+        <button type="button" class="page-tab ${activeTab === 'sessions_runtime' ? 'active' : ''}" data-rt-tab="sessions_runtime">
+          会话与换会话状态
+          ${budgetExhausted
+            ? '<span class="count text-amber">预算满</span>'
+            : dueCnt > 0
+              ? `<span class="count text-accent">${dueCnt} 待换</span>`
+              : sessList.length > 0 ? `<span class="count">${sessList.length}</span>` : ''}
+        </button>
         <button type="button" class="page-tab ${activeTab === 'worker_jobs' ? 'active' : ''}" data-rt-tab="worker_jobs">
           后台任务队列
           ${jobsFailed > 0
@@ -160,21 +172,13 @@ export async function mount(container, ctx) {
           独立目录与锁版
           ${runtimeData?.agy_home?.enabled ? '<span class="count">已隔离</span>' : ''}
         </button>
-        <button type="button" class="page-tab ${activeTab === 'lean_agent' ? 'active' : ''}" data-rt-tab="lean_agent">
-          精简 Agent 与映射
-          ${aliasCnt > 0 ? `<span class="count">${aliasCnt}</span>` : ''}
-        </button>
-        <button type="button" class="page-tab ${activeTab === 'silence_judge' ? 'active' : ''}" data-rt-tab="silence_judge">
-          沉默判官观测
-          ${(judgeTotal + judgeBypassed) > 0 ? `<span class="count">${judgeTotal + judgeBypassed}</span>` : ''}
-        </button>
       </div>
       <div class="metric-strip hide-xs" style="padding-bottom:12px;">
         <span class="metric-chip">Prompt <strong>${escapeHtml(runtimeData?.prompt_mode || '--')}</strong></span>
         <span class="metric-sep"></span>
         <span class="metric-chip">记忆通道 <strong>${escapeHtml(runtimeData?.memory_agy_transport || '--')}</strong></span>
         <span class="metric-sep"></span>
-        <span class="metric-chip">精简 Agent <strong>${runtimeData?.lean_agent?.enabled ? '开启' : '关闭'}</strong></span>
+        <span class="metric-chip">换会话阈值 <strong>${escapeHtml(String(runtimeData?.rollover?.rollover_turns ?? 30))} 轮</strong></span>
       </div>
     `;
 
@@ -276,6 +280,201 @@ export async function mount(container, ctx) {
             `).join('')}
           </div>
         </section>
+      </div>
+    `;
+  }
+
+  function renderSessionsRuntimeTab() {
+    if (loadingRuntime && !runtimeData) {
+      return '<div class="loading-skeleton" style="height:320px;border-radius:12px;"></div>';
+    }
+    if (runtimeErr && !runtimeData) {
+      return `
+        <div class="card"><div class="empty-state">
+          <div class="empty-state-icon">${createIcon('alert', 20)}</div>
+          <div class="empty-state-title">读取运行状态失败</div>
+          <div class="text-sm text-muted">${escapeHtml(runtimeErr)}</div>
+          <button type="button" class="btn btn-primary btn-sm mt-8" id="rt-retry-btn">重试</button>
+        </div></div>
+      `;
+    }
+
+    const roll = runtimeData?.rollover || {};
+    const sessions = Array.isArray(runtimeData?.sessions_runtime) ? runtimeData.sessions_runtime : [];
+    const budget = runtimeData?.memory_budget || {};
+    const counters = runtimeData?.event_counters_today || {};
+    const obs = summarizeObservabilityCounters(counters);
+    const rawCounterEntries = Object.entries(counters)
+      .filter(([, v]) => Number(v || 0) > 0)
+      .sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
+
+    const budgetEnabled = Boolean(budget.enabled);
+    const budgetTotal = Number(budget.budget || 0);
+    const budgetUsed = Number(budget.used_today || 0);
+    const budgetRem = budget.remaining != null ? Number(budget.remaining) : null;
+    const budgetPct = budgetEnabled && budgetTotal > 0 ? Math.min(100, (budgetUsed / budgetTotal) * 100) : 0;
+    const budgetExhausted = Boolean(budget.exhausted);
+    const idleSecs = Number(roll.rollover_idle_secs ?? 3600);
+    const idleLabel = idleSecs > 0 ? `${Math.round(idleSecs / 60)} 分钟` : '已关闭';
+
+    return `
+      <div class="stack-lg">
+        ${budgetExhausted ? `
+          <div class="alert-banner alert-warning" id="rt-memory-budget-banner">
+            <div class="row-sm flex-1">
+              <span class="text-amber">${createIcon('alert', 16)}</span>
+              <span><strong>${escapeHtml(budget.banner_text || `今日记忆预算已用完，将在 ${budget.reset_time_local || '00:01'} 重置`)}</strong>（已用 ${escapeHtml(formatTokens(budgetUsed))} / ${escapeHtml(formatTokens(budgetTotal))}）</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" data-diag-nav="settings" data-diag-tab="memory_cfg">调整预算 →</button>
+          </div>
+        ` : ''}
+
+        <section class="section">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">真实换会话阈值（实时生效）</h2>
+              <p class="section-desc">直接来自 ${runtimeData?.core_online ? 'hakimi-core 实时状态' : 'bot.env / 默认值（hakimi-core 未运行）'}，修改后下一轮生效无需重启。</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" data-diag-nav="settings" data-diag-tab="reasoning">调整换会话参数 ${createIcon('arrowRight', 13)}</button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi">
+              <span class="kpi-label">摘要触发条件</span>
+              <span class="kpi-value" style="font-size:20px;">${escapeHtml(String(roll.rollover_turns ?? 30))} <span class="kpi-unit">轮</span> / ${escapeHtml(formatTokens(roll.rollover_ctx ?? 40000))}</span>
+              <span class="kpi-sub">ROLLOVER_TURNS / ROLLOVER_CTX</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">强制换会话兜底</span>
+              <span class="kpi-value" style="font-size:20px;">${escapeHtml(String(roll.rollover_force_turns ?? 40))} <span class="kpi-unit">轮</span> / ${escapeHtml(formatTokens(roll.rollover_force_ctx ?? 55000))}</span>
+              <span class="kpi-sub">ROLLOVER_FORCE_TURNS / FORCE_CTX</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">冷场后台摘要</span>
+              <span class="kpi-value" style="font-size:20px;">${escapeHtml(idleLabel)}</span>
+              <span class="kpi-sub">ROLLOVER_IDLE_SECS=${escapeHtml(String(idleSecs))}s</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">交接摘要字数上限</span>
+              <span class="kpi-value" style="font-size:20px;">${escapeHtml(String(roll.rollover_summary_max_chars ?? 1000))}<span class="kpi-unit">字</span></span>
+              <span class="kpi-sub">ROLLOVER_SUMMARY_MAX_CHARS</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="section">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">活跃会话换会话状态（${sessions.length}）</h2>
+              <p class="section-desc">展示各会话当前轮数、距离换会话余量、最近上下文占比、待消费交接摘要字数与活跃时间。</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="rt-refresh-runtime-btn" ${loadingRuntime ? 'disabled' : ''}>
+              <span class="${loadingRuntime ? 'spin' : ''}">${createIcon('refresh', 13)}</span>刷新状态
+            </button>
+          </div>
+          ${sessions.length ? `
+            <div class="card table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>会话</th>
+                    <th style="width:110px;text-align:right;">轮数 / 余量</th>
+                    <th style="width:150px;text-align:right;">上下文 / 占比</th>
+                    <th style="width:100px;text-align:right;">摘要字数</th>
+                    <th style="width:92px;">状态</th>
+                    <th style="width:120px;text-align:right;">最近活跃</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${sessions.map((s) => {
+                    const ck = String(s.chat_key || '');
+                    const turns = Number(s.turns_since_rollover || 0);
+                    const rem = Number(s.turns_remaining ?? 0);
+                    const ctxUsed = Number(s.context_used || 0);
+                    const ctxPct = Number(s.context_pct || 0);
+                    const sumChars = Number(s.pending_summary_chars || 0);
+                    const due = Boolean(s.rollover_due);
+                    const lastTs = Number(s.last_active_ts || s.updated_at || 0);
+                    const lastIso = lastTs > 0 ? new Date(lastTs * 1000).toISOString() : '';
+                    return `
+                      <tr>
+                        <td>
+                          <button type="button" class="link-btn mono text-xs" style="color:var(--text);" data-jump-session="${escapeHtml(ck)}">
+                            ${ck.startsWith('g:') ? '<span class="badge badge-sm">群</span> ' : '<span class="badge badge-sm">私</span> '}
+                            ${escapeHtml(ck || '--')}
+                          </button>
+                        </td>
+                        <td class="tabular text-sm" style="text-align:right;">
+                          <strong>${turns}</strong> <span class="text-muted text-xs">/ 剩 ${rem}</span>
+                        </td>
+                        <td class="tabular text-sm" style="text-align:right;" title="${escapeHtml(formatTokensExact(ctxUsed))} tokens">
+                          ${ctxUsed > 0 ? `${escapeHtml(formatTokens(ctxUsed))} <span class="text-xs ${ctxPct >= 80 ? 'text-amber' : 'text-muted'}">(${ctxPct.toFixed(1)}%)</span>` : '<span class="text-muted">--</span>'}
+                        </td>
+                        <td class="tabular text-xs" style="text-align:right;">
+                          ${sumChars > 0 ? `<span class="badge badge-sm badge-info">${sumChars} 字</span>` : '<span class="text-muted">--</span>'}
+                        </td>
+                        <td>
+                          ${due ? '<span class="badge badge-sm badge-amber">待切换</span>' : '<span class="badge badge-sm badge-success">正常</span>'}
+                        </td>
+                        <td class="text-xs text-muted" style="text-align:right;">${lastIso ? escapeHtml(formatRelativeTime(lastIso)) : '--'}</td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : '<div class="card"><div class="empty-state" style="padding:36px 12px;"><div class="text-sm text-muted">暂无活跃会话记录</div></div></div>'}
+        </section>
+
+        <div class="grid-2">
+          <section class="card card-body stack-sm">
+            <div class="row-between wrap">
+              <div>
+                <h3 class="card-title">今日长期记忆预算</h3>
+                <div class="text-xs text-muted">memory_extract + memory_sleep 累计 Token · 本机 ${escapeHtml(budget.reset_time_local || '00:01')} 重置</div>
+              </div>
+              <span class="badge ${budgetExhausted ? 'badge-danger' : budgetEnabled ? 'badge-success' : 'badge-muted'}">
+                ${budgetExhausted ? '已用完' : budgetEnabled ? '正常' : '无限制'}
+              </span>
+            </div>
+            <div class="row-between" style="align-items:baseline;">
+              <span class="kpi-value" style="font-size:26px;" title="${escapeHtml(formatTokensExact(budgetUsed))} tokens">${escapeHtml(formatTokens(budgetUsed))}</span>
+              <span class="text-sm text-muted">
+                ${budgetEnabled
+                  ? `上限 ${escapeHtml(formatTokens(budgetTotal))} · 剩余 ${escapeHtml(formatTokens(budgetRem ?? 0))}`
+                  : 'MEMORY_DAILY_TOKEN_BUDGET=0（不限制）'}
+              </span>
+            </div>
+            ${budgetEnabled ? `
+              <div class="progress-bar">
+                <div class="progress-fill" style="width:${budgetPct.toFixed(1)}%;background:${budgetExhausted ? 'var(--danger)' : budgetPct >= 80 ? 'var(--amber)' : 'var(--accent)'};"></div>
+              </div>
+            ` : ''}
+            ${budgetExhausted ? `<div class="text-xs text-danger font-semibold">${escapeHtml(budget.banner_text || '')}</div>` : ''}
+          </section>
+
+          <section class="card card-body stack-sm">
+            <div class="row-between wrap">
+              <div>
+                <h3 class="card-title">今日不 @ 调度与队列观测</h3>
+                <div class="text-xs text-muted">来自 runtime.db:event_counters（按本机日期统计）</div>
+              </div>
+            </div>
+            <div class="kv-list">
+              <div class="kv"><span>潜水定时检查次数</span><strong class="tabular">${obs.ambientChecks.toLocaleString()}</strong></div>
+              <div class="kv"><span>续聊派发次数</span><strong class="tabular">${obs.followupDispatches.toLocaleString()}</strong></div>
+              <div class="kv"><span>不 @ 回合实际回复</span><strong class="tabular">${obs.nonMentionReplies.toLocaleString()}</strong></div>
+              <div class="kv"><span>每日上限跳过次数</span><strong class="tabular ${obs.dailyLimitSkips > 0 ? 'text-amber' : ''}">${obs.dailyLimitSkips.toLocaleString()}</strong></div>
+              <div class="kv"><span>排队丢弃（queue_drop）</span><strong class="tabular ${obs.queueDrops > 0 ? 'text-danger' : ''}">${obs.queueDrops.toLocaleString()}</strong></div>
+            </div>
+            ${rawCounterEntries.length ? `
+              <div class="row-sm wrap mt-4">
+                ${rawCounterEntries.slice(0, 10).map(([k, v]) => `
+                  <span class="badge badge-sm mono">${escapeHtml(k)}: ${escapeHtml(String(v))}</span>
+                `).join('')}
+              </div>
+            ` : ''}
+          </section>
+        </div>
       </div>
     `;
   }
@@ -412,224 +611,6 @@ export async function mount(container, ctx) {
     `;
   }
 
-  function renderLeanAgentTab() {
-    if (loadingRuntime && !runtimeData) {
-      return '<div class="loading-skeleton" style="height:300px;border-radius:12px;"></div>';
-    }
-    const la = runtimeData?.lean_agent || {};
-    const aliases = Array.isArray(la.aliases) ? la.aliases : [];
-    const onlyList = Array.isArray(la.only_list) ? la.only_list : [];
-    const dis = busyOp ? 'disabled' : '';
-
-    return `
-      <div class="stack-lg">
-        <section class="kpi-strip">
-          <div class="kpi">
-            <span class="kpi-label">精简 Agent（hajimi-chat）</span>
-            <span class="kpi-value" style="font-size:22px;color:${la.enabled ? 'var(--success)' : 'var(--text-muted)'};">${la.enabled ? '已开启' : '未开启'}</span>
-            <span class="kpi-sub">${la.enabled ? (onlyList.length ? `灰度 ${onlyList.length} 个会话` : '全量普通群聊/私聊生效') : '当前使用默认编码 Agent'}</span>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">Prompt 模式</span>
-            <span class="kpi-value" style="font-size:20px;">${escapeHtml(PROMPT_MODE_LABELS[runtimeData?.prompt_mode] || runtimeData?.prompt_mode || 'lean')}</span>
-            <span class="kpi-sub">增量历史：${runtimeData?.history_delta_enabled ? '开启' : '关闭'}</span>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">hajimi-chat.md</span>
-            <span class="kpi-value" style="font-size:22px;">${la.file_exists ? (la.file_in_sync ? '已同步' : '需同步') : '缺失'}</span>
-            <span class="kpi-sub">${la.file_exists ? `${Number(la.file_chars || 0).toLocaleString()} 字 · 约 ${Number(la.file_tokens || 0).toLocaleString()} tok` : '点击右侧同步生成'}</span>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">换会话压缩映射</span>
-            <span class="kpi-value">${escapeHtml(String(la.alias_count ?? aliases.length))}</span>
-            <span class="kpi-sub">data/agy_session_alias.json</span>
-          </div>
-        </section>
-
-        <section class="section">
-          <div class="section-head">
-            <div>
-              <h2 class="section-title">精简 Agent 与编译同步</h2>
-              <p class="section-desc">开启精简 Agent 后，普通群聊仅加载人设正文与 search_web（省约 67% 固定前缀），/compact 由 hakimi-core 无感换会话摘要完成。</p>
-            </div>
-            <div class="row-sm wrap">
-              <button type="button" class="btn btn-ghost btn-sm" data-diag-nav="persona" data-diag-tab="compiled">${createIcon('eye', 14)}查看编译产物</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="rt-sync-sandbox-btn" ${dis}>
-                <span class="${busyOp === 'sync' ? 'spin' : ''}">${createIcon('repeat', 14)}</span>重新编译同步沙盒
-              </button>
-            </div>
-          </div>
-          ${onlyList.length ? `
-            <div class="card card-body row wrap" style="gap:8px;">
-              <span class="text-xs text-muted">当前灰度名单（BOT_LEAN_AGENT_ONLY）：</span>
-              ${onlyList.map((id) => `<span class="badge badge-sm mono">${escapeHtml(id)}</span>`).join('')}
-            </div>
-          ` : ''}
-        </section>
-
-        <section class="section">
-          <div class="section-head">
-            <div>
-              <h2 class="section-title">持久化会话映射（agy_session_alias.json）</h2>
-              <p class="section-desc">当触发 /compact 换会话压缩时，聊天会话 Key 会自动透明映射到新的底层 agy 会话，重启不丢失。</p>
-            </div>
-            <button type="button" class="link-btn" data-diag-nav="tokens" data-diag-tab="audit">查看请求构成审计 ${createIcon('arrowRight', 13)}</button>
-          </div>
-          ${aliases.length ? `
-            <div class="card table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>所属会话</th>
-                    <th style="width:110px;">Agent</th>
-                    <th style="width:90px;text-align:right;">压缩次数</th>
-                    <th>聊天会话 Key → 当前 agy 会话 ID</th>
-                    <th style="width:120px;text-align:right;">更新时间</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${aliases.map((a) => `
-                    <tr>
-                      <td>
-                        ${a.session_key
-                          ? `<button type="button" class="link-btn" style="color:var(--text);" data-jump-session="${escapeHtml(a.session_key)}">${a.is_group ? '<span class="badge badge-sm">群</span> ' : ''}${escapeHtml(a.display_name || a.session_key)}</button>`
-                          : '<span class="text-muted text-xs">未关联活跃会话</span>'}
-                      </td>
-                      <td><span class="badge badge-sm ${a.agent === 'hajimi-chat' ? 'badge-success' : ''}">${escapeHtml(a.agent || 'default')}</span></td>
-                      <td class="tabular" style="text-align:right;">${escapeHtml(String(a.rollover_count ?? 0))} 次</td>
-                      <td class="mono text-xs text-secondary">
-                        <span title="${escapeHtml(a.cc_sid)}">${escapeHtml(a.cc_sid.slice(0, 8))}…</span>
-                        <span class="text-muted"> → </span>
-                        <span title="${escapeHtml(a.current_sid)}">${escapeHtml(a.current_sid.slice(0, 8))}…</span>
-                      </td>
-                      <td class="text-xs text-muted" style="text-align:right;">${a.updated_iso ? escapeHtml(formatRelativeTime(a.updated_iso)) : '--'}</td>
-                    </tr>
-                  `).join('')}
-                </tbody>
-              </table>
-            </div>
-          ` : '<div class="card"><div class="empty-state" style="padding:36px 12px;"><div class="text-sm text-muted">暂无换会话压缩映射记录（触发 /compact 换会话后会自动记录在此）</div></div></div>'}
-        </section>
-      </div>
-    `;
-  }
-
-  function renderSilenceJudgeTab() {
-    if (loadingRuntime && !runtimeData) {
-      return '<div class="loading-skeleton" style="height:300px;border-radius:12px;"></div>';
-    }
-    const sj = runtimeData?.silence_judge || {};
-    const sum = sj.summary || {};
-    const modeMeta = JUDGE_MODE_META[sj.mode] || JUDGE_MODE_META.off;
-    const okCnt = Number(sum.ok_count || 0);
-    const agreePct = Number(sum.agreement_rate || 0) * 100;
-    const falseSilPct = Number(sum.false_silence_rate || 0) * 100;
-    const activeBypassed = Number(sum.active_bypassed || 0);
-    const byModeEntries = Object.entries(sum.by_mode || {}).sort((a, b) => Number(b[1]?.total || 0) - Number(a[1]?.total || 0));
-
-    let readinessBanner = '';
-    if (sj.mode === 'shadow' && okCnt >= 50) {
-      const ready = agreePct >= 82 && falseSilPct <= 12;
-      readinessBanner = `
-        <div class="alert-banner ${ready ? 'alert-success' : 'alert-info'}">
-          <div class="row-sm text-sm">
-            <span>${createIcon(ready ? 'checkCircle' : 'info', 16)}</span>
-            <span>
-              ${ready
-                ? `影子观测已累计 ${okCnt} 条有效样本，一致率 ${agreePct.toFixed(1)}% 且误静默率仅 ${falseSilPct.toFixed(1)}%，已满足切换至正式模式（active）的参考标准。`
-                : `影子观测已累计 ${okCnt} 条有效样本（一致率 ${agreePct.toFixed(1)}%，误静默率 ${falseSilPct.toFixed(1)}%），建议继续观察或调优模型后再切换 active。`}
-            </span>
-          </div>
-          <button type="button" class="btn btn-secondary btn-sm" data-diag-nav="settings" data-diag-tab="reasoning">切换模式 →</button>
-        </div>
-      `;
-    }
-
-    return `
-      <div class="stack-lg">
-        <div class="row-between wrap">
-          <div class="row-sm wrap">
-            <span class="badge ${modeMeta.cls}">${escapeHtml(modeMeta.label)}</span>
-            <span class="text-sm text-secondary">判官模型：<strong class="mono">${escapeHtml(sj.model || '--')}</strong>${sj.model_override ? '（独立覆盖）' : '（沿用 MEMORY_MODEL）'}</span>
-            <span class="text-xs text-muted">· 超时 ${escapeHtml(String(sj.timeout_secs ?? 12))}s · 日志 ${formatBytes(sj.log_bytes || 0)}</span>
-          </div>
-          <div class="tabs" role="tablist" aria-label="统计时间窗">
-            ${JUDGE_WINDOWS.map((w) => `
-              <button type="button" class="tab-btn ${judgeWindow === w.val ? 'active' : ''}" data-judge-win="${w.val}">${escapeHtml(w.label)}</button>
-            `).join('')}
-          </div>
-        </div>
-
-        ${readinessBanner}
-
-        <section class="kpi-strip">
-          <div class="kpi">
-            <span class="kpi-label">影子对比样本</span>
-            <span class="kpi-value">${Number(sum.total || 0).toLocaleString()}</span>
-            <span class="kpi-sub">有效解析 ${okCnt.toLocaleString()} 条</span>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">与主模型一致率</span>
-            <span class="kpi-value ${agreePct >= 82 ? 'text-success' : ''}">${okCnt > 0 ? agreePct.toFixed(1) : '--'}<span class="kpi-unit">${okCnt > 0 ? '%' : ''}</span></span>
-            <span class="kpi-sub">一致 ${Number(sum.agreed || 0).toLocaleString()} / ${okCnt.toLocaleString()}</span>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">误静默率（判官 NO / 主模型回复）</span>
-            <span class="kpi-value ${falseSilPct > 15 ? 'text-amber' : ''}">${okCnt > 0 ? falseSilPct.toFixed(1) : '--'}<span class="kpi-unit">${okCnt > 0 ? '%' : ''}</span></span>
-            <span class="kpi-sub">误静默 ${Number(sum.false_silence || 0)} · 误放行 ${Number(sum.false_speak || 0)}</span>
-          </div>
-          <div class="kpi">
-            <span class="kpi-label">Active 旁路省流轮次</span>
-            <span class="kpi-value text-accent">${activeBypassed.toLocaleString()}</span>
-            <span class="kpi-sub">未触碰主会话直接静默/复读</span>
-          </div>
-        </section>
-
-        <section class="section">
-          <div class="section-head">
-            <div>
-              <h2 class="section-title">按触发场景细分</h2>
-              <p class="section-desc">沉默判官仅作用于未点名的普通群聊（潜水 / 续聊 / 软呼 / 复读），点名、私聊和管理员消息始终直达主会话。</p>
-            </div>
-            <button type="button" class="btn btn-ghost btn-sm" data-diag-nav="settings" data-diag-tab="reasoning">修改判官配置 ${createIcon('arrowRight', 13)}</button>
-          </div>
-          ${byModeEntries.length ? `
-            <div class="card table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>场景</th>
-                    <th style="text-align:right;">总样本</th>
-                    <th style="text-align:right;">有效</th>
-                    <th style="text-align:right;">一致</th>
-                    <th style="text-align:right;">一致率</th>
-                    <th style="text-align:right;">误静默</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${byModeEntries.map(([modeName, b]) => {
-                    const bOk = Number(b?.ok || 0);
-                    const bRate = bOk > 0 ? (Number(b?.agreed || 0) / bOk) * 100 : 0;
-                    return `
-                      <tr>
-                        <td class="font-semibold">${escapeHtml(modeName)}</td>
-                        <td class="tabular" style="text-align:right;">${Number(b?.total || 0).toLocaleString()}</td>
-                        <td class="tabular text-secondary" style="text-align:right;">${bOk.toLocaleString()}</td>
-                        <td class="tabular" style="text-align:right;">${Number(b?.agreed || 0).toLocaleString()}</td>
-                        <td class="tabular font-semibold ${bRate >= 82 ? 'text-success' : ''}" style="text-align:right;">${bOk > 0 ? `${bRate.toFixed(1)}%` : '--'}</td>
-                        <td class="tabular ${Number(b?.false_silence || 0) > 0 ? 'text-amber' : 'text-muted'}" style="text-align:right;">${Number(b?.false_silence || 0)}</td>
-                      </tr>
-                    `;
-                  }).join('')}
-                </tbody>
-              </table>
-            </div>
-          ` : '<div class="card"><div class="empty-state" style="padding:36px 12px;"><div class="text-sm text-muted">当前时间窗内暂无沉默判官记录（可在「行为配置 → 模型与提示词」先开启 shadow 影子模式收集样本）</div></div></div>'}
-        </section>
-      </div>
-    `;
-  }
-
   function renderWorkerJobsTab() {
     if (loadingJobs && !jobsData) {
       return '<div class="loading-skeleton" style="height:300px;border-radius:12px;"></div>';
@@ -694,7 +675,7 @@ export async function mount(container, ctx) {
           <div class="section-head">
             <div>
               <h2 class="section-title">hakimi-worker 后台任务记录</h2>
-              <p class="section-desc">展示记忆提炼、Sleep 夜间维护与表情包标注等异步任务状态（来自 runtime.db:worker_jobs）。</p>
+              <p class="section-desc">展示记忆提炼、换会话摘要、Sleep 夜间维护与表情包标注等异步任务状态（来自 runtime.db:worker_jobs）。</p>
             </div>
             <div class="row-sm wrap">
               <div class="filter-pills">
@@ -752,10 +733,9 @@ export async function mount(container, ctx) {
     const body = container.querySelector('#rt-body');
     if (!body) return;
     if (activeTab === 'doctor') body.innerHTML = renderDoctorTab();
+    else if (activeTab === 'sessions_runtime') body.innerHTML = renderSessionsRuntimeTab();
     else if (activeTab === 'worker_jobs') body.innerHTML = renderWorkerJobsTab();
-    else if (activeTab === 'agy_home') body.innerHTML = renderAgyHomeTab();
-    else if (activeTab === 'lean_agent') body.innerHTML = renderLeanAgentTab();
-    else body.innerHTML = renderSilenceJudgeTab();
+    else body.innerHTML = renderAgyHomeTab();
     bindBodyEvents();
   }
 
@@ -764,12 +744,13 @@ export async function mount(container, ctx) {
     if (!body) return;
 
     body.querySelector('#rt-retry-btn')?.addEventListener('click', () => loadAll({ forceDoctor: true }));
+    body.querySelector('#rt-refresh-runtime-btn')?.addEventListener('click', () => loadRuntimeOnly());
 
     body.querySelectorAll('[data-diag-nav]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const route = btn.dataset.diagNav;
         const tab = btn.dataset.diagTab;
-        if (route === 'runtime' && tab) {
+        if (route === 'runtime' && tab && validTabs.has(tab)) {
           activeTab = tab;
           renderTopBar();
           renderHeaderActions();
@@ -850,37 +831,6 @@ export async function mount(container, ctx) {
       copyText('python3 agy_home.py restore --apply', '已复制回迁命令');
     });
 
-    body.querySelector('#rt-sync-sandbox-btn')?.addEventListener('click', async () => {
-      if (busyOp) return;
-      busyOp = 'sync';
-      renderHeaderActions();
-      renderBody();
-      try {
-        const res = await apiPost('/api/control/sync-sandbox', {});
-        if (destroyed) return;
-        showToast(res?.message || '已同步沙盒与 hajimi-chat.md', 'success');
-        await loadAll({ forceDoctor: true });
-        ctx.refreshGlobalStatus?.({ silent: true, force: true });
-      } catch (err) {
-        if (!destroyed) showToast(`同步失败：${err.message}`, 'error');
-      } finally {
-        busyOp = '';
-        if (!destroyed) {
-          renderHeaderActions();
-          renderBody();
-        }
-      }
-    });
-
-    body.querySelectorAll('[data-judge-win]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const next = btn.dataset.judgeWin;
-        if (next === judgeWindow) return;
-        judgeWindow = next;
-        await loadRuntimeOnly();
-      });
-    });
-
     body.querySelectorAll('[data-job-status]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const next = btn.dataset.jobStatus || '';
@@ -922,7 +872,7 @@ export async function mount(container, ctx) {
     loadingRuntime = true;
     runtimeErr = '';
     try {
-      const rt = await apiGet(`/api/runtime/status?days=${encodeURIComponent(judgeWindow)}`);
+      const rt = await apiGet('/api/runtime/status');
       if (destroyed || seq !== loadSeq) return;
       runtimeData = rt;
     } catch (err) {
@@ -952,7 +902,7 @@ export async function mount(container, ctx) {
       if (jobStatusFilter) jobQs.set('status', jobStatusFilter);
       const [docRes, rtRes, jobsRes] = await Promise.allSettled([
         apiGet(forceDoctor ? '/api/runtime/doctor?refresh=1' : '/api/runtime/doctor'),
-        apiGet(`/api/runtime/status?days=${encodeURIComponent(judgeWindow)}`),
+        apiGet('/api/runtime/status'),
         apiGet(`/api/core/jobs?${jobQs.toString()}`),
       ]);
       if (destroyed || seq !== loadSeq) return;

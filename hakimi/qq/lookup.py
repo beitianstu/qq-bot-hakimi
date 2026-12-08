@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 import chat_history as _chat_history
@@ -21,8 +22,12 @@ from hakimi.infra import http as _http
 from hakimi.infra import outbound_protocol as _outbound
 from hakimi.infra import permissions as _perm
 from hakimi.infra import sanitize as _san
+from hakimi.store import runtime_db as _rdb
 import skill_cards as _skill_cards
 import user_memory as _user_memory
+
+_SUMMARY_MSG_ID_RE = re.compile(r"\[#([A-Za-z0-9:_-]{1,40})\]")
+_SAFE_MID_RE = re.compile(r"[^A-Za-z0-9:_-]")
 
 
 def _bind_chat_scope(
@@ -336,6 +341,200 @@ def _truncate_clean(text: str, max_chars: int) -> str:
     return cut + "…"
 
 
+def _build_mcp_napcat_call(napcat_http: Any) -> Optional[Callable[[str, Dict[str, Any], float], Any]]:
+    """Build a ``get_msg``-only NapCat adapter so MCP lookups never block on history pagination."""
+    if napcat_http is None:
+        return None
+
+    def _call(ep: str, payload: Dict[str, Any], timeout: float = 3.0) -> Any:
+        if ep != "get_msg":
+            return None
+        try:
+            if hasattr(napcat_http, "call_api"):
+                resp = napcat_http.call_api(ep, payload or {}, timeout=timeout)
+                if isinstance(resp, dict):
+                    ok = str(resp.get("status") or "").lower() == "ok" or resp.get("retcode") == 0
+                    return resp.get("data") if ok else None
+                return None
+            if callable(napcat_http):
+                tup = napcat_http(ep, payload or {}, timeout=timeout)
+                if isinstance(tup, tuple) and len(tup) >= 2:
+                    return tup[1] if tup[0] else None
+                return tup
+        except Exception:
+            return None
+        return None
+
+    return _call
+
+
+def _normalize_history_images_sync(
+    urls: Iterable[str],
+    *,
+    media_helper: Any,
+    event_loop: Any = None,
+    max_images: int = 2,
+    timeout: float = 10.0,
+) -> List[Dict[str, Any]]:
+    """Synchronously download public history image URLs and normalize via ``media_helper`` (drop on failure)."""
+    if media_helper is None or max_images <= 0:
+        return []
+    norm_fn = getattr(media_helper, "normalize_image", None)
+    if norm_fn is None and callable(media_helper):
+        norm_fn = media_helper
+    if not callable(norm_fn):
+        return []
+
+    out: List[Dict[str, Any]] = []
+    seen_urls: Set[str] = set()
+    for raw_url in urls:
+        if len(out) >= max_images:
+            break
+        u = str(raw_url or "").strip()
+        if not u or u in seen_urls or not u.startswith(("http://", "https://")):
+            continue
+        seen_urls.add(u)
+        try:
+            raw, mime, _err = _http.download_public_bytes(
+                u,
+                timeout=8.0,
+                max_bytes=12 * 1024 * 1024,
+                allow_fake_ip_qq_media=True,
+            )
+        except Exception:
+            continue
+        if not raw:
+            continue
+        try:
+            res = norm_fn(raw)
+            if inspect.isawaitable(res):
+                if event_loop is not None:
+                    fut = asyncio.run_coroutine_threadsafe(res, event_loop)
+                    try:
+                        res = fut.result(timeout=timeout)
+                    except Exception:
+                        fut.cancel()
+                        continue
+                else:
+                    try:
+                        res = asyncio.run(asyncio.wait_for(res, timeout=timeout))
+                    except Exception:
+                        if hasattr(res, "close"):
+                            try:
+                                res.close()
+                            except Exception:
+                                pass
+                        continue
+            if isinstance(res, dict) and res.get("ok") and res.get("b64"):
+                out.append({
+                    "type": "image",
+                    "data": str(res["b64"]),
+                    "mimeType": str(res.get("mime") or mime or "image/jpeg"),
+                })
+        except Exception:
+            # Fail-closed: NEVER fall back to raw base64
+            continue
+    return out
+
+
+def _inspect_matched_history_images(
+    *,
+    chat_key: str,
+    action: str,
+    summary: str,
+    explicit_msg_id: str,
+    res_image_urls: Iterable[str],
+    runtime_db_path: str,
+    napcat_call: Optional[Callable[[str, Dict[str, Any], float], Any]] = None,
+    is_group: bool = True,
+    group_id: str = "",
+    dm_user_id: str = "",
+    bot_qq_id: str = "",
+) -> Tuple[List[str], List[str]]:
+    """Inspect matched history messages (strictly scoped to ``chat_key``) for image URLs and message IDs."""
+    urls: List[str] = []
+    seen_u: Set[str] = set()
+    for u in res_image_urls or ():
+        us = str(u or "").strip()
+        if us and us not in seen_u and len(urls) < 4:
+            seen_u.add(us)
+            urls.append(us)
+
+    img_mids: List[str] = []
+    seen_m: Set[str] = set()
+    exp_mid = str(explicit_msg_id or "").strip().lstrip("#")
+    if urls and exp_mid:
+        seen_m.add(exp_mid)
+        img_mids.append(exp_mid)
+
+    candidate_mids: List[str] = []
+    if action in ("msg", "around") and exp_mid:
+        candidate_mids = [exp_mid]
+    else:
+        seen_cand: Set[str] = set()
+        if exp_mid:
+            seen_cand.add(exp_mid)
+            candidate_mids.append(exp_mid)
+        for m in _SUMMARY_MSG_ID_RE.findall(str(summary or "")):
+            ms = str(m or "").strip()
+            if ms and ms not in seen_cand:
+                seen_cand.add(ms)
+                candidate_mids.append(ms)
+                if len(candidate_mids) >= 30:
+                    break
+
+    if runtime_db_path and chat_key and candidate_mids:
+        try:
+            placeholders = ",".join("?" for _ in candidate_mids)
+            with _rdb.read_conn(runtime_db_path) as conn:
+                rows = conn.execute(
+                    f"SELECT message_id, has_image, image_urls FROM messages "
+                    f"WHERE chat_key = ? AND message_id IN ({placeholders})",
+                    (chat_key, *candidate_mids),
+                ).fetchall()
+            row_map = {str(r["message_id"]): dict(r) for r in rows}
+            for mid in candidate_mids:
+                row = row_map.get(mid)
+                if not row:
+                    continue
+                row_urls = _chat_history._extract_row_image_urls(row)
+                row_has_img = bool(int(row.get("has_image") or 0)) or bool(row_urls)
+                if not row_has_img:
+                    continue
+                if mid not in seen_m:
+                    seen_m.add(mid)
+                    img_mids.append(mid)
+                for u in row_urls:
+                    if u and u not in seen_u and len(urls) < 4:
+                        seen_u.add(u)
+                        urls.append(u)
+                if (
+                    not row_urls
+                    and napcat_call is not None
+                    and _chat_history._MSG_ID_RE.match(mid)
+                    and len(urls) < 4
+                ):
+                    try:
+                        raw_msg = napcat_call("get_msg", {"message_id": int(mid)}, 3.0)
+                        if isinstance(raw_msg, dict) and _chat_history._verify_napcat_msg_ownership(
+                            raw_msg, is_group, group_id, dm_user_id, bot_qq_id
+                        ):
+                            rec = _chat_history.onebot_msg_to_record(
+                                raw_msg, chat_key=chat_key, bot_qq_id=bot_qq_id, source="napcat"
+                            )
+                            if rec:
+                                for u in _chat_history._extract_row_image_urls(rec):
+                                    if u and u not in seen_u and len(urls) < 4:
+                                        seen_u.add(u)
+                                        urls.append(u)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    return urls, img_mids
+
+
 def execute_mcp_qq_lookup(
     arguments: Optional[Mapping[str, Any]],
     *,
@@ -355,12 +554,18 @@ def execute_mcp_qq_lookup(
     mem_db_path: str = "",
     seen_queries: Optional[Set[str]] = None,
     loaded_skills: Optional[Set[str]] = None,
+    allow_images: bool = False,
+    napcat_http: Any = None,
+    media_helper: Any = None,
+    event_loop: Any = None,
+    mcp_supports_image_content: bool = True,
 ) -> Dict[str, Any]:
     """Synchronous scoped read-only executor for ``hakimi_ro/qq_lookup`` MCP tool calls.
 
     Strictly binds every query to ``chat_key`` (ignoring any model-supplied chat/group/user IDs),
     enforces ``bot_permissions`` + ``enabled_plugins`` + ``plugin_settings``, runs purely against
-    local SQLite / sticker index (<5ms, zero NapCat HTTP blocking), never leaks ``source_chat`` /
+    local SQLite / sticker index (<5ms, zero NapCat HTTP pagination blocking), optionally downloads
+    & normalizes up to 2 history images on direct turns (Section 4.5), never leaks ``source_chat`` /
     ``source_user`` / ``file``, and reports accurate taint reasons for Admin DM ``MEM-C3``.
     """
     from hakimi.infra import plugins as _plugins
@@ -370,6 +575,7 @@ def execute_mcp_qq_lookup(
     if not bound_ck:
         return {
             "text": "（会话上下文无效，无法执行查询）",
+            "images": [],
             "has_taint": False,
             "taint_reasons": [],
             "is_error": True,
@@ -426,7 +632,16 @@ def execute_mcp_qq_lookup(
         kind = "skill"
     elif args.get("card_id"):
         kind = "skill"
-    elif args.get("around") or args.get("msg_id") or args.get("since"):
+    elif (
+        args.get("around")
+        or args.get("msg_id")
+        or args.get("since")
+        or args.get("before_id")
+        or args.get("start")
+        or args.get("end")
+        or args.get("hours")
+        or args.get("days")
+    ):
         kind = "history"
     else:
         kind = "memory"
@@ -460,6 +675,7 @@ def execute_mcp_qq_lookup(
             body = _skill_cards.render_directory(eff_allowed_caps, enabled_plugins=plugins_map)
             return {
                 "text": _truncate_clean(body or "（当前无可用技能卡）", 600),
+                "images": [],
                 "has_taint": False,
                 "taint_reasons": [],
                 "is_error": False,
@@ -479,6 +695,7 @@ def execute_mcp_qq_lookup(
                 out_parts.append(f"[技能卡未授权或未启用: {', '.join(safe_den)}]")
         return {
             "text": _truncate_clean("\n\n".join(out_parts) or "（未找到匹配技能卡）", 600),
+            "images": [],
             "has_taint": False,
             "taint_reasons": [],
             "is_error": False,
@@ -489,6 +706,7 @@ def execute_mcp_qq_lookup(
         if not _plugin_flag(plugins_map, "memory_recall", default=True):
             return {
                 "text": "<data src=wiki>\n（长期记忆查阅已关闭）\n</data>",
+                "images": [],
                 "has_taint": False,
                 "taint_reasons": [],
                 "is_error": False,
@@ -572,12 +790,13 @@ def execute_mcp_qq_lookup(
         safe_body = _truncate_clean(_san.neutralize_untrusted_delimiters(merged), 900)
         return {
             "text": f"<data src=wiki>\n{safe_body}\n</data>",
+            "images": [],
             "has_taint": has_taint,
             "taint_reasons": taint_reasons,
             "is_error": False,
         }
 
-    # 3. Hard-bound current-chat SQLite history lookup (max 1100 chars, zero NapCat HTTP blocking)
+    # 3. Hard-bound current-chat SQLite history lookup (max 1100 chars, optional Section 4.5 images)
     if kind == "history":
         history_plugin_on = _plugin_flag(plugins_map, "history_lookup", "chat_history_lookup", default=True)
         history_perm_ok = (
@@ -595,41 +814,110 @@ def execute_mcp_qq_lookup(
         if not history_perm_ok:
             return {
                 "text": "<data src=history>\n（当前无权查阅历史记录或历史查阅插件未启用）\n</data>",
+                "images": [],
                 "has_taint": False,
                 "taint_reasons": [],
                 "is_error": False,
             }
+        raw_img_arg = args.get("images")
+        if raw_img_arg is None or str(raw_img_arg).strip() == "":
+            raw_img_arg = args.get("include_images")
+        raw_want_images = str(raw_img_arg or "").strip().lower() in ("1", "true", "yes", "on")
+        want_images = bool(allow_images and raw_want_images)
+
         hist_input: Dict[str, Any] = {}
         if query:
             hist_input["query"] = query
         if who:
             hist_input["sender"] = who
-        for k_src in ("around", "msg_id", "since"):
-            v_str = str(args.get(k_src) or "").strip()
-            if v_str:
-                hist_input[k_src] = v_str
+        for k_src in ("around", "msg_id", "since", "before_id", "start", "end", "hours", "days"):
+            v_raw = args.get(k_src)
+            if v_raw is not None and not isinstance(v_raw, bool):
+                v_str = str(v_raw).strip()
+                if v_str:
+                    hist_input[k_src] = v_str
+        for k_opt in ("offset", "window"):
+            v_raw = args.get(k_opt)
+            if v_raw is not None and not isinstance(v_raw, bool):
+                v_str = str(v_raw).strip()
+                if v_str:
+                    hist_input[k_opt] = v_str
+        if want_images:
+            hist_input["images"] = "1"
         hist_input["limit"] = max(1, min(25, lim_val or (15 if (query or who) else 20)))
         qspec = _chat_history.normalize_history_query(hist_input)
         qspec["limit"] = max(1, min(25, int(qspec.get("limit") or 15)))
-        qspec["include_images"] = False
+        qspec["include_images"] = want_images
         seen.add(f"mcp_hist:{_chat_history.query_fingerprint(qspec)}")
+
+        mcp_napcat_call = _build_mcp_napcat_call(napcat_http)
         res = _chat_history.run_query(
             qspec,
             is_group=eff_is_group,
             group_id=eff_gid,
             dm_user_id="" if eff_is_group else eff_uid,
             bot_qq_id=str(bot_qq_id or ""),
-            napcat_fn=None,
+            napcat_fn=mcp_napcat_call or (lambda *_a, **_kw: None),
             db_path=runtime_db_path,
             sessions_dir="",
             max_chars=1100,
         )
         summary = str((res or {}).get("summary") or "").strip() or "（未找到匹配的历史记录）"
         safe_summary = _truncate_clean(_san.neutralize_untrusted_delimiters(summary), 1100)
-        if int((res or {}).get("count") or 0) > 0:
+        matched_count = int((res or {}).get("count") or 0)
+        if matched_count > 0:
             _add_taint("history_lookup")
+
+        image_blocks: List[Dict[str, Any]] = []
+        hint_line = ""
+        vision_plugin_on = _plugin_flag(plugins_map, "multimodal_vision", default=True)
+        res_img_urls = list((res or {}).get("image_urls") or [])
+        if allow_images and vision_plugin_on and (matched_count > 0 or bool(res_img_urls)):
+            cand_urls, img_mids = _inspect_matched_history_images(
+                chat_key=bound_ck,
+                action=str(qspec.get("action") or ""),
+                summary=summary,
+                explicit_msg_id=str(qspec.get("msg_id") or ""),
+                res_image_urls=res_img_urls,
+                runtime_db_path=runtime_db_path,
+                napcat_call=mcp_napcat_call if want_images else None,
+                is_group=eff_is_group,
+                group_id=eff_gid,
+                dm_user_id="" if eff_is_group else eff_uid,
+                bot_qq_id=str(bot_qq_id or ""),
+            )
+            if cand_urls or img_mids:
+                primary_raw_mid = img_mids[0] if img_mids else str(qspec.get("msg_id") or "")
+                safe_mid = _SAFE_MID_RE.sub("", primary_raw_mid)[:40]
+                lookup_cmd = (
+                    f"<lookup>[[QQ:history msg_id={safe_mid} images=1]]</lookup>"
+                    if safe_mid
+                    else "<lookup>[[QQ:history images=1]]</lookup>"
+                )
+                if want_images and mcp_supports_image_content and media_helper is not None:
+                    if cand_urls:
+                        image_blocks = _normalize_history_images_sync(
+                            cand_urls,
+                            media_helper=media_helper,
+                            event_loop=event_loop,
+                            max_images=2,
+                            timeout=10.0,
+                        )
+                    if image_blocks:
+                        _add_taint("history_lookup_image")
+                    else:
+                        hint_line = f"（该条含图片，暂未能直接加载图片，要看图请输出 {lookup_cmd}）"
+                elif want_images and (not mcp_supports_image_content or media_helper is None):
+                    hint_line = f"（该条含图片，当前工具通道不支持直接传图，要看图请输出 {lookup_cmd}）"
+                elif not want_images:
+                    hint_line = f"（以上记录含图片，如需看图可加 images=1 参数或用 {lookup_cmd}）"
+
+        out_text = f"<data src=history>\n{safe_summary}\n</data>"
+        if hint_line:
+            out_text = f"{out_text}\n{hint_line}"
         return {
-            "text": f"<data src=history>\n{safe_summary}\n</data>",
+            "text": out_text,
+            "images": image_blocks,
             "has_taint": has_taint,
             "taint_reasons": taint_reasons,
             "is_error": False,
@@ -640,6 +928,7 @@ def execute_mcp_qq_lookup(
     if not (sticker_plugin_on and ("send_sticker_library" in eff_allowed_caps)):
         return {
             "text": "<data src=stickers>\n（当前无权发送表情包或表情包插件未启用）\n</data>",
+            "images": [],
             "has_taint": False,
             "taint_reasons": [],
             "is_error": False,
@@ -675,6 +964,7 @@ def execute_mcp_qq_lookup(
     safe_st = _truncate_clean(_san.neutralize_untrusted_delimiters("\n".join(st_lines)), 320)
     return {
         "text": f"<data src=stickers>\n{safe_st}\n</data>",
+        "images": [],
         "has_taint": has_taint,
         "taint_reasons": taint_reasons,
         "is_error": False,

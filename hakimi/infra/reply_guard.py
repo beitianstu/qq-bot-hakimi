@@ -2466,7 +2466,7 @@ def inspect_model_reply(
     has_qq_dir = "QQ" in masked
     if has_qq_dir:
         raw_no_dirs = QQ_DIRECTIVE_RE.sub("", masked).strip()
-        no_inline = QQ_DIRECTIVE_RE.sub(lambda m: "" if m.group(1).lower() in ("at", "reply") else m.group(0), masked_no_cq).strip()
+        no_inline = QQ_DIRECTIVE_RE.sub(lambda m: "" if m.group(1).lower() in ("at", "reply", "split") else m.group(0), masked_no_cq).strip()
         no_all = QQ_DIRECTIVE_RE.sub("", masked_no_cq).strip()
         has_side = no_inline != no_all
         has_at = any(m.group(1).lower() == "at" for m in QQ_DIRECTIVE_RE.finditer(masked))
@@ -2504,7 +2504,7 @@ def inspect_model_reply(
     def _directive_only_result() -> Dict[str, Any]:
         live_dirs = "\n".join(
             m.group(0) for m in QQ_DIRECTIVE_RE.finditer(masked)
-            if m.group(1).lower() not in ("at", "reply", "history", "skill", "wiki")
+            if m.group(1).lower() not in ("at", "reply", "split", "history", "skill", "wiki")
         )
         return _inspect_result(False, "directive_only_silent_prose", live_dirs) if live_dirs else _inspect_result(True, "lookup_directive_silent")
 

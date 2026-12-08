@@ -52,7 +52,7 @@ const NAV_GROUPS = [
         id: 'sessions',
         label: '会话记录',
         title: '会话记录',
-        subtitle: '查看 AI 会话上下文（含精简 Agent 标记）、NapCat 群聊原文与本地归档。',
+        subtitle: '查看 AI 会话上下文、NapCat 群聊原文与本地归档。',
         icon: 'chat',
       },
       {
@@ -129,7 +129,7 @@ const NAV_GROUPS = [
         id: 'runtime',
         label: '引擎与诊断',
         title: '引擎与诊断',
-        subtitle: '环境体检（doctor）、后台任务队列（hakimi-worker）、独立 BOT_AGY_HOME、精简 Agent 与沉默判官观测。',
+        subtitle: '环境体检（doctor）、会话与换会话状态、记忆预算观测、后台任务队列与独立 BOT_AGY_HOME。',
         icon: 'cpu',
       },
     ],
@@ -151,7 +151,7 @@ const ROUTE_ALIASES = {
   architecture: { route: 'settings', defaultParams: { tab: 'architecture' } },
   doctor: { route: 'runtime', defaultParams: { tab: 'doctor' } },
   audit: { route: 'tokens', defaultParams: { tab: 'audit' } },
-  judge: { route: 'runtime', defaultParams: { tab: 'silence_judge' } },
+  judge: { route: 'runtime', defaultParams: { tab: 'sessions_runtime' } },
 };
 
 const ROUTE_MAP = Object.fromEntries(ROUTES.map((r) => [r.id, r]));
@@ -167,6 +167,77 @@ let activeCleanup = null;
 let activeRefresh = null;
 let mountSeq = 0;
 let pollTimer = null;
+let alertEventSource = null;
+let alertReconnectTimer = null;
+
+const OFFLINE_REASON_LABELS = {
+  napcat_offline: 'NapCat 报告 QQ 已离线',
+  get_status_failed: '连续 3 次探测 NapCat 状态失败',
+  ws_disconnected: 'NapCat WebSocket 已断开超过 5 分钟',
+};
+
+function renderGlobalOfflineBanner({ active = false, reason = '', since = 0, offlineSecs = 0 } = {}) {
+  const banner = document.getElementById('global-alert-banner');
+  if (!banner) return;
+  if (!active) {
+    banner.style.display = 'none';
+    banner.innerHTML = '';
+    return;
+  }
+  const reasonLabel = OFFLINE_REASON_LABELS[reason] || (reason ? `连接异常（${reason}）` : 'QQ / NapCat 已掉线');
+  let durSec = Number(offlineSecs || 0);
+  if (!durSec && Number(since || 0) > 0) {
+    durSec = Math.max(0, Math.floor(Date.now() / 1000) - Number(since));
+  }
+  const durText = durSec > 0 ? ` · 已持续 ${formatDuration(durSec)}` : '';
+  banner.style.display = 'flex';
+  banner.innerHTML = `
+    <div class="row-sm flex-1" style="min-width:0;">
+      <span class="text-danger">${createIcon('alert', 16)}</span>
+      <span><strong>QQ 掉线告警：</strong>${escapeHtml(reasonLabel)}${escapeHtml(durText)}，请尽快检查 NapCat 登录状态。</span>
+    </div>
+    <button type="button" class="btn btn-secondary btn-sm" id="global-alert-goto-napcat">前往 QQ 连接</button>
+  `;
+  banner.querySelector('#global-alert-goto-napcat')?.addEventListener('click', () => navigate('napcat'));
+}
+
+function startCoreAlertsStream() {
+  if (alertEventSource) {
+    try { alertEventSource.close(); } catch (_) {}
+    alertEventSource = null;
+  }
+  if (typeof EventSource === 'undefined') return;
+  const es = new EventSource('/api/core/alerts/stream');
+  alertEventSource = es;
+  es.addEventListener('alert', (ev) => {
+    if (alertEventSource !== es || !ev.data) return;
+    try {
+      const payload = JSON.parse(ev.data);
+      const kind = String(payload?.kind || '');
+      if (kind === 'napcat_recovered' || payload?.recovered === true || payload?.online === true) {
+        renderGlobalOfflineBanner({ active: false });
+        showToast('QQ / NapCat 连接已恢复', 'success');
+        refreshGlobalStatus({ silent: true, force: true });
+      } else if (kind === 'napcat_offline' || payload?.online === false) {
+        renderGlobalOfflineBanner({
+          active: true,
+          reason: String(payload?.reason || 'napcat_offline'),
+          since: Number(payload?.since || 0),
+          offlineSecs: Number(payload?.offline_secs || 0),
+        });
+      }
+    } catch (_) {}
+  });
+  es.onerror = () => {
+    try { es.close(); } catch (_) {}
+    if (alertEventSource === es) alertEventSource = null;
+    if (alertReconnectTimer) window.clearTimeout(alertReconnectTimer);
+    alertReconnectTimer = window.setTimeout(() => {
+      alertReconnectTimer = null;
+      startCoreAlertsStream();
+    }, 5000);
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Routing
@@ -394,8 +465,8 @@ function applyGlobalStatusUI(overview) {
 
   const services = overview.services || {};
   const napcat = services.napcat || overview.napcat || {};
-  const core = services.hakimi_core || services.cc_connect || overview.cc_connect || {};
-  const worker = services.hakimi_worker || services.ws_guard || overview.ws_guard || {};
+  const core = services.hakimi_core || {};
+  const worker = services.hakimi_worker || {};
 
   const napcatState = getServiceState(napcat);
   const coreState = getServiceState(core);
@@ -404,8 +475,16 @@ function applyGlobalStatusUI(overview) {
 
   const napcatWebuiPort = napcat.webui_port || overview.ports?.napcat_webui || extractUrlPort(napcat.webui_url, 6099);
   const napcatWebuiUrl = safeLocalHttpUrl(napcat.webui_url, napcatWebuiPort, '/webui/');
-  const corePort = core.listen_port || core.management_port || overview.ports?.hakimi_core || overview.ports?.cc_connect || 9820;
+  const corePort = core.listen_port || overview.ports?.hakimi_core || 9820;
   const workerJobs = worker.jobs || core.worker_jobs || {};
+
+  const alertObj = overview.alerts || {};
+  const offlineActive = Boolean(alertObj.offline_alert || core.offline_alert);
+  renderGlobalOfflineBanner({
+    active: offlineActive,
+    reason: String(alertObj.offline_reason || core.offline_reason || ''),
+    since: Number(alertObj.offline_since || core.offline_since || 0),
+  });
 
   const napcatLinkEl = document.getElementById('sidebar-napcat-link');
   if (napcatLinkEl) {
@@ -512,7 +591,7 @@ function applyGlobalStatusUI(overview) {
   }
 
   const liveSessions =
-    overview.sessions_summary?.live_count ?? ccConnect.active_sessions ?? overview.counts?.live_sessions ?? 0;
+    overview.sessions_summary?.live_count ?? core.live_sessions ?? core.active_sessions ?? overview.counts?.live_sessions ?? 0;
   setNavBadge('sessions', liveSessions > 0 ? `${liveSessions}` : '', '', liveSessions > 0 ? `活跃会话 ${liveSessions} 个` : '');
 
   const reqPending = Number(overview?.group_requests_summary?.pending_count || 0);
@@ -575,13 +654,14 @@ function applyGlobalStatusUI(overview) {
   }
 
   const rt = overview.runtime || {};
+  const memBudget = overview.memory_budget || {};
   if (rt.bot_agy_home_configured && rt.bot_agy_home_valid === false) {
     setNavBadge('runtime', '异常', 'warn', `BOT_AGY_HOME 配置异常：${rt.bot_agy_home_error || ''}`);
+  } else if (memBudget.exhausted) {
+    setNavBadge('runtime', '预算满', 'warn', memBudget.banner_text || '今日记忆预算已用完');
   } else if (rt.prompt_mode === 'v4' || rt.prompt_mode === 'v2') {
     const modeTag = rt.prompt_mode.toUpperCase();
-    setNavBadge('runtime', modeTag, '', `Prompt ${modeTag}${rt.lean_agent_enabled ? ' · 精简 Agent' : ''}${rt.silence_judge_mode && rt.silence_judge_mode !== 'off' ? ` · 判官 ${rt.silence_judge_mode}` : ''}`);
-  } else if (rt.silence_judge_mode && rt.silence_judge_mode !== 'off') {
-    setNavBadge('runtime', rt.silence_judge_mode === 'active' ? '判官' : '影子', '', `沉默判官：${rt.silence_judge_mode}`);
+    setNavBadge('runtime', modeTag, '', `Prompt ${modeTag}`);
   } else {
     setNavBadge('runtime', '');
   }
@@ -801,11 +881,17 @@ function init() {
   });
 
   refreshGlobalStatus({ silent: true });
+  startCoreAlertsStream();
   pollTimer = window.setInterval(() => {
     if (!document.hidden) refreshGlobalStatus({ silent: true });
   }, 15000);
   window.addEventListener('beforeunload', () => {
     if (pollTimer) window.clearInterval(pollTimer);
+    if (alertReconnectTimer) window.clearTimeout(alertReconnectTimer);
+    if (alertEventSource) {
+      try { alertEventSource.close(); } catch (_) {}
+      alertEventSource = null;
+    }
   });
 
   const initial = parseHash();

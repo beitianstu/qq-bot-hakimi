@@ -70,8 +70,10 @@ class _StickerTestBase(IsolatedProjectMixin, unittest.TestCase):
 
     def setUp(self):
         paths = self.start_project_isolation(stub_services=True)
+        self.addCleanup(self.stop_project_isolation)
         self._env_file_patch = mock.patch.object(bot_env, "ENV_FILE", paths["bot_env_file"])
         self._env_file_patch.start()
+        self.addCleanup(self._env_file_patch.stop)
         self._orig_plugins_dir = os.environ.pop("BOT_PLUGINS_DIR", None)
 
         self.lib_dir = paths["sticker_library_dir"]
@@ -105,8 +107,6 @@ class _StickerTestBase(IsolatedProjectMixin, unittest.TestCase):
                 os.environ["BOT_PLUGINS_DIR"] = self._orig_plugins_dir
             else:
                 os.environ.pop("BOT_PLUGINS_DIR", None)
-            self._env_file_patch.stop()
-            self.stop_project_isolation()
             bot_plugins.invalidate_cache()
             bot_permissions.invalidate_cache()
 

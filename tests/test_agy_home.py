@@ -47,8 +47,13 @@ class _AgyHomeEnvCase(unittest.TestCase):
         self.home = os.path.join(self.tmp, "user")
         os.makedirs(self.home)
 
+        empty_env = os.path.join(self.tmp, "empty_bot.env")
+        env_file_patch = mock.patch.object(bot_env, "ENV_FILE", empty_env)
+        env_file_patch.start()
+        self.addCleanup(env_file_patch.stop)
+
         env_patch = mock.patch.dict(
-            os.environ, {"HOME": self.home, "USERPROFILE": self.home}, clear=False
+            os.environ, {"HOME": self.home, "USERPROFILE": self.home, "BOT_ENV_FILE": empty_env}, clear=False
         )
         env_patch.start()
         self.addCleanup(env_patch.stop)
@@ -250,14 +255,15 @@ class BotAgyHomeTemplateTests(unittest.TestCase):
             for grp in config_schema.CONFIG_SCHEMA
             if any(item["key"] == KEY for item in grp["fields"])
         ]
-        self.assertEqual([grp["title"] for grp in groups], ["高级"])
+        self.assertEqual([grp["group"] for grp in groups], ["advanced"])
+        self.assertTrue(all("高级" in grp["title"] for grp in groups))
         item = config_schema._SCHEMA_BY_KEY[KEY]
         self.assertEqual(item["type"], "text")
         self.assertEqual(item["restart"], "full")
         self.assertIn("重启", item["desc"])
         self.assertNotIn(KEY, config_schema._READONLY_ENV_KEYS)
-        # No schema default: WebUI must keep showing "empty" when the key is absent.
-        self.assertNotIn(KEY, config_schema._ENV_DEFAULTS)
+        # Empty schema default: WebUI keeps showing "empty" when the key is absent.
+        self.assertEqual(config_schema._ENV_DEFAULTS.get(KEY, ""), "")
 
 
 # ---------------------------------------------------------------------------
@@ -1171,8 +1177,9 @@ class WebUiBotAgyHomeIntegrationTests(IsolatedProjectMixin, unittest.TestCase):
     def test_settings_js_renders_dedicated_advanced_card(self):
         with open(os.path.join(PROJECT_DIR, "webui", "static", "views", "settings.js"), encoding="utf-8") as f:
             js = f.read()
-        self.assertIn("f.schemaGroup === 'advanced'", js)
-        self.assertIn("renderFieldsCard('高级'", js)
+        self.assertIn("advanced: 'architecture'", js)
+        self.assertIn("BOT_AGY_HOME", js)
+        self.assertIn("renderFieldsCard('独立目录、MCP 工具与沙箱隔离'", js)
 
 
 if __name__ == "__main__":

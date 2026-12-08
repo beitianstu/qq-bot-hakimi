@@ -567,7 +567,7 @@ export async function mount(container, ctx = {}) {
   let basePolicy = normalizePolicy({});
   let draftPolicy = normalizePolicy({});
   let napcatOnline = true;
-  let wsGuardRunning = true;
+  let hakimiCoreRunning = true;
   let latestSeq = 0;
 
   // Connection & preferences
@@ -628,7 +628,7 @@ export async function mount(container, ctx = {}) {
         counts: { ...counts },
         pendingCount: Number(counts.pending || 0),
         napcatOnline,
-        wsGuardRunning,
+        hakimiCoreRunning,
         policyEnabled: Boolean(basePolicy.enabled),
         soundEnabled,
         notifyEnabled,
@@ -952,8 +952,7 @@ export async function mount(container, ctx = {}) {
           }
         }
         if (typeof data.napcat_online === 'boolean') napcatOnline = data.napcat_online;
-        const coreRun = typeof data.hakimi_core_running === 'boolean' ? data.hakimi_core_running : data.ws_guard_running;
-        if (typeof coreRun === 'boolean') wsGuardRunning = coreRun;
+        if (typeof data.hakimi_core_running === 'boolean') hakimiCoreRunning = data.hakimi_core_running;
         if (Number.isFinite(Number(data.latest_seq))) {
           latestSeq = Math.max(latestSeq, Number(data.latest_seq));
         }
@@ -1357,8 +1356,7 @@ export async function mount(container, ctx = {}) {
       }
       const prevOnline = napcatOnline;
       if (typeof data.napcat_online === 'boolean') napcatOnline = data.napcat_online;
-      const coreRun = typeof data.hakimi_core_running === 'boolean' ? data.hakimi_core_running : data.ws_guard_running;
-      if (typeof coreRun === 'boolean') wsGuardRunning = coreRun;
+      if (typeof data.hakimi_core_running === 'boolean') hakimiCoreRunning = data.hakimi_core_running;
       if (typeof data.policy_enabled === 'boolean') {
         basePolicy.enabled = data.policy_enabled;
         if (!isPolicyDirty()) draftPolicy.enabled = data.policy_enabled;
@@ -1503,7 +1501,7 @@ export async function mount(container, ctx = {}) {
         </div>
       `);
     }
-    if (!wsGuardRunning) {
+    if (!hakimiCoreRunning) {
       banners.push(`
         <div class="alert-banner alert-danger">
           <div class="row-sm" style="min-width:0;">

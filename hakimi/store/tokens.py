@@ -80,6 +80,7 @@ def record_usage(
     is_ambient: bool = False,
     duration_ms: int = 0,
     response_len: int = 0,
+    batch_size: int = 1,
     external_key: Optional[str] = None,
     ts: Optional[float] = None,
     db_path: Optional[str] = None,
@@ -112,8 +113,8 @@ def record_usage(
             "ts, day_key, hour_key, session_key, chat_type, group_id, sender_id, sender_name, "
             "agent_session_id, source, precision, model, thought_level, "
             "input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, thought_tokens, total_tokens, "
-            "context_used, context_size, is_silent, is_ambient, duration_ms, response_len, external_key"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "context_used, context_size, is_silent, is_ambient, duration_ms, response_len, batch_size, external_key"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 now_f, day_key, hour_key, canon_sess, canon_type,
                 canon_gid, str(sender_id or ""), str(sender_name or ""),
@@ -124,6 +125,7 @@ def record_usage(
                 eff_ctx_used, max(0, int(context_size or 0)),
                 1 if is_silent else 0, 1 if is_ambient else 0,
                 max(0, int(duration_ms or 0)), max(0, int(response_len or 0)),
+                max(1, int(batch_size or 1)),
                 external_key,
             ),
         )
@@ -162,6 +164,29 @@ def increment_counter(metric: str, delta: int = 1, *, day_key: Optional[str] = N
             "ON CONFLICT(day_key, metric) DO UPDATE SET count = count + excluded.count, updated_at = excluded.updated_at",
             (dk, m, int(delta), now),
         )
+
+
+def get_daily_counters(
+    *,
+    day_key: Optional[str] = None,
+    prefix: str = "",
+    db_path: Optional[str] = None,
+) -> Dict[str, int]:
+    """Return today's ``event_counters`` map (optionally filtered by metric prefix)."""
+    dk = str(day_key or "").strip() or _day_hour_keys(time.time())[0]
+    pref = str(prefix or "").strip()
+    with _rdb.read_conn(db_path) as conn:
+        if pref:
+            rows = conn.execute(
+                "SELECT metric, count FROM event_counters WHERE day_key = ? AND metric LIKE ?",
+                (dk, f"{pref}%"),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT metric, count FROM event_counters WHERE day_key = ?",
+                (dk,),
+            ).fetchall()
+    return {str(r["metric"]): int(r["count"] or 0) for r in rows}
 
 
 def get_analytics_summary(*, hours: int = 24, db_path: Optional[str] = None) -> Dict[str, Any]:

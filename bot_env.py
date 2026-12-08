@@ -215,9 +215,42 @@ def coerce_bool(val, default=False):
     return default
 
 
+_EXTERNAL_ENV_KEYS_VAR = "HAKIMI_EXTERNAL_ENV_KEYS"
+_RUNNER_RUNTIME_KEYS = frozenset({
+    "BOT_ENV_FILE",
+    "RUNTIME_DB_PATH",
+    "HAKIMI_DISABLE_HOST_CUSTOM_PLUGINS",
+    "HAKIMI_EXTERNAL_ENV_KEYS",
+    "PYTHONUTF8",
+    "PYTHONUNBUFFERED",
+    "PYTHONPATH",
+})
+
+
+def _live_env(path=None):
+    """Return fresh ``bot.env`` merged with genuine external ``os.environ`` overrides."""
+    target = path
+    if target is None:
+        override = os.environ.get("BOT_ENV_FILE", "").strip()
+        target = override if override else ENV_FILE
+    merged = parse_file(target)
+    if _EXTERNAL_ENV_KEYS_VAR in os.environ:
+        allowed = {
+            k.strip()
+            for k in os.environ.get(_EXTERNAL_ENV_KEYS_VAR, "").split(",")
+            if k.strip()
+        } | _RUNNER_RUNTIME_KEYS
+        for k, v in os.environ.items():
+            if k in allowed:
+                merged[k] = v
+    else:
+        merged.update(os.environ)
+    return merged
+
+
 def int_env(name, default, env=None):
     """Read an integer (accepting numeric strings like '10' or '10.0') from env."""
-    source = os.environ if env is None else env
+    source = _live_env() if env is None else env
     raw = source.get(name, "")
     if raw is None or not str(raw).strip():
         return default
@@ -232,7 +265,7 @@ def int_env(name, default, env=None):
 
 def float_env(name, default, env=None):
     """Read a finite float from env with fallback to ``default``."""
-    source = os.environ if env is None else env
+    source = _live_env() if env is None else env
     raw = source.get(name, "")
     if raw is None or not str(raw).strip():
         return default
@@ -442,8 +475,8 @@ def format_env_value(value, force_quote=False):
 
 
 def env_bool(name, default=False, env=None):
-    """Read a boolean flag from ``env`` (default ``os.environ``)."""
-    source = os.environ if env is None else env
+    """Read a boolean flag from ``env`` (default live ``bot.env`` + external ``os.environ``)."""
+    source = _live_env() if env is None else env
     raw = source.get(name)
     if raw is None:
         return bool(default)
@@ -973,7 +1006,7 @@ def hidden_popen_kwargs(detached=False):
 
 def resolve_agy_bin(explicit=""):
     """Locate the Antigravity CLI (`agy`) binary across macOS, Linux, and Windows."""
-    raw = (explicit or os.environ.get("AGY_BIN", "")).strip()
+    raw = (explicit or _live_env().get("AGY_BIN", "")).strip()
     env_path = build_subprocess_env().get("PATH", "")
 
     if raw:
@@ -1119,7 +1152,7 @@ def resolve_bot_agy_home():
     Relative paths, unsafe system/project roots, and values holding control characters
     are treated as empty.
     """
-    path, reason = validate_bot_agy_home(os.environ.get("BOT_AGY_HOME", ""))
+    path, reason = validate_bot_agy_home(_live_env().get("BOT_AGY_HOME", ""))
     if reason:
         _warn_bot_agy_home(reason)
         return ""
@@ -1166,12 +1199,14 @@ def resolve_internal_ipc_secret(fallback_napcat=True):
 
     Falls back to NAPCAT_TOKEN only when INTERNAL_IPC_SECRET is unset and ``fallback_napcat`` is True.
     """
-    sec = str(os.environ.get("INTERNAL_IPC_SECRET") or "").strip()
+    live = _live_env()
+    sec = str(live.get("INTERNAL_IPC_SECRET") or "").strip()
     if sec:
         return sec
     if fallback_napcat:
-        return str(os.environ.get("NAPCAT_TOKEN") or "").strip()
+        return str(live.get("NAPCAT_TOKEN") or "").strip()
     return ""
 
 
-LOADED = load()
+# Never mutate os.environ at import time so hot-reloading bot.env works without restarting daemons.
+LOADED = bool(parse_file())

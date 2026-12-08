@@ -70,7 +70,7 @@ def strictest_disclosure_policy(a: Any, b: Any) -> str:
 
 
 def _effective_bot_qq(bot_qq_id: str = "") -> str:
-    return normalize.sanitize_uid(bot_qq_id or os.environ.get("BOT_QQ_ID", ""))
+    return normalize.sanitize_uid(bot_qq_id or db.get_env_str("BOT_QQ_ID", ""))
 
 
 def _is_bot_id(uid: str, bot_qq: str = "") -> bool:

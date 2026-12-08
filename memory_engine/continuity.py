@@ -414,7 +414,7 @@ def build_continuity_block(
     replay_formatted: list[str] = []
 
     with db.read_conn(db_path) as conn:
-        _admin_ids_c = {s.strip() for s in os.environ.get("ADMIN_QQ_IDS", "").split(",") if s.strip()}
+        _admin_ids_c = {s.strip() for s in db.get_env_str("ADMIN_QQ_IDS", "").split(",") if s.strip()}
         eff_dm_uid = db.sanitize_uid(eff_chat_key[3:]) if (not eff_is_group and eff_chat_key.startswith("dm:")) else ""
         is_admin_dm_c = bool((not eff_is_group) and eff_dm_uid and eff_dm_uid in _admin_ids_c)
         deleted_watermarks = db.get_user_deleted_watermarks(conn)

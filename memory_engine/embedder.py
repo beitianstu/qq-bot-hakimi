@@ -119,7 +119,7 @@ def _validate_embed_target(url: str, has_api_key: bool = False) -> tuple[bool, b
 
 def _get_max_embed_input_chars() -> int:
     """Return configured max character cap for embedding API inputs."""
-    raw = os.environ.get(ENV_EMBED_MAX_INPUT_CHARS, "").strip()
+    raw = _db_module().get_env_str(ENV_EMBED_MAX_INPUT_CHARS, "")
     if raw:
         try:
             val = int(raw)
@@ -312,20 +312,21 @@ def get_embed_config(
     api_key: str | None = None,
 ) -> dict[str, Any]:
     """Read embedding settings from live environment with optional overrides."""
+    _db = _db_module()
     resolved_url = (
         str(url).strip()
         if url is not None
-        else os.environ.get(ENV_EMBED_URL, "").strip()
+        else _db.get_env_str(ENV_EMBED_URL, "")
     )
     resolved_model = (
         str(model).strip()
         if model is not None
-        else os.environ.get(ENV_EMBED_MODEL, "").strip()
+        else _db.get_env_str(ENV_EMBED_MODEL, "")
     )
     resolved_api_key = (
         str(api_key).strip()
         if api_key is not None
-        else os.environ.get(ENV_EMBED_API_KEY, "").strip()
+        else _db.get_env_str(ENV_EMBED_API_KEY, "")
     )
     resolved = _resolve_endpoint(resolved_url) if resolved_url else None
     target_url = resolved[0] if resolved is not None else ""

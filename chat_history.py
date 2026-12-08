@@ -98,30 +98,72 @@ def _archive_allowed():
 
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
 
-HISTORY_ENABLED = onebot_common.env_bool("CHAT_HISTORY_ENABLED", True)
+HISTORY_ENABLED = bot_env.env_bool("CHAT_HISTORY_ENABLED", True)
 _DEFAULT_HISTORY_DB_PATH = os.path.join(_SCRIPT_DIR, "data", "chat_history.db")
 HISTORY_DB_PATH = (
-    os.environ.get("CHAT_HISTORY_DB", "").strip()
+    bot_env._live_env().get("CHAT_HISTORY_DB", "").strip()
     or _DEFAULT_HISTORY_DB_PATH
 )
 SESSIONS_DIR = (
-    os.environ.get("CC_SESSIONS_DIR", "").strip()
+    bot_env._live_env().get("CC_SESSIONS_DIR", "").strip()
     or os.path.join(_SCRIPT_DIR, "data", "sessions")
 )
-HISTORY_MAX_ROUNDS = max(1, min(6, int(os.environ.get("CHAT_HISTORY_MAX_ROUNDS", "3") or "3")))
-HISTORY_NAPCAT_MAX_PAGES = max(
-    0, min(15, int(os.environ.get("CHAT_HISTORY_NAPCAT_MAX_PAGES", "6") or "6"))
-)
-HISTORY_NAPCAT_PAGE_SIZE = max(
-    20, min(100, int(os.environ.get("CHAT_HISTORY_NAPCAT_PAGE_SIZE", "60") or "60"))
-)
-HISTORY_RETENTION_DAYS = max(0, int(os.environ.get("CHAT_HISTORY_RETENTION_DAYS", "0") or "0"))
-HISTORY_MAX_MSGS_PER_CHAT = max(
-    0, int(os.environ.get("CHAT_HISTORY_MAX_MSGS_PER_CHAT", "0") or "0")
-)
-HISTORY_RESULT_MAX_CHARS = max(
-    1500, min(12000, int(os.environ.get("CHAT_HISTORY_RESULT_MAX_CHARS", "5200") or "5200"))
-)
+HISTORY_MAX_ROUNDS = max(1, min(6, bot_env.int_env("CHAT_HISTORY_MAX_ROUNDS", 3)))
+HISTORY_NAPCAT_MAX_PAGES = max(0, min(15, bot_env.int_env("CHAT_HISTORY_NAPCAT_MAX_PAGES", 6)))
+HISTORY_NAPCAT_PAGE_SIZE = max(20, min(100, bot_env.int_env("CHAT_HISTORY_NAPCAT_PAGE_SIZE", 60)))
+HISTORY_RETENTION_DAYS = max(0, bot_env.int_env("CHAT_HISTORY_RETENTION_DAYS", 0))
+HISTORY_MAX_MSGS_PER_CHAT = max(0, bot_env.int_env("CHAT_HISTORY_MAX_MSGS_PER_CHAT", 0))
+HISTORY_RESULT_MAX_CHARS = max(1500, min(12000, bot_env.int_env("CHAT_HISTORY_RESULT_MAX_CHARS", 5200)))
+
+_INIT_HISTORY_ENABLED = HISTORY_ENABLED
+_INIT_HISTORY_MAX_ROUNDS = HISTORY_MAX_ROUNDS
+_INIT_HISTORY_NAPCAT_MAX_PAGES = HISTORY_NAPCAT_MAX_PAGES
+_INIT_HISTORY_NAPCAT_PAGE_SIZE = HISTORY_NAPCAT_PAGE_SIZE
+_INIT_HISTORY_RETENTION_DAYS = HISTORY_RETENTION_DAYS
+_INIT_HISTORY_MAX_MSGS_PER_CHAT = HISTORY_MAX_MSGS_PER_CHAT
+_INIT_HISTORY_RESULT_MAX_CHARS = HISTORY_RESULT_MAX_CHARS
+
+
+def get_history_enabled():
+    if HISTORY_ENABLED != _INIT_HISTORY_ENABLED:
+        return bool(HISTORY_ENABLED)
+    return bot_env.env_bool("CHAT_HISTORY_ENABLED", True)
+
+
+def get_history_max_rounds():
+    if HISTORY_MAX_ROUNDS != _INIT_HISTORY_MAX_ROUNDS:
+        return max(1, min(6, int(HISTORY_MAX_ROUNDS)))
+    return max(1, min(6, bot_env.int_env("CHAT_HISTORY_MAX_ROUNDS", 3)))
+
+
+def get_napcat_max_pages():
+    if HISTORY_NAPCAT_MAX_PAGES != _INIT_HISTORY_NAPCAT_MAX_PAGES:
+        return max(0, min(15, int(HISTORY_NAPCAT_MAX_PAGES)))
+    return max(0, min(15, bot_env.int_env("CHAT_HISTORY_NAPCAT_MAX_PAGES", 6)))
+
+
+def get_napcat_page_size():
+    if HISTORY_NAPCAT_PAGE_SIZE != _INIT_HISTORY_NAPCAT_PAGE_SIZE:
+        return max(20, min(100, int(HISTORY_NAPCAT_PAGE_SIZE)))
+    return max(20, min(100, bot_env.int_env("CHAT_HISTORY_NAPCAT_PAGE_SIZE", 60)))
+
+
+def get_retention_days():
+    if HISTORY_RETENTION_DAYS != _INIT_HISTORY_RETENTION_DAYS:
+        return max(0, int(HISTORY_RETENTION_DAYS))
+    return max(0, bot_env.int_env("CHAT_HISTORY_RETENTION_DAYS", 0))
+
+
+def get_max_msgs_per_chat():
+    if HISTORY_MAX_MSGS_PER_CHAT != _INIT_HISTORY_MAX_MSGS_PER_CHAT:
+        return max(0, int(HISTORY_MAX_MSGS_PER_CHAT))
+    return max(0, bot_env.int_env("CHAT_HISTORY_MAX_MSGS_PER_CHAT", 0))
+
+
+def get_result_max_chars():
+    if HISTORY_RESULT_MAX_CHARS != _INIT_HISTORY_RESULT_MAX_CHARS:
+        return max(1500, min(12000, int(HISTORY_RESULT_MAX_CHARS)))
+    return max(1500, min(12000, bot_env.int_env("CHAT_HISTORY_RESULT_MAX_CHARS", 5200)))
 
 # Matches [[QQ:history ...]] directives emitted by the model
 HISTORY_DIRECTIVE_RE = re.compile(
@@ -647,7 +689,7 @@ def upsert_records(records, db_path=None, *, allow_control_bot=False):
     Drops bot-authored internal control/error records unless ``allow_control_bot=True``,
     and clamps out-of-range timestamps via ``_sanitize_event_timestamp``.
     """
-    if not HISTORY_ENABLED or not records:
+    if not get_history_enabled() or not records:
         return 0
     valid = []
     for r in records:
@@ -771,8 +813,9 @@ def _maybe_prune_locked(conn):
         return
     _last_prune_ts = now
     try:
-        if HISTORY_RETENTION_DAYS > 0:
-            cutoff = int(now - HISTORY_RETENTION_DAYS * 86400)
+        ret_days = get_retention_days()
+        if ret_days > 0:
+            cutoff = int(now - ret_days * 86400)
             while True:
                 conn.execute("BEGIN IMMEDIATE")
                 cur = conn.execute(
@@ -784,12 +827,13 @@ def _maybe_prune_locked(conn):
                 conn.execute("COMMIT")
                 if deleted < 200:
                     break
-        if HISTORY_MAX_MSGS_PER_CHAT > 0:
+        max_per_chat = get_max_msgs_per_chat()
+        if max_per_chat > 0:
             chats = [
                 row["chat_key"]
                 for row in conn.execute(
                     "SELECT chat_key, COUNT(*) AS cnt FROM messages GROUP BY chat_key HAVING cnt > ?",
-                    (HISTORY_MAX_MSGS_PER_CHAT,),
+                    (max_per_chat,),
                 ).fetchall()
             ]
             for ck in chats:
@@ -810,7 +854,7 @@ def _maybe_prune_locked(conn):
                             LIMIT 200
                         )
                         """,
-                        (ck, ck, HISTORY_MAX_MSGS_PER_CHAT),
+                        (ck, ck, max_per_chat),
                     )
                     deleted = max(0, int(cur.rowcount or 0))
                     conn.execute("COMMIT")
@@ -918,7 +962,7 @@ def _ensure_writer_thread():
 
 def record_record_async(record, db_path=None):
     """Enqueue a normalized record for non-blocking background persistence."""
-    if not HISTORY_ENABLED or not record:
+    if not get_history_enabled() or not record:
         return
     try:
         q = _ensure_writer_thread()
@@ -931,7 +975,7 @@ def record_record_async(record, db_path=None):
 
 def record_onebot_event_async(obj, bot_qq_id="", ignored_bot_ids=None, db_path=None):
     """Archive an incoming OneBot v11 `message` event (group or private) without blocking."""
-    if not HISTORY_ENABLED or not _archive_allowed() or not isinstance(obj, dict):
+    if not get_history_enabled() or not _archive_allowed() or not isinstance(obj, dict):
         return
     if obj.get("post_type") != "message":
         return
@@ -957,7 +1001,7 @@ def _is_admin_dm_chat_key(chat_key):
     ck = str(chat_key or "").strip()
     if not ck.startswith("dm:"):
         return False
-    admin_ids = {s.strip() for s in os.environ.get("ADMIN_QQ_IDS", "").split(",") if s.strip()}
+    admin_ids = {s.strip() for s in bot_env._live_env().get("ADMIN_QQ_IDS", "").split(",") if s.strip()}
     return ck[3:] in admin_ids
 
 
@@ -972,7 +1016,7 @@ def record_outbound_bot_message_async(
     db_path=None,
 ):
     """Archive an outbound bot reply (including merged-forward cards) without blocking."""
-    if not HISTORY_ENABLED or not _archive_allowed() or not chat_key:
+    if not get_history_enabled() or not _archive_allowed() or not chat_key:
         return
     clean = str(text or "").strip()
     is_admin_dm = _is_admin_dm_chat_key(chat_key)
@@ -1003,7 +1047,7 @@ def record_napcat_messages_async(
 ):
     """Archive a batch of messages returned by NapCat history API in background."""
     if (
-        not HISTORY_ENABLED
+        not get_history_enabled()
         or not _archive_allowed()
         or not isinstance(messages, list)
         or not messages
@@ -1025,7 +1069,7 @@ def record_napcat_messages_async(
 
 def lookup_message_local(chat_key, message_id, db_path=None):
     """Fast (<1ms) single-message lookup from local SQLite archive for quote resolution."""
-    if not HISTORY_ENABLED or not chat_key or not message_id:
+    if not get_history_enabled() or not chat_key or not message_id:
         return None
     mid = str(message_id).strip().lstrip("#")
     if not mid:
@@ -1156,8 +1200,9 @@ def fetch_clean_ledger_messages(is_group, group_id="", dm_user_id="", since_ts=0
 # ---------------------------------------------------------------------------
 
 def _default_napcat_post(endpoint, payload, timeout=3.0):
-    base_url = os.environ.get("NAPCAT_HTTP_URL", "http://127.0.0.1:3000").rstrip("/")
-    token = os.environ.get("NAPCAT_TOKEN", "")
+    live = bot_env._live_env()
+    base_url = str(live.get("NAPCAT_HTTP_URL") or "http://127.0.0.1:3000").rstrip("/")
+    token = str(live.get("NAPCAT_TOKEN") or "")
     ok, data, _ = onebot_common.napcat_api_post(base_url, token, endpoint, payload, timeout=timeout)
     return data if ok else None
 
@@ -1264,11 +1309,11 @@ def backfill_from_napcat(
     if not chat_key:
         return {"fetched": 0, "pages": 0, "exhausted": True}
 
-    pages_limit = HISTORY_NAPCAT_MAX_PAGES if max_pages is None else max(0, int(max_pages))
+    pages_limit = get_napcat_max_pages() if max_pages is None else max(0, int(max_pages))
     if pages_limit <= 0:
         return {"fetched": 0, "pages": 0, "exhausted": False}
 
-    psize = page_size or HISTORY_NAPCAT_PAGE_SIZE
+    psize = page_size or get_napcat_page_size()
     deadline = time.monotonic() + max(0.8, float(time_budget_secs))
     total_fetched = 0
     pages_done = 0
@@ -1796,11 +1841,24 @@ def parse_directive_args(raw_args):
 
 
 def normalize_history_query(raw_args):
-    """Normalize raw `[[QQ:history ...]]` arguments into a canonical query spec.
+    """Normalize raw `[[QQ:history ...]]` arguments (string or dict/Mapping) into a canonical query spec.
 
     Security: deliberately ignores any chat/group/target identifier supplied by the model.
     """
-    a = parse_directive_args(raw_args)
+    if isinstance(raw_args, dict):
+        a = {
+            str(k).strip().lower(): ("" if v is None else str(v).strip())
+            for k, v in raw_args.items()
+            if str(k or "").strip()
+        }
+    elif hasattr(raw_args, "items") and callable(getattr(raw_args, "items")):
+        a = {
+            str(k).strip().lower(): ("" if v is None else str(v).strip())
+            for k, v in raw_args.items()
+            if str(k or "").strip()
+        }
+    else:
+        a = parse_directive_args(raw_args)
 
     action = str(a.get("action") or a.get("op") or a.get("mode") or "").strip().lower()
     query = str(
@@ -1956,7 +2014,7 @@ def build_history_prompt_block(
     is_lurking=False,
 ):
     """Build compact prompt guidance teaching the model when and how to look up history."""
-    if not HISTORY_ENABLED or not _plugin_enabled("chat_history_lookup"):
+    if not get_history_enabled() or not _plugin_enabled("chat_history_lookup"):
         return ""
 
     scope_word = "当前群聊" if is_group else "当前私聊"
@@ -2341,7 +2399,7 @@ def _build_quote_map(rows, chat_key, db_path=None):
 
 
 def _truncate_lines_to_budget(lines, max_chars=None, keep_tail=False):
-    budget = max_chars or HISTORY_RESULT_MAX_CHARS
+    budget = max_chars or get_result_max_chars()
     if not lines:
         return [], 0
     selected = []
@@ -2382,7 +2440,7 @@ def run_query(
             "image_urls": [str],  # Optional public image URLs (for msg / include_images)
         }
     """
-    if not HISTORY_ENABLED:
+    if not get_history_enabled():
         return {"ok": False, "summary": "[历史翻查已关闭]", "count": 0, "image_urls": []}
 
     chat_key = make_chat_key(is_group, group_id=group_id, dm_user_id=dm_user_id)
@@ -2393,7 +2451,7 @@ def run_query(
     action = q.get("action", "recent")
     call = napcat_fn or _default_napcat_post
     admins = {str(x).strip() for x in (admin_qq_ids or ()) if str(x).strip()}
-    budget = max_chars or HISTORY_RESULT_MAX_CHARS
+    budget = max_chars or get_result_max_chars()
     image_urls = []
 
     def _resolve_anchor_row(mid):
@@ -2642,7 +2700,7 @@ def run_query(
                 member_map=member_map,
                 napcat_fn=call,
                 db_path=db_path,
-                max_pages=min(HISTORY_NAPCAT_MAX_PAGES, 4),
+                max_pages=min(get_napcat_max_pages(), 4),
                 start_cursor_seq=anchor_seq,
                 include_latest=False,
                 time_budget_secs=3.5,
@@ -2729,7 +2787,7 @@ def run_query(
                 member_map=member_map,
                 napcat_fn=call,
                 db_path=db_path,
-                max_pages=HISTORY_NAPCAT_MAX_PAGES,
+                max_pages=get_napcat_max_pages(),
                 target_min_ts=int(start_ts or 0),
                 include_latest=True,
                 time_budget_secs=4.0,
@@ -2859,7 +2917,8 @@ def run_query(
     strict_hits, partial_hits, scanned_count = _run_local_search()
 
     # If few strict hits locally, paginate older history from NapCat and re-search!
-    if len(strict_hits) < min(limit, 5) and HISTORY_NAPCAT_MAX_PAGES > 1:
+    _napcat_max_pg = get_napcat_max_pages()
+    if len(strict_hits) < min(limit, 5) and _napcat_max_pg > 1:
         bf = backfill_from_napcat(
             is_group,
             group_id=group_id,
@@ -2868,7 +2927,7 @@ def run_query(
             member_map=member_map,
             napcat_fn=call,
             db_path=db_path,
-            max_pages=HISTORY_NAPCAT_MAX_PAGES,
+            max_pages=_napcat_max_pg,
             target_min_ts=int(start_ts or 0),
             include_latest=False,
             time_budget_secs=4.0,

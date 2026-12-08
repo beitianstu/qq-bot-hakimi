@@ -23,6 +23,7 @@ _QQ_MEDIA_HOST_SUFFIXES = (
     "gchat.qpic.cn",
     "c2cpicdw.qpic.cn",
     "p.qlogo.cn",
+    "gxh.vip.qq.com",
 )
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")

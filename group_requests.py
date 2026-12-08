@@ -1886,8 +1886,9 @@ def _default_napcat_post(
     payload: Optional[Dict[str, Any]] = None,
     timeout: float = 4.0,
 ) -> Tuple[bool, Any, str]:
-    base_url = os.environ.get("NAPCAT_HTTP_URL", "http://127.0.0.1:3000").strip().rstrip("/")
-    token = os.environ.get("NAPCAT_TOKEN", "").strip()
+    live = bot_env._live_env()
+    base_url = str(live.get("NAPCAT_HTTP_URL") or "http://127.0.0.1:3000").strip().rstrip("/")
+    token = str(live.get("NAPCAT_TOKEN") or "").strip()
     return onebot_common.napcat_api_post(
         base_url,
         token,

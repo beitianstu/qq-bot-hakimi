@@ -336,9 +336,9 @@ export async function mount(container, ctx) {
     contactsFilter: 'all',
     contactsSearch: '',
     whitelist: { enabled: false, group_ids: [] },
-    wsGuardNeedsRestart: false,
+    coreNeedsReload: false,
     whitelistSaving: false,
-    wsGuardRestarting: false,
+    coreReloading: false,
     showManualAddGroup: false,
 
     debugAction: 'get_login_info',
@@ -2108,7 +2108,7 @@ export async function mount(container, ctx) {
             : `<span class="text-xs text-muted">关闭任意群开关也会自动开启白名单</span>`}
         </div>
       </div>
-      ${ui.wsGuardNeedsRestart && wlEnabled ? `<div class="napcat-wl-stale-banner"><span style="color:var(--amber);display:inline-flex;">${icon('alert', 14)}</span><span class="flex-1">hakimi-core 需热重载一次即可应用最新白名单配置。</span><button type="button" class="btn btn-amber btn-sm" id="napcat-wl-restart-guard" ${ui.wsGuardRestarting ? 'disabled' : ''}>${icon('rotate', 12)} ${ui.wsGuardRestarting ? '重载中...' : '立即热重载 hakimi-core'}</button></div>` : wlEnabled ? `<div class="napcat-wl-live-hint"><span class="status-dot online" style="width:6px;height:6px;"></span><span>热更新已就绪 · 切换任意群开关 1 秒内实时生效（私聊不受影响）</span></div>` : ''}
+      ${ui.coreNeedsReload && wlEnabled ? `<div class="napcat-wl-stale-banner"><span style="color:var(--amber);display:inline-flex;">${icon('alert', 14)}</span><span class="flex-1">hakimi-core 需热重载一次即可应用最新白名单配置。</span><button type="button" class="btn btn-amber btn-sm" id="napcat-wl-reload-core" ${ui.coreReloading ? 'disabled' : ''}>${icon('rotate', 12)} ${ui.coreReloading ? '重载中...' : '立即热重载 hakimi-core'}</button></div>` : wlEnabled ? `<div class="napcat-wl-live-hint"><span class="status-dot online" style="width:6px;height:6px;"></span><span>热更新已就绪 · 切换任意群开关 1 秒内实时生效（私聊不受影响）</span></div>` : ''}
       ${ui.showManualAddGroup ? `<form class="napcat-wl-add-form" id="napcat-wl-add-form"><input type="text" class="input" id="napcat-wl-add-input" placeholder="输入纯数字 QQ 群号" inputmode="numeric" /><button type="submit" class="btn btn-primary btn-sm">加入白名单</button><button type="button" class="btn btn-ghost btn-sm" id="napcat-wl-add-cancel">取消</button></form>` : ''}
       ${wlEnabled && extraWlIds.length ? `<div class="napcat-wl-extra"><span class="text-xs text-muted">未在当前列表中的白名单群号：</span>${extraWlIds.map((gid) => `<span class="chip"><span class="mono">#${escapeHtml(gid)}</span><button type="button" class="chip-remove" data-remove-extra-wl="${escapeHtml(gid)}">×</button></span>`).join('')}</div>` : ''}
     `;
@@ -2151,7 +2151,7 @@ export async function mount(container, ctx) {
       saveWhitelist(true, Array.from(new Set([...wlIds, raw])), `已将群 #${raw} 加入白名单`);
     });
     resultsEl.querySelectorAll('[data-remove-extra-wl]').forEach((b) => b.addEventListener('click', () => saveWhitelist(true, wlIds.filter((x) => x !== b.dataset.removeExtraWl), `已移出群号 #${b.dataset.removeExtraWl}`)));
-    resultsEl.querySelector('#napcat-wl-restart-guard')?.addEventListener('click', restartWsGuardForWhitelist);
+    resultsEl.querySelector('#napcat-wl-reload-core')?.addEventListener('click', reloadCoreForWhitelist);
     resultsEl.querySelectorAll('[data-copy-id]').forEach((b) => b.addEventListener('click', () => copyText(b.dataset.copyId || '', `已复制号码: ${b.dataset.copyId}`)));
     resultsEl.querySelectorAll('[data-open-group-perm]').forEach((b) => b.addEventListener('click', () => ctx.navigate('permissions', { tab: 'groups', group: b.dataset.openGroupPerm, sub: 'listening' })));
     resultsEl.querySelectorAll('[data-open-group-session]').forEach((b) => b.addEventListener('click', () => ctx.navigate('sessions', { sessionKey: `qq:g:${b.dataset.openGroupSession}` })));
@@ -2475,10 +2475,10 @@ export async function mount(container, ctx) {
     ui.whitelistSaving = true;
     renderContactsResults();
     try {
-      const res = await apiPut('/api/napcat/whitelist', { enabled: Boolean(enabled), group_ids: groupIds, restart_ws_guard: false });
+      const res = await apiPut('/api/napcat/whitelist', { enabled: Boolean(enabled), group_ids: groupIds, reload_core: false });
       if (destroyed) return;
       ui.whitelist = res?.whitelist || { enabled: Boolean(enabled), group_ids: groupIds };
-      if (typeof res?.ws_guard_needs_restart === 'boolean') ui.wsGuardNeedsRestart = res.ws_guard_needs_restart;
+      if (typeof res?.core_needs_reload === 'boolean') ui.coreNeedsReload = res.core_needs_reload;
       showToast(successMsg || '群聊白名单已保存', 'success');
     } catch (err) {
       if (!destroyed) showToast(`保存群聊白名单失败: ${err?.message || String(err)}`, 'error');
@@ -2487,9 +2487,9 @@ export async function mount(container, ctx) {
     }
   }
 
-  async function restartWsGuardForWhitelist() {
-    if (ui.wsGuardRestarting) return;
-    ui.wsGuardRestarting = true;
+  async function reloadCoreForWhitelist() {
+    if (ui.coreReloading) return;
+    ui.coreReloading = true;
     renderContactsResults();
     try {
       const res = await apiPost('/api/control/reload-core', {});
@@ -2502,7 +2502,7 @@ export async function mount(container, ctx) {
     } catch (err) {
       if (!destroyed) showToast(`热重载 hakimi-core 失败: ${err?.message || String(err)}`, 'error');
     } finally {
-      if (!destroyed) { ui.wsGuardRestarting = false; renderContactsResults(); }
+      if (!destroyed) { ui.coreReloading = false; renderContactsResults(); }
     }
   }
 
@@ -2522,7 +2522,7 @@ export async function mount(container, ctx) {
           group_ids: Array.isArray(ui.info.group_whitelist.group_ids) ? ui.info.group_whitelist.group_ids.map((x) => String(x)) : [],
         };
       }
-      if (typeof ui.info.ws_guard_needs_restart === 'boolean') ui.wsGuardNeedsRestart = ui.info.ws_guard_needs_restart;
+      if (typeof ui.info.core_needs_reload === 'boolean') ui.coreNeedsReload = ui.info.core_needs_reload;
       return ui.info;
     } catch (err) {
       if (destroyed || seq !== infoLoadSeq) return null;

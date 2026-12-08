@@ -22,8 +22,6 @@ const PLUGIN_PRESET_NAMES = {
 
 const ACTION_META = {
   'reload-core': { label: '热重载 hakimi-core 配置' },
-  'restart-ws-guard': { label: '热重载 hakimi-core 配置' },
-  'reload-cc-connect': { label: '热重载 hakimi-core 配置' },
   'sync-sandbox': { label: '同步人设到沙盒' },
   'start-bot': { label: '启动机器人' },
   'restart-bot': {
@@ -40,6 +38,18 @@ const ACTION_META = {
     message: '将停止 hakimi-core 与 hakimi-worker，机器人将不再响应 QQ 消息（NapCat 容器不受影响）。',
   },
 };
+
+function sumCounterMatches(counters, patterns) {
+  if (!counters || typeof counters !== 'object') return 0;
+  let total = 0;
+  for (const [k, v] of Object.entries(counters)) {
+    const lk = String(k || '').toLowerCase();
+    if (patterns.some((p) => lk === p || lk.startsWith(`${p}:`) || lk.startsWith(`${p}_`) || lk.includes(p))) {
+      total += Number(v || 0);
+    }
+  }
+  return total;
+}
 
 function getSvcState(svc) {
   if (!svc || typeof svc !== 'object') return 'offline';
@@ -182,7 +192,7 @@ export async function mount(container, ctx) {
       if (destroyed) return;
       showToast((res && res.message) || `${meta.label}已完成`, 'success');
       await fetchData({ silent: true, forceOverview: true, syncGlobal: true });
-      if (['restart-bot', 'start-bot', 'stop-bot', 'reload-core', 'restart-ws-guard'].includes(action)) {
+      if (['restart-bot', 'start-bot', 'stop-bot', 'reload-core'].includes(action)) {
         if (followTimer) clearTimeout(followTimer);
         followTimer = setTimeout(() => {
           if (!destroyed) {
@@ -229,11 +239,18 @@ export async function mount(container, ctx) {
     if (!overview) return;
     const services = overview.services || {};
     const napcat = services.napcat || {};
-    const core = services.hakimi_core || services.cc_connect || {};
-    const worker = services.hakimi_worker || services.ws_guard || {};
+    const core = services.hakimi_core || {};
+    const worker = services.hakimi_worker || {};
     const acp = services.acp || services.acp_wrappers || {};
     const health = overview.config_health || {};
     const mem = overview.memory_summary || {};
+    const memBudget = overview.memory_budget && typeof overview.memory_budget === 'object' ? overview.memory_budget : null;
+    const countersToday = overview.event_counters_today && typeof overview.event_counters_today === 'object'
+      ? overview.event_counters_today
+      : {};
+    const cntAmbient = sumCounterMatches(countersToday, ['ambient_check', 'ambient_dispatch', 'ambient_look']);
+    const cntFollowup = sumCounterMatches(countersToday, ['followup_dispatch', 'active_conv_dispatch', 'followup_turn']);
+    const cntQueueDrop = sumCounterMatches(countersToday, ['queue_drop']);
     const rt = overview.runtime || {};
     const bot = overview.bot || {};
     const tok = overview.token_summary && typeof overview.token_summary === 'object' ? overview.token_summary : null;
@@ -254,9 +271,6 @@ export async function mount(container, ctx) {
     const stk = overview.stickers_summary && typeof overview.stickers_summary === 'object'
       ? overview.stickers_summary
       : null;
-    const sj = overview.silence_judge_summary && typeof overview.silence_judge_summary === 'object'
-      ? overview.silence_judge_summary
-      : null;
 
     const napState = getSvcState(napcat);
     const coreState = getSvcState(core);
@@ -266,7 +280,7 @@ export async function mount(container, ctx) {
     const overall = upCount === 3 ? 'online' : (upCount > 0 || napState === 'warn' || coreState === 'warn' || workerState === 'warn') ? 'warn' : 'offline';
     const acpCount = Number(acp.count ?? acp.process_count ?? 0);
     const acpActiveCount = Number(acp.active_count ?? acp.active_chats ?? 0);
-    const corePort = core.listen_port || core.management_port || overview.ports?.hakimi_core || overview.ports?.cc_connect || 9820;
+    const corePort = core.listen_port || overview.ports?.hakimi_core || 9820;
     const workerJobs = worker.jobs || core.worker_jobs || {};
     const jobsPending = Number(workerJobs.pending || 0);
     const jobsRunning = Number(workerJobs.running || 0);
@@ -319,6 +333,19 @@ export async function mount(container, ctx) {
 
     container.innerHTML = `
       <div class="stack-lg">
+        ${memBudget?.exhausted ? `
+          <div class="alert-banner alert-warning" id="ov-memory-budget-banner">
+            <div class="row flex-1" style="min-width:0;">
+              <span class="text-amber">${createIcon('alert', 16)}</span>
+              <span><strong>${escapeHtml(memBudget.banner_text || `今日记忆预算已用完，将在 ${memBudget.reset_time_local || '00:01'} 重置`)}</strong></span>
+            </div>
+            <div class="row-sm">
+              <button type="button" class="btn btn-secondary btn-sm" data-ov-nav="runtime" data-ov-tab="sessions_runtime">查看详情</button>
+              <button type="button" class="btn btn-primary btn-sm" data-ov-nav="settings" data-ov-tab="memory_cfg">调整预算</button>
+            </div>
+          </div>
+        ` : ''}
+
         ${allHealthy ? '' : `
           <div class="alert-banner alert-warning">
             <div class="row flex-1">
@@ -595,40 +622,35 @@ export async function mount(container, ctx) {
               </div>
             ` : ''}
 
-            <div class="stat-card clickable" data-ov-nav="runtime" data-ov-tab="lean_agent">
-              <div class="stat-label"><span>省流引擎与隔离架构</span>${createIcon('arrowUpRight', 14)}</div>
+            <div class="stat-card clickable" data-ov-nav="runtime" data-ov-tab="sessions_runtime">
+              <div class="stat-label"><span>运行引擎与今日观测</span>${createIcon('arrowUpRight', 14)}</div>
               <div class="row-sm wrap" style="margin:4px 0 2px;">
-                <span class="badge ${rt.prompt_mode === 'v4' || rt.prompt_mode === 'v2' ? 'badge-success' : 'badge-accent'}">Prompt ${escapeHtml(String(rt.prompt_mode || 'lean').toUpperCase())}</span>
+                <span class="badge ${rt.prompt_mode === 'v4' || rt.prompt_mode === 'v2' ? 'badge-success' : 'badge-accent'}">Prompt ${escapeHtml(String(rt.prompt_mode || 'v4').toUpperCase())}</span>
                 <span class="badge ${rt.bot_agy_home_enabled ? 'badge-success' : ''}">${rt.bot_agy_home_enabled ? '独立 agy 目录' : '共用 ~/.gemini'}</span>
                 ${rt.agy_pinned ? '<span class="badge badge-success">agy 已锁版</span>' : ''}
-                <span class="badge ${rt.lean_agent_enabled ? 'badge-success' : ''}">精简 Agent ${rt.lean_agent_enabled ? (rt.lean_agent_only_count > 0 ? `灰度 ${rt.lean_agent_only_count}` : '全量') : '关'}</span>
-                <span class="badge ${rt.memory_agy_transport === 'acp' ? 'badge-accent' : ''}">记忆 ${escapeHtml(rt.memory_agy_transport || 'print')}</span>
-                <span class="badge ${rt.silence_judge_mode === 'active' ? 'badge-success' : rt.silence_judge_mode === 'shadow' ? 'badge-info' : ''}">判官 ${escapeHtml(rt.silence_judge_mode || 'off')}</span>
+                <span class="badge ${rt.memory_agy_transport === 'acp' ? 'badge-accent' : ''}">记忆 ${escapeHtml(rt.memory_agy_transport || 'acp')}</span>
+                ${memBudget?.exhausted ? '<span class="badge badge-danger">记忆预算已满</span>' : ''}
               </div>
               <div class="stat-sub">
-                <span>换会话映射 ${escapeHtml(String(rt.session_alias_count ?? 0))} 条</span>
-                ${sj && Number(sj.ok_count || 0) > 0
-                  ? `<span>· 判官 7日一致率 <strong>${(Number(sj.agreement_rate || 0) * 100).toFixed(1)}%</strong>（${Number(sj.ok_count)} 条）</span>`
-                  : ''}
-                ${sj && Number(sj.active_bypassed || 0) > 0
-                  ? `<span>· 已旁路 ${Number(sj.active_bypassed)} 轮</span>`
-                  : ''}
+                <span>今日潜水 ${cntAmbient.toLocaleString()}</span>
+                <span>· 续聊 ${cntFollowup.toLocaleString()}</span>
+                <span class="${cntQueueDrop > 0 ? 'text-danger' : ''}">· 排队丢弃 ${cntQueueDrop.toLocaleString()}</span>
               </div>
             </div>
 
             <div class="stat-card clickable" data-ov-nav="settings">
               <div class="stat-label"><span>互动与行为模式</span>${createIcon('arrowUpRight', 14)}</div>
               <div class="row-sm wrap" style="margin:4px 0 2px;">
-                <span class="badge ${rt.ambient_listen_enabled ? 'badge-accent' : ''}">${rt.ambient_listen_enabled ? '全群监听' : '仅点名回复'}</span>
-                <span class="badge ${(rt.ambient_trailing_enabled ?? rt.ambient_listen_enabled) ? 'badge-accent' : ''}">尾沿补看${(rt.ambient_trailing_enabled ?? rt.ambient_listen_enabled) ? '开' : '关'}</span>
+                <span class="badge ${rt.ambient_listen_enabled ? 'badge-accent' : ''}">${rt.ambient_listen_enabled ? `潜水 ${rt.ambient_min_gap_secs ?? 120}s` : '仅点名回复'}</span>
+                <span class="badge ${rt.unseen_window_enabled !== false ? 'badge-accent' : ''}">未读窗口${rt.unseen_window_enabled !== false ? '开' : '关'}</span>
+                <span class="badge ${rt.batch_merge_enabled !== false ? 'badge-accent' : ''}">合并${rt.batch_merge_enabled !== false ? '开' : '关'}</span>
+                <span class="badge ${rt.reply_multi_bubble !== false ? 'badge-accent' : ''}">分段${rt.reply_multi_bubble !== false ? '开' : '关'}</span>
                 <span class="badge ${rt.poke_listen_enabled !== false ? 'badge-accent' : ''}">戳一戳${rt.poke_listen_enabled !== false ? '开' : '关'}</span>
                 <span class="badge ${rt.join_listen_enabled !== false ? 'badge-accent' : ''}">进群${rt.join_listen_enabled !== false ? '开' : '关'}</span>
-                <span class="badge ${rt.quoted_image_vision_enabled !== false ? 'badge-accent' : ''}">引用识图${rt.quoted_image_vision_enabled !== false ? '开' : '关'}</span>
-                <span class="badge ${rt.forward_msg_read_enabled !== false ? 'badge-accent' : ''}">转发解析${rt.forward_msg_read_enabled !== false ? '开' : '关'}</span>
                 <span class="badge ${rt.repeat_enabled ?? bot.repeat_enabled ? 'badge-accent' : ''}">复读${(rt.repeat_enabled ?? bot.repeat_enabled) ? '开' : '关'}</span>
                 <span class="badge ${rt.admin_dm_turbo ?? bot.admin_dm_turbo ? 'badge-accent' : ''}">Turbo ${(rt.admin_dm_turbo ?? bot.admin_dm_turbo) ? '开' : '关'}</span>
               </div>
-              <div class="stat-sub">思考强度：潜水 ${escapeHtml(rt.lurk_thought_level || bot.thought_levels?.lurk || 'low')} · 对话 ${escapeHtml(rt.thought_level || bot.thought_levels?.chat || 'medium')} · 任务 ${escapeHtml(rt.task_thought_level || bot.thought_levels?.task || 'xhigh')}</div>
+              <div class="stat-sub">思考强度：对话 ${escapeHtml(rt.thought_level || bot.thought_levels?.chat || 'medium')} · 任务 ${escapeHtml(rt.task_thought_level || bot.thought_levels?.task || 'xhigh')} · 每日不 @ 上限 ${escapeHtml(String(rt.ambient_daily_limit ?? 300))}</div>
             </div>
 
             ${stk ? `

@@ -2514,6 +2514,9 @@ class TestHybridRecallAndAntiCollision(_MemoryTestBase):
         self.assertNotEqual(res_yd["selected"][0]["id"], m_earlier_badminton)
 
     def test_repeat_window_10_turns_and_l0_refresh_dedup(self) -> None:
+        # Explicit N > 0 keeps the old "may be shown again after N turns" behaviour.
+        os.environ["MEMORY_REPEAT_WINDOW_TURNS"] = "10"
+        os.environ["MEMORY_L0_REFRESH_TURNS"] = "12"
         self.seed_profile(
             profile_key="user_public:10001",
             scope="user_public",
@@ -2632,6 +2635,102 @@ class TestHybridRecallAndAntiCollision(_MemoryTestBase):
             db_path=self.db_path,
         )
         self.assertIn("全画幅相机", r14["l0_block"])
+
+    def _recall_for_session(self, sid: str, query: str) -> dict:
+        return retrieve.build_recall_blocks(
+            sender_id="10001",
+            sender_name="星辰",
+            query=query,
+            is_group=True,
+            group_id="900001",
+            session_id=sid,
+            db_path=self.db_path,
+        )
+
+    def test_default_session_dedup_never_repeats_unchanged_items(self) -> None:
+        self.seed_profile(
+            profile_key="user_public:10001",
+            scope="user_public",
+            entity_id="10001",
+            nicknames=["星辰"],
+            relationship="熟人",
+            summary="喜欢摄影的大学生",
+            ts=1000,
+        )
+        mem_id = self.seed_memory(
+            scope="user_public",
+            owner_uid="10001",
+            kind="stable",
+            text="平时用富士微单相机扫街拍人文照片",
+            keywords=["富士微单", "扫街"],
+        )
+        sid = "sess_dedup_whole_session"
+        r1 = self._recall_for_session(sid, "今天带着富士微单去扫街")
+        self.assertIn("喜欢摄影", r1["l0_block"])
+        self.assertEqual([s["id"] for s in r1["selected"]], [mem_id])
+
+        # Well past the old 10/12-turn windows: still never shown again in this session.
+        for turn in range(2, 41):
+            rt = self._recall_for_session(sid, "今天带着富士微单去扫街")
+            self.assertEqual(rt["selected"], [], f"turn {turn} repeated the L2 memory")
+            self.assertEqual(rt["l0_block"], "", f"turn {turn} repeated the L0 profile")
+
+        # A changed profile is news: shown again at once.
+        self.seed_profile(
+            profile_key="user_public:10001",
+            scope="user_public",
+            entity_id="10001",
+            nicknames=["星辰"],
+            relationship="铁哥们",
+            summary="刚升级全画幅相机的摄影大佬",
+            ts=2000,
+        )
+        r_upd = self._recall_for_session(sid, "今天带着富士微单去扫街")
+        self.assertIn("全画幅相机", r_upd["l0_block"])
+
+        # A new session starts clean.
+        r_new = self._recall_for_session("sess_dedup_next_generation", "今天带着富士微单去扫街")
+        self.assertEqual([s["id"] for s in r_new["selected"]], [mem_id])
+        self.assertIn("全画幅相机", r_new["l0_block"])
+
+    def test_session_dedup_survives_core_restart_without_storing_raw_ids(self) -> None:
+        self.seed_profile(
+            profile_key="user_public:10001",
+            scope="user_public",
+            entity_id="10001",
+            nicknames=["星辰"],
+            relationship="熟人",
+            summary="喜欢摄影的大学生",
+            ts=1000,
+        )
+        mem_id = self.seed_memory(
+            scope="user_public",
+            owner_uid="10001",
+            kind="stable",
+            text="平时用富士微单相机扫街拍人文照片",
+            keywords=["富士微单", "扫街"],
+        )
+        # A stale row of a long-gone session is pruned when a new session first saves.
+        with db.write_tx(self.db_path) as conn:
+            db.set_meta(conn, "recall_seen:old-gone-session", "{}", db.now_ts() - 10 * 86400)
+
+        sid = "sess_dedup_restart"
+        r1 = self._recall_for_session(sid, "今天带着富士微单去扫街")
+        self.assertEqual([s["id"] for s in r1["selected"]], [mem_id])
+
+        with db.read_conn(self.db_path) as conn:
+            stored = db.get_meta(conn, "recall_seen:" + sid, "")
+            stale = db.get_meta(conn, "recall_seen:old-gone-session", "")
+        self.assertTrue(stored)
+        self.assertEqual(stale, "")
+        for raw in ("10001", mem_id, "喜欢摄影", "富士"):
+            self.assertNotIn(raw, stored)
+
+        # Simulated core restart: in-process state is gone, the agy session continues.
+        user_memory.clear_session_state()
+        r2 = self._recall_for_session(sid, "今天带着富士微单去扫街")
+        self.assertEqual(r2["selected"], [])
+        self.assertEqual(r2["l0_block"], "")
 
     def test_natural_temporal_anchor_formatting(self) -> None:
         ref = datetime.datetime(2026, 6, 10, 15, 0, tzinfo=db.TZ_CN)
@@ -5502,7 +5601,7 @@ class MemoryAgyTransportTests(unittest.TestCase):
         item = config_schema._SCHEMA_BY_KEY["MEMORY_AGY_TRANSPORT"]
         self.assertEqual(item["type"], "select")
         self.assertEqual(item["options"], ["print", "acp"])
-        self.assertEqual(item["restart"], "full")
+        self.assertEqual(item["restart"], "none")
 
         norm, _ = stores._validate_env_updates({"MEMORY_AGY_TRANSPORT": "acp"}, current_env={})
         self.assertEqual(norm["MEMORY_AGY_TRANSPORT"], "acp")

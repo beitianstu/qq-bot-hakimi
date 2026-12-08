@@ -545,18 +545,18 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
                 priority=1,
                 meta={"is_ambient": i == 0},
             )
-        # (a) Cross-sender messages MUST NEVER coalesce (SYS-C1); max_queue=2 evicted U0
-        first_ev, first_meta = coord.pop_coalesced_pending("g:100", bot_qq_id="990001")
+        # (a) With BATCH_MERGE_ENABLED=0: cross-sender messages NEVER coalesce (rollback switch); max_queue=2 evicted U0
+        first_ev, first_meta = coord.pop_coalesced_pending("g:100", bot_qq_id="990001", batch_merge_enabled=False)
         self.assertIsInstance(first_ev, dict)
         self.assertEqual(first_ev["user_id"], 1001)
         self.assertEqual(first_meta["coalesced_count"], 1)
         self.assertFalse(first_meta["is_ambient"])
-        second_ev, second_meta = coord.pop_coalesced_pending("g:100", bot_qq_id="990001")
+        second_ev, second_meta = coord.pop_coalesced_pending("g:100", bot_qq_id="990001", batch_merge_enabled=False)
         self.assertIsInstance(second_ev, dict)
         self.assertEqual(second_ev["user_id"], 1002)
         self.assertEqual(second_meta["coalesced_count"], 1)
         self.assertFalse(second_meta["is_ambient"])
-        self.assertIsNone(coord.pop_coalesced_pending("g:100", bot_qq_id="990001"))
+        self.assertIsNone(coord.pop_coalesced_pending("g:100", bot_qq_id="990001", batch_merge_enabled=False))
 
         # (b) Same-sender, same-role, same-trigger messages DO coalesce
         for j in range(2):
@@ -753,9 +753,8 @@ class TestHakimiCoreE2EAndControlAPI(unittest.TestCase):
             },
         }
         cfg = qq_sched.resolve_group_listening_config("50002", env={}, policy=real_policy)
-        self.assertEqual(cfg["ambient_min_gap_secs"], 90.0)
-        self.assertEqual(cfg["ambient_window_secs"], 180.0)
-        self.assertEqual(cfg["ambient_max_per_window"], 3)
+        # Section 7.7: deprecated guard_ambient_gap_secs / ambient_window_secs / ambient_max_per_window are ignored
+        self.assertEqual(cfg["ambient_min_gap_secs"], 30.0)
         self.assertEqual(cfg["poke_cooldown_secs"], 0.0)
         self.assertFalse(cfg["join_listen"])
         self.assertFalse(cfg["soft_call_wakeup"])

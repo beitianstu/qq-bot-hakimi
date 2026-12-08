@@ -746,17 +746,18 @@ http_url = "http://127.0.0.1:3000"
         self.assertEqual(wb["auto_compress_hard_min_gap_mins"], 5)
         self.assertEqual(wb["auto_compress_min_gap_mins"], 15)
 
-        # 2) GUARD_UDP_PORT and GUARD_LISTEN_PORT require full restart
-        self.assertEqual(webui_stores._compute_restart_scope(["GUARD_UDP_PORT"]), "full")
-        self.assertEqual(webui_stores._compute_restart_scope(["GUARD_LISTEN_PORT"]), "full")
-        self.assertEqual(webui_stores._compute_restart_scope(["GUARD_BUSY_TTL_SECS"]), "ws-guard")
+        # 2) Startup-only keys require full restart; hot-reload keys return "none"
+        self.assertEqual(webui_stores._compute_restart_scope(["NAPCAT_TOKEN"]), "full")
+        self.assertEqual(webui_stores._compute_restart_scope(["BOT_AGY_HOME"]), "full")
+        self.assertEqual(webui_stores._compute_restart_scope(["GUARD_AMBIENT_LISTEN"]), "none")
         schema_by_key = {
             item["key"]: item
             for sec in config_schema.CONFIG_SCHEMA
             for item in sec.get("fields", [])
         }
-        self.assertEqual(schema_by_key["GUARD_UDP_PORT"]["restart"], "full")
-        self.assertEqual(schema_by_key["GUARD_LISTEN_PORT"]["restart"], "full")
+        self.assertEqual(schema_by_key["NAPCAT_TOKEN"]["restart"], "full")
+        self.assertEqual(schema_by_key["BOT_AGY_HOME"]["restart"], "full")
+        self.assertEqual(schema_by_key["GUARD_AMBIENT_LISTEN"]["restart"], "none")
 
         # 3) Static frontend CSP & NapCat tab regression check
         js_files = glob.glob(os.path.join(PROJECT_ROOT, "webui", "static", "**", "*.js"), recursive=True)

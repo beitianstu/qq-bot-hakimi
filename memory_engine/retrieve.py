@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import datetime
 import functools
+import hashlib
 import itertools
+import json
 import math
 import os
 import re
 import sqlite3
 import threading
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from . import db, embedder, firewall, ledger, normalize, quality_gate, tokenizer
 
@@ -27,8 +29,10 @@ from . import db, embedder, firewall, ledger, normalize, quality_gate, tokenizer
 # Constants & Defaults
 # ---------------------------------------------------------------------------
 
-DEFAULT_REPEAT_WINDOW_TURNS = 10
-DEFAULT_L0_REFRESH_TURNS = 12
+# 0 = an unchanged item shown once is not recalled again for the rest of the agy
+# session (it stays in the model's context); N > 0 = may be shown again after N turns.
+DEFAULT_REPEAT_WINDOW_TURNS = 0
+DEFAULT_L0_REFRESH_TURNS = 0
 DEFAULT_EPISODIC_HALFLIFE_DAYS = 21.0
 DEFAULT_JOKE_HALFLIFE_DAYS = 45.0
 DEFAULT_RECALL_MAX_ITEMS = 4
@@ -116,9 +120,36 @@ _TEMPORAL_GENERIC_CHARS = frozenset("聊说讲干做去有是在事啥吗呢呀�
 _SESSION_LOCK = threading.Lock()
 _SESSION_STATE: dict[str, dict] = {}
 
+# What a session has already been shown is also kept in meta_kv, so a core restart
+# that resumes the same agy session does not inject everything a second time.
+# Only digests are stored (no uids, memory ids or text), and rows of sessions that
+# have rolled over are pruned after a few days.
+_SEEN_META_PREFIX = "recall_seen:"
+_SEEN_META_PREFIX_END = "recall_seen;"  # ';' sorts right after ':' -> PK range scan
+_SEEN_META_RETENTION_SECS = 3 * 86400
+_SEEN_MAX_ENTRIES = 400
+
+
+def _seen_key(raw: str) -> str:
+    """Session-dedup key for a profile key, memory id, relation or handoff id."""
+    return hashlib.sha1(str(raw).encode("utf-8")).hexdigest()[:16]
+
+
+def _sig_digest(sig: Iterable[Any] | None) -> str:
+    return hashlib.sha1("\x1f".join(str(x) for x in (sig or ())).encode("utf-8")).hexdigest()[:16]
+
+
+def _repeat_blocked(cur_turn: int, prev_turn: int, window: int) -> bool:
+    """Whether an unchanged item first shown at `prev_turn` stays out (window 0 = whole session)."""
+    return window <= 0 or (cur_turn - prev_turn) < window
+
 
 def clear_session_state(session_id: str | None = None) -> None:
-    """Clear tracked L0/L2 anti-repeat session state (for one session or all)."""
+    """Clear tracked L0/L2 anti-repeat session state (for one session or all).
+
+    Only the in-process copy is dropped; persisted rows belong to session ids that
+    are never reused after a rollover and age out on their own.
+    """
     with _SESSION_LOCK:
         if session_id is None:
             _SESSION_STATE.clear()
@@ -128,12 +159,67 @@ def clear_session_state(session_id: str | None = None) -> None:
             _SESSION_STATE.pop(sid, None)
 
 
+def _load_session_seen(session_id: str, db_path: str | None) -> dict | None:
+    try:
+        with db.read_conn(db_path) as conn:
+            raw = db.get_meta(conn, _SEEN_META_PREFIX + session_id, "")
+        if not raw:
+            return None
+        data = json.loads(raw)
+        l0 = {
+            str(k): (int(v[0]), int(v[1]), str(v[2]))
+            for k, v in dict(data.get("l0") or {}).items()
+        }
+        l2 = {str(k): (int(v[0]), int(v[1])) for k, v in dict(data.get("l2") or {}).items()}
+        return {"turn": max(0, int(data.get("turn") or 0)), "l0_seen": l0, "l2_seen": l2, "persisted": True}
+    except Exception:
+        return None
+
+
+def _persist_session_seen(session_id: str, snap: dict, db_path: str | None, prune: bool) -> None:
+    payload = json.dumps(
+        {
+            "turn": snap["turn"],
+            "l0": {k: list(v) for k, v in snap["l0_seen"].items()},
+            "l2": {k: list(v) for k, v in snap["l2_seen"].items()},
+        },
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    now = db.now_ts()
+    try:
+        with db.write_tx(db_path) as conn:
+            db.set_meta(conn, _SEEN_META_PREFIX + session_id, payload, now)
+            if prune:
+                conn.execute(
+                    "DELETE FROM meta_kv WHERE key >= ? AND key < ? AND updated_at < ?",
+                    (_SEEN_META_PREFIX, _SEEN_META_PREFIX_END, now - _SEEN_META_RETENTION_SECS),
+                )
+    except Exception:
+        pass
+
+
+def _trim_seen(seen: dict[str, tuple]) -> None:
+    if len(seen) <= _SEEN_MAX_ENTRIES:
+        return
+    keep = sorted(seen.items(), key=lambda kv: kv[1][0])[-_SEEN_MAX_ENTRIES:]
+    seen.clear()
+    seen.update(keep)
+
+
 def _begin_session_turn(
     session_id: str,
     *,
     increment: bool = True,
+    db_path: str | None = None,
 ) -> tuple[int, dict[str, tuple], dict[str, tuple[int, int]]]:
-    """Fetch (and optionally increment) turn counter for `session_id` and return snapshots."""
+    """Fetch (and optionally increment) turn counter for `session_id` and return snapshots.
+
+    Snapshots are keyed by `_seen_key(...)`; L0 entries hold `_sig_digest(content_sig)`.
+    """
+    with _SESSION_LOCK:
+        known = session_id in _SESSION_STATE
+    loaded = None if known else _load_session_seen(session_id, db_path)
     with _SESSION_LOCK:
         entry = _SESSION_STATE.get(session_id)
         if entry is None:
@@ -141,7 +227,7 @@ def _begin_session_turn(
                 # Evict oldest inserted session key
                 oldest_key = next(iter(_SESSION_STATE))
                 _SESSION_STATE.pop(oldest_key, None)
-            entry = {"turn": 0, "l0_seen": {}, "l2_seen": {}}
+            entry = loaded or {"turn": 0, "l0_seen": {}, "l2_seen": {}, "persisted": False}
             _SESSION_STATE[session_id] = entry
         else:
             # Refresh LRU insertion order
@@ -158,6 +244,7 @@ def _commit_session_seen(
     cur_turn: int,
     l0_injected: list[tuple[str, int, tuple[str, str, str]]],
     l2_injected: list[tuple[str, int]],
+    db_path: str | None = None,
 ) -> None:
     """Record actually-injected L0 profile keys and L2 memory IDs for `session_id`."""
     if not session_id or (not l0_injected and not l2_injected):
@@ -168,10 +255,16 @@ def _commit_session_seen(
             return
         l0_seen = entry["l0_seen"]
         for pkey, prof_updated_at, content_sig in l0_injected:
-            l0_seen[pkey] = (cur_turn, prof_updated_at, content_sig)
+            l0_seen[_seen_key(pkey)] = (cur_turn, int(prof_updated_at or 0), _sig_digest(content_sig))
         l2_seen = entry["l2_seen"]
         for mem_id, mem_updated_at in l2_injected:
-            l2_seen[mem_id] = (cur_turn, mem_updated_at)
+            l2_seen[_seen_key(mem_id)] = (cur_turn, int(mem_updated_at or 0))
+        _trim_seen(l0_seen)
+        _trim_seen(l2_seen)
+        prune = not entry.get("persisted")
+        entry["persisted"] = True
+        snap = {"turn": entry["turn"], "l0_seen": dict(l0_seen), "l2_seen": dict(l2_seen)}
+    _persist_session_seen(session_id, snap, db_path, prune)
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +321,44 @@ def _normalize_peer_users(
         if name:
             name = _format_owner_label(name, "", append_uid=False, max_len=64)
         out.append((uid, name))
+    return out
+
+
+def _normalize_batch_senders(
+    batch_senders: Sequence[Any] | None,
+    primary_sender_uid: str,
+    primary_sender_name: str = "",
+) -> list[tuple[str, str]]:
+    """Normalize ``batch_senders`` into deduplicated ``[(uid, display_name), ...]`` preserving order."""
+    if not batch_senders:
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in batch_senders:
+        uid = ""
+        name = ""
+        if isinstance(item, (tuple, list)):
+            if len(item) >= 1:
+                uid = db.sanitize_uid(item[0])
+            if len(item) >= 2:
+                name = str(item[1] or "").strip()
+        elif isinstance(item, dict):
+            uid = db.sanitize_uid(
+                item.get("uid") or item.get("user_id") or item.get("id")
+            )
+            name = str(item.get("name") or item.get("nickname") or "").strip()
+        elif item is not None:
+            uid = db.sanitize_uid(item)
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+        if name:
+            name = _format_owner_label(name, "", append_uid=False, max_len=64)
+        elif uid == primary_sender_uid and primary_sender_name:
+            name = primary_sender_name
+        out.append((uid, name))
+    if primary_sender_uid and primary_sender_uid not in seen:
+        out.append((primary_sender_uid, primary_sender_name))
     return out
 
 
@@ -1310,6 +1441,7 @@ def _fetch_and_render_l0(
     now_dt: datetime.datetime | None = None,
     deleted_watermarks: dict[str, int] | None = None,
     recent_mem_map_out: dict[str, tuple[str, str]] | None = None,
+    batch_senders: list[tuple[str, str]] | None = None,
 ) -> tuple[list[str], list[tuple[str, int, tuple[str, str, str]]], dict[str, str], list[str]]:
     """Fetch allowed L0 profiles and render compact 1-line entries within char budget.
 
@@ -1318,9 +1450,19 @@ def _fetch_and_render_l0(
     - Group: ONLY `scope = 'user_public'` and `profile_key = 'user_public:<uid>'`.
     - DM: ONLY current speaker's `user_public:<uid>` and `dm:<uid>`.
     """
+    eff_batch_senders = (
+        [(u, n) for u, n in batch_senders if u][:8]
+        if (is_group and batch_senders and len(batch_senders) >= 2)
+        else []
+    )
+    eff_batch_uid_set = {u for u, _ in eff_batch_senders}
+
     resolved_names: dict[str, str] = {}
     if sender_uid and sender_name and sender_name != sender_uid:
         resolved_names[sender_uid] = sender_name
+    for b_uid, b_name in eff_batch_senders:
+        if b_name and b_name != b_uid and b_uid not in resolved_names:
+            resolved_names[b_uid] = b_name
     for p_uid, p_name in peers:
         if p_name and p_name != p_uid and p_uid not in resolved_names:
             resolved_names[p_uid] = p_name
@@ -1330,10 +1472,14 @@ def _fetch_and_render_l0(
     allowed_profile_scopes: list[str] = []
     if is_group:
         allowed_profile_scopes = ["user_public"]
-        if sender_uid:
+        if eff_batch_senders:
+            for b_uid, _ in eff_batch_senders:
+                profile_keys.append(f"user_public:{b_uid}")
+        elif sender_uid:
             profile_keys.append(f"user_public:{sender_uid}")
         for p_uid, _ in peers:
-            profile_keys.append(f"user_public:{p_uid}")
+            if p_uid not in eff_batch_uid_set:
+                profile_keys.append(f"user_public:{p_uid}")
     else:
         if sender_uid:
             allowed_profile_scopes = ["user_public", f"dm:{sender_uid}"]
@@ -1408,18 +1554,13 @@ def _fetch_and_render_l0(
     ) -> bool:
         if not use_session_dedup:
             return True
-        prev = l0_seen_snapshot.get(pkey)
+        prev = l0_seen_snapshot.get(_seen_key(pkey))
         if prev is None:
             return True
-        if len(prev) >= 3:
-            prev_turn, prev_prof_upd, prev_sig = prev[0], prev[1], prev[2]
-            if prof_updated_at != prev_prof_upd or content_sig != prev_sig:
-                return True
-        else:
-            prev_turn = prev[0]
-        if (cur_turn - prev_turn) >= l0_refresh_turns:
+        prev_turn, prev_prof_upd, prev_sig = prev[0], prev[1], prev[2]
+        if int(prof_updated_at or 0) != prev_prof_upd or _sig_digest(content_sig) != prev_sig:
             return True
-        return False
+        return not _repeat_blocked(cur_turn, prev_turn, l0_refresh_turns)
 
     l0_lines: list[str] = []
     injected: list[tuple[str, int, tuple[str, str, str]]] = []
@@ -1444,14 +1585,19 @@ def _fetch_and_render_l0(
             injected_summaries.append(prof["summary"])
         return True
 
-    def _fetch_sender_recent_status(static_summaries: list[str]) -> tuple[str, str, int, str] | None:
-        """Fetch at most 1 recent (<7d) normal-policy episodic/joke status for ``sender_uid``."""
-        if not sender_uid or not allowed_scopes:
+    def _fetch_sender_recent_status(
+        static_summaries: list[str],
+        *,
+        target_uid: str = "",
+    ) -> tuple[str, str, int, str] | None:
+        """Fetch at most 1 recent (<7d) normal-policy episodic/joke status for ``target_uid`` (default ``sender_uid``)."""
+        eff_uid = target_uid or sender_uid
+        if not eff_uid or not allowed_scopes:
             return None
         eff_now = int(now_ts) if now_ts > 0 else db.now_ts()
         eff_dt = now_dt or normalize.safe_fromtimestamp(eff_now, db.TZ_CN) or datetime.datetime.now(db.TZ_CN)
         recent_cutoff = max(0, eff_now - 7 * 86400)
-        del_cut = int((deleted_watermarks or {}).get(sender_uid, 0) or 0)
+        del_cut = int((deleted_watermarks or {}).get(eff_uid, 0) or 0)
         sc_list = [s for s in allowed_scopes if s]
         if not sc_list:
             return None
@@ -1463,7 +1609,7 @@ def _fetch_and_render_l0(
             "  AND COALESCE(disclosure_policy, 'normal') = 'normal' "
             "  AND COALESCE(NULLIF(last_mentioned_ts, 0), updated_at, created_at) >= ? "
             "ORDER BY COALESCE(NULLIF(last_mentioned_ts, 0), updated_at, created_at) DESC, updated_at DESC LIMIT 8",
-            (*sc_list, sender_uid, recent_cutoff),
+            (*sc_list, eff_uid, recent_cutoff),
         ).fetchall()
         for r_row in rows_r:
             r_sc = str(r_row["scope"] or "")
@@ -1511,8 +1657,125 @@ def _fetch_and_render_l0(
         return None
 
     if is_group:
-        # Speaker first (+ optional 1-time recent status micro-capsule), then up to 4 distinct peers
-        if sender_uid:
+        if eff_batch_senders:
+            # Multi-sender batch: evenly distribute L0 profile slots & char budget across all batch senders
+            # while strictly preserving total ``l0_budget``.
+            batch_candidates: list[dict[str, Any]] = []
+            for b_uid, b_name in eff_batch_senders:
+                prof = profiles_by_key.get(f"user_public:{b_uid}")
+                has_static_l0 = bool(prof and (prof["relationship"] or prof["summary"]))
+                static_sums = [prof["summary"]] if (prof and prof.get("summary")) else []
+                recent_hit = _fetch_sender_recent_status(static_sums, target_uid=b_uid)
+
+                static_line = ""
+                if has_static_l0 and prof is not None and _should_inject_l0(
+                    prof["profile_key"], prof["profile_updated_at"], prof["content_sig"]
+                ):
+                    name = (b_name if b_name != b_uid else "") or resolved_names.get(b_uid) or prof["nick"] or b_uid
+                    role_tag = "(管理员)" if b_uid in admin_id_set else ""
+                    static_line = _format_l0_line(
+                        b_uid,
+                        name,
+                        role_tag,
+                        "",
+                        prof["relationship"],
+                        prof["summary"],
+                        include_uid=True,
+                    )
+
+                recent_info = None
+                if recent_hit is not None:
+                    r_frag, r_sc, r_upd, r_mid = recent_hit
+                    r_pkey = f"{r_sc}:recent:{b_uid}"
+                    r_sig = ("recent", r_mid, r_frag)
+                    if _should_inject_l0(r_pkey, r_upd, r_sig):
+                        recent_info = (r_frag, r_pkey, r_upd, r_sig, r_mid)
+
+                if static_line:
+                    full_line = f"{static_line}｜{recent_info[0]}" if recent_info else static_line
+                    batch_candidates.append(
+                        {
+                            "uid": b_uid,
+                            "prof": prof,
+                            "static_line": static_line,
+                            "base_line": static_line,
+                            "full_line": full_line,
+                            "recent_info": recent_info,
+                        }
+                    )
+                elif recent_info is not None:
+                    r_frag, r_pkey, r_upd, r_sig, r_mid = recent_info
+                    name = (b_name if b_name != b_uid else "") or resolved_names.get(b_uid) or (prof["nick"] if prof else "") or b_uid
+                    role_tag = "(管理员)" if b_uid in admin_id_set else ""
+                    owner_lbl = _format_owner_label(name, b_uid, append_uid=True, max_len=64) or b_uid
+                    r_line = f"- {owner_lbl}{role_tag}: {r_frag}"
+                    r_pseudo_prof = {
+                        "profile_key": r_pkey,
+                        "profile_updated_at": r_upd,
+                        "content_sig": r_sig,
+                        "summary": "",
+                    }
+                    batch_candidates.append(
+                        {
+                            "uid": b_uid,
+                            "prof": r_pseudo_prof,
+                            "static_line": "",
+                            "base_line": r_line,
+                            "full_line": r_line,
+                            "recent_info": recent_info,
+                        }
+                    )
+
+            m_cnt = len(batch_candidates)
+            if m_cnt > 0:
+                if (l0_budget - max(0, m_cnt - 1)) // m_cnt < 16:
+                    max_slots = max(1, (l0_budget + 1) // 17)
+                    batch_candidates = batch_candidates[:max_slots]
+                    m_cnt = len(batch_candidates)
+
+                remaining_budget = l0_budget - max(0, m_cnt - 1)
+                assigned_caps: dict[int, int] = {}
+                pending = list(range(m_cnt))
+                while pending:
+                    share = remaining_budget // len(pending)
+                    short = [idx for idx in pending if len(batch_candidates[idx]["full_line"]) <= share]
+                    if short:
+                        for idx in short:
+                            need = len(batch_candidates[idx]["full_line"])
+                            assigned_caps[idx] = need
+                            remaining_budget -= need
+                        pending = [idx for idx in pending if idx not in assigned_caps]
+                    else:
+                        extra = remaining_budget - share * len(pending)
+                        for pos_i, idx in enumerate(pending):
+                            assigned_caps[idx] = share + (1 if pos_i < extra else 0)
+                        break
+
+                for idx, cand in enumerate(batch_candidates):
+                    cap = assigned_caps.get(idx, 0)
+                    if cap <= 0:
+                        continue
+                    r_info = cand["recent_info"]
+                    if cand["static_line"] and r_info is not None and len(cand["full_line"]) <= cap:
+                        r_frag, r_pkey, r_upd, r_sig, r_mid = r_info
+                        if _try_append_l0(cand["full_line"], cand["prof"]):
+                            injected.append((r_pkey, r_upd, r_sig))
+                            if recent_mem_map_out is not None and r_mid:
+                                recent_mem_map_out[r_mid] = ("", f"｜{r_frag}")
+                    elif cand["static_line"]:
+                        line = cand["static_line"]
+                        if len(line) > cap:
+                            line = (line[: cap - 1].rstrip() + "…") if cap >= 2 else line[:cap]
+                        _try_append_l0(line, cand["prof"])
+                    elif r_info is not None:
+                        r_frag, r_pkey, r_upd, r_sig, r_mid = r_info
+                        line = cand["base_line"]
+                        if len(line) > cap:
+                            line = (line[: cap - 1].rstrip() + "…") if cap >= 2 else line[:cap]
+                        if _try_append_l0(line, cand["prof"]) and recent_mem_map_out is not None and r_mid:
+                            recent_mem_map_out[r_mid] = (line, "")
+        elif sender_uid:
+            # Speaker first (+ optional 1-time recent status micro-capsule), then up to 4 distinct peers
             prof = profiles_by_key.get(f"user_public:{sender_uid}")
             has_static_l0 = bool(prof and (prof["relationship"] or prof["summary"]))
             static_sums = [prof["summary"]] if (prof and prof.get("summary")) else []
@@ -1566,6 +1829,8 @@ def _fetch_and_render_l0(
 
         peer_profile_count = 0
         for p_uid, p_name in peers:
+            if p_uid in eff_batch_uid_set:
+                continue
             prof = profiles_by_key.get(f"user_public:{p_uid}")
             if not prof or not (prof["relationship"] or prof["summary"]):
                 continue
@@ -3187,6 +3452,7 @@ def build_recall_blocks(
     is_lurking: bool = False,
     prompt_mode: str = "",
     recent_context: str = "",
+    batch_senders: Optional[Sequence[Any]] = None,
 ) -> dict:
     """Run L0 hot profile rendering + L2 4-channel evidence-driven hybrid recall
     (+ optional Admin DM cross-group daily recap/highlights briefing).
@@ -3249,7 +3515,15 @@ def build_recall_blocks(
         user_id=sender_uid,
         include_group_memory=eff_group_memory_enabled,
     )
+    batch_sender_list = (
+        _normalize_batch_senders(batch_senders, sender_uid, sender_name_clean)
+        if is_group
+        else []
+    )
+    batch_sender_uid_set = {u for u, _ in batch_sender_list} if len(batch_sender_list) >= 2 else set()
     peers = _normalize_peer_users(peer_users, sender_uid) if is_group else []
+    if batch_sender_uid_set:
+        peers = [(u, n) for u, n in peers if u not in batch_sender_uid_set]
     peer_uid_set = {u for u, _ in peers}
     admin_id_set = _normalize_admin_ids(admin_ids)
     is_admin_dm = (not is_group) and (
@@ -3261,7 +3535,7 @@ def build_recall_blocks(
         0, db.get_env_int("MEMORY_REPEAT_WINDOW_TURNS", DEFAULT_REPEAT_WINDOW_TURNS)
     )
     l0_refresh_turns = max(
-        1, db.get_env_int("MEMORY_L0_REFRESH_TURNS", DEFAULT_L0_REFRESH_TURNS)
+        0, db.get_env_int("MEMORY_L0_REFRESH_TURNS", DEFAULT_L0_REFRESH_TURNS)
     )
     l0_max_chars = max(
         40, db.get_env_int("MEMORY_L0_MAX_CHARS", DEFAULT_L0_MAX_CHARS)
@@ -3358,7 +3632,7 @@ def build_recall_blocks(
         # Advance turn counter ONLY on non-trivial turns (prevents trivial-turn counter drift)
         if use_session_dedup:
             cur_turn, l0_seen_snapshot, l2_seen_snapshot = _begin_session_turn(
-                sid, increment=(not skip_as_trivial)
+                sid, increment=(not skip_as_trivial), db_path=db_path
             )
 
         # B-R13 P1-4: Load active tombstones ONCE per recall call for L0 profiles, relations,
@@ -3425,6 +3699,7 @@ def build_recall_blocks(
             now_dt=now_dt,
             deleted_watermarks=l0_deleted_watermarks,
             recent_mem_map_out=recent_l0_mem_map,
+            batch_senders=batch_sender_list if len(batch_sender_list) >= 2 else None,
         )
 
         # ------------------------------------------------------------------
@@ -3445,7 +3720,7 @@ def build_recall_blocks(
             briefing_mem_texts: list[str] = []
 
             if is_group:
-                extra_group_uids = set(peer_uid_set)
+                extra_group_uids = set(peer_uid_set) | set(batch_sender_uid_set)
                 if sender_uid:
                     extra_group_uids.add(sender_uid)
                 members_by_group, groups_by_uid, public_nicks = _load_public_user_group_index(
@@ -3484,6 +3759,7 @@ def build_recall_blocks(
                 if sender_uid:
                     group_member_uids.add(sender_uid)
                 group_member_uids.update(peer_uid_set)
+                group_member_uids.update(batch_sender_uid_set)
                 user_public_allowed_uids: set[str] | None = group_member_uids
                 allowed_group_ids: set[str] | None = {gid} if gid else set()
             elif admin_cross_group and admin_intent is not None:
@@ -3604,12 +3880,13 @@ def build_recall_blocks(
             rank_d: dict[str, int] = {}
             sem_sims: dict[str, float] = {}
 
-            # Pool 1: Active memories for speaker + peers + current group
+            # Pool 1: Active memories for speaker + peers + batch senders + current group
             participant_uids = set()
             if sender_uid:
                 participant_uids.add(sender_uid)
             if is_group:
                 participant_uids.update(peer_uid_set)
+                participant_uids.update(batch_sender_uid_set)
 
             def _iter_m1_user_public_clauses() -> Iterable[tuple[str, tuple[Any, ...], bool]]:
                 """Yield M1-isolated ``(where_sql, params, is_uid_chunk)`` filters for ``scope='user_public'``."""
@@ -4296,15 +4573,12 @@ def build_recall_blocks(
                     omitted.append(_omitted_entry(mem, item["C"], item["A"], item["P"], "l0_overlap"))
                     continue
 
-                # Repeat window check (invalidated immediately if updated_at changed, e.g. WebUI edit)
-                if use_session_dedup and repeat_window > 0 and mid in l2_seen_snapshot:
-                    seen_entry = l2_seen_snapshot[mid]
-                    if isinstance(seen_entry, tuple):
-                        prev_turn, prev_updated_at = seen_entry[0], seen_entry[1]
-                    else:
-                        prev_turn, prev_updated_at = int(seen_entry), 0
+                # Session dedup: already shown in this agy session -> skip (re-shown at once if updated_at changed, e.g. WebUI edit)
+                seen_entry = l2_seen_snapshot.get(_seen_key(mid)) if use_session_dedup else None
+                if seen_entry is not None:
+                    prev_turn, prev_updated_at = seen_entry[0], seen_entry[1]
                     cur_updated_at = int(mem.get("updated_at") or 0)
-                    if cur_updated_at == prev_updated_at and (cur_turn - prev_turn) < repeat_window:
+                    if cur_updated_at == prev_updated_at and _repeat_blocked(cur_turn, prev_turn, repeat_window):
                         omitted.append(_omitted_entry(mem, item["C"], item["A"], item["P"], "repeat_window"))
                         continue
                 post_repeat.append(item)
@@ -4324,9 +4598,30 @@ def build_recall_blocks(
 
                 # Category diversity pass (anti-echo MMR-lite): cap at 2 per (category, owner_uid)
                 # when diverse candidates exist, then backfill remaining slots if needed.
+                # For multi-sender batches, first give each represented batch sender 1 fair slot
+                # before filling remaining slots up to ``cap`` (preserving total cap <= max_items).
                 cat_counts: dict[tuple[str, str], int] = {}
+                chosen_ids: set[str] = set()
+                if is_group and len(batch_sender_uid_set) >= 2 and cap >= 2:
+                    covered_senders: set[str] = set()
+                    for item in post_repeat:
+                        if len(chosen) >= cap:
+                            break
+                        ouid = db.sanitize_uid(item["mem"].get("owner_uid"))
+                        if ouid in batch_sender_uid_set and ouid not in covered_senders:
+                            chosen.append(item)
+                            chosen_ids.add(item["mem"]["id"])
+                            covered_senders.add(ouid)
+                            ck_div = (
+                                str(item["mem"].get("category") or "其他"),
+                                str(item["mem"].get("owner_uid") or ""),
+                            )
+                            cat_counts[ck_div] = cat_counts.get(ck_div, 0) + 1
+
                 deferred: list[dict] = []
                 for item in post_repeat:
+                    if item["mem"]["id"] in chosen_ids:
+                        continue
                     if len(chosen) >= cap:
                         deferred.append(item)
                         continue
@@ -4338,6 +4633,7 @@ def build_recall_blocks(
                         deferred.append(item)
                         continue
                     chosen.append(item)
+                    chosen_ids.add(item["mem"]["id"])
                     cat_counts[ck_div] = cat_counts.get(ck_div, 0) + 1
 
                 for item in deferred:
@@ -4514,13 +4810,10 @@ def build_recall_blocks(
                 )
                 rel_seen_key = f"rel:{rel_id_part}"
                 rel_upd = int(rel.get("updated_at") or 0)
-                if use_session_dedup and repeat_window > 0 and rel_seen_key in l2_seen_snapshot:
-                    prev_rel_entry = l2_seen_snapshot[rel_seen_key]
-                    if isinstance(prev_rel_entry, tuple):
-                        p_turn, p_upd = prev_rel_entry[0], prev_rel_entry[1]
-                    else:
-                        p_turn, p_upd = int(prev_rel_entry), 0
-                    if rel_upd == p_upd and (cur_turn - p_turn) < repeat_window:
+                prev_rel_entry = l2_seen_snapshot.get(_seen_key(rel_seen_key)) if use_session_dedup else None
+                if prev_rel_entry is not None:
+                    p_turn, p_upd = prev_rel_entry[0], prev_rel_entry[1]
+                    if rel_upd == p_upd and _repeat_blocked(cur_turn, p_turn, repeat_window):
                         continue
                 scope_tag = (
                     "[私聊]"
@@ -4620,13 +4913,12 @@ def build_recall_blocks(
                             ):
                                 continue
                             handoff_id = f"handoff:{tr['window_id']}"
-                            if use_session_dedup and repeat_window > 0 and handoff_id in l2_seen_snapshot:
-                                seen_entry = l2_seen_snapshot[handoff_id]
-                                if isinstance(seen_entry, tuple):
-                                    prev_turn, prev_ts = seen_entry[0], seen_entry[1]
-                                else:
-                                    prev_turn, prev_ts = int(seen_entry), 0
-                                if h_ts == prev_ts and (cur_turn - prev_turn) < repeat_window:
+                            seen_entry = (
+                                l2_seen_snapshot.get(_seen_key(handoff_id)) if use_session_dedup else None
+                            )
+                            if seen_entry is not None:
+                                prev_turn, prev_ts = seen_entry[0], seen_entry[1]
+                                if h_ts == prev_ts and _repeat_blocked(cur_turn, prev_turn, repeat_window):
                                     continue
                             raw_sum = str(tr["summary"] or "").strip()
                             raw_th = str(tr["open_threads"] or "").strip()
@@ -4693,7 +4985,7 @@ def build_recall_blocks(
 
     # Commit session state ONLY for actually rendered items
     if use_session_dedup:
-        _commit_session_seen(sid, cur_turn, l0_injected, l2_injected_meta)
+        _commit_session_seen(sid, cur_turn, l0_injected, l2_injected_meta, db_path=db_path)
 
     # ------------------------------------------------------------------
     # 3. Step 4 — Throttled last_recalled_ts & Bounded recall_traces (synchronous WAL)
