@@ -2,13 +2,14 @@
 
 > 基于 **NapCatQQ（OneBot v11）+ 纯原生 Python 3.9+ 异步三进程架构（Architecture B）+ Antigravity CLI（ACP）** 的高拟真 QQ 群聊与个人助手机器人。彻底移除旧版 Go `cc-connect` 与双层代理依赖，零第三方运行依赖；内置 **Memory Engine V3（SQLite Schema v5 账本/防反馈防火墙/Wiki 知识页/4 通道混合召回/夜间 Sleep/DLQ）**、**Prompt V4 省流与结构化出站协议**、**19 项模块化插件热重载**、**22 项细粒度 QQ 动作权限**、**本地表情包库**、**双层沙箱与权限隔离**及**本地可视化 Web 控制台**，全面支持 **macOS（Apple Silicon / Intel）** 与 **Windows 10/11**。
 
-## v2.0 架构升级亮点
+## 核心特性与 v2.2 升级亮点
 
-- **纯原生 Python 异步三进程引擎（零 Go / 零 `cc-connect` 依赖）**：由 `hakimi-supervisor` 统一守护 `hakimi-core`（直连 NapCat WS/HTTP + 原生异步 ACP 会话池 + Control API `:9820`）与 `hakimi-worker`（全局单例后台 LLM 执行器），单子进程崩溃自动指数退避重启（1s → 30s）互不影响；安装包体积大幅缩减，Windows 彻底告别 Go 二进制杀毒误报。
-- **统一运行态数据库（`data/runtime.db`）**：采用 SQLite WAL + FTS5 统一管理消息归档、会话状态、表情包索引、Token 统计与持久化后台任务队列（`worker_jobs` 快/慢双通道与租约防死锁），替代旧版大量分散 JSON 文件。
-- **Memory Engine V3（`data/memory.db` · Schema v5）**：引入不可变原始消息账本与单写入闸门（`ledger.py`）、确定性防反馈污染防火墙与因果污染追踪（`firewall.py`）、Wiki 知识页暂存/原子晋升/回滚（`wiki.py`）、证据驱动 4 通道混合召回（L0 热画像 / L1 档案 / L2 事实事件）、三阈值窗口整理、夜间 4 阶段 Sleep 维护与死信队列（DLQ）可视化管理；群聊与私聊记忆严格物理隔离。
-- **Prompt V4 与混合结构化出站协议**：顶部静态规则宪法最大化 KV Cache 命中，配合 8 张按需加载技能卡（`skill_cards.py`）、增量历史/记忆游标、20 轮自动净身洗白（预摘要换会话），以及严格 ASCII 信封 `<reply>` / `<silent/>` / `<lookup>` 与统一出站防泄露守卫（拦截 CoT 泄漏、伪控制词与上游报错原文）。
-- **纵深安全边界加固**：独立 `BOT_AGY_HOME` 与可选管理员专属 `BOT_AGY_ADMIN_HOME` 物理隔离；非管理员会话全程锁死 `chat-sandbox/`；新增污染追踪（Tainted Admin DM 拦截危险出站动作）、IP 固定防 SSRF 下载器、第三方插件无密钥隔离子进程、按需自回收 Pillow 媒体子进程，以及 WebUI / Control API Bearer Token + CSRF 防护。
+- **纯原生 Python 异步三进程引擎（零 Go / 零 `cc-connect` 依赖）**：由 `hakimi-supervisor` 统一守护 `hakimi-core`（直连 NapCat WS/HTTP + 原生异步 ACP 会话池 + Control API `:9820` 与实时告警 SSE）与 `hakimi-worker`（全局单例后台 LLM 执行器），单子进程崩溃自动指数退避重启（1s → 30s）互不影响；安装包体积大幅缩减，Windows 彻底告别 Go 二进制杀毒误报。
+- **未读消息窗口、跨人排队合并与多气泡分段回复（v2.2）**：每次唤醒仅带入上次会话水位线后的未读消息（默认最多 10 条，超出给系统省略提示，自动过滤机器人自身旧发言）；忙碌期间多人连续 `@` 按权限档位自动合批为单轮推理并保留各自引用与配图；支持 `[[QQ:split]]` 多气泡分段回复，逐人精准引用发出并共享每轮安全与配额上限。
+- **定时非 `@` 续聊/潜水与全量配置热加载（v2.2）**：群聊非 `@` 交互精简为按群定时攒批（机器人发言后 60 秒滚动续聊窗 + 固定间隔潜水打包，共享每日上限）；绝大部分 `bot.env` 配置改完下一轮即刻热生效，仅 13 项启动期连接/路径/进程池配置需要重启。
+- **新版会话换代与只读 MCP 查表 + QQ 语音发送（v2.1 ~ v2.2）**：非管理员群聊会话放宽至 30 轮 / 40k 上下文触发后台分段全覆盖交接摘要（40 轮 / 55k 强制换代，避免过早遗忘）；内置受限只读本地 MCP `qq_lookup`（支持聊天记录关键词/发言人/分页/回看原图与 Wiki/技能卡按需拉取）；支持 QQ 语音（PTT）上传、试听与发送。
+- **统一运行态数据库（`data/runtime.db`）与 Memory Engine V3（`data/memory.db` · Schema v5）**：SQLite WAL + FTS5 统一管理消息归档、会话状态、表情包索引、Token 统计与快/慢双通道任务队列；记忆引擎内置不可变原始账本、单写入闸门、确定性防反馈防火墙、Wiki 知识页、L0/L1/L2 四通道混合召回、夜间 4 阶段 Sleep 维护与 DLQ 死信队列，群聊与私聊记忆严格物理隔离。
+- **Prompt V4、纵深安全边界与本地 Web 控制台**：顶部静态宪法最大化 KV Cache 命中，严格 ASCII 出站信封 `<reply>` / `<silent/>` / `<lookup>` 与统一防泄露守卫；独立 `BOT_AGY_HOME` / `BOT_AGY_ADMIN_HOME` 物理隔离、非管理员锁死 `chat-sandbox/`、Tainted Admin DM 防护、防 SSRF 下载器（含 `gxh.vip.qq.com` 商城/超级表情放行）、第三方插件无密钥隔离子进程，以及纯标准库本地 Web 控制台（实时运行态、换会话指标、本地午夜记忆预算提醒与 SSE 告警流）。
 
 ## Web 控制台实机预览
 
@@ -64,10 +65,18 @@
 - **Windows 10 / 11（x64 懒人包）**：`QQ机器人-哈基米-Windows-x64懒人包.zip`
   - 详细部署说明见 [installer/windows/部署指南-Windows.md](./installer/windows/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-Windows.md)
 
-### 方式二：从源码部署
+### 方式二：交给 AI 编程助手自动部署（Antigravity / Claude Code / Cursor 等）
+
+本仓库内置专门写给 AI 助手阅读的标准化部署手册 **[AI_INSTALL.md](./AI_INSTALL.md)**。把本仓库克隆到本地后，直接在你的 AI 编程助手里发送下面这句话即可，AI 会自动完成环境检测、创建 `.venv`、安装 `agy`、非交互生成配置、拉起服务并跑完 `doctor` 体检（全流程仅在 Google 授权和手机 QQ 扫码两处暂停由你本人操作）：
+
+```text
+请先阅读项目根目录的 AI_INSTALL.md，严格按其中的步骤帮我完成本机部署与 doctor 验收。
+```
+
+### 方式三：手动从源码部署
 
 1. 准备基础环境：Python 3.9+（核心零第三方依赖；可选安装 `Pillow` 以支持动图/GIF 表情包解析）、Antigravity CLI (`agy`)，以及 Docker / OrbStack（或 Windows 原生 NapCat）。
-2. 克隆仓库并运行配置向导自动生成 `bot.env` 与 `docker-compose.napcat.yml`（也可参考根目录的 `*.example` 模板手动配置）：
+2. 克隆仓库并运行配置向导自动生成 `bot.env` 与 `docker-compose.napcat.yml`（也可参考根目录的 `*.example` 模板手动配置，或用 `--non-interactive --bot-qq ... --admin-qq ...` 非交互生成）：
    ```bash
    python3 setup_wizard.py
    ```
@@ -84,8 +93,8 @@
 QQ ⇄ NapCat（Docker 容器或 Windows 原生版；仅绑 127.0.0.1：3000 HTTP / 3001 WS / 6099 WebUI）
         ⇅ OneBot v11 WebSocket + Keep-Alive HTTP
      hakimi-core（python3 -m hakimi.daemons.core；内嵌 Control API 127.0.0.1:9820 + SSE）
-        ├─ hakimi/qq/    → 三轨消息解耦、单权威 per-chat 并发调度/潜水退避/复读协同、
-        │                  Prompt V4 并发 4 路预处理、只读查表 (skill/wiki/history) 与三阶段原子出站
+        ├─ hakimi/qq/    → 三轨消息解耦、单权威 per-chat 并发调度/定时续聊潜水/跨人合批/复读协同、
+        │                  Prompt V4 未读窗口与媒体 V2 组装、只读 MCP 查表与三阶段原子多气泡出站
         ├─ hakimi/acp/   → 原生异步 ACP JSON-RPC 2.0 会话池（群聊 K=5 复用池 + 管理员私聊隔离池）、
         │                  双层沙箱强制隔离、按需自回收 Pillow 媒体子进程
         └─ hakimi/infra/ → 混合结构化出站信封 (<reply>/<silent/>/<lookup>)、统一防泄露守卫、
@@ -93,7 +102,7 @@ QQ ⇄ NapCat（Docker 容器或 Windows 原生版；仅绑 127.0.0.1：3000 HTT
 
      hakimi-worker（python3 -m hakimi.daemons.worker；全局单例后台 LLM 执行器）
         └─ WarmWorkerACPPool + worker_jobs 快/慢双通道消费：
-           三阈值窗口记忆提炼 + DLQ 死信隔离、夜间 4 阶段 Sleep、第 20 轮预洗白摘要、
+           三阈值窗口记忆提炼 + DLQ 死信隔离、夜间 4 阶段 Sleep、分段全覆盖换会话交接摘要、
            表情包视觉批量标注、入群申请同步、孤儿制品清理与双库 WAL 维护
 
      数据层（统一 SQLite WAL + FTS5）：
@@ -112,7 +121,7 @@ QQ ⇄ NapCat（Docker 容器或 Windows 原生版；仅绑 127.0.0.1：3000 HTT
 | `hakimi/infra/` | **Layer 0 基础设施**：配置快照（`env.py`）、防 SSRF Keep-Alive HTTP（`http.py`）、跨平台文件锁（`locks.py`）、SQLite WAL 基座（`sqlite.py`）、进程树管理（`proc.py`）、结构化出站协议与防泄露守卫（`outbound_protocol.py` / `reply_guard.py` / `sanitize.py`）、不可变权限快照（`permissions.py`）、内置特性开关与第三方插件无密钥隔离宿主（`plugins.py` / `plugin_host.py`） |
 | `hakimi/store/` | **Layer 1 运行态存储（`data/runtime.db`）**：统一 Schema 与迁移（`runtime_db.py` / `migrate.py`）、消息 FTS5 归档（`messages.py`）、会话状态（`sessions.py`）、表情包索引（`stickers.py`）、Token 统计（`tokens.py`）、持久化快/慢双通道后台任务队列（`jobs.py`） |
 | `hakimi/acp/` | **Layer 2 原生异步 ACP 层**：纯标准库 JSON-RPC 2.0 客户端（`client.py`）、多会话群聊池/管理员隔离池/后台预热池（`pool.py`）、双层沙箱与安全 GC（`sandbox.py`）、按需自回收 Pillow 媒体子进程（`media_helper.py`） |
-| `hakimi/qq/` | **Layer 2B QQ 业务引擎**：NapCat WS/HTTP 协议与三轨文本提取（`onebot.py`）、单权威并发调度/潜水/复读协同（`scheduler.py`）、Prompt V4 并发 4 路组装与污染追踪（`prompt.py`）、只读多轮查表 `skill/wiki/history`（`lookup.py`）、三阶段原子出站动作执行器（`actions.py`） |
+| `hakimi/qq/` | **Layer 2B QQ 业务引擎**：NapCat WS/HTTP 协议与三轨文本提取（`onebot.py`）、单权威并发调度/定时续聊潜水/跨人排队合批/复读协同（`scheduler.py`）、Prompt V4 未读窗口 + Context Media V2 并发组装与污染追踪（`prompt.py`）、只读 MCP 与多轮查表 `skill/wiki/history` 含图文分页（`lookup.py`）、三阶段原子多气泡出站与语音发送（`actions.py`） |
 | `hakimi/daemons/` | **Layer 3 原生守护进程**：单进程异步主引擎与 Control API（`core.py`）、全局单例后台执行器（`worker.py`）、崩溃退避监控器与跨平台生命周期管理（`runner.py`） |
 | `memory_engine/` | **Memory Engine V3（`data/memory.db` · Schema v5）**：Schema 迁移（`schema.py`）、单写入闸门（`ledger.py`）、确定性防反馈污染防火墙（`firewall.py`）、Wiki 知识页暂存与原子晋升（`wiki.py`）、实时入库与质量闸门（`ingest.py` / `quality_gate.py` / `normalize.py`）、4 通道混合召回与 L0 热画像（`retrieve.py`）、增量整理与 DLQ（`consolidate.py`）、夜间 4 阶段 Sleep（`sleep.py`）、跨会话续接（`continuity.py`）、零依赖分词与可选向量嵌入（`tokenizer.py` / `embedder.py`） |
 | `bot_runner.py` | 跨平台统一运维 CLI（`start` / `start-bg` / `stop` / `stop-all` / `restart` / `restart-ws-guard` 热重载 / `status` / `webui` / `napcat` / `sync-sandbox` / `doctor` / `pin-agy`）；根目录 `.sh` / `.command` 均转发至此 |
@@ -127,10 +136,11 @@ QQ ⇄ NapCat（Docker 容器或 Windows 原生版；仅绑 127.0.0.1：3000 HTT
 | `bot_core/` | 共享底盘工具（`sandbox_sync.py` 原子编译 `chat-sandbox/GEMINI.md` 与 `hajimi-chat.md`、`safe_primitives.py` 及兼容层） |
 | `webui/` | 本地可视化 Web 控制台（纯 Python 3.9+ 标准库，仅监听 `127.0.0.1:8765`，内含总览、表情包库、插件、权限、记忆/Wiki/DLQ、Token 统计、入群审批、会话、按群配置、人设编辑与实时日志） |
 | `workspace/GEMINI.md` | **线上生效的人设与规则（唯一来源）**，启动或保存时自动原子编译同步到 `chat-sandbox/` |
+| `AI_INSTALL.md` | **给 AI 编程助手的自动部署手册**（含非交互 `setup_wizard.py` 参数、人类授权检查点、`doctor` 验收与故障排查） |
 | `docs/` | 设计与架构文档：[人设设计](docs/CHARACTER_CARD.md)、[提示词瘦身 V2 方案](docs/PROMPT_DIET_V2.md)、[独立 agy 与精简 Agent 规划](docs/AGY_SPLIT_PLAN.md)、[分步实施手册](docs/AGY_SPLIT_RUNBOOK.md) |
 | `tools/` | 离线审计与评测工具：`prompt_audit.py`（支持 V4 剖析真实请求构成）与 `prompt_replay_eval.py`（回放与红队评测） |
 | `installer/` & `build_packages.py` | macOS / Windows 一键懒人包脚本、脱敏模板与打包安全审计工具（自动扫描防密钥/隐私泄露） |
-| `tests/` | 全隔离单元测试与回归套件（650+ 项用例，覆盖原生三进程引擎、Prompt V4、出站防泄露、Memory Engine V3、权限安全、WebUI 鉴权与打包审计） |
+| `tests/` | 全隔离单元测试与回归套件（730+ 项用例，覆盖原生三进程引擎、未读窗口、跨人合批与多气泡出站、Prompt V4、只读 MCP、Memory Engine V3、配置一致性、权限安全、WebUI 鉴权与打包审计） |
 
 ## 安全与权限模型
 
@@ -158,7 +168,7 @@ QQ ⇄ NapCat（Docker 容器或 Windows 原生版；仅绑 127.0.0.1：3000 HTT
 
 ### Prompt V4、独立 agy 目录与记忆引擎 V3
 
-- **Prompt V4（`BOT_PROMPT_MODE=v4`，默认开启）**：顶部静态宪法稳定保 KV Cache，8 张技能卡（`meme` / `poke` / `react` / `reply_at` / `history` / `wiki` / `image` / `admin_mod`）按需通过 `<lookup>` 查表加载，群聊每 20 轮自动由 `hakimi-worker` 预先生成摘要完成无感换会话洗白（`BOT_ROLLOVER_TURNS=20`），配合统一 `AGY_THOUGHT_LEVEL` 防止频繁切档撕裂缓存。
+- **Prompt V4（`BOT_PROMPT_MODE=v4`，默认开启）**：顶部静态宪法稳定保 KV Cache，未读消息窗口（默认 10 条）与 8 张按需技能卡（`meme` / `poke` / `react` / `reply_at` / `history` / `wiki` / `image` / `admin_mod`）配合本地只读 MCP `qq_lookup` 按需查表；群聊 30 轮或 40k 上下文触发 `hakimi-worker` 分段全覆盖交接摘要，40 轮或 55k 强制无感换会话，配合统一 `AGY_THOUGHT_LEVEL` 防止频繁切档撕裂缓存。
 - **独立 `BOT_AGY_HOME` 与管理员隔离 `BOT_AGY_ADMIN_HOME`**：将机器人会话与宿主 `~/.gemini` 完全解耦，配合 `python3 bot_runner.py pin-agy` 锁定已验证的 `agy` 二进制版本；群聊自动使用裁剪后的精简 `hajimi-chat` Agent（`BOT_LEAN_AGENT=1`）。
 - **Memory Engine V3（Schema v5）**：所有记忆写入均通过单写入闸门 `ledger.py` 与确定性防反馈防火墙 `firewall.py`，杜绝模型幻觉自强化和敏感信息写入；支持在 WebUI「长期记忆」页管理群友画像、私聊隔离记忆、Wiki 知识页、冲突消解与死信队列（DLQ）重试。
 
